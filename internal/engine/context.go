@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -32,17 +33,22 @@ type Request struct {
 	window                     int
 	Groups                     [][]json.RawMessage
 	costs                      []int // each group's tokens, counted once a turn
-	reminder                   json.RawMessage
-	threadID                   string
-	conversation               string // the chat the run is classified under: an ask's source thread
-	usageID                    string // the run's id in usage reports
-	model                      string
-	cacheScope                 string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
-	widgets                    []domain.Widget   // what the caller draws: advertised, never dialled
-	rendered                   []json.RawMessage // their declarations
-	webSearch, piiCheck        bool
-	searchBilled               bool // the caller pays for the run's web search, as an API request's caller does
-	research                   bool // the turn researches its question on the web before it answers
+	// The tokens of each text and model message the turn has counted, by its
+	// exact bytes, so that budgeting the same history again counts nothing
+	// twice. They are kept only as long as the turn's request.
+	countMu                     sync.Mutex
+	countedText, countedMessage map[string]int
+	reminder                    json.RawMessage
+	threadID                    string
+	conversation                string // the chat the run is classified under: an ask's source thread
+	usageID                     string // the run's id in usage reports
+	model                       string
+	cacheScope                  string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
+	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
+	rendered                    []json.RawMessage // their declarations
+	webSearch, piiCheck         bool
+	searchBilled                bool // the caller pays for the run's web search, as an API request's caller does
+	research                    bool // the turn researches its question on the web before it answers
 	// Groups are the history the model reads: each message after the chat's
 	// latest compaction marker, the first carrying the marker's summary.
 	// history is every message but the markers, as the safeguards classify
@@ -508,13 +514,43 @@ func messageTokens(message json.RawMessage) int {
 	return count
 }
 
+// textTokens is inference.Tokens of s, counted once a turn.
+func (req *Request) textTokens(s string) int {
+	return req.counted(&req.countedText, s, inference.Tokens)
+}
+
+// messageTokens is messageTokens of message, counted once a turn.
+func (req *Request) messageTokens(message json.RawMessage) int {
+	return req.counted(&req.countedMessage, string(message), func(s string) int { return messageTokens(json.RawMessage(s)) })
+}
+
+// counted is count of s, read from seen when the turn has counted s before.
+// Tool calls run side by side, so seen is shared under a lock; counting
+// itself runs outside it.
+func (req *Request) counted(seen *map[string]int, s string, count func(string) int) int {
+	req.countMu.Lock()
+	tokens, ok := (*seen)[s]
+	req.countMu.Unlock()
+	if ok {
+		return tokens
+	}
+	tokens = count(s)
+	req.countMu.Lock()
+	if *seen == nil {
+		*seen = map[string]int{}
+	}
+	(*seen)[s] = tokens
+	req.countMu.Unlock()
+	return tokens
+}
+
 // groupCosts counts each history group's tokens the first time a turn asks.
 func (req *Request) groupCosts() []int {
 	if req.costs == nil {
 		req.costs = make([]int, len(req.Groups))
 		for i, group := range req.Groups {
 			for _, message := range group {
-				req.costs[i] += messageTokens(message)
+				req.costs[i] += req.messageTokens(message)
 			}
 		}
 	}
@@ -552,16 +588,13 @@ func (req *Request) system(searching bool) string {
 // fixedCost is what a turn's prompt fills before its history: the system
 // prompt, the tools and the reminder.
 func fixedCost(req *Request, searching bool, definitions json.RawMessage) int {
-	return inference.Tokens(req.system(searching)) + inference.Tokens(string(definitions)) + messageTokens(req.reminder) + 8
+	return req.textTokens(req.system(searching)) + req.textTokens(string(definitions)) + req.messageTokens(req.reminder) + 8
 }
 
 // fits reports whether a prompt and the tools it offers fill no more of the
 // window than a prompt may.
 func fits(req *Request, messages []json.RawMessage, definitions json.RawMessage) bool {
-	cost := inference.Tokens(string(definitions))
-	for _, message := range messages {
-		cost += messageTokens(message)
-	}
+	cost := req.textTokens(string(definitions)) + req.tokensOf(messages)
 	return cost <= req.limit()
 }
 
@@ -678,7 +711,7 @@ func requestContextUsage(req *Request) *domain.ContextUsage {
 	if instructions := req.toolInstructions(req.webSearch); instructions != "" {
 		system += "\n\n" + instructions
 	}
-	used := inference.Tokens(system) + inference.Tokens(string(api.Raw(req.rendered))) + messageTokens(req.reminder) + 8
+	used := req.textTokens(system) + req.textTokens(string(api.Raw(req.rendered))) + req.messageTokens(req.reminder) + 8
 	for _, cost := range req.groupCosts() {
 		used += cost
 	}

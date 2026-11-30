@@ -83,7 +83,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		// run has not yet.
 		if !fits(req, conversation, tools) && (!clearAnswered(conversation[history:]) || !fits(req, conversation, tools)) {
 			exchange := slices.Clone(conversation[history:])
-			if err := compactHistory(ctx, req, fixedCost(req, searching, tools)+tokensOf(exchange)); err != nil {
+			if err := compactHistory(ctx, req, fixedCost(req, searching, tools)+req.tokensOf(exchange)); err != nil {
 				return err
 			}
 			conversation = append(promptOf(req, searching), exchange...)
@@ -191,10 +191,10 @@ func compactHistory(ctx context.Context, req *Request, reserved int) error {
 }
 
 // tokensOf is what messages fill of a prompt.
-func tokensOf(messages []json.RawMessage) int {
+func (req *Request) tokensOf(messages []json.RawMessage) int {
 	tokens := 0
 	for _, message := range messages {
-		tokens += messageTokens(message)
+		tokens += req.messageTokens(message)
 	}
 	return tokens
 }

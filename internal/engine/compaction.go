@@ -224,7 +224,7 @@ func keptFrom(req *Request, latest, question, shown, budget int) int {
 func messageCost(req *Request, m *domain.Message) int {
 	cost := 0
 	for _, message := range RenderMessage(m, req.vision, req.policy, req.loc) {
-		cost += messageTokens(message)
+		cost += req.messageTokens(message)
 	}
 	return cost
 }

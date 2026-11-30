@@ -276,7 +276,7 @@ func (eng *Engine) makeRoom(c *runCaller, s *researching, tools json.RawMessage)
 	}
 	prompt := promptOf(s.req, true)
 	conversation := s.conversation()
-	reserved := fixedCost(s.req, true, tools) + tokensOf(conversation[len(prompt):]) + messageTokens(conversation[len(prompt)-1]) - messageTokens(prompt[len(prompt)-1])
+	reserved := fixedCost(s.req, true, tools) + s.req.tokensOf(conversation[len(prompt):]) + s.req.messageTokens(conversation[len(prompt)-1]) - s.req.messageTokens(prompt[len(prompt)-1])
 	if err := compactHistory(c.ctx, s.req, reserved); err != nil {
 		return err
 	}
