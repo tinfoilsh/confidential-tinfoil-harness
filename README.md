@@ -6,8 +6,6 @@ The harness fetches remote chat images so image hosts see its network address in
 
 ## Development
 
-Go 1.27.2 or later is required.
-
 ```sh
 GOWORK=off go test -race -timeout 60s ./...
 GOWORK=off go vet ./...

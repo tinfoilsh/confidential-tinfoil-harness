@@ -60,10 +60,18 @@ func Attest(ctx context.Context, enclave, repo, usageSecret string) (*http.Clien
 	})
 }
 
+// routerAttestationTimeout bounds how long boot waits for the router. It
+// outlasts the SDK's own bounds, so that the fallback is still reached and
+// verified: up to 30 seconds of discovery, then the fallback's attestation
+// fetch of up to 30 seconds, retried once after a second.
+const routerAttestationTimeout = 2 * time.Minute
+
 // NewRouter verifies the router that the harness's own account calls models
 // and embeds text through: the first on Tinfoil's router list that verifies,
 // or else inference.tinfoil.sh.
 func NewRouter(ctx context.Context) (*tinfoil.RouterHTTPClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, routerAttestationTimeout)
+	defer cancel()
 	router, err := tinfoil.NewRouterHTTPClient(ctx, &tinfoil.RouterOptions{Transport: attestedTLS})
 	if err != nil {
 		return nil, fmt.Errorf("inference: verify the router: %w", err)
