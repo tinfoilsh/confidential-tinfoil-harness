@@ -67,8 +67,8 @@ func Attest(ctx context.Context, enclave, repo, usageSecret string) (*http.Clien
 const routerAttestationTimeout = 2 * time.Minute
 
 // NewRouter verifies the router that the harness's own account calls models
-// and embeds text through: the first on Tinfoil's router list that verifies,
-// or else inference.tinfoil.sh.
+// and embeds text through: the first router that Tinfoil's router
+// attestation endpoint names and that verifies, or else inference.tinfoil.sh.
 func NewRouter(ctx context.Context) (*tinfoil.RouterHTTPClient, error) {
 	ctx, cancel := context.WithTimeout(ctx, routerAttestationTimeout)
 	defer cancel()
