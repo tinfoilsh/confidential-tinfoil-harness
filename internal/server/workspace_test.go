@@ -111,22 +111,24 @@ func TestASessionNamesTheWorkspaceItServes(t *testing.T) {
 
 // A workspace is one organization, named by its Clerk id, of a signed-in
 // caller. Anything else would act in another workspace or in none, so it is
-// refused before the body is read.
+// refused before the body is read, on a route a signed-out caller may use or
+// not.
 func TestAWorkspaceIsOneOrganizationOfASignedInCaller(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	for name, tc := range map[string]struct {
-		bearer string
-		values []string
+		path, bearer string
+		values       []string
 	}{
-		"not an organization":         {"clerk-alice", []string{"user_b"}},
-		"an organization without id":  {"clerk-alice", []string{"org_"}},
-		"an id with other characters": {"clerk-alice", []string{"org_b/c"}},
-		"an id too long":              {"clerk-alice", []string{"org_" + strings.Repeat("b", 61)}},
-		"two organizations":           {"clerk-alice", []string{"org_b", "org_c"}},
-		"a signed-out caller's":       {"free_anonymous-key", []string{"org_b"}},
+		"not an organization":         {"/v1/session", "clerk-alice", []string{"user_b"}},
+		"an organization without id":  {"/v1/session", "clerk-alice", []string{"org_"}},
+		"an id with other characters": {"/v1/session", "clerk-alice", []string{"org_b/c"}},
+		"an id too long":              {"/v1/session", "clerk-alice", []string{"org_" + strings.Repeat("b", 61)}},
+		"two organizations":           {"/v1/session", "clerk-alice", []string{"org_b", "org_c"}},
+		"a free key's":                {"/v1/session", "free_anonymous-key", []string{"org_b"}},
+		"an API key's":                {"/v1/threads/list", testAPIKey, []string{"org_b"}},
 	} {
 		body := &watchedBody{}
-		r := httptest.NewRequest(http.MethodPost, "/v1/session", body)
+		r := httptest.NewRequest(http.MethodPost, tc.path, body)
 		r.Header.Set("Authorization", "Bearer "+tc.bearer)
 		for _, value := range tc.values {
 			r.Header.Add(auth.WorkspaceHeader, value)

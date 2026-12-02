@@ -221,10 +221,11 @@ func (a *Authenticator) Authenticate(r *http.Request, anonymous bool) (*Principa
 	if err != nil {
 		return nil, err
 	}
-	if anonymous && (isKey(token, "free_") || isKey(token, apiKeyPrefix)) {
-		if org != "" {
-			return nil, errWorkspaceSignedOut
-		}
+	keyed := isKey(token, "free_") || isKey(token, apiKeyPrefix)
+	if keyed && org != "" {
+		return nil, errWorkspaceSignedOut
+	}
+	if anonymous && keyed {
 		// Possession scopes ephemeral state. The prefix is not validation:
 		// recognize checks the key with the control plane before any work.
 		return &Principal{Anonymous: true, AnonymousID: api.HashHex([]byte(token)), InferenceKey: Secret(token)}, nil
