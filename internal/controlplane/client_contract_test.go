@@ -37,6 +37,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"HeaderSearchIndexFenced":   {HeaderSearchIndexFenced, "X-Search-Index-Fenced"},
 			"HeaderLegacyClaim":         {HeaderLegacyClaim, "X-Legacy-Claim"},
 			"HeaderClerkUserID":         {HeaderClerkUserID, "X-Clerk-User-Id"},
+			"HeaderClerkOrgID":          {HeaderClerkOrgID, "X-Clerk-Org-Id"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {

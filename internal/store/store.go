@@ -38,9 +38,10 @@ type Store struct {
 	artifacts     *expirable.LRU[summaryKey, keptArtifacts]
 }
 
-// CallerOf is who the control plane's calls for p's request act for.
+// CallerOf is who the control plane's calls for p's request act for: the
+// person, in the workspace their request names.
 func CallerOf(p *auth.Principal) controlplane.Caller {
-	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID}
+	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID, OrgID: p.Org}
 }
 
 // SearchResetter drops what is held for a caller's search index once the

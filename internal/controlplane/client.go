@@ -95,6 +95,11 @@ const (
 	// controlplane, so long migrations do not break when the proxied
 	// JWT expires mid-loop.
 	HeaderClerkUserID = "X-Clerk-User-Id"
+	// HeaderClerkOrgID names the organization whose Tinfoil Chat
+	// workspace a call acts in, beside the user in HeaderClerkUserID.
+	// The controlplane checks the user's seat there and serves the
+	// workspace's chat account instead of the user's own.
+	HeaderClerkOrgID = "X-Clerk-Org-Id"
 )
 
 const (
@@ -217,6 +222,9 @@ type Caller struct {
 	// controlplane can accept the call via service auth and skip
 	// re-verifying the proxied JWT, which may expire mid-migration.
 	UserID string
+	// OrgID is the organization whose workspace the call acts in, sent
+	// as X-Clerk-Org-Id; empty for the user's personal workspace.
+	OrgID string
 }
 
 // withoutSession is the caller as a call that forwards no session names
@@ -342,6 +350,9 @@ func (c *Client) addAuth(req *http.Request, caller Caller) {
 	}
 	if caller.UserID != "" {
 		req.Header.Set(HeaderClerkUserID, caller.UserID)
+	}
+	if caller.OrgID != "" {
+		req.Header.Set(HeaderClerkOrgID, caller.OrgID)
 	}
 }
 
@@ -1318,10 +1329,15 @@ type legacyAttachmentClaim struct {
 // GetLegacyAttachment reads an attachment as older clients stored it, in
 // the control plane's own database rather than buckets, and checks the
 // control plane's claim that it is the caller's: an HMAC under the
-// service secret over the user, the id and the bytes' digest.
+// service secret over the user, the id and the bytes' digest. Only a
+// personal workspace holds them: the route serves the user's own whatever
+// workspace a call names.
 func (c *Client) GetLegacyAttachment(ctx context.Context, caller Caller, attachmentID string) ([]byte, error) {
 	if attachmentID == "" {
 		return nil, fmt.Errorf("controlplane: attachment id is required")
+	}
+	if caller.OrgID != "" {
+		return nil, ErrLegacyAttachmentNotFound
 	}
 	endpoint := c.baseURL + "/api/storage/attachment/" + url.PathEscape(attachmentID)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
