@@ -369,3 +369,24 @@ func TestReadAloudSpeedIsKeptWithTheProfile(t *testing.T) {
 		t.Fatalf("choosing 4: HTTP %d, then read %v", code, speed())
 	}
 }
+
+// A chat font follows the account: each font the harness offers is kept and
+// read back, and one it does not offer is refused.
+func TestAnOfferedChatFontIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	font := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["chatFont"]
+	}
+	choose := func(value string) int {
+		return postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"chatFont": value}}, "alice").Code
+	}
+	for _, offered := range []string{"serif", "mono", "dyslexic", "hyperlegible", "book", "code", "system"} {
+		if code := choose(offered); code != 200 || font() != offered {
+			t.Fatalf("choosing %s: HTTP %d, then read %v", offered, code, font())
+		}
+	}
+	if code := choose("handwritten"); code != 400 || font() != "system" {
+		t.Fatalf("choosing a font the harness does not offer: HTTP %d, then read %v", code, font())
+	}
+}

@@ -226,7 +226,7 @@ const maxProfileList = 500
 
 var (
 	themeModes = []string{"light", "dark", "system"}
-	chatFonts  = []string{"system", "serif", "mono", "dyslexic"}
+	chatFonts  = []string{"system", "serif", "mono", "dyslexic", "hyperlegible", "book", "code"}
 )
 
 // The defaults of profile fields that hold a choice.

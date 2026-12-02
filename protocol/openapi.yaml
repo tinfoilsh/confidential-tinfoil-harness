@@ -777,7 +777,7 @@ paths:
                   type: object
                   properties:
                     themeMode: {type: string, enum: [light, dark, system]}
-                    chatFont: {type: string, enum: [system, serif, mono, dyslexic]}
+                    chatFont: {type: string, enum: [system, serif, mono, dyslexic, hyperlegible, book, code]}
                     language: {type: string}
                     nickname: {type: string}
                     profession: {type: string}
@@ -3008,7 +3008,7 @@ components:
         chatFont:
           description: A client applies its own default for a value it does not know, and keeps the value.
           anyOf:
-            - {type: string, enum: [system, serif, mono, dyslexic]}
+            - {type: string, enum: [system, serif, mono, dyslexic, hyperlegible, book, code]}
             - {type: string}
         language: {type: string}
         nickname: {type: string}
@@ -3048,7 +3048,7 @@ components:
         chatFont:
           description: A client applies its own default for a value it does not know, and keeps the value.
           anyOf:
-            - {type: string, enum: [system, serif, mono, dyslexic]}
+            - {type: string, enum: [system, serif, mono, dyslexic, hyperlegible, book, code]}
             - {type: string}
         language: {type: string}
         nickname: {type: string}
