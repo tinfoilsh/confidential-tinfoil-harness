@@ -254,33 +254,49 @@ func TestAWorkspaceRunRenewsItsTokenForItsWorkspace(t *testing.T) {
 }
 
 // A workspace's chats are its chat account's at the control plane, which
-// every call names by the person and the organization; the personal
+// every call for it names by the person and the organization, apart from
+// the calls that act for the person in every workspace; the personal
 // workspace's calls name no organization, as they always have. Neither
 // workspace lists the other's chats.
 func TestTheControlPlaneKeepsEachWorkspaceAsAnAccountOfItsOwn(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	keptAtControlplane(h)
 	rows.cp.Seat("alice", "org_b", true)
+	type call struct{ method, path, user, org string }
 	var mu sync.Mutex
-	named := map[string]bool{}
+	phase, calls := "", map[string][]call{}
 	rows.cp.Mu.Lock()
 	rows.cp.CaptureHeaders = func(r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		named[r.Header.Get(controlplane.HeaderClerkUserID)+"|"+r.Header.Get(controlplane.HeaderClerkOrgID)] = true
+		calls[phase] = append(calls[phase], call{r.Method, r.URL.Path, r.Header.Get(controlplane.HeaderClerkUserID), r.Header.Get(controlplane.HeaderClerkOrgID)})
 	}
 	rows.cp.Mu.Unlock()
-	personal := eventsIn(t, workspaceRoute(h, "/v1/threads/turn", sendInput(key), "alice", ""))[0].ThreadID
-	workspace := eventsIn(t, workspaceRoute(h, "/v1/threads/turn", sendInput(key), "alice", "org_b"))[0].ThreadID
-	for org, want := range map[string]string{"": personal, "org_b": workspace} {
-		if listed := listedIDs(t, h, key, "alice", org); !reflect.DeepEqual(listed, []string{want}) {
-			t.Fatalf("the workspace %q lists %v, want only %s", org, listed, want)
+	forThePerson := []string{controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath}
+	for _, org := range []string{"", "org_b"} {
+		mu.Lock()
+		phase = org
+		mu.Unlock()
+		chat := eventsIn(t, workspaceRoute(h, "/v1/threads/turn", sendInput(key), "alice", org))[0].ThreadID
+		if listed := listedIDs(t, h, key, "alice", org); !reflect.DeepEqual(listed, []string{chat}) {
+			t.Fatalf("the workspace %q lists %v, want only %s", org, listed, chat)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if want := map[string]bool{"alice|": true, "alice|org_b": true}; !reflect.DeepEqual(named, want) {
-		t.Fatalf("the control plane was asked for %v, want %v", named, want)
+	for _, org := range []string{"", "org_b"} {
+		if len(calls[org]) == 0 {
+			t.Fatalf("the workspace %q made no control plane call", org)
+		}
+		for _, c := range calls[org] {
+			named := org
+			if !strings.HasPrefix(c.path, "/api/sync/") || slices.Contains(forThePerson, c.path) {
+				named = ""
+			}
+			if c.user != "alice" || c.org != named {
+				t.Errorf("in the workspace %q, %s %s named %q in %q, want %q", org, c.method, c.path, c.user, c.org, named)
+			}
+		}
 	}
 }
 
