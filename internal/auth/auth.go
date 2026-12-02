@@ -242,27 +242,35 @@ func (a *Authenticator) Authenticate(r *http.Request, anonymous bool) (*Principa
 		return nil, api.Err(401, "UNAUTHENTICATED", "The Clerk session is invalid or expired")
 	}
 	inference := Secret(strings.TrimSpace(r.Header.Get(InferenceKeyHeader)))
-	if org != "" && !a.workspaceToken(id, org, inference) {
+	// A personal request may carry no chat token, a free key or the personal
+	// token, but never a workspace's token.
+	minted, isChatToken := a.mintedWorkspace(id, inference)
+	if org != "" && (!isChatToken || minted != org) || org == "" && isChatToken && minted != "" {
 		return nil, errCredentialRequired
 	}
 	return &Principal{ID: id, Org: org, JWT: Secret(token), InferenceKey: inference}, nil
 }
 
-// workspaceToken is whether token is a chat token the control plane signed
-// for userID in org's workspace, expired or not. The control plane mints one
-// only while the user holds a seat there, and checks the seat again on every
-// call that reaches stored data, so a client its hourly cap keeps from
-// minting another still reads the workspace with its last one.
-func (a *Authenticator) workspaceToken(userID, org string, token Secret) bool {
+// mintedWorkspace is the organization whose workspace token is a chat token
+// the control plane signed for userID in, expired or not ("" for the
+// personal workspace), and whether it is such a token at all. The control
+// plane mints a workspace's token only while the user holds a seat there,
+// and checks the seat again on every call that reaches stored data, so a
+// client its hourly cap keeps from minting another still reads the
+// workspace with its last one.
+func (a *Authenticator) mintedWorkspace(userID string, token Secret) (string, bool) {
 	var claims chatTokenClaims
 	parsed, err := jwt.NewParser(jwt.WithValidMethods([]string{chatTokenAlgorithm}), jwt.WithoutClaimsValidation()).ParseWithClaims(string(token), &claims, a.chatKeys)
 	if err != nil || !parsed.Valid || claims.ExpiresAt == nil {
-		return false
+		return "", false
 	}
 	// Every claim is held to what it was when the token expired, which lets
 	// go of its expiry alone.
 	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
-	return asExpired.Validate(claims) == nil && mintedFor(parsed, &claims, userID, org)
+	if asExpired.Validate(claims) != nil || !mintedFor(parsed, &claims, userID, claims.Org) {
+		return "", false
+	}
+	return claims.Org, true
 }
 
 // chatTokenClaimChecks hold a chat token's registered claims to the control

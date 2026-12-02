@@ -714,6 +714,35 @@ func TestEveryWorkspaceRequestCarriesTheWorkspacesChatToken(t *testing.T) {
 	}
 }
 
+// A workspace's chat token is refused in the personal workspace too, before
+// the body is read, while the personal token, a free key or no chat access
+// at all still reads the person's own chats there.
+func TestAWorkspacesChatTokenIsRefusedInThePersonalWorkspace(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	send := func(credential string, body io.Reader) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/v1/threads/list", body)
+		signIn(r, "alice")
+		r.Header.Set(auth.InferenceKeyHeader, credential)
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w
+	}
+	var calls atomic.Int32
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(*http.Request) { calls.Add(1) }
+	rows.cp.Mu.Unlock()
+	body := &watchedBody{}
+	if w := send(workspaceTokenOf("alice", "org_b"), body); refusalOf(w).Code != "CREDENTIAL_REQUIRED" || w.Code != http.StatusUnauthorized || body.read.Load() || calls.Load() != 0 {
+		t.Fatalf("a personal list with a workspace's token: HTTP %d %s, body read: %v, %d control plane calls", w.Code, w.Body.String(), body.read.Load(), calls.Load())
+	}
+	for name, credential := range map[string]string{"the personal token": chatTokenOf("alice"), "a free key": "free_alice", "none": ""} {
+		if w := send(credential, bytes.NewReader(api.Raw(api.Object{"key": keyBase64(key)}))); w.Code != http.StatusOK {
+			t.Fatalf("a personal list with %s: HTTP %d %s", name, w.Code, w.Body.String())
+		}
+	}
+}
+
 // A workspace's chat token that has expired still reads the workspace, whose
 // seat the control plane checks on every read, so a client its hourly cap
 // keeps from minting another still opens the workspace's chats; it takes no
