@@ -241,7 +241,7 @@ func New() *Store {
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/purge", s.handlePurgeAttachments)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/claim", s.handleClaimAttachmentPurges)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/ack", s.handleAckAttachmentPurges)
-	s.mux.HandleFunc("POST /api/sync/notify-import-complete", s.handleNotifyImportOutcome)
+	s.mux.HandleFunc("POST "+controlplane.NotifyImportOutcomePath, s.handleNotifyImportOutcome)
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
@@ -303,7 +303,7 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if capture != nil {
 		capture(r)
 	}
-	if org := r.Header.Get(controlplane.HeaderClerkOrgID); org != "" && s.account == "" && strings.HasPrefix(r.URL.Path, syncPrefix) && !forThePerson[r.URL.Path] {
+	if org := r.Header.Get(controlplane.HeaderClerkOrgID); org != "" && s.account == "" && gated(r.URL.Path) {
 		user := r.Header.Get(controlplane.HeaderClerkUserID)
 		s.Mu.Lock()
 		seated := s.seats[seatKey(user, org)]
@@ -320,13 +320,27 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-// syncPrefix begins the storage routes the control plane serves for the
-// workspace a request names; forThePerson are those it serves for the
-// person whatever workspace a request names, as it does every route
-// outside them.
+// syncPrefix begins the routes the control plane puts behind its workspace
+// gate, apart from beforeTheGate, which it registers ahead of the gate: the
+// person's, which act for them in every workspace, and the service's own,
+// which no user calls. It serves those whatever workspace a request names,
+// as it does every route outside syncPrefix. A route ending in "/" stands for
+// every path below it.
 const syncPrefix = "/api/sync/"
 
-var forThePerson = map[string]bool{controlplane.ChatTokenPath: true, controlplane.SafeguardFlagsPath: true, "/api/sync/notify-import-complete": true}
+var beforeTheGate = []string{
+	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath,
+	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
+	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath,
+}
+
+// gated is whether the control plane serves path for the workspace a request
+// names, once it has checked the seat.
+func gated(path string) bool {
+	return strings.HasPrefix(path, syncPrefix) && !slices.ContainsFunc(beforeTheGate, func(route string) bool {
+		return path == route || strings.HasSuffix(route, "/") && strings.HasPrefix(path, route)
+	})
+}
 
 func seatKey(user, org string) string { return user + "\x00" + org }
 

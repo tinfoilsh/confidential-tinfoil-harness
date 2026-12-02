@@ -1469,6 +1469,10 @@ type ImportOutcome struct {
 	FailureDetail string
 }
 
+// NotifyImportOutcomePath is where the controlplane emails a user how an
+// import ended.
+const NotifyImportOutcomePath = "/api/sync/notify-import-complete"
+
 // NotifyImportOutcome asks the controlplane to email the user that an
 // off-device chat import finished or failed. The enclave has no JWT to
 // forward for a detached job (it may have expired mid-import), so this
@@ -1496,7 +1500,7 @@ func (c *Client) NotifyImportOutcome(ctx context.Context, outcome ImportOutcome)
 		return err
 	}
 	clerkUserID := outcome.ClerkUserID
-	endpoint := c.baseURL + "/api/sync/notify-import-complete"
+	endpoint := c.baseURL + NotifyImportOutcomePath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
