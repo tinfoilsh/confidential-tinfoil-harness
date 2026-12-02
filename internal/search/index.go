@@ -185,8 +185,7 @@ func (s *Service) publish(ctx context.Context, c caller, state *controlplane.Sea
 		return nil, err
 	}
 	published, err := s.Controlplane.PublishSearchIndex(ctx, controlplane.PublishSearchIndexRequest{
-		JWT:                   string(c.p.JWT),
-		ClerkUserID:           owner,
+		Caller:                store.CallerOf(c.p),
 		ExpectedGeneration:    state.PublicationGeneration,
 		ExpectedFence:         state.FenceGeneration,
 		CoveredSourceRevision: covered,
@@ -204,7 +203,7 @@ func (s *Service) publish(ctx context.Context, c caller, state *controlplane.Sea
 		}
 		reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout)
 		defer cancel()
-		if current, reconcileErr := s.Controlplane.GetSearchIndexState(reconcileCtx, string(c.p.JWT), owner); reconcileErr == nil {
+		if current, reconcileErr := s.Controlplane.GetSearchIndexState(reconcileCtx, store.CallerOf(c.p)); reconcileErr == nil {
 			if current.ObjectKey == objectKey {
 				s.deleteObject(ctx, owner, state.ObjectKey)
 				return current, nil
@@ -240,7 +239,7 @@ func isConflict(err error) bool {
 // record names an index under another key or model, which this caller
 // cannot read.
 func (s *Service) publication(ctx context.Context, c caller) (*controlplane.SearchIndexState, string, error) {
-	state, err := s.Controlplane.GetSearchIndexState(ctx, string(c.p.JWT), c.owner())
+	state, err := s.Controlplane.GetSearchIndexState(ctx, store.CallerOf(c.p))
 	if err != nil {
 		return nil, "", store.FromControlplane(err)
 	}

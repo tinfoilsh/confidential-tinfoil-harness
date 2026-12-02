@@ -199,8 +199,7 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	req := controlplane.PutBlobRequest{
 		Scope:               scope,
 		ID:                  row.ID,
-		JWT:                 string(p.JWT),
-		ClerkUserID:         p.ID,
+		Caller:              CallerOf(p),
 		KeyIDHex:            kidHex,
 		IfMatch:             ifMatch,
 		IdempotencyKey:      nonce,
@@ -349,7 +348,7 @@ func (r *Rows) pullBatch(ctx context.Context, p *auth.Principal, target seal.Key
 }
 
 func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, scope, id string, canRewrap func() bool) pulled {
-	blob, err := r.Controlplane.GetBlob(ctx, scope, id, string(p.JWT), p.ID)
+	blob, err := r.Controlplane.GetBlob(ctx, scope, id, CallerOf(p))
 	if err != nil {
 		var cpe *controlplane.Error
 		switch {
@@ -412,7 +411,7 @@ func aadID(scope, id string) string {
 // currentPrimaryKeyIs is whether the caller's registered current key is
 // kidHex. A probe that fails answers no, which leaves rows as they are.
 func (r *Rows) currentPrimaryKeyIs(ctx context.Context, p *auth.Principal, kidHex string) bool {
-	current, err := r.Controlplane.GetCurrentKey(ctx, string(p.JWT), p.ID)
+	current, err := r.Controlplane.GetCurrentKey(ctx, CallerOf(p))
 	return err == nil && current != nil && current.KeyID == kidHex
 }
 
@@ -446,7 +445,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 	if scope == "chat" {
 		chatsOf = project
 	}
-	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, string(p.JWT), p.ID, chatsOf, "desc", true)
+	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), chatsOf, "desc", true)
 	if err != nil {
 		return nil, "", FromControlplane(err)
 	}
@@ -532,7 +531,7 @@ func (r *Rows) Remove(ctx context.Context, p *auth.Principal, key auth.ContentKe
 	// newer revision.
 	nonce := uuid.NewString()
 	for attempt := 0; attempt < removeAttempts; attempt++ {
-		blob, err := r.Controlplane.GetBlob(ctx, scope, id, string(p.JWT), p.ID)
+		blob, err := r.Controlplane.GetBlob(ctx, scope, id, CallerOf(p))
 		if err != nil {
 			var cpe *controlplane.Error
 			if errors.As(err, &cpe) && cpe.StatusCode == http.StatusNotFound {
@@ -588,8 +587,7 @@ func (r *Rows) removeAt(ctx context.Context, p *auth.Principal, key auth.Content
 	return r.Controlplane.DeleteBlob(ctx, controlplane.DeleteBlobRequest{
 		Scope:          scope,
 		ID:             id,
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		IfMatch:        revision,
 		IdempotencyKey: nonce,
 		OperationHash:  operationHash(key, http.MethodDelete, path, keyID(key), revision, nonce, 0, nil, nil),

@@ -77,7 +77,7 @@ func (s *Store) PutAttachment(ctx context.Context, p *auth.Principal, contentKey
 	if err := s.Buckets.Put(ctx, p.ID, id, data, key); err != nil {
 		return "", "", errAttachmentNotStored
 	}
-	if err := s.Controlplane.RegisterAttachmentIndex(ctx, string(p.JWT), p.ID, id, chatID); err != nil {
+	if err := s.Controlplane.RegisterAttachmentIndex(ctx, CallerOf(p), id, chatID); err != nil {
 		// Only a refusal proves no index row names the bytes, so only
 		// then are they removed here. After any other failure the
 		// control plane may hold the row, and its sweep, which checks
@@ -103,7 +103,7 @@ func (s *Store) RetireAttachments(ctx context.Context, p *auth.Principal, ids []
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bucketsCleanupTimeout)
 	defer cancel()
 	for _, id := range ids {
-		if err := s.Controlplane.DeleteAttachmentIndex(cleanupCtx, string(p.JWT), p.ID, id); err != nil {
+		if err := s.Controlplane.DeleteAttachmentIndex(cleanupCtx, CallerOf(p), id); err != nil {
 			continue
 		}
 		_ = s.Buckets.Delete(cleanupCtx, p.ID, id)
@@ -115,7 +115,7 @@ func (s *Store) RetireAttachments(ctx context.Context, p *auth.Principal, ids []
 // again shortly.
 func (s *Store) reserveAttachment(ctx context.Context, p *auth.Principal, id, chatID string) error {
 	for attempt := 1; ; attempt++ {
-		err := s.Controlplane.ReservePendingAttachmentWrite(ctx, string(p.JWT), p.ID, id, chatID)
+		err := s.Controlplane.ReservePendingAttachmentWrite(ctx, CallerOf(p), id, chatID)
 		if err == nil {
 			return nil
 		}
@@ -213,7 +213,7 @@ func (s *Store) GetAttachment(ctx context.Context, p *auth.Principal, id, key st
 // legacyAttachment reads an attachment as an older client stored it, in
 // the control plane itself, and opens it with the key the chat embeds.
 func (s *Store) legacyAttachment(ctx context.Context, p *auth.Principal, id string, key []byte) ([]byte, error) {
-	ciphertext, err := s.Controlplane.GetLegacyAttachment(ctx, string(p.JWT), p.ID, id)
+	ciphertext, err := s.Controlplane.GetLegacyAttachment(ctx, CallerOf(p), id)
 	if errors.Is(err, controlplane.ErrLegacyAttachmentNotFound) || errors.Is(err, controlplane.ErrLegacyAttachmentGone) {
 		return nil, errAttachmentMissing
 	}

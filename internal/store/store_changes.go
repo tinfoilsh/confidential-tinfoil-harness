@@ -34,7 +34,7 @@ type ledgerDelete struct {
 // digest of the ledger's edge for the profile and for projects and their
 // documents.
 func (s *Store) StorageChanges(ctx context.Context, p *auth.Principal) (any, error) {
-	summary, err := s.Controlplane.RevisionSummary(ctx, string(p.JWT), p.ID)
+	summary, err := s.Controlplane.RevisionSummary(ctx, CallerOf(p))
 	if err != nil {
 		return nil, FromControlplane(err)
 	}
@@ -44,7 +44,7 @@ func (s *Store) StorageChanges(ctx context.Context, p *auth.Principal) (any, err
 		if scope == "profile" {
 			direction = "asc"
 		}
-		list, err := s.Controlplane.ListStatus(ctx, scope, "", 1, string(p.JWT), p.ID, "", direction, false)
+		list, err := s.Controlplane.ListStatus(ctx, scope, "", 1, CallerOf(p), "", direction, false)
 		if err != nil {
 			return nil, FromControlplane(err)
 		}

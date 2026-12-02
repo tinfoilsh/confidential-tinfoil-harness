@@ -64,8 +64,7 @@ func (r *Rows) rewrapRow(ctx context.Context, p *auth.Principal, scope, id strin
 	resp, err := r.Controlplane.PutBlob(ctx, controlplane.PutBlobRequest{
 		Scope:          scope,
 		ID:             id,
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		KeyIDHex:       kidHex,
 		IfMatch:        priorETag,
 		IdempotencyKey: nonce,
@@ -162,7 +161,7 @@ func (r *Rows) promoteAttachment(ctx context.Context, p *auth.Principal, chatID,
 	if !r.Buckets.Configured() {
 		return errors.New("rewrap: buckets backend not configured")
 	}
-	ciphertext, err := r.Controlplane.GetLegacyAttachment(ctx, string(p.JWT), p.ID, attID)
+	ciphertext, err := r.Controlplane.GetLegacyAttachment(ctx, CallerOf(p), attID)
 	if err != nil {
 		// A missing attachment has nothing to move; one already moved is
 		// addressed by the embedded key as it is.
@@ -186,7 +185,7 @@ func (r *Rows) promoteAttachment(ctx context.Context, p *auth.Principal, chatID,
 	}
 	// With the bytes in buckets but the index not yet told, the next read
 	// registers them again; storing the same id and key is idempotent.
-	if err := r.Controlplane.RegisterAttachmentIndex(ctx, string(p.JWT), p.ID, attID, chatID); err != nil {
+	if err := r.Controlplane.RegisterAttachmentIndex(ctx, CallerOf(p), attID, chatID); err != nil {
 		return fmt.Errorf("rewrap: register attachment index %s: %w", attID, err)
 	}
 	return nil

@@ -422,7 +422,7 @@ func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal,
 	if p.Anonymous || !r.credential.FirstParty {
 		return errResearchUnavailable()
 	}
-	allowance, err := eng.Store.Controlplane.ResearchAllowance(ctx, p.ID)
+	allowance, err := eng.Store.Controlplane.ResearchAllowance(ctx, store.CallerOf(p))
 	if err != nil {
 		return store.FromControlplane(err)
 	}
@@ -435,9 +435,9 @@ func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal,
 // startResearch counts a run's research as its caller's for the hour.
 func (eng *Engine) startResearch(ctx context.Context, r *Run) error {
 	eng.Live.mu.Lock()
-	user := r.Principal.ID
+	caller := store.CallerOf(r.Principal)
 	eng.Live.mu.Unlock()
-	if err := eng.Store.Controlplane.StartResearch(ctx, user); err != nil {
+	if err := eng.Store.Controlplane.StartResearch(ctx, caller); err != nil {
 		return store.FromControlplane(err)
 	}
 	return nil

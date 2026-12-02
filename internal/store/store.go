@@ -38,6 +38,11 @@ type Store struct {
 	artifacts     *expirable.LRU[summaryKey, keptArtifacts]
 }
 
+// CallerOf is who the control plane's calls for p's request act for.
+func CallerOf(p *auth.Principal) controlplane.Caller {
+	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID}
+}
+
 // SearchResetter drops what is held for a caller's search index once the
 // control plane has fenced it off, and the object it named.
 type SearchResetter interface {
@@ -394,8 +399,7 @@ func (s *Store) RemoveAllProjects(ctx context.Context, p *auth.Principal, key au
 	}
 	kidHex, nonce := keyID(key), uuid.NewString()
 	resp, err := s.Controlplane.DeleteAllProjects(ctx, controlplane.DeleteAllProjectsRequest{
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		KeyIDHex:       kidHex,
 		IdempotencyKey: nonce,
 		OperationHash:  operationHash(key, http.MethodDelete, controlplane.DeleteAllProjectsPath, kidHex, "", nonce, 0, nil, nil),
