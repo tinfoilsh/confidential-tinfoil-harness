@@ -46,7 +46,7 @@ func (r *Rows) rewrapRow(ctx context.Context, p *auth.Principal, scope, id strin
 			defer seal.Zero(normalized)
 		}
 	}
-	aad := seal.AAD{KeyIDHex: kidHex, Scope: seal.Scope(scope), ID: aadID(scope, id), ClerkUserID: p.ID}
+	aad := seal.AAD{KeyIDHex: kidHex, Scope: seal.Scope(scope), ID: aadID(scope, id), ClerkUserID: p.Account()}
 	payloadAAD, err := seal.CanonicalPayloadAAD(aad)
 	if err != nil {
 		return "", err
@@ -180,7 +180,7 @@ func (r *Rows) promoteAttachment(ctx context.Context, p *auth.Principal, chatID,
 		return fmt.Errorf("rewrap: decrypt legacy attachment %s: %w", attID, err)
 	}
 	defer seal.Zero(plaintext)
-	if err := r.Buckets.Put(ctx, p.ID, attID, plaintext, legacyKey); err != nil {
+	if err := r.Buckets.Put(ctx, p.Account(), attID, plaintext, legacyKey); err != nil {
 		return fmt.Errorf("rewrap: promote attachment %s to buckets: %w", attID, err)
 	}
 	// With the bytes in buckets but the index not yet told, the next read

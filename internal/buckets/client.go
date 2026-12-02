@@ -1,7 +1,8 @@
 // Package buckets is the harness's client for the colocated
 // tinfoil-buckets-sidecar, an S3-compatible service that runs on
-// enclave loopback. Each user's attachments live under their own
-// tenant namespace (`user-<clerkId>/<attId>`):
+// enclave loopback. Each chat account's attachments live under their own
+// tenant namespace (`user-<accountId>/<attId>`), where a personal
+// account's id is its user's Clerk id and a workspace's begins `ws_`:
 //
 //  1. The access token is the attachment's enclave-minted id,
 //     globally non-colliding and unguessable to any party that does
@@ -74,8 +75,8 @@ const (
 	// decode to exactly 32 bytes with a 400.
 	encryptionKeySize = 32
 
-	// tenantPrefix namespaces every object under the owning user
-	// (`user-<clerkId>/<accessToken>`). The combined tenant id must
+	// tenantPrefix namespaces every object under the owning chat account
+	// (`user-<accountId>/<accessToken>`). The combined tenant id must
 	// match the sidecar's [A-Za-z0-9_-]{1,64} rule.
 	tenantPrefix = "user-"
 

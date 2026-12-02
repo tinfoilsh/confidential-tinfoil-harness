@@ -7,6 +7,8 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,8 +23,10 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
@@ -349,5 +353,204 @@ func TestALegacyAttachmentIsReadOnlyInThePersonalWorkspace(t *testing.T) {
 	}
 	if w := workspaceRoute(h, "/v1/attachments/get", get, "alice", ""); w.Code != http.StatusOK || w.Body.String() != "old photo" {
 		t.Fatalf("the personal workspace read its legacy attachment as HTTP %d %q", w.Code, w.Body.String())
+	}
+}
+
+// A workspace's rows are sealed to its chat account, so a row served from
+// another account is not opened there, even under the same content key.
+func TestAWorkspacesRowsAreSealedToItsAccount(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	id := eventsIn(t, workspaceRoute(h, "/v1/threads/turn", sendInput(key), "alice", "org_b"))[0].ThreadID
+	workspace := rows.cp.Workspace("alice", "org_b")
+	workspace.Mu.Lock()
+	sealed := *workspace.Blobs[cpstub.Key("chat", id)]
+	workspace.Mu.Unlock()
+	rows.cp.SetBlob("chat", id, sealed)
+	get := api.Object{"key": keyBase64(key), "id": id}
+	if w := workspaceRoute(h, "/v1/threads/get", get, "alice", "org_b"); w.Code != http.StatusOK {
+		t.Fatalf("the workspace's chat: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := workspaceRoute(h, "/v1/threads/get", get, "alice", ""); refusalOf(w).Code != "UPSTREAM_REFUSED" {
+		t.Fatalf("the personal workspace read the workspace's row: HTTP %d %s", w.Code, w.Body.String())
+	}
+}
+
+// The same upload stored in a workspace and in the personal workspace is
+// two attachments, each under its own account's tenant in buckets, and a
+// workspace reads its own back.
+func TestAWorkspacesAttachmentsAreItsAccounts(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	rows.cp.Seat("alice", "org_b", true)
+	photo := uploadedPhoto(h)
+	thread := domain.RowID()
+	stored := map[string]domain.Attachment{}
+	for _, org := range []string{"", "org_b"} {
+		in := photoTurn(key, photo)
+		in["threadId"] = thread
+		eventsIn(t, workspaceRoute(h, "/v1/threads/turn", in, "alice", org))
+		row, err := rows.Load(context.Background(), &auth.Principal{ID: "alice", Org: org}, key, "chat", thread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored[org] = mustRead(domain.ReadThreadRow(row)).Messages[0].Attachments[0]
+	}
+	tenant := func(a domain.Attachment) string {
+		item, _ := rows.bk.Item(a.ID)
+		return item.Tenant
+	}
+	personal, workspace := stored[""], stored["org_b"]
+	if personal.ID == workspace.ID || tenant(personal) != "user-alice" || tenant(workspace) != "user-"+auth.ChatWorkspaceAccountID("alice", "org_b") {
+		t.Fatalf("the personal attachment is %s under %q, the workspace's %s under %q", personal.ID, tenant(personal), workspace.ID, tenant(workspace))
+	}
+	w := workspaceRoute(h, "/v1/attachments/get", api.Object{"key": keyBase64(key), "id": workspace.ID, "threadId": thread}, "alice", "org_b")
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), attachmentBytes(t, rows, workspace)) {
+		t.Fatalf("the workspace's attachment read back as HTTP %d", w.Code)
+	}
+}
+
+// A workspace's chats are searched in an index of its own, which buckets
+// holds under the workspace's account, apart from the person's own.
+func TestAWorkspaceSearchesAnIndexOfItsOwn(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	stored := &store.Rows{Controlplane: h.store.Controlplane, Buckets: h.store.Buckets, Index: h.search}
+	h.store.Rows, h.search.Rows = stored, stored
+	rows.cp.Seat("alice", "org_b", true)
+	for _, account := range []*cpstub.Store{rows.cp, rows.cp.Workspace("alice", "org_b")} {
+		account.Mu.Lock()
+		account.CurrentKeyID = keyIDOf(key)
+		account.Mu.Unlock()
+	}
+	chats := map[string]string{}
+	for org, text := range map[string]string{"": "the harbor at dusk", "org_b": "the lighthouse keeper"} {
+		in := sendInput(key)
+		in["content"] = text
+		chats[org] = eventsIn(t, workspaceRoute(h, "/v1/threads/turn", in, "alice", org))[0].ThreadID
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !h.search.Flush(ctx) {
+		t.Fatal("the indexes did not take the chats")
+	}
+	for org, want := range chats {
+		w := workspaceRoute(h, "/v1/threads/search", api.Object{"key": keyBase64(key), "query": "lighthouse harbor", "limit": 7}, "alice", org)
+		var found struct {
+			Results []domain.ThreadSummary `json:"results"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &found)
+		if w.Code != http.StatusOK || len(found.Results) != 1 || found.Results[0].ID != want {
+			t.Fatalf("a search in %q: HTTP %d %s, want only %s", org, w.Code, w.Body.String(), want)
+		}
+	}
+	tenants := map[string]bool{}
+	for _, token := range rows.sbk.Tokens() {
+		item, _ := rows.sbk.Item(token)
+		tenants[item.Tenant] = true
+	}
+	if want := map[string]bool{"user-alice": true, "user-" + auth.ChatWorkspaceAccountID("alice", "org_b"): true}; !reflect.DeepEqual(tenants, want) {
+		t.Fatalf("the search indexes are held under %v, want %v", tenants, want)
+	}
+}
+
+// A reseal in a workspace reseals the workspace's rows, sealed to its
+// account, and leaves the person's own as they are.
+func TestAWorkspaceResealsOnlyItsOwnRows(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	rows.cp.Seat("alice", "org_b", true)
+	workspace := rows.cp.Workspace("alice", "org_b")
+	older := cpstub.Blob{ETag: 1, Body: sealedByAnOlderClient(t, key, `{"id":"c1","messages":[]}`)}
+	workspace.SetBlob("chat", "c1", older)
+	rows.cp.SetBlob("chat", "c1", older)
+	if w := workspaceRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "recovery", "idempotency_key": "reg-1"}, "alice", "org_b"); w.Code != http.StatusOK {
+		t.Fatalf("register: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	reseal := api.Object{"keys": []api.Object{{"key": keyBase64(key)}}, "target": api.Object{"key": keyBase64(key)}}
+	if w := workspaceRoute(h, "/v1/keys/migrate-all", reseal, "alice", "org_b"); w.Code != http.StatusOK {
+		t.Fatalf("migrate-all: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	account := auth.ChatWorkspaceAccountID("alice", "org_b")
+	job, started := h.store.Reseals.Start(context.Background(), account, func(context.Context, func(store.ResealReport)) (store.ResealReport, error) {
+		return store.ResealReport{}, nil
+	})
+	if started {
+		t.Fatal("the route started no reseal for the workspace")
+	}
+	<-job.Done()
+	workspace.Mu.Lock()
+	resealed := *workspace.Blobs["chat/c1"]
+	workspace.Mu.Unlock()
+	if _, err := seal.DecryptV2(resealed.Body, []seal.Key{{Bytes: key[:], KeyIDHex: keyIDOf(key)}}, seal.AAD{Scope: "chat", ID: "c1", ClerkUserID: account}); err != nil || resealed.KeyID != keyIDOf(key) {
+		t.Fatalf("the workspace's chat was not resealed to its account under %s: %v", keyIDOf(key), err)
+	}
+	rows.cp.Mu.Lock()
+	personal := *rows.cp.Blobs["chat/c1"]
+	rows.cp.Mu.Unlock()
+	if personal.ETag != older.ETag || !bytes.Equal(personal.Body, older.Body) {
+		t.Fatalf("the person's own chat was resealed: %+v", personal)
+	}
+}
+
+// uploadedPhoto is a small photo as its upload describes it, which a turn
+// stores.
+func uploadedPhoto(h *harness) api.Object {
+	var source bytes.Buffer
+	png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 4, 4)))
+	var uploaded struct {
+		Attachment api.Object `json:"attachment"`
+	}
+	json.Unmarshal(uploadRoute(h, "/v1/attachments/upload", "photo.png", source.Bytes(), nil, "alice").Body.Bytes(), &uploaded)
+	return uploaded.Attachment
+}
+
+// photoTurn is the first turn of a new chat, sending photo.
+func photoTurn(key auth.ContentKey, photo api.Object) api.Object {
+	in := sendInput(key)
+	in["attachments"] = []any{photo}
+	api.Obj(in["options"])["model"] = "auto"
+	return in
+}
+
+// A workspace chat deleted takes its attachments out of buckets, from
+// under the workspace's account.
+func TestADeletedWorkspaceChatTakesItsAttachmentsWithIt(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	in := photoTurn(key, uploadedPhoto(h))
+	eventsIn(t, workspaceRoute(h, "/v1/threads/turn", in, "alice", "org_b"))
+	if stored := attachmentsStored(rows); stored != 1 {
+		t.Fatalf("the turn stored %d attachments", stored)
+	}
+	w := workspaceRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": in["threadId"]}, "alice", "org_b")
+	if w.Code != http.StatusOK || attachmentsStored(rows) != 0 {
+		t.Fatalf("delete: HTTP %d %s, leaving %d attachments", w.Code, w.Body.String(), attachmentsStored(rows))
+	}
+}
+
+// A project document's file uploaded in a workspace is held under the
+// workspace's account, and downloads from there.
+func TestAWorkspacesDocumentFilesAreItsAccounts(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	rows.cp.Seat("alice", "org_b", true)
+	rows.rows[rowMapKey(&auth.Principal{ID: "alice", Org: "org_b"}, "project", "trip")] = domain.StoredRow{ID: "trip", ETag: "1", Data: api.Raw(api.Object{"name": "Trip"})}
+	r := uploadRequest("/v1/projects/documents/upload", "notes.txt", []byte("Pack light"), map[string]string{"key": keyBase64(key), "projectId": "trip"})
+	inWorkspace(r, "alice", "org_b")
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, r)
+	var doc domain.DocumentView
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &doc) != nil || !doc.HasFile {
+		t.Fatalf("upload: HTTP %d %s", w.Code, w.Body.String())
+	}
+	tokens := rows.bk.Tokens()
+	if len(tokens) != 1 {
+		t.Fatalf("the upload stored %d files", len(tokens))
+	}
+	if item, _ := rows.bk.Item(tokens[0]); item.Tenant != "user-"+auth.ChatWorkspaceAccountID("alice", "org_b") {
+		t.Fatalf("the file is held under %q", item.Tenant)
+	}
+	download := workspaceRoute(h, "/v1/projects/documents/download", api.Object{"key": keyBase64(key), "projectId": "trip", "documentId": doc.ID}, "alice", "org_b")
+	if download.Code != http.StatusOK || download.Body.String() != "Pack light" {
+		t.Fatalf("download: HTTP %d %q", download.Code, download.Body.String())
 	}
 }

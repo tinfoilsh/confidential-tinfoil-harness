@@ -42,6 +42,9 @@ func (s Scope) Valid() bool {
 	return false
 }
 
+// AAD is what a v2 envelope binds besides its bytes. ClerkUserID is the chat
+// account the row belongs to: its user's Clerk id in their personal
+// workspace, or an organization workspace's account id.
 type AAD struct {
 	KeyIDHex    string
 	Scope       Scope

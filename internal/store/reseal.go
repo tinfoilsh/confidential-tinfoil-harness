@@ -81,8 +81,8 @@ func (s *Store) Reseal(ctx context.Context, p *auth.Principal, keys []auth.Conte
 		}
 		seal.Zero(targetKey.Bytes)
 	}
-	caller := &auth.Principal{ID: p.ID, JWT: p.JWT}
-	job, started := s.Reseals.Start(ctx, p.ID, func(ctx context.Context, report func(ResealReport)) (ResealReport, error) {
+	caller := &auth.Principal{ID: p.ID, Org: p.Org, JWT: p.JWT}
+	job, started := s.Reseals.Start(ctx, p.Account(), func(ctx context.Context, report func(ResealReport)) (ResealReport, error) {
 		defer zero()
 		return s.reseal(ctx, caller, candidates, targetKey, report)
 	})
@@ -194,7 +194,7 @@ func (s *Store) resealOne(ctx context.Context, rows *Rows, p *auth.Principal, sc
 		if seal.Detect(blob.Ciphertext) == seal.VersionV2 && blob.KeyID == target.KeyIDHex {
 			return resealed
 		}
-		plaintext, ok := openRow(blob.Ciphertext, keys, scope, id, p.ID)
+		plaintext, ok := openRow(blob.Ciphertext, keys, scope, id, p.Account())
 		if !ok {
 			return resealBlocked
 		}

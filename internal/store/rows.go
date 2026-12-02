@@ -179,7 +179,7 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 		return "", api.Err(400, "BAD_REQUEST", "invalid row id")
 	}
 	kidHex := keyID(key)
-	aad := seal.AAD{KeyIDHex: kidHex, Scope: seal.Scope(scope), ID: row.ID, ClerkUserID: p.ID}
+	aad := seal.AAD{KeyIDHex: kidHex, Scope: seal.Scope(scope), ID: row.ID, ClerkUserID: p.Account()}
 	payloadAAD, err := seal.CanonicalPayloadAAD(aad)
 	if err != nil {
 		return "", api.Err(400, "BAD_REQUEST", "invalid envelope inputs")
@@ -364,7 +364,7 @@ func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, 
 	legacy := false
 	switch seal.Detect(blob.Ciphertext) {
 	case seal.VersionV2:
-		dec, err := seal.DecryptV2(blob.Ciphertext, keys, seal.AAD{Scope: seal.Scope(scope), ID: aadID(scope, id), ClerkUserID: p.ID})
+		dec, err := seal.DecryptV2(blob.Ciphertext, keys, seal.AAD{Scope: seal.Scope(scope), ID: aadID(scope, id), ClerkUserID: p.Account()})
 		if errors.Is(err, seal.ErrNoMatchingKey) {
 			e := api.Err(409, "KEY_MISMATCH", "The stored data uses another content key")
 			e.KeyID = dec.KeyIDHex
@@ -600,7 +600,7 @@ func (r *Rows) finishRemove(ctx context.Context, p *auth.Principal, key auth.Con
 	if scope != "chat" {
 		return
 	}
-	deleteBucketAttachments(ctx, r.Buckets, p.ID, resp.WipedV2Attachments)
+	deleteBucketAttachments(ctx, r.Buckets, p.Account(), resp.WipedV2Attachments)
 	if r.Index != nil {
 		r.Index.ChatRemoved(p, key, id, resp.SourceRevision)
 	}

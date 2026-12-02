@@ -64,7 +64,7 @@ func (s *Store) PutAttachment(ctx context.Context, p *auth.Principal, contentKey
 	if p.Grant != nil && !(*grantScope)(p.Grant).permitsPutAttachment(chatID) {
 		return "", "", errRunScope
 	}
-	id, key, err := attachmentMaterials(contentKey, clientID, chatID, p.ID, data)
+	id, key, err := attachmentMaterials(contentKey, clientID, chatID, p.Account(), data)
 	if err != nil {
 		return "", "", err
 	}
@@ -74,7 +74,7 @@ func (s *Store) PutAttachment(ctx context.Context, p *auth.Principal, contentKey
 	if err := s.reserveAttachment(ctx, p, id, chatID); err != nil {
 		return "", "", err
 	}
-	if err := s.Buckets.Put(ctx, p.ID, id, data, key); err != nil {
+	if err := s.Buckets.Put(ctx, p.Account(), id, data, key); err != nil {
 		return "", "", errAttachmentNotStored
 	}
 	if err := s.Controlplane.RegisterAttachmentIndex(ctx, CallerOf(p), id, chatID); err != nil {
@@ -84,7 +84,7 @@ func (s *Store) PutAttachment(ctx context.Context, p *auth.Principal, contentKey
 		// the index first, decides.
 		if refusedByControlplane(err) {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bucketsCleanupTimeout)
-			_ = s.Buckets.Delete(cleanupCtx, p.ID, id)
+			_ = s.Buckets.Delete(cleanupCtx, p.Account(), id)
 			cancel()
 		}
 		return "", "", FromControlplane(err)
@@ -106,7 +106,7 @@ func (s *Store) RetireAttachments(ctx context.Context, p *auth.Principal, ids []
 		if err := s.Controlplane.DeleteAttachmentIndex(cleanupCtx, CallerOf(p), id); err != nil {
 			continue
 		}
-		_ = s.Buckets.Delete(cleanupCtx, p.ID, id)
+		_ = s.Buckets.Delete(cleanupCtx, p.Account(), id)
 	}
 }
 

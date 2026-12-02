@@ -170,9 +170,9 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 	if err != nil {
 		return "", FromControlplane(err)
 	}
-	deleteBucketAttachments(ctx, s.Buckets, p.ID, resp.WipedV2Attachments)
+	deleteBucketAttachments(ctx, s.Buckets, p.Account(), resp.WipedV2Attachments)
 	if resp.SearchIndexFenced && s.Search != nil {
-		s.Search.Forget(ctx, p.ID, fencedObject)
+		s.Search.Forget(ctx, p.Account(), fencedObject)
 	}
 	return kidHex, nil
 }
