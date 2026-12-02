@@ -731,3 +731,34 @@ func TestAnExpiredWorkspaceTokenStillReadsTheWorkspace(t *testing.T) {
 		t.Fatalf("a turn with an expired token: HTTP %d %s after %d model calls", w.Code, w.Body.String(), modelCalls.Load())
 	}
 }
+
+// A workspace's cloud import whose seat lapses while it runs stops at the
+// first refusal, and reports, and has the person told, that it could not be
+// authorized, rather than refused row by row and reported completed.
+func TestAWorkspaceImportStopsOnceItsSeatLapses(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	workspace := rows.cp.Workspace("alice", "org_b")
+	workspace.Mu.Lock()
+	workspace.CurrentKeyID = keyIDOf(key)
+	workspace.BeforePutBlob = func(string, string) { rows.cp.Seat("alice", "org_b", false) }
+	workspace.Mu.Unlock()
+	export := fixture(t, "tinfoil-export.zip")
+	done := importLines(t, archiveRequest(h, "/v1/import", func(r *http.Request) { inWorkspace(r, "alice", "org_b") }, optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "tinfoil-export.zip", data: export})).done
+	job := h.archives.Imports.Get(auth.ChatWorkspaceAccountID("alice", "org_b"))
+	if done == nil || done.JobID == nil || job == nil || job.ID() != *done.JobID {
+		t.Fatalf("the workspace's import runs as %v", done)
+	}
+	<-job.Done()
+	var status importStatus
+	w := workspaceRoute(h, "/v1/import/status", api.Object{"jobId": *done.JobID}, "alice", "org_b")
+	if json.Unmarshal(w.Body.Bytes(), &status) != nil || status.Status != "failed" || status.FailureReason != "authorization_failed" || status.Imported != 1 {
+		t.Fatalf("the import ended as HTTP %d %s", w.Code, w.Body.String())
+	}
+	rows.cp.Mu.Lock()
+	defer rows.cp.Mu.Unlock()
+	if told := rows.cp.ImportOutcomes; len(told) != 1 || told[0].Status != controlplane.ImportOutcomeFailed || told[0].FailureReason != "authorization_failed" {
+		t.Fatalf("the control plane was told of %+v", told)
+	}
+}

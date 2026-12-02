@@ -412,7 +412,7 @@ func (j *cloudImport) hold(ctx context.Context, entities []cloudEntity, kind str
 	case err == nil:
 	case ctx.Err() != nil:
 		return j.fail(importFailureTimeout, ctx.Err())
-	case api.AsError(err).HTTP == http.StatusUnauthorized:
+	case accessRefused(err):
 		return j.fail(importFailureAuthorization, err)
 	default:
 		return j.fail(importFailureInternal, err)
@@ -431,6 +431,14 @@ func rowScope(kind string) string {
 		return "project_document"
 	}
 	return kind
+}
+
+// accessRefused is whether the account refused the import's caller: their
+// session, or their seat in the workspace the import is for, which every
+// later call would be refused for too.
+func accessRefused(err error) bool {
+	refused := api.AsError(err)
+	return refused.HTTP == http.StatusUnauthorized || refused.Code == "SEAT_REQUIRED"
 }
 
 // conflicted is whether a create met a row already at its id.
@@ -576,7 +584,7 @@ func (j *cloudImport) count(ctx context.Context, kind string, outcome restored, 
 	switch {
 	case ctx.Err() != nil:
 		return j.fail(importFailureTimeout, ctx.Err())
-	case api.AsError(err).HTTP == http.StatusUnauthorized:
+	case accessRefused(err):
 		return j.fail(importFailureAuthorization, err)
 	}
 	return nil
