@@ -38,6 +38,12 @@ func ResearchLimit(resetsAt string, retryAfter int64) *api.Error {
 	return e
 }
 
+// seatRequired refuses an organization's workspace whose user no longer
+// holds an active Tinfoil Chat seat there, which its client leaves.
+func seatRequired() *api.Error {
+	return api.Err(403, "SEAT_REQUIRED", "This organization's Tinfoil Chat seat is not active")
+}
+
 // FromControlplane is the harness's error for what the control plane, or
 // the sealing of a row, refused.
 func FromControlplane(err error) *api.Error {
@@ -73,6 +79,8 @@ func FromControlplane(err error) *api.Error {
 		return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
+	case controlplane.StatusChatSeatRequired:
+		return seatRequired()
 	}
 	switch cpe.StatusCode {
 	case http.StatusUnauthorized:

@@ -34,6 +34,9 @@ func bearer(header string) string {
 type Principal struct {
 	ID  string
 	JWT Secret
+	// Org is the organization whose workspace a signed-in caller acts in,
+	// or "" for their personal workspace.
+	Org string
 	// Grant is the caller's right to the stored rows for a while: a run's
 	// to its chat, or an operation's. Nil before one is granted.
 	Grant        *StorageGrant
@@ -46,10 +49,14 @@ type Principal struct {
 
 func (p *Principal) Scope() string {
 	if !p.Anonymous {
-		return "user:" + p.ID
+		return "user:" + p.Account()
 	}
 	return "anonymous:" + p.AnonymousID
 }
+
+// Account is the chat account a signed-in caller's request acts for: their
+// own, or their workspace's in Org.
+func (p *Principal) Account() string { return ChatWorkspaceAccountID(p.ID, p.Org) }
 
 type Credential struct {
 	Key     Secret
@@ -92,6 +99,9 @@ type chatTokenClaims struct {
 	ClientID string `json:"client_id"`
 	Scope    string `json:"scope"`
 	Product  string `json:"product"`
+	// Org is the organization whose workspace the token was minted for,
+	// absent for the personal workspace's.
+	Org string `json:"org"`
 	jwt.RegisteredClaims
 }
 
@@ -207,7 +217,14 @@ func (a *Authenticator) Authenticate(r *http.Request, anonymous bool) (*Principa
 	if token == "" {
 		return nil, api.Err(401, "UNAUTHENTICATED", "A Clerk session is required")
 	}
+	org, err := requestedWorkspace(r.Header)
+	if err != nil {
+		return nil, err
+	}
 	if anonymous && (isKey(token, "free_") || isKey(token, apiKeyPrefix)) {
+		if org != "" {
+			return nil, errWorkspaceSignedOut
+		}
 		// Possession scopes ephemeral state. The prefix is not validation:
 		// recognize checks the key with the control plane before any work.
 		return &Principal{Anonymous: true, AnonymousID: api.HashHex([]byte(token)), InferenceKey: Secret(token)}, nil
@@ -216,7 +233,7 @@ func (a *Authenticator) Authenticate(r *http.Request, anonymous bool) (*Principa
 	if err != nil {
 		return nil, api.Err(401, "UNAUTHENTICATED", "The Clerk session is invalid or expired")
 	}
-	return &Principal{ID: id, JWT: Secret(token), InferenceKey: Secret(strings.TrimSpace(r.Header.Get(InferenceKeyHeader)))}, nil
+	return &Principal{ID: id, Org: org, JWT: Secret(token), InferenceKey: Secret(strings.TrimSpace(r.Header.Get(InferenceKeyHeader)))}, nil
 }
 
 // recognize refuses a caller before its body is read: a signed-out caller
@@ -332,16 +349,21 @@ func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential
 		return Credential{}, api.Err(401, "UNAUTHENTICATED", "An anonymous chat key is required")
 	case p.InferenceKey == "":
 		return Credential{}, errCredentialRequired
+	case strings.HasPrefix(string(p.InferenceKey), "free_") && p.Org != "":
+		// A free key is personal: a workspace's chat access is a chat token
+		// minted for it.
+		return Credential{}, errCredentialRequired
 	case p.Anonymous || strings.HasPrefix(string(p.InferenceKey), "free_"):
 		return a.issuedKey(ctx, p)
 	}
-	return a.ChatCredential(p.ID, p.InferenceKey)
+	return a.ChatCredential(p.ID, p.Org, p.InferenceKey)
 }
 
 // ChatCredential verifies a chat access token as a signed-in user's: the
-// control plane signed it for the Tinfoil Chat client, for this user, and
-// it has not expired.
-func (a *Authenticator) ChatCredential(userID string, token Secret) (Credential, error) {
+// control plane signed it for the Tinfoil Chat client, for this user and
+// the workspace org names ("" for the personal one), and it has not
+// expired.
+func (a *Authenticator) ChatCredential(userID, org string, token Secret) (Credential, error) {
 	var claims chatTokenClaims
 	parsed, err := jwt.NewParser(jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithIssuer(a.chatIssuer), jwt.WithAudience(ChatTokenAudience), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second)).
 		ParseWithClaims(string(token), &claims, a.chatKeys)
@@ -349,7 +371,7 @@ func (a *Authenticator) ChatCredential(userID string, token Secret) (Credential,
 		return Credential{}, errCredentialRequired
 	}
 	kind, _ := parsed.Header["typ"].(string)
-	if !strings.EqualFold(kind, ChatTokenType) || userID == "" || claims.Subject != userID || claims.ID == "" || claims.ClientID != ChatTokenClient || claims.Product != ChatTokenProduct || !slices.Contains(strings.Fields(claims.Scope), ChatTokenScope) {
+	if !strings.EqualFold(kind, ChatTokenType) || userID == "" || claims.Subject != userID || claims.Org != org || claims.ID == "" || claims.ClientID != ChatTokenClient || claims.Product != ChatTokenProduct || !slices.Contains(strings.Fields(claims.Scope), ChatTokenScope) {
 		return Credential{}, errCredentialRequired
 	}
 	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true}, nil

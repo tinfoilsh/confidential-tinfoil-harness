@@ -77,7 +77,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	}
 	return sessionView{
 		Protocol:        protocolView{Version: protocolVersion, Minimum: minimumProtocolVersion},
-		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous},
+		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous, Org: p.Org},
 		RateLimit:       credential.Limit,
 		Models:          c.DisplayModels(),
 		Auto:            autoView{Default: domain.DefaultIntelligence, Levels: domain.AutoLevels()},

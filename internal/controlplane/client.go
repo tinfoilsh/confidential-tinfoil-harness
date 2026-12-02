@@ -116,6 +116,10 @@ const (
 	StatusProfileSyncUpgradeRequired = "PROFILE_SYNC_UPGRADE_REQUIRED"
 	StatusLegacyBlobNotMigrated      = "LEGACY_BLOB_NOT_MIGRATED"
 	StatusDeepResearchLimitReached   = "DEEP_RESEARCH_LIMIT_REACHED"
+	// StatusChatSeatRequired refuses a request for an organization's
+	// workspace, or the renewal of a chat token minted for one, whose user
+	// holds no active Tinfoil Chat seat there.
+	StatusChatSeatRequired = "CHAT_SEAT_REQUIRED"
 )
 
 // maxLegacyAttachmentBytes caps the body read for legacy attachment

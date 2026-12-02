@@ -24,6 +24,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
@@ -460,7 +461,7 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 		w.Header().Set("Content-Type", "audio/pcm")
 		io.WriteString(w, "<"+body.Input+">")
 	})
-	asked := renewing(h.store.Rows.(*memoryRows), func() (string, int) { return renewed, 0 })
+	asked := renewing(h.store.Rows.(*memoryRows), func() (string, *controlplane.Error) { return renewed, nil })
 	server := httptest.NewServer(h.routes())
 	t.Cleanup(server.Close)
 	var long strings.Builder

@@ -74,6 +74,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"StatusMissingAttachment":          {StatusMissingAttachment, "MISSING_ATTACHMENT"},
 			"StatusAttachmentPurgeInProgress":  {StatusAttachmentPurgeInProgress, "ATTACHMENT_PURGE_IN_PROGRESS"},
 			"StatusDeepResearchLimitReached":   {StatusDeepResearchLimitReached, "DEEP_RESEARCH_LIMIT_REACHED"},
+			"StatusChatSeatRequired":           {StatusChatSeatRequired, "CHAT_SEAT_REQUIRED"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {

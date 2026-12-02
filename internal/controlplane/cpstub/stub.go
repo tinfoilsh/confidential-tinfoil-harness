@@ -120,9 +120,9 @@ type Store struct {
 	// user id; the stub allows one a researchWindow, as the control plane does.
 	ResearchStarts map[string]time.Time
 	// RenewChatToken answers a renewal of the chat token a user's run holds
-	// with the next token, or with the status the control plane refuses it
-	// by. Unset, every renewal is refused as not found.
-	RenewChatToken func(user, held string) (token string, refused int)
+	// with the next token, or with the status and code the control plane
+	// refuses it by. Unset, every renewal is refused as not found.
+	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
 	// answered are the changes made under an idempotency key, by the
 	// caller and the key. The control plane keeps them for a day, the
 	// stub for its life.
@@ -243,8 +243,8 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, refused := s.RenewChatToken(r.Header.Get(controlplane.HeaderClerkUserID), in.Token)
-	if refused != 0 {
-		writeJSON(w, refused, map[string]string{"error": "refused"})
+	if refused != nil {
+		writeJSON(w, refused.StatusCode, map[string]string{"error": "refused", "code": refused.Code})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"key": token})
