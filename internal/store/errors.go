@@ -38,9 +38,9 @@ func ResearchLimit(resetsAt string, retryAfter int64) *api.Error {
 	return e
 }
 
-// seatRequired refuses an organization's workspace whose user no longer
+// SeatRequired refuses an organization's workspace whose user no longer
 // holds an active Tinfoil Chat seat there, which its client leaves.
-func seatRequired() *api.Error {
+func SeatRequired() *api.Error {
 	return api.Err(403, "SEAT_REQUIRED", "This organization's Tinfoil Chat seat is not active")
 }
 
@@ -80,7 +80,7 @@ func FromControlplane(err error) *api.Error {
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
 	case controlplane.StatusChatSeatRequired:
-		return seatRequired()
+		return SeatRequired()
 	}
 	switch cpe.StatusCode {
 	case http.StatusUnauthorized:

@@ -22,6 +22,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
@@ -100,7 +101,8 @@ func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.Co
 	}{domain.ChatURL + "/share/" + url.PathEscape(id) + "#v2:" + shareKey}, nil
 }
 
-// The share endpoints authenticate the owner's Clerk session.
+// The share endpoints authenticate the owner's Clerk session, in the
+// workspace it names.
 func (ar *Service) shareRequest(ctx context.Context, p *auth.Principal, method, id string, body []byte) ([]byte, error) {
 	ctx = auth.WithCallerKey(ctx, string(p.JWT))
 	path := ar.Controlplane + "/api/shares/" + url.PathEscape(id)
@@ -110,6 +112,9 @@ func (ar *Service) shareRequest(ctx context.Context, p *auth.Principal, method, 
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
+	}
+	if p.Org != "" {
+		req.Header.Set(controlplane.HeaderClerkOrgID, p.Org)
 	}
 	if method == http.MethodPut {
 		req.Header.Set("Content-Type", "application/octet-stream")
@@ -122,6 +127,12 @@ func (ar *Service) shareRequest(ctx context.Context, p *auth.Principal, method, 
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode/100 != 2 {
+		var refused struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(b, &refused) == nil && refused.Code == controlplane.StatusChatSeatRequired {
+			return nil, store.SeatRequired()
+		}
 		return nil, api.DownstreamError(resp.StatusCode, b)
 	}
 	return b, nil

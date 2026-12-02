@@ -42,7 +42,7 @@ func accessRefused(err error) *api.Error {
 	var refused *controlplane.Error
 	if errors.As(err, &refused) {
 		if refused.Code == controlplane.StatusChatSeatRequired {
-			return seatRequired()
+			return SeatRequired()
 		}
 		switch refused.StatusCode {
 		case http.StatusPaymentRequired:

@@ -601,3 +601,54 @@ func TestAWorkspaceImportsIntoItself(t *testing.T) {
 		t.Fatalf("the control plane was told of %+v", told)
 	}
 }
+
+// A chat shared, checked or unshared in a workspace names the workspace to
+// the control plane, which keeps its shares under the workspace's account,
+// and a workspace whose seat is gone is refused there as everywhere else.
+func TestAWorkspaceSharesAsItself(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	var mu sync.Mutex
+	var named []string
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		org := r.Header.Get(controlplane.HeaderClerkOrgID)
+		mu.Lock()
+		named = append(named, r.Method+" "+org)
+		mu.Unlock()
+		if org == "org_c" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `{"error":"an active chat seat is required","code":"CHAT_SEAT_REQUIRED"}`)
+			return
+		}
+		if r.Method == http.MethodGet {
+			io.WriteString(w, `{"shared":true}`)
+		}
+	}))
+	t.Cleanup(cp.Close)
+	h.atControlplane(cp.URL)
+	h.archives.CPClient = &http.Client{Transport: &auth.CallerTransport{Inner: cp.Client().Transport}}
+	thread := api.Object{"title": "Local chat", "createdAt": "2026-01-01T00:00:00Z", "messages": []any{api.Object{"id": "m1", "role": "user", "content": "hello"}}}
+	share := api.Object{"local": true, "threadId": "0000000000005_local", "thread": thread}
+	chat := api.Object{"threadId": "0000000000005_local"}
+	for _, step := range []struct {
+		path, org string
+		in        api.Object
+	}{
+		{"/v1/threads/share", "org_b", share},
+		{"/v1/threads/share/status", "org_b", chat},
+		{"/v1/threads/share/revoke", "org_b", chat},
+		{"/v1/threads/share", "", share},
+	} {
+		if w := workspaceRoute(h, step.path, step.in, "alice", step.org); w.Code != http.StatusOK {
+			t.Fatalf("%s in %q: HTTP %d %s", step.path, step.org, w.Code, w.Body.String())
+		}
+	}
+	if w := workspaceRoute(h, "/v1/threads/share", share, "alice", "org_c"); refusalOf(w).Code != "SEAT_REQUIRED" || refusalOf(w).Action != api.ActionStop {
+		t.Fatalf("a share without a seat: HTTP %d %s", w.Code, w.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"PUT org_b", "GET org_b", "DELETE org_b", "PUT ", "PUT org_c"}; !reflect.DeepEqual(named, want) {
+		t.Fatalf("the control plane was asked %v, want %v", named, want)
+	}
+}
