@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -552,5 +553,51 @@ func TestAWorkspacesDocumentFilesAreItsAccounts(t *testing.T) {
 	download := workspaceRoute(h, "/v1/projects/documents/download", api.Object{"key": keyBase64(key), "projectId": "trip", "documentId": doc.ID}, "alice", "org_b")
 	if download.Code != http.StatusOK || download.Body.String() != "Pack light" {
 		t.Fatalf("download: HTTP %d %q", download.Code, download.Body.String())
+	}
+}
+
+// A cloud import in a workspace stores the export in the workspace, under
+// ids of its own, as a job only the workspace follows; its user is told it
+// ended as the person they are.
+func TestAWorkspaceImportsIntoItself(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	rows.cp.Seat("alice", "org_b", true)
+	workspace := rows.cp.Workspace("alice", "org_b")
+	workspace.Mu.Lock()
+	workspace.CurrentKeyID = keyIDOf(key)
+	workspace.Mu.Unlock()
+	export, options := fixture(t, "tinfoil-export.zip"), api.Object{"target": "cloud", "key": keyBase64(key)}
+	importEnded(t, h, "alice", importOf(t, h, "alice", export, "tinfoil-export.zip", options).done)
+	done := importLines(t, archiveRequest(h, "/v1/import", func(r *http.Request) { inWorkspace(r, "alice", "org_b") }, optionsPart(options), formPart{name: "file", filename: "tinfoil-export.zip", data: export})).done
+	account := auth.ChatWorkspaceAccountID("alice", "org_b")
+	job := h.archives.Imports.Get(account)
+	if done == nil || done.JobID == nil || job == nil || job.ID() != *done.JobID {
+		t.Fatalf("the workspace's import runs as %v, not as the workspace's job", done)
+	}
+	<-job.Done()
+	status := api.Object{"jobId": *done.JobID}
+	if w := workspaceRoute(h, "/v1/import/status", status, "alice", "org_b"); w.Code != http.StatusOK {
+		t.Fatalf("the workspace's import status: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := workspaceRoute(h, "/v1/import/status", status, "alice", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("the personal workspace followed the workspace's import: HTTP %d %s", w.Code, w.Body.String())
+	}
+	ids := func(p *auth.Principal) []string {
+		page, _ := rows.List(context.Background(), p, key, "chat", "", "", 0)
+		listed := []string{}
+		for _, row := range page.Rows {
+			listed = append(listed, row.ID)
+		}
+		slices.Sort(listed)
+		return listed
+	}
+	personal, imported := ids(&auth.Principal{ID: "alice"}), ids(&auth.Principal{ID: "alice", Org: "org_b"})
+	if len(imported) != 2 || len(personal) != 2 || slices.ContainsFunc(imported, func(id string) bool { return slices.Contains(personal, id) }) {
+		t.Fatalf("the workspace holds %v, the person %v", imported, personal)
+	}
+	rows.cp.Mu.Lock()
+	defer rows.cp.Mu.Unlock()
+	if told := rows.cp.ImportOutcomes; len(told) != 2 || told[0].ClerkUserID != "alice" || told[1].ClerkUserID != "alice" {
+		t.Fatalf("the control plane was told of %+v", told)
 	}
 }
