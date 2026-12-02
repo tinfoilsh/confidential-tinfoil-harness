@@ -360,8 +360,7 @@ func TestARebuildIsCompleteOnlyWhenEveryPageSucceeded(t *testing.T) {
 	h.push(t, "chat_ok", "Pond", "a duck swam by")
 	h.push(t, "chat_bad", "Park", "a goose flew past")
 	h.cp.Mu.Lock()
-	sealed := h.cp.Blobs["chat/chat_bad"].Body
-	h.cp.Blobs["chat/chat_bad"].Body = []byte("malformed")
+	h.cp.GetBlobFailures["chat/chat_bad"] = []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable}
 	h.cp.Mu.Unlock()
 	h.loseIndex(t)
 
@@ -370,24 +369,21 @@ func TestARebuildIsCompleteOnlyWhenEveryPageSucceeded(t *testing.T) {
 	}
 	status := h.rebuildEnded(t)
 	if status.State != jobs.Failed || !errors.Is(status.Err, errRebuildIncomplete) || !status.Report.Partial || status.Report.Failed != 1 || status.Report.TotalIndexed != 1 {
-		t.Fatalf("a rebuild over a chat it cannot read = %+v, want failed as incomplete with the other chat indexed", status)
+		t.Fatalf("a rebuild over a chat it could not fetch = %+v, want failed as incomplete with the other chat indexed", status)
 	}
 	if ids, rebuildNeeded := h.query(t, "duck"); !rebuildNeeded || !slices.Equal(ids, []string{"chat_ok"}) {
 		t.Fatalf("query after the failed rebuild = %v (rebuild %v), want the chat read and a rebuild", ids, rebuildNeeded)
 	}
 	// A rebuild that failed is reported once, to the next request, and
 	// the one after starts over.
-	h.cp.Mu.Lock()
-	h.cp.Blobs["chat/chat_bad"].Body = sealed
-	h.cp.Mu.Unlock()
 	if indexing, err := h.service.Rebuild(ctx, h.p, h.key); codeOf(err) != "SEARCH_INDEX_FAILED" {
 		t.Fatalf("the next rebuild request = (%v, %v), want the failure reported", indexing, err)
 	}
 	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.Partial || status.Report.Failed != 0 || status.Report.TotalIndexed != 2 {
-		t.Fatalf("the rebuild after the chat was repaired = %+v, want complete over both", status)
+		t.Fatalf("the rebuild after the chat could be fetched = %+v, want complete over both", status)
 	}
 	if ids, rebuildNeeded := h.query(t, "goose"); rebuildNeeded || len(ids) != 2 || ids[0] != "chat_bad" {
-		t.Fatalf("query after the repair = %v (rebuild %v), want the repaired chat first", ids, rebuildNeeded)
+		t.Fatalf("query after the chat could be fetched = %v (rebuild %v), want it first", ids, rebuildNeeded)
 	}
 	// A final page is not complete over a failure of an earlier one.
 	c := h.caller(t).detached(h.key)
@@ -397,6 +393,29 @@ func TestARebuildIsCompleteOnlyWhenEveryPageSucceeded(t *testing.T) {
 	}
 	if _, rebuildNeeded := h.query(t, "duck"); !rebuildNeeded {
 		t.Fatal("a final page cleared an earlier page's failure")
+	}
+}
+
+// A chat in no format the harness opens fails every read, so a rebuild
+// that waited for it would never complete.
+func TestARebuildLeavesOutAChatItCanNeverOpen(t *testing.T) {
+	h := newSearchHarness(t)
+	ctx := context.Background()
+	h.push(t, "chat_ok", "Pond", "a duck swam by")
+	h.push(t, "chat_bad", "Park", "a goose flew past")
+	h.cp.Mu.Lock()
+	h.cp.Blobs["chat/chat_bad"].Body = []byte("malformed")
+	h.cp.Mu.Unlock()
+	h.loseIndex(t)
+
+	if _, err := h.service.Rebuild(ctx, h.p, h.key); err != nil {
+		t.Fatal(err)
+	}
+	if status := h.rebuildEnded(t); status.State != jobs.Complete || status.Report.Partial || status.Report.Failed != 0 || status.Report.TotalIndexed != 1 {
+		t.Fatalf("a rebuild over a chat it can never open = %+v, want complete over the other chat", status)
+	}
+	if ids, rebuildNeeded := h.query(t, "duck"); rebuildNeeded || !slices.Equal(ids, []string{"chat_ok"}) {
+		t.Fatalf("query after the rebuild = %v (rebuild %v), want the readable chat and no rebuild", ids, rebuildNeeded)
 	}
 }
 
@@ -448,7 +467,7 @@ func TestARebuildUnderAnotherKeyReplacesTheRunningOne(t *testing.T) {
 	close(blocker.release)
 	<-second.Done()
 	// The other key opens no chat, so its rebuild left the chat out.
-	if status := second.Status(); status.State != jobs.Failed || status.Report.Failed != 1 {
+	if status := second.Status(); status.State != jobs.Complete || status.Report.Partial || status.Report.TotalIndexed != 0 {
 		t.Fatalf("the rebuild under the other key = %+v, want it to have left the chat out", status)
 	}
 }

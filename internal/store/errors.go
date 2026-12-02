@@ -23,6 +23,13 @@ var (
 	errRowUnreadable = api.Err(502, "UPSTREAM_REFUSED", "The stored row cannot be opened")
 )
 
+// Unopenable is whether a row failed to open in a way that reading it again
+// under the same key repeats: it is sealed under another key, or held in no
+// format this harness opens.
+func Unopenable(err error) bool {
+	return errors.Is(err, errRowUnreadable) || api.AsError(err).Code == "KEY_MISMATCH"
+}
+
 // refusedByControlplane is whether the control plane answered the request
 // with a refusal of its own, which proves it wrote nothing for it.
 func refusedByControlplane(err error) bool {
