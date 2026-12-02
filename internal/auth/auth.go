@@ -95,6 +95,13 @@ const (
 	ChatTokenProduct  = "chat"
 )
 
+// A chat token is signed with chatTokenAlgorithm, and its times are read
+// with chatTokenLeeway either way of the harness's clock.
+const (
+	chatTokenAlgorithm = "EdDSA"
+	chatTokenLeeway    = 30 * time.Second
+)
+
 type chatTokenClaims struct {
 	ClientID string `json:"client_id"`
 	Scope    string `json:"scope"`
@@ -234,7 +241,42 @@ func (a *Authenticator) Authenticate(r *http.Request, anonymous bool) (*Principa
 	if err != nil {
 		return nil, api.Err(401, "UNAUTHENTICATED", "The Clerk session is invalid or expired")
 	}
-	return &Principal{ID: id, Org: org, JWT: Secret(token), InferenceKey: Secret(strings.TrimSpace(r.Header.Get(InferenceKeyHeader)))}, nil
+	inference := Secret(strings.TrimSpace(r.Header.Get(InferenceKeyHeader)))
+	if org != "" && !a.workspaceToken(id, org, inference) {
+		return nil, errCredentialRequired
+	}
+	return &Principal{ID: id, Org: org, JWT: Secret(token), InferenceKey: inference}, nil
+}
+
+// workspaceToken is whether token is a chat token the control plane signed
+// for userID in org's workspace, expired or not. The control plane mints one
+// only while the user holds a seat there, and checks the seat again on every
+// call that reaches stored data, so a client its hourly cap keeps from
+// minting another still reads the workspace with its last one.
+func (a *Authenticator) workspaceToken(userID, org string, token Secret) bool {
+	var claims chatTokenClaims
+	parsed, err := jwt.NewParser(jwt.WithValidMethods([]string{chatTokenAlgorithm}), jwt.WithoutClaimsValidation()).ParseWithClaims(string(token), &claims, a.chatKeys)
+	if err != nil || !parsed.Valid || claims.ExpiresAt == nil {
+		return false
+	}
+	// Every claim is held to what it was when the token expired, which lets
+	// go of its expiry alone.
+	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
+	return asExpired.Validate(claims) == nil && mintedFor(parsed, &claims, userID, org)
+}
+
+// chatTokenClaimChecks hold a chat token's registered claims to the control
+// plane's issuing it for inference, with an expiry, and not after now.
+func (a *Authenticator) chatTokenClaimChecks() []jwt.ParserOption {
+	return []jwt.ParserOption{jwt.WithIssuer(a.chatIssuer), jwt.WithAudience(ChatTokenAudience), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(chatTokenLeeway)}
+}
+
+// mintedFor is whether a chat token's header and claims make it one the
+// control plane minted for the Tinfoil Chat client, for userID in the
+// workspace org names ("" for the personal one).
+func mintedFor(token *jwt.Token, claims *chatTokenClaims, userID, org string) bool {
+	kind, _ := token.Header["typ"].(string)
+	return strings.EqualFold(kind, ChatTokenType) && userID != "" && claims.Subject == userID && claims.Org == org && claims.ID != "" && claims.ClientID == ChatTokenClient && claims.Product == ChatTokenProduct && slices.Contains(strings.Fields(claims.Scope), ChatTokenScope)
 }
 
 // recognize refuses a caller before its body is read: a signed-out caller
@@ -350,10 +392,6 @@ func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential
 		return Credential{}, api.Err(401, "UNAUTHENTICATED", "An anonymous chat key is required")
 	case p.InferenceKey == "":
 		return Credential{}, errCredentialRequired
-	case strings.HasPrefix(string(p.InferenceKey), "free_") && p.Org != "":
-		// A free key is personal: a workspace's chat access is a chat token
-		// minted for it.
-		return Credential{}, errCredentialRequired
 	case p.Anonymous || strings.HasPrefix(string(p.InferenceKey), "free_"):
 		return a.issuedKey(ctx, p)
 	}
@@ -366,13 +404,9 @@ func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential
 // expired.
 func (a *Authenticator) ChatCredential(userID, org string, token Secret) (Credential, error) {
 	var claims chatTokenClaims
-	parsed, err := jwt.NewParser(jwt.WithValidMethods([]string{"EdDSA"}), jwt.WithIssuer(a.chatIssuer), jwt.WithAudience(ChatTokenAudience), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(30*time.Second)).
+	parsed, err := jwt.NewParser(append(a.chatTokenClaimChecks(), jwt.WithValidMethods([]string{chatTokenAlgorithm}))...).
 		ParseWithClaims(string(token), &claims, a.chatKeys)
-	if err != nil || !parsed.Valid {
-		return Credential{}, errCredentialRequired
-	}
-	kind, _ := parsed.Header["typ"].(string)
-	if !strings.EqualFold(kind, ChatTokenType) || userID == "" || claims.Subject != userID || claims.Org != org || claims.ID == "" || claims.ClientID != ChatTokenClient || claims.Product != ChatTokenProduct || !slices.Contains(strings.Fields(claims.Scope), ChatTokenScope) {
+	if err != nil || !parsed.Valid || !mintedFor(parsed, &claims, userID, org) {
 		return Credential{}, errCredentialRequired
 	}
 	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true}, nil

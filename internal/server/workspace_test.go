@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"image"
@@ -652,5 +654,80 @@ func TestAWorkspaceSharesAsItself(t *testing.T) {
 	defer mu.Unlock()
 	if want := []string{"PUT org_b", "GET org_b", "DELETE org_b", "PUT ", "PUT org_c"}; !reflect.DeepEqual(named, want) {
 		t.Fatalf("the control plane was asked %v, want %v", named, want)
+	}
+}
+
+// Every request in a workspace carries a chat token the control plane
+// minted for the caller in that workspace, which proves the control plane
+// knew of it: a request without one would reach the person's own account
+// should the control plane ever not act on the workspace a call names. Such
+// a request is refused before its body is read or the control plane asked.
+func TestEveryWorkspaceRequestCarriesTheWorkspacesChatToken(t *testing.T) {
+	h, rows, _ := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	var calls atomic.Int32
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(*http.Request) { calls.Add(1) }
+	rows.cp.Mu.Unlock()
+	_, forger, _ := ed25519.GenerateKey(rand.Reader)
+	forgery := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{"iss": testChatIssuer, "sub": "alice", "org": "org_b", "aud": auth.ChatTokenAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope,
+		"product": auth.ChatTokenProduct, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": "forged"})
+	forgery.Header["typ"] = auth.ChatTokenType
+	forged, _ := forgery.SignedString(forger)
+	for name, credential := range map[string]string{
+		"none":                       "",
+		"the personal token":         chatTokenOf("alice"),
+		"another workspace's token":  workspaceTokenOf("alice", "org_c"),
+		"a token another key signed": forged,
+		"a token another issuer minted": mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
+			claims["org"], claims["iss"] = "org_b", "https://evil.example"
+		}),
+	} {
+		for _, path := range []string{"/v1/threads/list", "/v1/keys/register"} {
+			body := &watchedBody{}
+			r := httptest.NewRequest(http.MethodPost, path, body)
+			inWorkspace(r, "alice", "org_b")
+			r.Header.Set(auth.InferenceKeyHeader, credential)
+			w := httptest.NewRecorder()
+			h.routes().ServeHTTP(w, r)
+			if refusalOf(w).Code != "CREDENTIAL_REQUIRED" || w.Code != http.StatusUnauthorized || body.read.Load() || calls.Load() != 0 {
+				t.Fatalf("%s with %s: HTTP %d %s, body read: %v, %d control plane calls", path, name, w.Code, w.Body.String(), body.read.Load(), calls.Load())
+			}
+		}
+	}
+}
+
+// A workspace's chat token that has expired still reads the workspace, whose
+// seat the control plane checks on every read, so a client its hourly cap
+// keeps from minting another still opens the workspace's chats; it takes no
+// turn there.
+func TestAnExpiredWorkspaceTokenStillReadsTheWorkspace(t *testing.T) {
+	var modelCalls atomic.Int32
+	h, rows, key := testChatHarness(t, func(http.ResponseWriter, *http.Request) { modelCalls.Add(1) })
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	expired := mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
+		claims["org"], claims["iat"], claims["exp"] = "org_b", time.Now().Add(-2*time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
+	})
+	send := func(path string, in api.Object) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(api.Raw(in)))
+		inWorkspace(r, "alice", "org_b")
+		r.Header.Set(auth.InferenceKeyHeader, expired)
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w
+	}
+	if w := send("/v1/threads/list", api.Object{"key": keyBase64(key)}); w.Code != http.StatusOK {
+		t.Fatalf("a list with an expired token: HTTP %d %s", w.Code, w.Body.String())
+	}
+	var session struct {
+		User map[string]any `json:"user"`
+	}
+	if w := send("/v1/session", api.Object{}); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.User["org"] != "org_b" {
+		t.Fatalf("a session with an expired token: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := send("/v1/threads/turn", sendInput(key)); refusalOf(w).Code != "CREDENTIAL_REQUIRED" || modelCalls.Load() != 0 {
+		t.Fatalf("a turn with an expired token: HTTP %d %s after %d model calls", w.Code, w.Body.String(), modelCalls.Load())
 	}
 }

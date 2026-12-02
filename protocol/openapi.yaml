@@ -110,8 +110,6 @@ security:
   - identity: []
     chatAccess: []
     workspace: []
-  - identity: []
-    workspace: []
 
 tags:
   - name: session
@@ -730,7 +728,7 @@ paths:
       operationId: shareOpen
       summary: Open a shared chat
       tags: [shares]
-      security: [{}, {identity: []}, {identity: [], workspace: []}]
+      security: [{}, {identity: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:
         required: true
         content:
@@ -1330,7 +1328,7 @@ paths:
       summary: Download a shared chat's attachment
       tags: [attachments]
       description: Reads an attachment of a shared chat with the key the share names.
-      security: [{}, {identity: []}, {identity: [], workspace: []}]
+      security: [{}, {identity: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:
         required: true
         content:
@@ -1571,7 +1569,7 @@ components:
       type: apiKey
       in: header
       name: X-Tinfoil-Inference-Key
-      description: The chat access the client minted from the control plane, which the harness checks against the identity before it reads the body. A run started with a subscriber's chat token outlasts it, as does a reply read aloud. The harness has the control plane renew the token for as long as the run or the reading lasts, so a client mints chat access for the requests it sends and never for a run or a reading in progress.
+      description: The chat access the client minted from the control plane, which the harness checks against the identity before it reads the body. In an organization's workspace every request carries it, as workspace describes. A run started with a subscriber's chat token outlasts it, as does a reply read aloud. The harness has the control plane renew the token for as long as the run or the reading lasts, so a client mints chat access for the requests it sends and never for a run or a reading in progress.
     workspace:
       type: apiKey
       in: header
@@ -1579,7 +1577,7 @@ components:
       description: |
         The Clerk organization id of the workspace a signed-in caller acts in, where the organization gave them a Tinfoil Chat seat. Without it the caller acts in their personal workspace. Each workspace is an account of its own: its stored chats, projects, profile, attachments, search, content key and runs are its alone, and a request in one never reaches another's. The session names the workspace it serves in user.org, which a client checks before it shows the workspace's data.
 
-        A value that does not match ^org_[A-Za-z0-9]{1,60}$, the header sent more than once, or the header beside a free_ key or an API key is refused with BAD_REQUEST. A workspace's chat access is a chat token minted for its organization: a free key, or a chat token minted for another workspace, is refused with CREDENTIAL_REQUIRED, as is a workspace's chat token in the personal workspace. A request in a workspace whose seat is no longer active is refused, and a run in one ends, with SEAT_REQUIRED, whose action is stop: the client leaves the workspace.
+        A value that does not match ^org_[A-Za-z0-9]{1,60}$, the header sent more than once, or the header beside a free_ key or an API key is refused with BAD_REQUEST. Every request in a workspace, on any route, carries in X-Tinfoil-Inference-Key a chat token the control plane minted for the caller in that workspace's organization. A request without one, or with a free key, the personal token or a token minted for another workspace, is refused with CREDENTIAL_REQUIRED before its body is read, and the client mints the workspace's token again; so is a workspace's token in the personal workspace. The token may have expired on a request that needs no chat access of its own, such as one that reads the workspace's chats or opens the session, so a client its hourly cap keeps from minting another still reads the workspace with its last one; a turn, an upload, a transcription, a reading aloud and an image, favicon or link preview need one that has not expired, as they do in the personal workspace. A request in a workspace whose seat is no longer active is refused, and a run in one ends, with SEAT_REQUIRED, whose action is stop: the client leaves the workspace.
   responses:
 
     Error:
