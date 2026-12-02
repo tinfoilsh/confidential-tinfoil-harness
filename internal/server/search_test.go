@@ -214,15 +214,15 @@ func TestSearchReportsIndexingWhileARebuildRunsOrEndedPartial(t *testing.T) {
 func TestSearchReportsAFailedRebuild(t *testing.T) {
 	h, rows, key := searchHarness(t)
 	storeChat(t, h, rows, key, "indexed", "find this needle")
-	// A chat sealed under another key, which the rebuild cannot read.
-	seedChat(rows, "sealed", "find this needle")
-	rows.sealed[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "sealed")] = randomKey()
+	// A chat the store cannot serve in time, which a later rebuild may read.
+	seedChat(rows, "unfetched", "find this needle")
+	rows.unfetched = "unfetched"
 
 	if _, indexing, w := searchFor(t, h, key, "needle"); w.Code != http.StatusOK || !indexing {
 		t.Fatalf("search answered HTTP %d %s, want indexing under way", w.Code, w.Body.String())
 	}
 	if status := rebuildEnded(t, h); status.State != jobs.Failed {
-		t.Fatalf("the rebuild = %+v, want it failed over the chat it cannot read", status)
+		t.Fatalf("the rebuild = %+v, want it failed over the chat it could not fetch", status)
 	}
 	_, _, w := searchFor(t, h, key, "needle")
 	var got api.Object
@@ -235,6 +235,27 @@ func TestSearchReportsAFailedRebuild(t *testing.T) {
 	// The failure was reported; the next search starts over.
 	if _, indexing, w := searchFor(t, h, key, "needle"); w.Code != http.StatusOK || !indexing {
 		t.Fatalf("search after the failure was reported answered HTTP %d %s, want a rebuild under way", w.Code, w.Body.String())
+	}
+}
+
+// A chat sealed under another key stays out of the index rather than
+// failing every rebuild, which would fail every other search and embed the
+// other chats again each time.
+func TestSearchLeavesOutAChatItsKeyCannotOpen(t *testing.T) {
+	h, rows, key := searchHarness(t)
+	storeChat(t, h, rows, key, "indexed", "find this needle")
+	seedChat(rows, "sealed", "find this needle")
+	rows.sealed[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "sealed")] = randomKey()
+
+	if _, indexing, w := searchFor(t, h, key, "needle"); w.Code != http.StatusOK || !indexing {
+		t.Fatalf("search answered HTTP %d %s, want indexing under way", w.Code, w.Body.String())
+	}
+	if status := rebuildEnded(t, h); status.State != jobs.Complete || status.Report.Partial || status.Report.TotalIndexed != 1 {
+		t.Fatalf("the rebuild = %+v, want it complete over the chat it can open", status)
+	}
+	results, indexing, w := searchFor(t, h, key, "needle")
+	if w.Code != http.StatusOK || indexing || len(results) != 1 || results[0].ID != "indexed" {
+		t.Fatalf("search after the rebuild answered HTTP %d %s, want the readable chat and no indexing", w.Code, w.Body.String())
 	}
 }
 

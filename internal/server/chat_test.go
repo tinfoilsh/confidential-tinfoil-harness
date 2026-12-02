@@ -194,6 +194,10 @@ func (s *memoryRows) List(_ context.Context, p *auth.Principal, key auth.Content
 		if !strings.HasPrefix(name, p.Scope()+"/"+scope+"/") || project != "" && rowProject(row) != project {
 			continue
 		}
+		if row.ID == s.unfetched {
+			page.Unreadable[row.ID] = store.ErrRowNotFetched
+			continue
+		}
 		if !s.opens(name, key) {
 			page.Unreadable[row.ID] = api.Err(409, "KEY_MISMATCH", "sealed to another key")
 			continue
