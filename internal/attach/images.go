@@ -47,9 +47,19 @@ func isHEIC(data []byte) bool {
 	if len(data) < 16 || string(data[4:8]) != "ftyp" {
 		return false
 	}
-	size := min(int(binary.BigEndian.Uint32(data)), len(data))
-	for i := 8; i+4 <= size; i += 4 {
-		if i != 12 && slices.Contains(heicBrands, string(data[i:i+4])) {
+	// A box's size is 32 bits, or 1 there and 64 bits after its type, or 0
+	// when the box runs to the end of the file. Its brands follow.
+	size, brands := uint64(binary.BigEndian.Uint32(data)), 8
+	switch size {
+	case 1:
+		size, brands = binary.BigEndian.Uint64(data[8:16]), 16
+	case 0:
+		size = uint64(len(data))
+	}
+	size = min(size, uint64(len(data)))
+	for i := brands; uint64(i)+4 <= size; i += 4 {
+		// The minor version follows the major brand.
+		if i != brands+4 && slices.Contains(heicBrands, string(data[i:i+4])) {
 			return true
 		}
 	}

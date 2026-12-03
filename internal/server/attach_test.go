@@ -668,8 +668,12 @@ func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
 	if converted.Kind != "image" || converted.FileName != "IMG_2173.jpg" || converted.MimeType != "image/jpeg" || converted.Original.FileName != "" || bytes.Contains(kept, []byte("EXIF-MARKER")) {
 		t.Fatalf("the photo was kept as %+v, %+v", converted, converted.Original)
 	}
-	if transcoded := upload("IMG_2173.jpg", modelCopy, originalPart{"IMG_2173.HEIC", photo}); !bytes.Equal(keptOf(transcoded), modelCopy) || transcoded.Original.FileName != "" {
-		t.Fatalf("a HEIC original was kept as %+v", transcoded.Original)
+	// The same photo, its file type box sized in 64 bits rather than 32.
+	longBox := append(append([]byte{0, 0, 0, 1}, "ftyp"...), binary.BigEndian.AppendUint64(nil, uint64(binary.BigEndian.Uint32(photo))+8)...)
+	for _, original := range [][]byte{photo, append(longBox, photo[8:]...)} {
+		if transcoded := upload("IMG_2173.jpg", modelCopy, originalPart{"IMG_2173.HEIC", original}); !bytes.Equal(keptOf(transcoded), modelCopy) || transcoded.Original.FileName != "" {
+			t.Fatalf("a HEIC original opening % x was kept as %+v", original[:16], transcoded.Original)
+		}
 	}
 	rows.rows["user:alice/project/trip"] = domain.StoredRow{ID: "trip", ETag: "1", Data: api.Raw(domain.Project{ID: "trip", Name: "Trip"})}
 	var document domain.ProjectDocument
@@ -685,7 +689,9 @@ func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
 		item, _ := rows.bk.Item(token)
 		stored = append(stored, item.Value)
 	}
-	if len(stored) != 3 || slices.ContainsFunc(stored, func(b []byte) bool { return bytes.Contains(b, photo[4:12]) }) {
+	// The photo's last bytes are its coded image, in either form.
+	coded := photo[len(photo)-32:]
+	if len(stored) != 4 || slices.ContainsFunc(stored, func(b []byte) bool { return bytes.Contains(b, coded) }) {
 		t.Fatalf("%d files stored, a HEIC among them", len(stored))
 	}
 }
