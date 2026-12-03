@@ -6,11 +6,10 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
-	"io"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"runtime"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -93,9 +92,25 @@ func TestAMemoryBombEndsAtTheLimit(t *testing.T) {
 
 // A fetched image is refused once its PNG would be larger than a fetched
 // image may be.
-func TestARemotePNGIsBounded(t *testing.T) {
-	var output boundedImage
-	if _, err := io.Copy(&output, io.LimitReader(strings.NewReader(strings.Repeat("x", convert.MaxRemoteBytes+1)), convert.MaxRemoteBytes+1)); err == nil || output.Len() > convert.MaxRemoteBytes {
-		t.Fatal("encoded image exceeded the output budget")
+func TestAFetchedImageWhosePNGWouldBeTooLargeIsRefused(t *testing.T) {
+	// Noise does not compress, so its PNG takes three bytes a pixel, while
+	// a lossy JPEG of it fits what a fetch may be.
+	noise := image.NewRGBA(image.Rect(0, 0, 3000, 1500))
+	random := rand.New(rand.NewPCG(1, 2))
+	for i := range noise.Pix {
+		noise.Pix[i] = byte(random.Uint32())
+		if i%4 == 3 {
+			noise.Pix[i] = 0xff
+		}
+	}
+	var fetched bytes.Buffer
+	if err := jpeg.Encode(&fetched, noise, &jpeg.Options{Quality: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if fetched.Len() > convert.MaxRemoteBytes {
+		t.Fatalf("the fetched image is %d bytes, more than a fetch may be", fetched.Len())
+	}
+	if output, err := remote(fetched.Bytes()); err == nil {
+		t.Fatalf("converting the fetched image returned a %d-byte PNG", len(output))
 	}
 }
