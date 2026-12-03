@@ -1828,10 +1828,16 @@ func TestArgumentsBeforeTheNameAreSentWhenTheCallOpens(t *testing.T) {
 // toolTurns answers the first model turn with chunks and every later one with
 // a plain answer, sending each later turn's messages to sent.
 func toolTurns(chunks string, sent chan<- []any) http.HandlerFunc {
+	return toolRounds(sent, chunks)
+}
+
+// toolRounds answers each of the first model turns with the calls of one
+// round, in order, and every later one as toolTurns does.
+func toolRounds(sent chan<- []any, rounds ...string) http.HandlerFunc {
 	var turns atomic.Int32
 	return func(w http.ResponseWriter, r *http.Request) {
-		if turns.Add(1) == 1 {
-			io.WriteString(w, chunks+"data: [DONE]\n\n")
+		if turn := int(turns.Add(1)); turn <= len(rounds) {
+			io.WriteString(w, rounds[turn-1]+"data: [DONE]\n\n")
 			return
 		}
 		if messages := lastRequest(r); sent != nil {

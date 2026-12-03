@@ -461,8 +461,12 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 			out.text(message, delta.Content)
 		}
 		for _, called := range delta.ToolCalls {
-			if called.Index < 0 || called.Index >= maxToolCalls {
-				return nil, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model exceeded the tool call limit")
+			if called.Index < 0 {
+				return nil, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model stream contains an invalid tool call")
+			}
+			// Calls past the cap are dropped, as if the model never made them.
+			if called.Index >= maxToolCalls {
+				continue
 			}
 			calls = announce(out, message, calls, called, widgets)
 		}
@@ -484,6 +488,9 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 	}
 	for i := range calls {
 		c := &calls[i]
+		if c.skipped {
+			continue
+		}
 		shown := c.open && !c.held
 		if !c.open {
 			out.callStart(c.ID, c.Name, parent(message, &answer))
@@ -499,13 +506,14 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 		}
 		out.callEnd(c.ID)
 	}
-	return calls, answer.String(), nil
+	return slices.DeleteFunc(calls, func(c ToolCall) bool { return c.skipped }), answer.String(), nil
 }
 
 type ToolCall struct {
 	ID, Name, Args string
 	open           bool
 	held           bool // a widget: its arguments reach the caller whole, once repaired
+	skipped        bool // a browser action after its response's first: it never runs, and neither the caller nor the model's next turn sees it
 }
 
 type toolCallDelta struct {
@@ -539,14 +547,30 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 	if !call.open && call.Name != "" {
 		_, call.held = widgets[call.Name]
 		call.open = true
-		out.callStart(call.ID, call.Name, message)
-		if !call.held && call.Args != "" {
-			out.callArgs(call.ID, call.Args)
+		// A response runs only its first browser action, and the caller sees
+		// only what runs.
+		call.skipped = call.Name == domain.BrowserTool && browsing(calls, delta.Index)
+		if !call.skipped {
+			out.callStart(call.ID, call.Name, message)
+			if !call.held && call.Args != "" {
+				out.callArgs(call.ID, call.Args)
+			}
 		}
-	} else if call.open && !call.held && delta.Function.Arguments != "" {
+	} else if call.open && !call.held && !call.skipped && delta.Function.Arguments != "" {
 		out.callArgs(call.ID, delta.Function.Arguments)
 	}
 	return calls
+}
+
+// browsing reports whether a response opened a browser action that runs,
+// other than its call at index.
+func browsing(calls []ToolCall, index int) bool {
+	for i, call := range calls {
+		if i != index && call.open && !call.skipped && call.Name == domain.BrowserTool {
+			return true
+		}
+	}
+	return false
 }
 
 func requested(answer string, calls []ToolCall) json.RawMessage {

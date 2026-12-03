@@ -1998,7 +1998,9 @@ components:
         executor identity and secret for each turn. The token is sent only in
         sealed bodies, never in prompts, events or persistent chat records.
         Browser actions run sequentially, as many as the turn's task takes
-        within the run's time. Each waits at
+        within the run's time. Only the first browser action of each model
+        response runs: the harness drops the others, and sends no event for
+        them. Each waits at
         most five minutes for its executor; a timeout ends the run with
         BROWSER_TIMEOUT and leaves later actions unexecuted. Clients cancel a run when they
         relinquish browser control, and stop local dispatch immediately.
