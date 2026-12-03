@@ -421,18 +421,20 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 // decoding it, and resizes one of that length.
 func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
-	const longestSide = 16_384
-	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", declaredPNG(1, longestSide+1), nil, "alice")
-	var refused struct {
-		Error api.Error `json:"error"`
-	}
-	json.Unmarshal(w.Body.Bytes(), &refused)
-	if w.Code != 415 || refused.Error.Code != "ATTACHMENT_UNSUPPORTED" || !strings.Contains(refused.Error.Message, "pixel limit") {
-		t.Fatalf("an image of 1x%d: HTTP %d %s", longestSide+1, w.Code, w.Body.String())
+	const longestSide = 65_535
+	for _, size := range []image.Point{{1, longestSide + 1}, {longestSide + 1, 1}} {
+		w := uploadRoute(h, "/v1/attachments/upload", "long.png", declaredPNG(size.X, size.Y), nil, "alice")
+		var refused struct {
+			Error api.Error `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &refused)
+		if w.Code != 415 || refused.Error.Code != "ATTACHMENT_UNSUPPORTED" || !strings.Contains(refused.Error.Message, "pixel limit") {
+			t.Errorf("an image of %dx%d: HTTP %d %s", size.X, size.Y, w.Code, w.Body.String())
+		}
 	}
 	var source bytes.Buffer
 	png.Encode(&source, image.NewGray(image.Rect(0, 0, 1, longestSide)))
-	w = uploadRoute(h, "/v1/attachments/upload", "tall.png", source.Bytes(), nil, "alice")
+	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", source.Bytes(), nil, "alice")
 	var uploaded struct {
 		Attachment domain.Attachment `json:"attachment"`
 	}
