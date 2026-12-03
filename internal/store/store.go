@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -354,20 +355,30 @@ func (s *Store) LoadProject(ctx context.Context, p *auth.Principal, key auth.Con
 	return domain.ReadProject(row)
 }
 
-func (s *Store) ProjectPage(ctx context.Context, p *auth.Principal, key auth.ContentKey, cursor string, limit int) ([]domain.Project, string, error) {
-	page, err := s.Rows.List(ctx, p, key, "project", cursor, "", limit)
+// ProjectPage is one page of the projects, in the order the control plane
+// lists them, each with when the control plane says it was last active.
+func (s *Store) ProjectPage(ctx context.Context, p *auth.Principal, key auth.ContentKey, cursor string, limit int) ([]domain.ListedProject, string, error) {
+	listed, next, err := s.Rows.Revisions(ctx, p, "project", cursor, "", controlplane.ListByActivity, limit)
 	if err != nil {
 		return nil, "", err
 	}
-	projects := make([]domain.Project, 0, len(page.Rows))
-	for i := range page.Rows {
+	rows, _, err := s.Rows.Pull(ctx, p, key, "project", revisionIDs(listed))
+	if err != nil {
+		return nil, "", err
+	}
+	activity := make(map[string]*time.Time, len(listed))
+	for _, row := range listed {
+		activity[row.ID] = row.ActivityAt
+	}
+	projects := make([]domain.ListedProject, 0, len(rows))
+	for i := range rows {
 		// A project this harness cannot read is left out, as one the key cannot
 		// open is.
-		if project, err := domain.ReadProject(&page.Rows[i]); err == nil {
-			projects = append(projects, project)
+		if project, err := domain.ReadProject(&rows[i]); err == nil {
+			projects = append(projects, project.Listed(activity[project.ID]))
 		}
 	}
-	return projects, page.Next, nil
+	return projects, next, nil
 }
 
 // MutateProject applies change to a project, or with create to a new one.

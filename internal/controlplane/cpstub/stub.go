@@ -45,7 +45,10 @@ type Blob struct {
 	ProjectIDSet bool
 	ProjectID    *string
 	UpdatedAt    time.Time
-	ActivityAt   *time.Time
+	// ActivityAt is when a chat's writes said it was last active, or, as
+	// a test seeds it, when a project or one of its chats was; nil when
+	// none was recorded, as for a project from an older control plane.
+	ActivityAt *time.Time
 	// ChatCreatedAt is when a chat's writes said it was created; nil when
 	// none did.
 	ChatCreatedAt *time.Time
@@ -822,8 +825,9 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		all = append(all, listed{id, blob})
 	}
-	// Newest activity first, as the control plane lists: a chat's
-	// activity time when it has one, else its write time, then id.
+	// Newest activity first, as the control plane lists: a chat's or a
+	// project's activity time when it has one, else its write time, then
+	// id.
 	listedAt := func(b *Blob) time.Time {
 		if b.ActivityAt != nil {
 			return *b.ActivityAt

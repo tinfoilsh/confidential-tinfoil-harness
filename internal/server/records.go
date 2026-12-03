@@ -530,8 +530,8 @@ func (h *harness) listProjects(ctx context.Context, p *auth.Principal, key auth.
 		return nil, err
 	}
 	return struct {
-		Projects   []domain.Project `json:"projects"`
-		NextCursor string           `json:"nextCursor"`
+		Projects   []domain.ListedProject `json:"projects"`
+		NextCursor string                 `json:"nextCursor"`
 	}{projects, next}, nil
 }
 func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.IDRequest) (any, error) {

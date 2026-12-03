@@ -691,3 +691,49 @@ func TestChatsListByTheirLatestActivityOrByWhenTheyWereCreated(t *testing.T) {
 		t.Errorf("listing in an order the harness does not know: HTTP %d %s", w.Code, w.Body)
 	}
 }
+
+// The project list comes in the order the control plane lists it, newest
+// first by when each project or one of its chats was last active, and says
+// when that was for each project: the time the control plane reports for
+// it, in UTC, or when the project was last updated where the control plane
+// reports none, as an older one does. A project the key cannot open is
+// left out without another taking its time.
+func TestProjectsListByTheirLatestActivity(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	// The rows are stored at the control plane, which orders the list.
+	keptAtControlplane(h)
+	create := func(name string, sealedWith auth.ContentKey) domain.Project {
+		t.Helper()
+		var project domain.Project
+		if w := postRoute(h, "/v1/projects/create", api.Object{"key": keyBase64(sealedWith), "name": name}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &project) != nil {
+			t.Fatalf("creating %s: HTTP %d %s", name, w.Code, w.Body)
+		}
+		return project
+	}
+	// Created in another order than they were last active in.
+	trip, garden, taxes, retired := create("Trip", key), create("Garden", key), create("Taxes", key), create("Retired", randomKey())
+	reported := map[string]time.Time{
+		trip.ID:    time.Date(2025, 8, 1, 9, 30, 0, 123_000_000, time.FixedZone("CEST", 2*60*60)),
+		retired.ID: time.Date(2025, 7, 1, 0, 0, 0, 0, time.UTC),
+		garden.ID:  time.Date(2025, 5, 1, 0, 0, 0, 0, time.UTC),
+	}
+	rows.cp.Mu.Lock()
+	for id, at := range reported {
+		rows.cp.Blobs[cpstub.Key("project", id)].ActivityAt = &at
+	}
+	rows.cp.Mu.Unlock()
+	var page struct {
+		Projects []domain.ListedProject `json:"projects"`
+	}
+	w := postRoute(h, "/v1/projects/list", api.Object{"key": keyBase64(key)}, "alice")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+		t.Fatalf("list: HTTP %d %s", w.Code, w.Body)
+	}
+	listed := [][2]string{}
+	for _, project := range page.Projects {
+		listed = append(listed, [2]string{project.ID, project.ActivityAt})
+	}
+	if want := [][2]string{{taxes.ID, taxes.UpdatedAt}, {trip.ID, "2025-08-01T07:30:00.123Z"}, {garden.ID, "2025-05-01T00:00:00Z"}}; !reflect.DeepEqual(listed, want) {
+		t.Fatalf("the projects listed as %v, want %v", listed, want)
+	}
+}
