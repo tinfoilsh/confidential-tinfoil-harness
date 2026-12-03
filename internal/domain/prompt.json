@@ -10,6 +10,7 @@
       "render_image",
       "render_link_preview",
       "render_artifact_preview",
+      "render_latex_document",
       "render_clock",
       "render_recipe_card",
       "render_message_compose",
