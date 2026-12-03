@@ -98,11 +98,14 @@ func TestMoreDocumentTypesConvertWhenTheirContentsMatch(t *testing.T) {
 		fields                    map[string]string
 	}{
 		{"notes.odt", zipped + "mimetypeapplication/vnd.oasis.opendocument.text", "# notes.odt", "", nil},
+		{"budget.ods", zipped + "mimetypeapplication/vnd.oasis.opendocument.spreadsheet", "# budget.ods", "", nil},
+		{"talk.odp", zipped + "mimetypeapplication/vnd.oasis.opendocument.presentation", "# talk.odp", "", nil},
 		{"budget.xls", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00", "# budget.xls", "", nil},
 		{"letter.rtf", `{\rtf1\ansi Dear {\b Sam}}`, "# letter.rtf", "", nil},
 		{"guide.epub", zipped + "mimetypeapplication/epub+zip", "# guide.epub", "", project},
 		{"notes.odt", "Dear Sam", "", mismatch, nil},
 		{"letter.rtf", "Dear Sam", "", mismatch, nil},
+		{"budget.xls", "Dear Sam", "", mismatch, nil},
 	} {
 		route := "/v1/attachments/upload"
 		if tc.fields != nil {
@@ -117,7 +120,11 @@ func TestMoreDocumentTypesConvertWhenTheirContentsMatch(t *testing.T) {
 		}
 		json.Unmarshal(w.Body.Bytes(), &got)
 		converted := conversions.Load() != before
-		if got.Error.Message != tc.refusal || converted != (tc.refusal == "") || got.Attachment.TextContent+got.Content != tc.text || tc.fields == nil && tc.refusal == "" && got.Attachment.Kind != "document" {
+		status, code := http.StatusOK, ""
+		if tc.refusal != "" {
+			status, code = http.StatusUnsupportedMediaType, "ATTACHMENT_UNSUPPORTED"
+		}
+		if w.Code != status || got.Error.Code != code || got.Error.Message != tc.refusal || converted != (tc.refusal == "") || got.Attachment.TextContent+got.Content != tc.text || tc.fields == nil && tc.refusal == "" && got.Attachment.Kind != "document" {
 			t.Errorf("%s: converted=%v HTTP %d %s", tc.name, converted, w.Code, w.Body.String())
 		}
 	}
