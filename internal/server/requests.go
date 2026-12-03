@@ -120,8 +120,10 @@ type searchRequest struct {
 }
 
 type deleteAllRequest struct {
-	ProjectID *string `json:"projectId"`
-	Local     bool    `json:"local"`
+	ProjectID  *string  `json:"projectId"`
+	Local      bool     `json:"local"`
+	KeepPinned bool     `json:"keepPinned"`
+	Keep       []string `json:"keep"`
 }
 
 type profileUpdateRequest struct {

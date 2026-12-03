@@ -790,6 +790,79 @@ func TestDeletingADeviceChatDropsTheReplyKeptOfIt(t *testing.T) {
 	}
 }
 
+// A client that keeps its favorite device chats names them, and their
+// replies stay kept while the rest are dropped. Only device chats are kept
+// by name, and only stored chats by the account's favorites.
+func TestDeletingDeviceChatsKeepsTheRepliesOfThoseKept(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	ended := func() api.Object {
+		t.Helper()
+		in := localInput("", api.Object{"messages": []any{}})
+		events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+		return api.Object{"threadId": in["threadId"], "runId": events[0].RunID}
+	}
+	kept, dropped := ended(), ended()
+	for _, refused := range []api.Object{
+		{"local": true, "keepPinned": true},
+		{"key": keyBase64(key), "keep": []any{kept["threadId"]}},
+	} {
+		if w := postRoute(h, "/v1/threads/delete-all", refused, "alice"); w.Code != 400 {
+			t.Fatalf("delete-all %v answered HTTP %d %s", refused, w.Code, w.Body.String())
+		}
+	}
+	w := postRoute(h, "/v1/threads/delete-all", api.Object{"local": true, "keep": []any{kept["threadId"]}}, "alice")
+	var deleted struct{ Deleted int }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &deleted) != nil || deleted.Deleted != 1 {
+		t.Fatalf("deleting all but one device chat answered HTTP %d %s", w.Code, w.Body.String())
+	}
+	if code := postRoute(h, "/v1/threads/follow", kept, "alice").Code; code != 200 {
+		t.Fatalf("the kept chat's reply answered HTTP %d", code)
+	}
+	if code := postRoute(h, "/v1/threads/follow", dropped, "alice").Code; code != 404 {
+		t.Fatalf("the deleted chat's reply answered HTTP %d", code)
+	}
+}
+
+// A device chat kept by name goes on replying while the replies of the rest
+// stop.
+func TestDeletingDeviceChatsLeavesTheRunningRepliesOfThoseKept(t *testing.T) {
+	model, release := heldModel()
+	defer release()
+	h, _, _ := testChatHarness(t, model)
+	alice := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	start := func() *engine.Run {
+		t.Helper()
+		run, err := h.engine.AcceptTurn(context.Background(), alice, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](localInput("", api.Object{"messages": []any{}})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+		run.Log.Frames.Detach()
+		return run
+	}
+	kept, dropped := start(), start()
+	if w := postRoute(h, "/v1/threads/delete-all", api.Object{"local": true, "keep": []any{kept.Thread.ID}}, "alice"); w.Code != 200 {
+		t.Fatalf("deleting all but one device chat answered HTTP %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-dropped.Finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deleted chat's reply did not end")
+	}
+	release()
+	select {
+	case <-kept.Finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kept chat's reply did not end")
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": kept.Thread.ID, "runId": kept.Log.ID}, "alice"))
+	last := events[len(events)-1]
+	messages := api.Arr(api.Obj(api.Obj(api.Parsed(last.Metadata))["thread"])["messages"])
+	if last.Type != "RUN_FINISHED" || len(messages) != 2 || api.Obj(messages[1])["content"] != "partial done" {
+		t.Fatalf("the kept chat's reply ended %s with messages %v", last.Type, messages)
+	}
+}
+
 // A device chat's delete carries no content key, so naming a stored chat
 // stops none of its reply.
 func TestADeviceChatsDeleteLeavesAStoredChatsReply(t *testing.T) {

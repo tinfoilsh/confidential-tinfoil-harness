@@ -80,6 +80,41 @@ func TestDeletionsNeverOpenTheRowsTheyRemove(t *testing.T) {
 	}
 }
 
+// Deleting every chat can keep the account's favorites, which are read
+// before any chat goes: favorites this key cannot open delete nothing,
+// rather than go with the rest. Without keepPinned they go too.
+func TestDeletingEveryChatCanKeepTheFavorites(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	features := api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))["features"])
+	if features["keepPinned"] != true {
+		t.Fatalf("the session does not offer keeping favorites: %v", features)
+	}
+	for _, id := range []string{"favorite", "other", "sealed-to-a-retired-key"} {
+		storedThread(rows, "alice", id)
+	}
+	rows.sealed[rowMapKey(p, "chat", "sealed-to-a-retired-key")] = randomKey()
+	profile := rowMapKey(p, "profile", "profile")
+	rows.rows[profile] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(api.Object{"pinnedChatIds": []string{"favorite"}})}
+	rows.sealed[profile] = randomKey()
+	keeping := api.Object{"key": keyBase64(key), "keepPinned": true}
+	if w := postRoute(h, "/v1/threads/delete-all", keeping, "alice"); w.Code != 409 || len(storedIDs(rows, p, "chat")) != 3 {
+		t.Fatalf("with unreadable favorites: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
+	}
+	delete(rows.sealed, profile)
+	w := postRoute(h, "/v1/threads/delete-all", keeping, "alice")
+	if w.Code != 200 || api.Obj(api.Parsed(w.Body.Bytes()))["deleted"] != float64(2) || !slices.Equal(storedIDs(rows, p, "chat"), []string{"favorite"}) {
+		t.Fatalf("keeping favorites: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
+	}
+	if pins := mustRead(domain.ReadProfile(rows.rows[profile].Data)).PinnedChatIDs; !slices.Equal(pins, []string{"favorite"}) {
+		t.Fatalf("the kept chat left the favorites: %v", pins)
+	}
+	w = postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key)}, "alice")
+	if w.Code != 200 || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatalf("without keepPinned: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
+	}
+}
+
 // storedIDs are the ids of a user's rows of a scope, in order.
 func storedIDs(rows *memoryRows, p *auth.Principal, scope string) []string {
 	ids, _ := rows.IDs(context.Background(), p, scope, "")
