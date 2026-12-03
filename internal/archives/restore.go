@@ -223,7 +223,7 @@ func (j *importRun) native(ctx context.Context, b *nativeBackup) error {
 		if err != nil {
 			return err
 		}
-		if err := j.toDevice(id, &t); err != nil {
+		if err := j.toDevice(ctx, id, &t); err != nil {
 			return err
 		}
 	}

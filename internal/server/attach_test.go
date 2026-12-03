@@ -12,11 +12,13 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -26,6 +28,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
@@ -60,7 +64,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reply.Store(tc.reply)
-			descriptor, err := h.attachments.Preprocess(ctx, "report.pdf", []byte("%PDF-1.7 report"))
+			descriptor, _, err := h.attachments.Preprocess(ctx, "report.pdf", []byte("%PDF-1.7 report"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -278,6 +282,9 @@ func TestTheComposerOffersWhatUploadsAccept(t *testing.T) {
 		limitOf(offered.Attachments, ".txt") == limitOf(offered.Attachments, ".png") || limitOf(offered.Attachments, ".srt") != limitOf(offered.Attachments, ".txt") || limitOf(offered.ProjectDocuments, ".png") == 0 || offered.PasteAsFileChars == 0 || offered.DictationMaxSeconds == 0 || offered.DictationSegmentSeconds == 0 {
 		t.Fatalf("the composer offers %+v", offered)
 	}
+	if limitOf(offered.Attachments, ".heic") != limitOf(offered.Attachments, ".png") || limitOf(offered.Attachments, ".heif") != limitOf(offered.Attachments, ".png") {
+		t.Fatalf("the composer does not offer iPhone photos as images: %+v", offered.Attachments)
+	}
 	refusal := func(name string, size int) api.Error {
 		data := bytes.Repeat([]byte("x"), size)
 		// A file of no type uploads take is refused unless it reads as text.
@@ -469,6 +476,22 @@ func declaredPNG(width, height int) []byte {
 	return data
 }
 
+// declaredTIFF is a TIFF header that declares a grey image of its size,
+// without the image.
+func declaredTIFF(width, height uint32) []byte {
+	// Each entry is a tag, its type (3 short, 4 long), a count of one, and
+	// its value.
+	entries := [][3]uint32{{256, 4, width}, {257, 4, height}, {258, 3, 8}, {259, 3, 1}, {262, 3, 1}, {273, 4, 8}, {277, 3, 1}, {278, 4, height}, {279, 4, 1}}
+	data := binary.LittleEndian.AppendUint16([]byte("II*\x00\x08\x00\x00\x00"), uint16(len(entries)))
+	for _, e := range entries {
+		data = binary.LittleEndian.AppendUint16(data, uint16(e[0]))
+		data = binary.LittleEndian.AppendUint16(data, uint16(e[1]))
+		data = binary.LittleEndian.AppendUint32(data, 1)
+		data = binary.LittleEndian.AppendUint32(data, e[2])
+	}
+	return binary.LittleEndian.AppendUint32(data, 0)
+}
+
 // The images a turn sends to be resized hold together no more pixels than
 // one image may, and a turn past that is refused before any is decoded.
 func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
@@ -496,6 +519,17 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 			t.Errorf("two images of %dx%d: HTTP %d %s", width, tc.height, w.Code, w.Body.String())
 		}
 	}
+	// An image declaring more pixels than a count holds is past the budget,
+	// not under it.
+	in := sendInput(key)
+	in["attachments"] = []any{api.Object{"id": "att_vast", "kind": "image", "fileName": "vast.tiff", "base64": base64.StdEncoding.EncodeToString(declaredTIFF(math.MaxUint32, math.MaxUint32))}}
+	w := postRoute(h, "/v1/threads/turn", in, "alice")
+	var refused struct {
+		Error api.Error `json:"error"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &refused); w.Code != 413 || refused.Error.Code != "ATTACHMENT_TOO_LARGE" {
+		t.Errorf("an image of %dx%d: HTTP %d %.300s", uint32(math.MaxUint32), uint32(math.MaxUint32), w.Code, w.Body.String())
+	}
 }
 
 // An upload refuses an image longer on one side than it may resize before
@@ -503,8 +537,14 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	const longestSide = 65_535
+	// Each image decodes, so only the check before decoding refuses one.
+	long := func(width, height int) []byte {
+		var source bytes.Buffer
+		png.Encode(&source, image.NewGray(image.Rect(0, 0, width, height)))
+		return source.Bytes()
+	}
 	for _, size := range []image.Point{{1, longestSide + 1}, {longestSide + 1, 1}} {
-		w := uploadRoute(h, "/v1/attachments/upload", "long.png", declaredPNG(size.X, size.Y), nil, "alice")
+		w := uploadRoute(h, "/v1/attachments/upload", "long.png", long(size.X, size.Y), nil, "alice")
 		var refused struct {
 			Error api.Error `json:"error"`
 		}
@@ -513,9 +553,7 @@ func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 			t.Errorf("an image of %dx%d: HTTP %d %s", size.X, size.Y, w.Code, w.Body.String())
 		}
 	}
-	var source bytes.Buffer
-	png.Encode(&source, image.NewGray(image.Rect(0, 0, 1, longestSide)))
-	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", source.Bytes(), nil, "alice")
+	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", long(1, longestSide), nil, "alice")
 	var uploaded struct {
 		Attachment domain.Attachment `json:"attachment"`
 	}
@@ -572,6 +610,184 @@ func TestAnImageKeepsOneFormFromUploadToView(t *testing.T) {
 		if got := fieldsOf(view); !slices.Equal(got, shown) || api.Obj(view)["thumbnail"] != sent["thumbnail"] || api.Obj(view)["fileName"] != "photo.png" {
 			t.Fatalf("an attachment is shown as %v", view)
 		}
+	}
+}
+
+// photoAsSeen is how an image made from testdata/rotated-photo.heic shows:
+// its format, its size, and which quarters are dark. That photo is 64x32 and
+// mostly transparent, with an opaque dark top-left quarter, an Exif item, and
+// an irot that turns it a quarter anticlockwise, so upright it is 32x64 and
+// dark only at the bottom left.
+func photoAsSeen(data []byte) string {
+	img, format, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return err.Error()
+	}
+	b, dark := img.Bounds(), []string{}
+	for _, q := range []struct {
+		name string
+		x, y int
+	}{{"top-left", 1, 1}, {"top-right", 3, 1}, {"bottom-left", 1, 3}, {"bottom-right", 3, 3}} {
+		if r, _, _, _ := img.At(b.Min.X+b.Dx()*q.x/4, b.Min.Y+b.Dy()*q.y/4).RGBA(); r>>8 < 128 {
+			dark = append(dark, q.name)
+		}
+	}
+	return fmt.Sprintf("%s %dx%d dark %v", format, b.Dx(), b.Dy(), dark)
+}
+
+const uprightPhoto = "jpeg 32x64 dark [bottom-left]"
+
+// An iPhone's HEIC photo is converted to an upright JPEG, on white as other
+// images are, without its metadata, and nothing of the HEIC is kept: an
+// attachment and a project document keep the JPEG, and a HEIC original sent
+// beside a client's own JPEG is dropped for that JPEG.
+func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(api.Object{"choices": []api.Object{{"message": api.Object{"content": "A dark corner."}}}})
+	})
+	h.models.Offer.Get()[0].Vision = true
+	photo := fixture(t, "rotated-photo.heic")
+	keyed := map[string]string{"key": keyBase64(key)}
+	upload := func(name string, data []byte, originals ...originalPart) domain.Attachment {
+		t.Helper()
+		w := uploadRoute(h, "/v1/attachments/upload", name, data, keyed, "alice", originals...)
+		var body struct{ Attachment domain.Attachment }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Attachment.Original == nil {
+			t.Fatalf("upload %s: HTTP %d %s", name, w.Code, w.Body)
+		}
+		return body.Attachment
+	}
+	keptOf := func(a domain.Attachment) []byte {
+		return attachmentBytes(t, rows, domain.Attachment{ID: a.Original.ID, EncryptionKey: a.Original.EncryptionKey})
+	}
+	converted := upload("IMG_2173.HEIC", photo)
+	modelCopy, thumbnail, kept := base64Bytes(t, converted.Base64), base64Bytes(t, converted.Thumbnail), keptOf(converted)
+	if seen := []string{photoAsSeen(modelCopy), photoAsSeen(thumbnail), photoAsSeen(kept)}; !slices.Equal(seen, []string{uprightPhoto, uprightPhoto, uprightPhoto}) {
+		t.Fatalf("the model copy, thumbnail and kept file show as %q", seen)
+	}
+	if converted.Kind != "image" || converted.FileName != "IMG_2173.jpg" || converted.MimeType != "image/jpeg" || converted.Original.FileName != "" || bytes.Contains(kept, []byte("EXIF-MARKER")) {
+		t.Fatalf("the photo was kept as %+v, %+v", converted, converted.Original)
+	}
+	// The same photo, its file type box sized in 64 bits rather than 32.
+	longBox := append(append([]byte{0, 0, 0, 1}, "ftyp"...), binary.BigEndian.AppendUint64(nil, uint64(binary.BigEndian.Uint32(photo))+8)...)
+	for _, original := range [][]byte{photo, append(longBox, photo[8:]...)} {
+		if transcoded := upload("IMG_2173.jpg", modelCopy, originalPart{"IMG_2173.HEIC", original}); !bytes.Equal(keptOf(transcoded), modelCopy) || transcoded.Original.FileName != "" {
+			t.Fatalf("a HEIC original opening % x was kept as %+v", original[:16], transcoded.Original)
+		}
+	}
+	rows.rows["user:alice/project/trip"] = domain.StoredRow{ID: "trip", ETag: "1", Data: api.Raw(domain.Project{ID: "trip", Name: "Trip"})}
+	var document domain.ProjectDocument
+	if w := uploadRoute(h, "/v1/projects/documents/upload", "IMG_2173.HEIC", photo, map[string]string{"key": keyBase64(key), "projectId": "trip"}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &document) != nil {
+		t.Fatalf("project photo: HTTP %d %s", w.Code, w.Body)
+	}
+	download := postRoute(h, "/v1/projects/documents/download", api.Object{"key": keyBase64(key), "projectId": "trip", "documentId": document.ID}, "alice")
+	if document.Filename != "IMG_2173.jpg" || document.ContentType != "image/jpeg" || photoAsSeen(download.Body.Bytes()) != uprightPhoto {
+		t.Fatalf("the project keeps %s (%s) as %s", document.Filename, document.ContentType, photoAsSeen(download.Body.Bytes()))
+	}
+	stored := [][]byte{}
+	for _, token := range rows.bk.Tokens() {
+		item, _ := rows.bk.Item(token)
+		stored = append(stored, item.Value)
+	}
+	// The photo's last bytes are its coded image, in either form.
+	coded := photo[len(photo)-32:]
+	if len(stored) != 4 || slices.ContainsFunc(stored, func(b []byte) bool { return bytes.Contains(b, coded) }) {
+		t.Fatalf("%d files stored, a HEIC among them", len(stored))
+	}
+}
+
+// A HEIC the harness will not convert is refused as a bad image is, keeps
+// nothing, and the uploads after it are served.
+func TestAHEICTheHarnessCannotConvertIsRefused(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	photo := fixture(t, "rotated-photo.heic")
+	at := func(box string) int { return bytes.Index(photo, []byte(box)) - 4 }
+	oversized := bytes.Clone(photo)
+	binary.BigEndian.PutUint32(oversized[at("ispe")+12:], 8064)
+	binary.BigEndian.PutUint32(oversized[at("ispe")+16:], 6048)
+	sequence := append(bytes.Clone(photo), "\x00\x00\x00\x08moov"...)
+	// The photo's data box is cut to its first bytes, so every item runs past it.
+	cut := bytes.Clone(photo[:at("mdat")+16])
+	binary.BigEndian.PutUint32(cut[at("mdat"):], 16)
+	upload := func(data []byte) api.Error {
+		w := uploadRoute(h, "/v1/attachments/upload", "IMG_2173.HEIC", data, map[string]string{"key": keyBase64(key)}, "alice")
+		var body struct{ Error api.Error }
+		json.Unmarshal(w.Body.Bytes(), &body)
+		return body.Error
+	}
+	for _, tc := range []struct {
+		name, code, message string
+		data                []byte
+		maxBytes            int
+	}{
+		{"larger than an image may be", "ATTACHMENT_TOO_LARGE", "The file exceeds the size limit for its type", photo, len(photo) - 1},
+		{"declaring a 48 MP photo", "ATTACHMENT_UNSUPPORTED", "The image cannot be decoded within the pixel limit", oversized, attach.ImageUploads.MaxBytes},
+		{"holding an image sequence", "ATTACHMENT_UNSUPPORTED", "The image cannot be decoded within the pixel limit", sequence, attach.ImageUploads.MaxBytes},
+		{"cut short", "ATTACHMENT_UNSUPPORTED", "The image cannot be decoded within the pixel limit", cut, attach.ImageUploads.MaxBytes},
+	} {
+		saved := attach.ImageUploads.MaxBytes
+		attach.ImageUploads.MaxBytes = tc.maxBytes
+		refused := upload(tc.data)
+		attach.ImageUploads.MaxBytes = saved
+		if refused.Code != tc.code || refused.Message != tc.message {
+			t.Errorf("a HEIC %s: %+v", tc.name, refused)
+		}
+	}
+	if attachmentsStored(rows) != 0 || upload(photo).Code != "" {
+		t.Fatalf("%d files kept for refused photos, or a good one refused after them", attachmentsStored(rows))
+	}
+	// Only an upload converts a HEIC, so a turn's image is never one.
+	in := sendInput(key)
+	in["attachments"] = []any{api.Object{"id": "att_heic", "kind": "image", "fileName": "IMG_2173.heic", "base64": base64.StdEncoding.EncodeToString(photo)}}
+	var refused struct{ Error api.Error }
+	if w := postRoute(h, "/v1/threads/turn", in, "alice"); json.Unmarshal(w.Body.Bytes(), &refused) != nil || refused.Error.Code != "ATTACHMENT_UNSUPPORTED" {
+		t.Fatalf("a turn sending a HEIC: HTTP %d %.300s", w.Code, w.Body)
+	}
+}
+
+// The harness decodes no image's pixels itself: the converter decodes each
+// in a process of its own, so an image that drives it into exhausting memory
+// leaves the harness's memory as it was, and a converter that hangs or writes
+// without end is killed. Each such image is refused as a bad image is, as is
+// one whose copies are not the JPEGs asked for.
+func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	refusal := func(name string, data []byte) (api.Error, time.Duration) {
+		t.Helper()
+		began := time.Now()
+		w := uploadRoute(h, "/v1/attachments/upload", name, data, nil, "alice")
+		var body struct{ Error api.Error }
+		json.Unmarshal(w.Body.Bytes(), &body)
+		return body.Error, time.Since(began)
+	}
+	const unconvertible = "The image cannot be decoded within the pixel limit"
+	// 578 bytes that ask the decoder for about 320 MiB, all of it in the
+	// converter's process.
+	const harnessAllocation = 32 << 20
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	refused, took := refusal("IMG_2173.HEIC", converttest.ExtentsBomb(64))
+	runtime.ReadMemStats(&after)
+	if refused.Message != unconvertible || after.TotalAlloc-before.TotalAlloc > harnessAllocation || took > convert.Deadline {
+		t.Fatalf("a HEIC that exhausts its decoder: %+v after %v, the harness allocating %d MiB", refused, took, (after.TotalAlloc-before.TotalAlloc)>>20)
+	}
+	photo := pngFixture(t, 16, 8, 110)
+	deadline := convert.Deadline
+	convert.Deadline = time.Second
+	t.Cleanup(func() { convert.Deadline = deadline })
+	converttest.Fake(t, "exec /bin/sleep 60")
+	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took < convert.Deadline || took > 2*convert.Deadline {
+		t.Fatalf("a converter that hangs: %+v after %v", refused, took)
+	}
+	converttest.Fake(t, "exec /usr/bin/yes")
+	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
+		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
+	}
+	// A model copy and a thumbnail of four bytes each, and no converted photo,
+	// framed as copies are.
+	converttest.Fake(t, `printf '\0\0\0\4abcd\0\0\0\4abcd\0\0\0\0'`)
+	if refused, _ := refusal("photo.png", photo); refused.Message != unconvertible {
+		t.Fatalf("copies that are not JPEGs: %+v", refused)
 	}
 }
 

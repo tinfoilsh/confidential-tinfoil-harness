@@ -4,6 +4,8 @@ Tinfoil's chat harness is the enclave that runs conversations for [Tinfoil Chat]
 
 The harness fetches remote chat images so image hosts see its network address instead of the user's. It returns bounded PNG copies and does not cache the images.
 
+The harness decodes no image's pixels itself: a converter beside it, [cmd/image-convert](cmd/image-convert), decodes each image uploaded, sent with a turn or fetched, in a process of its own under its own memory and CPU limits. The harness reads only image headers, with Go's standard library: those of the JPEGs and PNGs the converter writes, and of a browser screenshot's JPEG.
+
 ## Development
 
 ```sh

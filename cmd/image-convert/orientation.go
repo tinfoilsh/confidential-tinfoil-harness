@@ -1,4 +1,4 @@
-package remoteimage
+package main
 
 import (
 	"bytes"

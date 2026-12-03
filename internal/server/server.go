@@ -15,6 +15,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
@@ -85,6 +86,9 @@ func Run() {
 		h.engine.Memory = nil
 	} else {
 		slog.Info("enclave memory", "available", available, "total", total)
+	}
+	if _, err := os.Stat(convert.Path); err != nil {
+		slog.Error("the image converter is missing; every image will be refused", "path", convert.Path, "error", err)
 	}
 	h.archives = &archives.Service{Scratch: scratch, CPClient: &http.Client{Transport: &auth.CallerTransport{Inner: http.DefaultTransport}}, Store: h.store, Attachments: h.attachments, Auth: h.auth, Controlplane: h.controlplane,
 		Imports: jobs.New[archives.ImportReport](archives.ImportBudget, archives.ImportRetention)}

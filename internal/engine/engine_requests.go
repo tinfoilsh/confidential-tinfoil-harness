@@ -156,15 +156,10 @@ func (in *TurnRequest) validateContent() error {
 		// An ask about a device chat reads the conversation its client sends.
 		return api.Err(400, "BAD_REQUEST", "A local thread requires its transcript")
 	}
-	pixels := int64(0)
 	for i := range in.Attachments {
 		if err := in.Attachments[i].Validate(); err != nil {
 			return err
 		}
-		pixels += in.Attachments[i].ResizePixels()
-	}
-	if pixels > attach.MaxTurnResizePixels {
-		return api.Err(413, "ATTACHMENT_TOO_LARGE", "The turn's images hold more pixels than one turn can resize")
 	}
 	return nil
 }
