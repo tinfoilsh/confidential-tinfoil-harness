@@ -216,7 +216,7 @@ func TestTheComposerOffersWhatUploadsAccept(t *testing.T) {
 		return 0
 	}
 	if slices.Contains([]int{limitOf(offered.Attachments, ".png"), limitOf(offered.Attachments, ".pdf"), limitOf(offered.Attachments, ".mp3"), limitOf(offered.ProjectDocuments, ".pdf"), limitOf(offered.ProjectDocuments, ".txt")}, 0) ||
-		limitOf(offered.Attachments, ".txt") == limitOf(offered.Attachments, ".png") || limitOf(offered.ProjectDocuments, ".png") == 0 || offered.PasteAsFileChars == 0 || offered.DictationMaxSeconds == 0 || offered.DictationSegmentSeconds == 0 {
+		limitOf(offered.Attachments, ".txt") == limitOf(offered.Attachments, ".png") || limitOf(offered.Attachments, ".srt") != limitOf(offered.Attachments, ".txt") || limitOf(offered.ProjectDocuments, ".png") == 0 || offered.PasteAsFileChars == 0 || offered.DictationMaxSeconds == 0 || offered.DictationSegmentSeconds == 0 {
 		t.Fatalf("the composer offers %+v", offered)
 	}
 	refusal := func(name string, size int) api.Error {
@@ -295,6 +295,28 @@ func TestFilesThatReadAsTextAreTakenAsText(t *testing.T) {
 	}
 	if held := storedChat(t, rows, key, events[0].ThreadID).Messages[0].Attachments; len(held) != 1 || held[0].FileName != "Dockerfile" {
 		t.Fatalf("the chat holds %+v", held)
+	}
+}
+
+// A file of a text type uploads take is read whole as text, and one that
+// holds binary data, as a binary property list does, is refused as not text.
+func TestTextTypesAreReadWholeUnlessBinary(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	captions := "1\n00:00:01,000 --> 00:00:02,500\nWelcome aboard\n"
+	binaryPlist := "bplist00\xd1\x01\x02TNameUNotes\x08\x0b\x10\x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x16"
+	for _, tc := range []struct{ name, data, text, code, message string }{
+		{"captions.srt", captions, captions, "", ""},
+		{"Info.plist", binaryPlist, "", "ATTACHMENT_UNSUPPORTED", "Text uploads must contain UTF-8 text"},
+	} {
+		w := uploadRoute(h, "/v1/attachments/upload", tc.name, []byte(tc.data), nil, "alice")
+		var got struct {
+			Attachment domain.Attachment `json:"attachment"`
+			Error      api.Error         `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &got)
+		if got.Error.Code != tc.code || got.Error.Message != tc.message || got.Attachment.TextContent != tc.text || tc.code == "" && got.Attachment.Kind != "document" {
+			t.Errorf("%s: HTTP %d %s", tc.name, w.Code, w.Body.String())
+		}
 	}
 }
 
