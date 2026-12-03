@@ -278,6 +278,12 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, api.Object{"text": text}, auth.WithQuota(p, cred.Limit, err))
 		return
 	}
+	// An upload keeps a HEIC photo as the JPEG it converts to, and keeps no
+	// HEIC original.
+	if isHEIC(original) {
+		clear(original)
+		original = nil
+	}
 	descriptor, kept, err := at.Preprocess(ctx, filename, file)
 	defer clear(kept)
 	if err != nil {

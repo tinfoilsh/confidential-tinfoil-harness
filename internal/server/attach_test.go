@@ -611,7 +611,8 @@ const uprightPhoto = "jpeg 32x64 dark [bottom-left]"
 
 // An iPhone's HEIC photo is converted to an upright JPEG, on white as other
 // images are, without its metadata, and nothing of the HEIC is kept: an
-// attachment and a project document keep the JPEG.
+// attachment and a project document keep the JPEG, and a HEIC original sent
+// beside a client's own JPEG is dropped for that JPEG.
 func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(api.Object{"choices": []api.Object{{"message": api.Object{"content": "A dark corner."}}}})
@@ -619,9 +620,9 @@ func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
 	h.models.Offer.Get()[0].Vision = true
 	photo := fixture(t, "rotated-photo.heic")
 	keyed := map[string]string{"key": keyBase64(key)}
-	upload := func(name string, data []byte) domain.Attachment {
+	upload := func(name string, data []byte, originals ...originalPart) domain.Attachment {
 		t.Helper()
-		w := uploadRoute(h, "/v1/attachments/upload", name, data, keyed, "alice")
+		w := uploadRoute(h, "/v1/attachments/upload", name, data, keyed, "alice", originals...)
 		var body struct{ Attachment domain.Attachment }
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Attachment.Original == nil {
 			t.Fatalf("upload %s: HTTP %d %s", name, w.Code, w.Body)
@@ -639,6 +640,9 @@ func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
 	if converted.Kind != "image" || converted.FileName != "IMG_2173.jpg" || converted.MimeType != "image/jpeg" || converted.Original.FileName != "" || bytes.Contains(kept, []byte("EXIF-MARKER")) {
 		t.Fatalf("the photo was kept as %+v, %+v", converted, converted.Original)
 	}
+	if transcoded := upload("IMG_2173.jpg", modelCopy, originalPart{"IMG_2173.HEIC", photo}); !bytes.Equal(keptOf(transcoded), modelCopy) || transcoded.Original.FileName != "" {
+		t.Fatalf("a HEIC original was kept as %+v", transcoded.Original)
+	}
 	rows.rows["user:alice/project/trip"] = domain.StoredRow{ID: "trip", ETag: "1", Data: api.Raw(domain.Project{ID: "trip", Name: "Trip"})}
 	var document domain.ProjectDocument
 	if w := uploadRoute(h, "/v1/projects/documents/upload", "IMG_2173.HEIC", photo, map[string]string{"key": keyBase64(key), "projectId": "trip"}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &document) != nil {
@@ -653,7 +657,7 @@ func TestAHEICPhotoIsKeptOnlyAsAnUprightJPEG(t *testing.T) {
 		item, _ := rows.bk.Item(token)
 		stored = append(stored, item.Value)
 	}
-	if len(stored) != 2 || slices.ContainsFunc(stored, func(b []byte) bool { return bytes.Contains(b, photo[4:12]) }) {
+	if len(stored) != 3 || slices.ContainsFunc(stored, func(b []byte) bool { return bytes.Contains(b, photo[4:12]) }) {
 		t.Fatalf("%d files stored, a HEIC among them", len(stored))
 	}
 }

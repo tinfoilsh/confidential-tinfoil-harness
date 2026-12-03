@@ -3,6 +3,9 @@ package attach
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
+	"slices"
+	"strings"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
@@ -33,4 +36,22 @@ func ModelImageCopy(ctx context.Context, a *domain.Attachment) {
 	if err == nil {
 		a.Base64, a.Thumbnail = base64.StdEncoding.EncodeToString(resized), base64.StdEncoding.EncodeToString(thumb)
 	}
+}
+
+// heicBrands are the file type brands of HEVC-coded HEIF.
+var heicBrands = strings.Fields("heic heix heim heis hevc hevx hevm hevs")
+
+// isHEIC reports whether data opens with a file type box that names a HEIC
+// brand, as its major brand or a compatible one.
+func isHEIC(data []byte) bool {
+	if len(data) < 16 || string(data[4:8]) != "ftyp" {
+		return false
+	}
+	size := min(int(binary.BigEndian.Uint32(data)), len(data))
+	for i := 8; i+4 <= size; i += 4 {
+		if i != 12 && slices.Contains(heicBrands, string(data[i:i+4])) {
+			return true
+		}
+	}
+	return false
 }

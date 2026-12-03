@@ -1019,7 +1019,7 @@ paths:
               required: [file, projectId]
               properties:
                 file: {type: string, contentMediaType: application/octet-stream}
-                original: {type: string, contentMediaType: application/octet-stream, description: "When imageOriginals is offered and file is a converted image, the picked photo with its original filename, after file. Limited to the image group's maxBytes."}
+                original: {type: string, contentMediaType: application/octet-stream, description: "When imageOriginals is offered and file is a converted image, the picked photo with its original filename, after file. Limited to the image group's maxBytes. One in HEIC or HEIF format is dropped, and file is kept in its place."}
                 projectId: {type: string}
                 documentId: {type: string, description: "The document the upload replaces. Absent for a new document."}
                 key: {type: string, description: "The account's content key, base64."}
@@ -1299,7 +1299,7 @@ paths:
               required: [file]
               properties:
                 file: {type: string, contentMediaType: application/octet-stream}
-                original: {type: string, contentMediaType: application/octet-stream, description: "When imageOriginals is offered and a signed-in, keyed upload sends a converted image, the picked photo with its original filename, after file. Limited to the image group's maxBytes."}
+                original: {type: string, contentMediaType: application/octet-stream, description: "When imageOriginals is offered and a signed-in, keyed upload sends a converted image, the picked photo with its original filename, after file. Limited to the image group's maxBytes. One in HEIC or HEIF format is dropped, and file is kept in its place."}
                 key: {type: string, description: "The account's content key, base64. Only for a stored chat."}
       responses:
         "200":
