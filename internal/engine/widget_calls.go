@@ -34,7 +34,11 @@ func (eng *Engine) retryWidget(ctx context.Context, r *Run, req *Request, m *inf
 	if err != nil {
 		return err
 	}
-	conversation = append(conversation, api.Raw(api.Object{"role": "user", "content": "Regenerate the arguments for the " + declaration.Name + " widget. Preserve the user's intent and return only JSON matching its schema."}))
+	instruction := "Regenerate the arguments for the " + declaration.Name + " widget. Preserve the user's intent and return only JSON matching its schema."
+	if reason := r.input.RetryReason; reason != "" {
+		instruction += "\n\nThe app could not display the current arguments:\n" + reason
+	}
+	conversation = append(conversation, api.Raw(api.Object{"role": "user", "content": instruction}))
 	payload := api.Object{"model": req.model, "messages": conversation, "user_cache_secret": req.cacheScope, "response_format": api.Object{"type": "json_schema", "json_schema": api.Object{"name": "widget_arguments", "strict": true, "schema": declaration.Schema}}}
 	for k, v := range req.params {
 		payload[k] = v

@@ -53,6 +53,7 @@ type TurnRequest struct {
 	Quote           *string              `json:"quote,omitempty"`
 	MessageID       string               `json:"messageId,omitempty"`
 	ToolCallID      string               `json:"toolCallId,omitempty"`
+	RetryReason     string               `json:"retryReason,omitempty"`
 	Attachments     []attach.Sent        `json:"attachments,omitzero"`
 	Widgets         []string             `json:"widgets,omitzero"`
 	Browser         *BrowserAccess       `json:"browser,omitempty"`
@@ -81,6 +82,9 @@ type turnOptions struct {
 }
 
 var cacheSecretPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// maxRetryReason bounds the reason a widget retry gives the model, in bytes.
+const maxRetryReason = 4 << 10
 
 var (
 	turnKinds = []string{"send", "edit", "regenerate", "continue", "retryToolCall", "ask", "retry", "compact"}
@@ -114,6 +118,12 @@ func (in *TurnRequest) Validate() error {
 	}
 	if in.CompactLatest && !slices.Contains(compactingKinds, in.Kind) {
 		return api.Err(400, "BAD_REQUEST", "Only a compaction compacts the latest exchange")
+	}
+	if in.RetryReason != "" && in.Kind != "retryToolCall" {
+		return api.Err(400, "BAD_REQUEST", "Only a widget retry gives a reason")
+	}
+	if len(in.RetryReason) > maxRetryReason {
+		return api.Err(413, "PAYLOAD_TOO_LARGE", "The retry reason is too large")
 	}
 	if in.Browser != nil {
 		if !in.Local || in.Kind != "send" || in.Options.Research {

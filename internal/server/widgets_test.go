@@ -255,6 +255,53 @@ func TestARetriedLinkPreviewReadsItsPage(t *testing.T) {
 	}
 }
 
+// A widget retry tells the model why its client could not draw the widget,
+// and a reason is refused on any other turn or past its size.
+func TestAWidgetRetryTellsTheModelWhyTheWidgetFailed(t *testing.T) {
+	const reason = "! Undefined control sequence.\nl.3 \\foo"
+	asked := make(chan string, 1)
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []api.Object `json:"messages"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		asked <- api.Str(body.Messages[len(body.Messages)-1]["content"])
+		json.NewEncoder(w).Encode(api.Object{"choices": []api.Object{{"message": api.Object{"content": `{"stats":[{"label":"Count","value":2}]}`}}}})
+	})
+	h.models.Catalog.Get().EnabledWidgets = []string{"render_stat_cards"}
+	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat")] = domain.StoredRow{ID: "chat", ETag: "1", Data: api.Raw(api.Object{"createdAt": api.Timestamp(), "title": "Stats", "titleState": "manual", "model": "kimi-k3", "messages": []any{
+		api.Object{"id": "user", "role": "user", "content": "show a stat", "createdAt": api.Timestamp()},
+		api.Object{"id": "assistant", "role": "assistant", "content": "Here it is.", "createdAt": api.Timestamp(), "timeline": []any{
+			api.Object{"type": "content", "id": "text", "content": "Here it is."},
+			api.Object{"type": "tool_call", "id": "call", "toolCallId": "call", "name": "render_stat_cards", "arguments": `{"stats":[{"label":"Count","value":1}]}`, "complete": true},
+		}},
+	}})}
+	retry := func(kind, reason string) api.Object {
+		in := sendInput(key)
+		in["threadId"], in["kind"], in["toolCallId"], in["widgets"], in["retryReason"] = "chat", kind, "call", []any{"render_stat_cards"}, reason
+		delete(in, "content")
+		return in
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", retry("retryToolCall", reason), "alice"))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
+		t.Fatalf("the retry failed: %+v", last)
+	}
+	if got := <-asked; !strings.HasSuffix(got, "The app could not display the current arguments:\n"+reason) {
+		t.Fatalf("the model was asked %q", got)
+	}
+	for _, tc := range []struct{ kind, reason, code string }{
+		{"regenerate", reason, "BAD_REQUEST"},
+		{"retryToolCall", strings.Repeat("x", 4<<10+1), "PAYLOAD_TOO_LARGE"},
+	} {
+		if w := postRoute(h, "/v1/threads/turn", retry(tc.kind, tc.reason), "alice"); !strings.Contains(w.Body.String(), tc.code) {
+			t.Fatalf("a %s turn with a %d-byte reason: HTTP %d %s", tc.kind, len(tc.reason), w.Code, w.Body.String())
+		}
+	}
+	if len(asked) != 0 {
+		t.Fatal("a refused retry asked the model")
+	}
+}
+
 // A link preview in an old chat holds no page details; its client reads
 // them for a caller with chat access, signed in or not, as the widget's call
 // reads them.
