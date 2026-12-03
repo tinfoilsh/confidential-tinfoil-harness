@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +18,7 @@ import (
 
 	"code.dny.dev/ssrf"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 )
 
 const testImageURL = "https://image.example.test/private-token.png"
@@ -244,7 +244,7 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 		{"active SVG", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><image href="https://tracker.example/pixel"/></svg>`)},
 		{"oversized download", oversizedDownload},
 		{"oversized decoded image", testPNG(t, oversized)},
-		{"extreme image dimension", testPNG(t, image.NewGray(image.Rect(0, 0, maxImageSide+1, 1)))},
+		{"extreme image dimension", testPNG(t, image.NewGray(image.Rect(0, 0, convert.MaxRemoteSide+1, 1)))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -273,9 +273,5 @@ func TestFetchCapacityAndCancellation(t *testing.T) {
 	cancel()
 	if _, err := client.Fetch(ctx, testImageURL); err == nil || len(client.slots) != maxConcurrentFetches-1 {
 		t.Fatal("canceled fetch leaked a slot")
-	}
-	var output boundedImage
-	if _, err := io.Copy(&output, io.LimitReader(strings.NewReader(strings.Repeat("x", maxImageBytes+1)), maxImageBytes+1)); err == nil || output.Len() > maxImageBytes {
-		t.Fatal("encoded image exceeded the output budget")
 	}
 }

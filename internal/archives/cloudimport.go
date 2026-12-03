@@ -509,7 +509,7 @@ func (j *cloudImport) chat(ctx context.Context, id, projectID string, origin *do
 				stored = append(stored, attID)
 				a.ID, a.EncryptionKey, a.MimeType, a.Base64 = attID, attKey, kind, ""
 				if a.Thumbnail == "" {
-					if _, thumb, err := attach.ResizeImage(data); err == nil {
+					if _, thumb, err := attach.ResizeImage(ctx, data); err == nil {
 						a.Thumbnail = base64.StdEncoding.EncodeToString(thumb)
 					} else {
 						j.warn("image attachment stored without a thumbnail")

@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -618,7 +619,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	contractCheck = c.check
-	code := m.Run()
+	code := converttest.Main(m)
 	if unclaimed := slices.Compact(slices.Sorted(slices.Values(contractScope.unclaimed))); len(unclaimed) > 0 {
 		fmt.Fprintln(os.Stderr, "Exchanges outside the protocol:")
 		for _, problem := range unclaimed {

@@ -260,7 +260,7 @@ func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
 		if bytes.Equal(head, []byte("PK\x03\x04")) {
 			return api.Err(400, "IMPORT_INVALID", "The archive is damaged")
 		}
-		if err := importer.Records(upload.section(0, upload.Size()), func(record json.RawMessage) error { return j.record(record, nil, nil) }); err != nil {
+		if err := importer.Records(upload.section(0, upload.Size()), func(record json.RawMessage) error { return j.record(ctx, record, nil, nil) }); err != nil {
 			return importError(err)
 		}
 		return j.complete(ctx)
@@ -308,7 +308,7 @@ func (j *importRun) complete(ctx context.Context) error {
 	return nil
 }
 
-func (j *importRun) record(record json.RawMessage, index *importer.Index, read func(string) ([]byte, error)) error {
+func (j *importRun) record(ctx context.Context, record json.RawMessage, index *importer.Index, read func(string) ([]byte, error)) error {
 	format := importer.Classify(record)
 	j.recognized = j.recognized || format != ""
 	if j.source == "" {
@@ -320,13 +320,13 @@ func (j *importRun) record(record json.RawMessage, index *importer.Index, read f
 		if err != nil {
 			return err
 		}
-		return j.conversation(c, read)
+		return j.conversation(ctx, c, read)
 	case importer.Claude:
 		c, err := importer.ReadClaude(record, index)
 		if err != nil {
 			return err
 		}
-		return j.conversation(c, read)
+		return j.conversation(ctx, c, read)
 	case importer.ClaudeProjects:
 		project, err := importer.ReadClaudeProject(record)
 		if err != nil || project == nil {
@@ -369,7 +369,7 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 		if err != nil {
 			return api.Err(400, "IMPORT_INVALID", "An archive entry cannot be read")
 		}
-		err = importer.Records(io.LimitReader(r, maxArchiveJSONEntry), func(record json.RawMessage) error { return j.record(record, index, read) })
+		err = importer.Records(io.LimitReader(r, maxArchiveJSONEntry), func(record json.RawMessage) error { return j.record(ctx, record, index, read) })
 		r.Close()
 		if err != nil {
 			return importError(err)
@@ -437,7 +437,7 @@ func shallowest(names []string) []string {
 }
 
 // conversation imports one chat of an export.
-func (j *importRun) conversation(c *importer.Conversation, read func(string) ([]byte, error)) error {
+func (j *importRun) conversation(ctx context.Context, c *importer.Conversation, read func(string) ([]byte, error)) error {
 	if c == nil || j.seen[c.Key] {
 		return nil
 	}
@@ -446,7 +446,7 @@ func (j *importRun) conversation(c *importer.Conversation, read func(string) ([]
 	if j.key != nil {
 		return j.toCloud(c.Key, "", &t)
 	}
-	return j.toDevice(c.Key, &t)
+	return j.toDevice(ctx, c.Key, &t)
 }
 
 // conversationThread is an export's conversation in the thread format.
@@ -573,7 +573,7 @@ func (j *importRun) prepare(t *domain.Thread) error {
 
 // toDevice streams a chat back to its client under an id derived from the
 // account, the source and the chat, so importing it again names it the same.
-func (j *importRun) toDevice(sourceID string, t *domain.Thread) error {
+func (j *importRun) toDevice(ctx context.Context, sourceID string, t *domain.Thread) error {
 	if err := j.prepare(t); err != nil {
 		return err
 	}
@@ -583,7 +583,7 @@ func (j *importRun) toDevice(sourceID string, t *domain.Thread) error {
 	created, _ := time.Parse(time.RFC3339Nano, t.CreatedAt)
 	t.ID = fmt.Sprintf("%013d_%s", max(0, domain.MaxReverseMillis-created.UnixMilli()), uuid.NewSHA1(importNamespace, []byte(j.p.Scope()+"\x00"+j.source+"\x00"+sourceID)))
 	t.ProjectID, t.Pinned = nil, false
-	return j.out.thread(withOriginals(t))
+	return j.out.thread(withOriginals(ctx, t))
 }
 
 // ImportThread is a device chat as its line carries it: each image as the
@@ -604,7 +604,7 @@ type importAttachment struct {
 	OriginalBase64 string `json:"originalBase64,omitempty"`
 }
 
-func withOriginals(t *domain.Thread) *ImportThread {
+func withOriginals(ctx context.Context, t *domain.Thread) *ImportThread {
 	line := &ImportThread{Thread: *t, Messages: make([]importMessage, len(t.Messages))}
 	line.RecordVersion = domain.RecordVersion
 	for i, m := range t.Messages {
@@ -613,7 +613,7 @@ func withOriginals(t *domain.Thread) *ImportThread {
 			attachment := importAttachment{Attachment: a}
 			if a.IsImage() {
 				attachment.OriginalBase64 = a.Base64
-				attach.ModelImageCopy(&attachment.Attachment)
+				attach.ModelImageCopy(ctx, &attachment.Attachment)
 			}
 			message.Attachments = append(message.Attachments, attachment)
 		}

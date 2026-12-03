@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
@@ -503,8 +505,14 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	const longestSide = 65_535
+	// Each image decodes, so only the check before decoding refuses one.
+	long := func(width, height int) []byte {
+		var source bytes.Buffer
+		png.Encode(&source, image.NewGray(image.Rect(0, 0, width, height)))
+		return source.Bytes()
+	}
 	for _, size := range []image.Point{{1, longestSide + 1}, {longestSide + 1, 1}} {
-		w := uploadRoute(h, "/v1/attachments/upload", "long.png", declaredPNG(size.X, size.Y), nil, "alice")
+		w := uploadRoute(h, "/v1/attachments/upload", "long.png", long(size.X, size.Y), nil, "alice")
 		var refused struct {
 			Error api.Error `json:"error"`
 		}
@@ -513,9 +521,7 @@ func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 			t.Errorf("an image of %dx%d: HTTP %d %s", size.X, size.Y, w.Code, w.Body.String())
 		}
 	}
-	var source bytes.Buffer
-	png.Encode(&source, image.NewGray(image.Rect(0, 0, 1, longestSide)))
-	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", source.Bytes(), nil, "alice")
+	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", long(1, longestSide), nil, "alice")
 	var uploaded struct {
 		Attachment domain.Attachment `json:"attachment"`
 	}
@@ -572,6 +578,47 @@ func TestAnImageKeepsOneFormFromUploadToView(t *testing.T) {
 		if got := fieldsOf(view); !slices.Equal(got, shown) || api.Obj(view)["thumbnail"] != sent["thumbnail"] || api.Obj(view)["fileName"] != "photo.png" {
 			t.Fatalf("an attachment is shown as %v", view)
 		}
+	}
+}
+
+// fakeConverter is a converter that runs command in place of converting, and
+// the harness runs it until the test ends.
+func fakeConverter(t *testing.T, command string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), convert.Program)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec "+command+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saved := convert.Path
+	convert.Path = path
+	t.Cleanup(func() { convert.Path = saved })
+}
+
+// The harness decodes no image itself: the converter decodes each in a
+// process of its own, and one that hangs or writes without end is killed. Each
+// such image is refused as a bad image is.
+func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	refusal := func(name string, data []byte) (api.Error, time.Duration) {
+		t.Helper()
+		began := time.Now()
+		w := uploadRoute(h, "/v1/attachments/upload", name, data, nil, "alice")
+		var body struct{ Error api.Error }
+		json.Unmarshal(w.Body.Bytes(), &body)
+		return body.Error, time.Since(began)
+	}
+	const unconvertible = "The image cannot be decoded within the pixel limit"
+	photo := pngFixture(t, 16, 8, 110)
+	deadline := convert.Deadline
+	convert.Deadline = time.Second
+	t.Cleanup(func() { convert.Deadline = deadline })
+	fakeConverter(t, "/bin/sleep 60")
+	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took < convert.Deadline || took > 2*convert.Deadline {
+		t.Fatalf("a converter that hangs: %+v after %v", refused, took)
+	}
+	fakeConverter(t, "/usr/bin/yes")
+	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
+		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
 	}
 }
 

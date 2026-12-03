@@ -2,13 +2,8 @@
 package remoteimage
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"image"
-	_ "image/gif"
-	_ "image/jpeg"
-	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -18,15 +13,13 @@ import (
 
 	"code.dny.dev/ssrf"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/pages"
-	_ "golang.org/x/image/webp"
 )
 
 const (
-	maxURLBytes    = 8192
-	maxImageBytes  = 8 << 20
-	maxImagePixels = 20_000_000
-	maxImageSide   = 16_384
+	maxURLBytes   = 8192
+	maxImageBytes = convert.MaxRemoteBytes
 	// Decoding and orientation can each hold a full-size raster.
 	maxConcurrentFetches = 8
 	maxRedirects         = 3
@@ -103,8 +96,9 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// Fetch returns a bounded PNG copy. Decoding drops active formats and metadata;
-// an animated image contributes only its first frame.
+// Fetch returns a bounded PNG copy, which the image converter makes.
+// Decoding drops active formats and metadata; an animated image contributes
+// only its first frame.
 func (c *Client) Fetch(ctx context.Context, rawURL string) (*Image, error) {
 	target, err := imageURL(rawURL)
 	if err != nil {
@@ -142,34 +136,9 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (*Image, error) {
 	default:
 		return nil, unavailable
 	}
-	config, _, err := image.DecodeConfig(bytes.NewReader(body))
-	if err != nil || config.Width <= 0 || config.Height <= 0 ||
-		config.Width > maxImageSide || config.Height > maxImageSide || config.Width > maxImagePixels/config.Height {
-		return nil, unavailable
-	}
-	decoded, format, err := image.Decode(bytes.NewReader(body))
+	encoded, err := convert.Remote(ctx, body)
 	if err != nil {
 		return nil, unavailable
 	}
-	if format == "jpeg" {
-		decoded = orientJPEG(decoded, body)
-	}
-	var encoded boundedImage
-	if err := png.Encode(&encoded, decoded); err != nil {
-		return nil, unavailable
-	}
-	return &Image{Bytes: encoded.Bytes(), ContentType: imageContentType}, nil
-}
-
-type boundedImage struct{ buffer bytes.Buffer }
-
-func (b *boundedImage) Bytes() []byte { return b.buffer.Bytes() }
-
-func (b *boundedImage) Len() int { return b.buffer.Len() }
-
-func (b *boundedImage) Write(p []byte) (int, error) {
-	if len(p) > maxImageBytes-b.Len() {
-		return 0, errors.New("the image is too large")
-	}
-	return b.buffer.Write(p)
+	return &Image{Bytes: encoded, ContentType: imageContentType}, nil
 }

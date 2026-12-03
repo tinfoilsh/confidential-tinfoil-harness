@@ -53,7 +53,7 @@ func (h *harness) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 			api.Respond(w, nil, err)
 			return
 		}
-		attach.ModelCopies(&thread)
+		attach.ModelCopies(r.Context(), &thread)
 		thread.CheckWidgets()
 		thread.RecordVersion = domain.RecordVersion
 		threads = append(threads, thread)

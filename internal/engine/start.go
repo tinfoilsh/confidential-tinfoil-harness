@@ -113,7 +113,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		t.WebSearchEnabled = domain.ValueOr(profile.WebSearchEnabled, t.WebSearchEnabled)
 		c.ApplyPreset(t, &profile, preset)
 	}
-	attachments, err := attach.OfTurn(turn.Attachments, t)
+	attachments, err := attach.OfTurn(ctx, turn.Attachments, t)
 	if err != nil {
 		return nil, err
 	}
