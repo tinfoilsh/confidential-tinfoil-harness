@@ -457,7 +457,7 @@ func (d *Sent) pixels(ctx context.Context) (int64, error) {
 	defer clear(data)
 	width, height, err := convert.Size(ctx, data)
 	if err != nil {
-		return 0, errUndecodable
+		return 0, refusedImage(err, errUndecodable)
 	}
 	if max(width, height) <= convert.ModelImageSide {
 		return 0, nil
@@ -507,7 +507,7 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 	case &ImageUploads:
 		copies, err := convert.MakeCopies(ctx, data)
 		if err != nil {
-			return domain.Attachment{}, nil, errUnconvertible
+			return domain.Attachment{}, nil, refusedImage(err, errUnconvertible)
 		}
 		descriptor.Base64, descriptor.Thumbnail = base64.StdEncoding.EncodeToString(copies.Model), base64.StdEncoding.EncodeToString(copies.Thumbnail)
 		if copies.Converted != nil {
@@ -559,13 +559,23 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 func ResizeImage(ctx context.Context, data []byte) ([]byte, []byte, error) {
 	copies, err := convert.MakeCopies(ctx, data)
 	if err != nil {
-		return nil, nil, errUnconvertible
+		return nil, nil, refusedImage(err, errUnconvertible)
 	}
 	clear(copies.Converted)
 	return copies.Model, copies.Thumbnail, nil
 }
 
 var errUnconvertible = api.Err(415, "ATTACHMENT_UNSUPPORTED", "The image cannot be decoded within the pixel limit")
+
+// refusedImage answers a conversion that failed: as refusal when the converter
+// could not convert the image, and as its caller's context ended when the
+// caller left.
+func refusedImage(err, refusal error) error {
+	if errors.Is(err, convert.ErrUnconvertible) {
+		return refusal
+	}
+	return err
+}
 
 // A HEIC photo's JPEG is named as the photo, with convertedExt.
 const convertedExt = ".jpg"

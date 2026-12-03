@@ -62,13 +62,20 @@ const Program = "image-convert"
 // Path is where the converter is; tests point it at one they build.
 var Path = beside(Program)
 
-// Deadline bounds a conversion's time. The largest images an upload takes
-// convert in about 3 seconds of a core.
+// Deadline bounds a conversion's time from its converter's start. The largest
+// images an upload takes convert in about 3 seconds of a core.
 var Deadline = 30 * time.Second
 
-// ErrUnconvertible is every way a conversion fails: an image the converter
-// refuses or cannot decode, a converter that crashed, hit a limit or ran past
-// its deadline, and output that is not what was asked for.
+// Each converter takes a core and may hold up to about 2.5 GiB, so no more than
+// maxConverters run at once: half the enclave's 8 cores, and at most about
+// 10 GiB beside what uploads hold. A conversion waits for one to finish.
+const maxConverters = 4
+
+var converters = make(chan struct{}, maxConverters)
+
+// ErrUnconvertible is every way a conversion fails but its caller leaving: an
+// image the converter refuses or cannot decode, a converter that crashed, hit
+// a limit or ran past its deadline, and output that is not what was asked for.
 var ErrUnconvertible = errors.New("the image could not be converted")
 
 func beside(name string) string {
@@ -86,7 +93,10 @@ const sizeBytes = 8
 // none: only an upload converts one.
 func Size(ctx context.Context, img []byte) (int, int, error) {
 	out, err := run(ctx, ModeSize, img, sizeBytes)
-	if err != nil || len(out) != sizeBytes {
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(out) != sizeBytes {
 		return 0, 0, ErrUnconvertible
 	}
 	width, height := int(binary.BigEndian.Uint32(out)), int(binary.BigEndian.Uint32(out[4:]))
@@ -122,7 +132,7 @@ const partBytes = 4
 func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
 	out, err := run(ctx, ModeCopies, img, 3*partBytes+jpegBytes(ModelImageSide)+jpegBytes(ThumbnailSide)+MaxImageBytes)
 	if err != nil {
-		return Copies{}, ErrUnconvertible
+		return Copies{}, err
 	}
 	var c Copies
 	rest := out
@@ -155,7 +165,7 @@ func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
 func Remote(ctx context.Context, img []byte) ([]byte, error) {
 	out, err := run(ctx, ModeRemote, img, MaxRemoteBytes)
 	if err != nil {
-		return nil, ErrUnconvertible
+		return nil, err
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(out))
 	if err != nil || !within(cfg, MaxRemoteSide, MaxRemotePixels) {
@@ -188,9 +198,24 @@ func within(cfg image.Config, side, pixels int) bool {
 }
 
 // run runs the converter in mode on input, with nothing of the harness's
-// environment, and is what it wrote, of at most maxOutput bytes. A converter
-// past its deadline, or writing more, is killed.
+// environment, once one of the converters may, and is what it wrote, of at
+// most maxOutput bytes. A converter past its deadline, or writing more, is
+// killed. A caller that leaves is told why, rather than ErrUnconvertible.
 func run(ctx context.Context, mode string, input []byte, maxOutput int) ([]byte, error) {
+	select {
+	case converters <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-converters }()
+	out, err := converted(ctx, mode, input, maxOutput)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return out, err
+}
+
+func converted(ctx context.Context, mode string, input []byte, maxOutput int) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, Deadline)
 	defer cancel()
 	converter := exec.CommandContext(ctx, Path, mode)
@@ -199,10 +224,10 @@ func run(ctx context.Context, mode string, input []byte, maxOutput int) ([]byte,
 	converter.SysProcAttr = converterProcess()
 	stdout, err := converter.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, ErrUnconvertible
 	}
 	if err := converter.Start(); err != nil {
-		return nil, err
+		return nil, ErrUnconvertible
 	}
 	out, readErr := io.ReadAll(io.LimitReader(stdout, int64(maxOutput)+1))
 	if readErr != nil || len(out) > maxOutput {
