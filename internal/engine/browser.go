@@ -19,7 +19,6 @@ import (
 )
 
 const (
-	maxBrowserActions      = 40
 	maxBrowserText         = 64 << 10
 	maxBrowserImage        = 2 << 20
 	maxBrowserPixels       = 4_000_000
@@ -77,7 +76,6 @@ type browserSession struct {
 	mu        sync.Mutex
 	pending   *browserPending
 	completed map[string]string
-	count     int
 }
 
 func newBrowserSession(access *BrowserAccess) *browserSession {
@@ -99,11 +97,6 @@ func (b *browserSession) call(ctx context.Context, out *Stream, call ToolCall) (
 		return BrowserResult{}, err
 	}
 	b.mu.Lock()
-	if b.count >= maxBrowserActions {
-		b.mu.Unlock()
-		return BrowserResult{}, api.Err(400, "BAD_REQUEST", "The browser action budget is exhausted; ask the user to continue")
-	}
-	b.count++
 	pending := &browserPending{id: uuid.NewString(), result: make(chan BrowserResult, 1)}
 	b.pending = pending
 	b.mu.Unlock()

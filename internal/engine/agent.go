@@ -67,14 +67,13 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
-	maxTurns := MaxTurns
-	if req.browser != nil {
-		maxTurns = maxBrowserActions
-	}
 	for turn := 1; ; turn++ {
 		// Past the cap the model answers from what it has, with no tools to call.
+		// A browser turn has no cap: it works until its task is done, the user
+		// stops it, or the run's time runs out.
+		capped := req.browser == nil && turn > MaxTurns
 		tools := defs
-		if turn > maxTurns {
+		if capped {
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
 		}
@@ -103,8 +102,8 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		if len(calls) == 0 {
 			return nil
 		}
-		if turn > maxTurns {
-			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", maxTurns))
+		if capped {
+			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
 		}
 		if req.browser != nil {
 			conversation = append(conversation[:history], clearBrowserImages(conversation[history:])...)
