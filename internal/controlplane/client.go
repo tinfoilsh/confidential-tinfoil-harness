@@ -186,6 +186,9 @@ type BlobMeta struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	// ActivityAt is a chat row's list-ordering time: its last
 	// conversation activity, or UpdatedAt when none was recorded.
+	// A project row's is the later of its UpdatedAt and the latest
+	// activity of the chats filed under it; an older control plane
+	// sends none for a project.
 	ActivityAt *time.Time `json:"activity_at,omitempty"`
 	Cursor     string     `json:"cursor,omitempty"`
 }

@@ -75,6 +75,9 @@ type Page struct {
 type Revision struct {
 	ID, ETag string
 	Project  *string
+	// ActivityAt is when the control plane says the row was last active,
+	// a project's counting its chats; nil when it does not say.
+	ActivityAt *time.Time
 }
 
 const (
@@ -461,7 +464,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 		if scope == "project_document" && project != "" && !strings.HasPrefix(item.ID, project+"/") {
 			continue
 		}
-		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID})
+		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID, ActivityAt: item.ActivityAt})
 	}
 	return listed, list.NextCursor, nil
 }

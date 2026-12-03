@@ -1,5 +1,7 @@
 package domain
 
+import "time"
+
 // Project groups chats under shared instructions and documents.
 type Project struct {
 	ID                 string  `json:"id"`
@@ -9,6 +11,23 @@ type Project struct {
 	Color              *string `json:"color"`
 	CreatedAt          string  `json:"createdAt,omitempty"`
 	UpdatedAt          string  `json:"updatedAt,omitempty"`
+}
+
+// ListedProject is a project as its list shows it, with when it or one of
+// its chats was last active, which orders the list.
+type ListedProject struct {
+	Project
+	ActivityAt string `json:"activityAt"`
+}
+
+// Listed is the project as its list shows it, last active at activityAt,
+// or when it was last updated when activityAt is nil.
+func (p Project) Listed(activityAt *time.Time) ListedProject {
+	listed := ListedProject{Project: p, ActivityAt: p.UpdatedAt}
+	if activityAt != nil {
+		listed.ActivityAt = activityAt.UTC().Format(time.RFC3339Nano)
+	}
+	return listed
 }
 
 // ProjectDocument is a document's extracted text, which every chat of its
