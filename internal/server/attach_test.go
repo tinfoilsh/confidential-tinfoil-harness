@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -475,6 +476,22 @@ func declaredPNG(width, height int) []byte {
 	return data
 }
 
+// declaredTIFF is a TIFF header that declares a grey image of its size,
+// without the image.
+func declaredTIFF(width, height uint32) []byte {
+	// Each entry is a tag, its type (3 short, 4 long), a count of one, and
+	// its value.
+	entries := [][3]uint32{{256, 4, width}, {257, 4, height}, {258, 3, 8}, {259, 3, 1}, {262, 3, 1}, {273, 4, 8}, {277, 3, 1}, {278, 4, height}, {279, 4, 1}}
+	data := binary.LittleEndian.AppendUint16([]byte("II*\x00\x08\x00\x00\x00"), uint16(len(entries)))
+	for _, e := range entries {
+		data = binary.LittleEndian.AppendUint16(data, uint16(e[0]))
+		data = binary.LittleEndian.AppendUint16(data, uint16(e[1]))
+		data = binary.LittleEndian.AppendUint32(data, 1)
+		data = binary.LittleEndian.AppendUint32(data, e[2])
+	}
+	return binary.LittleEndian.AppendUint32(data, 0)
+}
+
 // The images a turn sends to be resized hold together no more pixels than
 // one image may, and a turn past that is refused before any is decoded.
 func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
@@ -501,6 +518,17 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 		if w.Code != tc.status || refused.Error.Code != tc.code {
 			t.Errorf("two images of %dx%d: HTTP %d %s", width, tc.height, w.Code, w.Body.String())
 		}
+	}
+	// An image declaring more pixels than a count holds is past the budget,
+	// not under it.
+	in := sendInput(key)
+	in["attachments"] = []any{api.Object{"id": "att_vast", "kind": "image", "fileName": "vast.tiff", "base64": base64.StdEncoding.EncodeToString(declaredTIFF(math.MaxUint32, math.MaxUint32))}}
+	w := postRoute(h, "/v1/threads/turn", in, "alice")
+	var refused struct {
+		Error api.Error `json:"error"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &refused); w.Code != 413 || refused.Error.Code != "ATTACHMENT_TOO_LARGE" {
+		t.Errorf("an image of %dx%d: HTTP %d %.300s", uint32(math.MaxUint32), uint32(math.MaxUint32), w.Code, w.Body.String())
 	}
 }
 

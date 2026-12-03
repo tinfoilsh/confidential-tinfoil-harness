@@ -462,6 +462,11 @@ func (d *Sent) pixels(ctx context.Context) (int64, error) {
 	if max(width, height) <= convert.ModelImageSide {
 		return 0, nil
 	}
+	// A header may declare sides whose product overflows the count, which
+	// is past the budget whatever it would wrap to.
+	if int64(width) > MaxTurnResizePixels/int64(height) {
+		return MaxTurnResizePixels + 1, nil
+	}
 	return int64(width) * int64(height), nil
 }
 
