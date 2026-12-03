@@ -347,7 +347,7 @@ paths:
                 properties:
                   threads: {type: array, items: {$ref: "#/components/schemas/ThreadSummary"}}
                   nextCursor: {type: string, description: "Empty on the last page."}
-                  pinned: {type: array, items: {$ref: "#/components/schemas/ThreadSummary"}}
+                  pinned: {type: [array, "null"], items: {$ref: "#/components/schemas/ThreadSummary"}, description: "The account's pinned chats, with the first page. Null on a page a cursor continues."}
         default: {$ref: "#/components/responses/Error"}
 
   /v1/threads/search:
