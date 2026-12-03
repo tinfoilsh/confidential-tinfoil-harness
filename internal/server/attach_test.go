@@ -762,11 +762,11 @@ func extentsBomb(entries int) []byte {
 	return append(box("ftyp", []byte("heic\x00\x00\x00\x00mif1heic")), box("meta", fullBox, box("pitm", fullBox, []byte{0, 1}), box("iloc", locations))...)
 }
 
-// The harness decodes no image itself: the converter decodes each in a
-// process of its own, so an image that drives it into exhausting memory leaves
-// the harness's memory as it was, and a converter that hangs or writes without
-// end is killed. Each such image is refused as a bad image is, as is one whose
-// copies are not the JPEGs asked for.
+// The harness decodes no image's pixels itself: the converter decodes each
+// in a process of its own, so an image that drives it into exhausting memory
+// leaves the harness's memory as it was, and a converter that hangs or writes
+// without end is killed. Each such image is refused as a bad image is, as is
+// one whose copies are not the JPEGs asked for.
 func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	refusal := func(name string, data []byte) (api.Error, time.Duration) {
