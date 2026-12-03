@@ -83,6 +83,7 @@ const (
 	HeaderAttachmentRefs      = "X-Attachment-Refs"
 	HeaderDocumentFile        = "X-Document-File"
 	HeaderActivityAt          = "X-Activity-At"
+	HeaderChatCreatedAt       = "X-Chat-Created-At"
 	HeaderUpdatedAt           = "X-Updated-At"
 	HeaderETag                = "ETag"
 	HeaderRequestID           = "X-Request-ID"
@@ -268,6 +269,10 @@ type PutBlobRequest struct {
 	// the plaintext, sent as X-Activity-At. Nil omits the header, which
 	// makes the controlplane order the row by its write time.
 	ActivityAt *time.Time
+	// ChatCreatedAt is when the chat was created, derived from the
+	// plaintext and sent as X-Chat-Created-At. Nil omits the header, which
+	// leaves the controlplane the value it holds.
+	ChatCreatedAt *time.Time
 }
 
 type PutBlobResponse struct {
@@ -320,6 +325,9 @@ type GetBlobResponse struct {
 	// ActivityAt is the chat row's recorded activity time. Nil means the
 	// row predates activity tracking and sorts by its write time.
 	ActivityAt *time.Time
+	// ChatCreatedAt is the chat row's recorded creation time. Nil means
+	// none was reported, and the row lists by when it was first written.
+	ChatCreatedAt *time.Time
 	// UpdatedAt is when the row was last written; zero when the control
 	// plane did not say.
 	UpdatedAt time.Time
@@ -467,6 +475,9 @@ func (c *Client) putBlobOnce(ctx context.Context, req PutBlobRequest) (*PutBlobR
 	}
 	if req.ActivityAt != nil {
 		httpReq.Header.Set(HeaderActivityAt, req.ActivityAt.UTC().Format(time.RFC3339Nano))
+	}
+	if req.ChatCreatedAt != nil {
+		httpReq.Header.Set(HeaderChatCreatedAt, req.ChatCreatedAt.UTC().Format(time.RFC3339Nano))
 	}
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -623,6 +634,9 @@ func (c *Client) GetBlob(ctx context.Context, scope, id string, caller Caller) (
 		if activityAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderActivityAt)); err == nil {
 			out.ActivityAt = &activityAt
 		}
+		if createdAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderChatCreatedAt)); err == nil {
+			out.ChatCreatedAt = &createdAt
+		}
 	}
 	if updatedAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderUpdatedAt)); err == nil {
 		out.UpdatedAt = updatedAt
@@ -759,10 +773,29 @@ func (c *Client) DeleteAllProjects(ctx context.Context, req DeleteAllProjectsReq
 // and a cursor that pages past live rows only.
 const listStatusOmitDeletes = "omit"
 
+// ListSort is the order list-status lists rows in, which a cursor it
+// issues continues and no other.
+type ListSort string
+
+const (
+	// ListByActivity is the last active first, the order of a request
+	// that names none.
+	ListByActivity ListSort = "activity"
+	// ListByCreation is the last created first, which list-status offers
+	// for chats alone, listed newest first without their deletes.
+	ListByCreation ListSort = "created"
+)
+
+// Valid is whether s names an order list-status lists in, or none.
+func (s ListSort) Valid() bool {
+	return s == "" || s == ListByActivity || s == ListByCreation
+}
+
 // ListStatus is one page of a scope's rows and deletes. omitDeletes leaves
 // the deletes out, so a listing of what exists is not paged by them; a
-// control plane without the option still sends them.
-func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, caller Caller, projectID, direction string, omitDeletes bool) (*ListStatusResponse, error) {
+// control plane without the option still sends them. sort is sent only to
+// ask for another order than ListByActivity.
+func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, caller Caller, projectID, direction string, sort ListSort, omitDeletes bool) (*ListStatusResponse, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -778,6 +811,9 @@ func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int
 	}
 	if direction != "" {
 		q.Set("direction", direction)
+	}
+	if sort != "" && sort != ListByActivity {
+		q.Set("sort", string(sort))
 	}
 	if omitDeletes {
 		q.Set("deletes", listStatusOmitDeletes)
@@ -1029,6 +1065,41 @@ func (c *Client) BackfillChatActivity(ctx context.Context, caller Caller, id, et
 		return err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+ChatActivityPath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	c.addAuth(httpReq, caller)
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	resp, err := c.doRequest(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return parseError(resp.StatusCode, respBody)
+	}
+	return nil
+}
+
+// ChatCreatedAtPath is the controlplane endpoint that fills in the
+// creation time of a chat row written before it was tracked.
+const ChatCreatedAtPath = "/api/sync/chat-created-at"
+
+// BackfillChatCreatedAt records the creation time derived from a chat
+// whose row has none. The controlplane applies it only while the row is
+// still at etag and has no creation time, so losing that race is not an
+// error.
+func (c *Client) BackfillChatCreatedAt(ctx context.Context, caller Caller, id, etag string, createdAt time.Time) error {
+	body, err := json.Marshal(map[string]string{
+		"id":              id,
+		"etag":            etag,
+		"chat_created_at": createdAt.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+ChatCreatedAtPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

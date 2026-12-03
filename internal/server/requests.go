@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -18,6 +19,20 @@ type listRequest struct {
 	Cursor    string `json:"cursor"`
 	ProjectID string `json:"projectId"`
 	Limit     int    `json:"limit"`
+}
+
+// threadListRequest asks for a page of chats in the order sort names, or
+// by their latest activity when it names none.
+type threadListRequest struct {
+	listRequest
+	Sort controlplane.ListSort `json:"sort"`
+}
+
+func (in *threadListRequest) Validate() error {
+	if !in.Sort.Valid() {
+		return api.Err(400, "BAD_REQUEST", "sort must be activity or created")
+	}
+	return nil
 }
 
 type windowRequest struct {

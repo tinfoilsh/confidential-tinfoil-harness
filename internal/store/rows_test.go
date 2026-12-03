@@ -277,13 +277,16 @@ func TestPullResealsALegacyRowAndMovesItsAttachmentUnderTheRegisteredKey(t *test
 		t.Fatalf("buckets item = %+v (present=%v), want the attachment under its own key", item, ok)
 	}
 	h.cp.Mu.Lock()
-	indexed, legacyLeft, backfills := h.cp.AttachmentIndex[attID], h.cp.LegacyAttachments[attID], h.cp.ActivityBackfills
+	indexed, legacyLeft, backfills, created := h.cp.AttachmentIndex[attID], h.cp.LegacyAttachments[attID], h.cp.ActivityBackfills, h.cp.CreatedAtBackfills
 	h.cp.Mu.Unlock()
 	if indexed != "c1" || legacyLeft != nil {
 		t.Fatalf("attachment index=%q legacy=%v, want the attachment indexed under c1 and its legacy bytes gone", indexed, legacyLeft)
 	}
 	if want := []cpstub.ActivityBackfill{{ID: "c1", ETag: "2", ActivityAt: "2025-02-03T04:05:06Z"}}; !reflect.DeepEqual(backfills, want) {
 		t.Fatalf("activity backfills = %+v, want %+v at the resealed revision", backfills, want)
+	}
+	if want := []cpstub.CreatedAtBackfill{{ID: "c1", ETag: "2", ChatCreatedAt: "2025-02-03T04:05:06Z"}}; !reflect.DeepEqual(created, want) {
+		t.Fatalf("creation time backfills = %+v, want %+v at the resealed revision", created, want)
 	}
 }
 
@@ -390,14 +393,14 @@ func TestChatPushReportsItsAttachmentsAndActivity(t *testing.T) {
 	// A chat with no uploaded attachments says so, which tells the control
 	// plane every blob under it is dead; one whose references cannot be
 	// read says nothing, which keeps them all.
-	if empty := h.stored("chat", "chat-empty"); empty.AttachmentRefs == nil || len(empty.AttachmentRefs) != 0 || empty.ActivityAt != nil {
-		t.Fatalf("empty chat: refs=%v activity=%v", empty.AttachmentRefs, empty.ActivityAt)
+	if empty := h.stored("chat", "chat-empty"); empty.AttachmentRefs == nil || len(empty.AttachmentRefs) != 0 || empty.ActivityAt != nil || empty.ChatCreatedAt != nil {
+		t.Fatalf("empty chat: refs=%v activity=%v created=%v", empty.AttachmentRefs, empty.ActivityAt, empty.ChatCreatedAt)
 	}
 	if unreadable := h.stored("chat", "chat-unreadable"); unreadable.AttachmentRefs != nil {
 		t.Fatalf("a chat whose references cannot be read reported %v", unreadable.AttachmentRefs)
 	}
-	if project := h.stored("project", "project-1"); project.AttachmentRefs != nil || project.ActivityAt != nil {
-		t.Fatalf("a project reported refs=%v activity=%v", project.AttachmentRefs, project.ActivityAt)
+	if project := h.stored("project", "project-1"); project.AttachmentRefs != nil || project.ActivityAt != nil || project.ChatCreatedAt != nil {
+		t.Fatalf("a project reported refs=%v activity=%v created=%v", project.AttachmentRefs, project.ActivityAt, project.ChatCreatedAt)
 	}
 }
 

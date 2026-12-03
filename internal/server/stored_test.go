@@ -12,13 +12,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
@@ -482,5 +486,173 @@ func TestListingAgainOpensNoUnchangedChat(t *testing.T) {
 	defer rows.mu.Unlock()
 	if !reflect.DeepEqual(rows.loads, map[string]int{"profile": 1}) {
 		t.Fatalf("listing again opened %v, want the profile once and no chat", rows.loads)
+	}
+}
+
+// Every write of a chat tells the control plane when the chat was created,
+// as the chat itself says: an imported chat when it was created where it
+// came from, which is neither when its row is written nor when its last
+// message was, and a fork when it was forked, which none of the messages
+// it copies says.
+func TestAChatsWritesReportWhenItWasCreated(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	keptAtControlplane(h)
+	// The creation time each chat's last write carried, by the chat's id.
+	var mu sync.Mutex
+	carried := map[string]string{}
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if id, ok := strings.CutPrefix(r.URL.Path, "/api/sync/blob/chat/"); ok && r.Method == http.MethodPut {
+			mu.Lock()
+			carried[id] = r.Header.Get(controlplane.HeaderChatCreatedAt)
+			mu.Unlock()
+		}
+	}
+	rows.cp.Mu.Unlock()
+	reported := func(id string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return carried[id]
+	}
+
+	result := importOf(t, h, "alice", fixture(t, "tinfoil-export.zip"), "tinfoil-export.zip", api.Object{"target": "cloud", "key": keyBase64(key)})
+	importEnded(t, h, "alice", result.done)
+	var page struct {
+		Threads []domain.ThreadSummary `json:"threads"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key)}, "alice").Body.Bytes(), &page)
+	ids, created := map[string]string{}, map[string]string{}
+	for _, thread := range page.Threads {
+		ids[thread.Title], created[thread.Title] = thread.ID, reported(thread.ID)
+	}
+	if want := map[string]string{"Trip plans": "2026-04-01T08:00:00Z", "Sketches": "2026-04-02T08:00:00Z"}; !reflect.DeepEqual(created, want) {
+		t.Fatalf("the imported chats were reported created at %v, want %v as their export dates them", created, want)
+	}
+
+	var source domain.ThreadWindow
+	json.Unmarshal(postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": ids["Trip plans"]}, "alice").Body.Bytes(), &source)
+	if len(source.Messages) != 2 {
+		t.Fatalf("the imported chat reads as %+v", source)
+	}
+	var fork domain.ThreadSummary
+	w := postRoute(h, "/v1/threads/fork", api.Object{"key": keyBase64(key), "threadId": source.ID, "messageId": source.Messages[1].ID}, "alice")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &fork) != nil || fork.CreatedAt == nil || *fork.CreatedAt == created["Trip plans"] || reported(fork.ID) != *fork.CreatedAt {
+		t.Fatalf("fork: HTTP %d %s, reported created at %q, want when it was forked", w.Code, w.Body, reported(fork.ID))
+	}
+}
+
+// A chat whose row holds no creation time, as one written before the
+// control plane kept them, has its own reported when it is read, at the
+// revision read, to the account it is read in: a workspace's chat to the
+// workspace's, and nothing to the person's own. A row that holds one is
+// told nothing more, nor is a row told the activity time it already holds.
+func TestReadingAChatReportsTheCreationTimeItsRowLacks(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	workspace := rows.cp.Workspace("alice", "org_b")
+	chat := searchTestThread("old", "hello")
+	chat.CreatedAt, chat.Messages[0].CreatedAt = "2025-03-01T00:00:00Z", "2025-06-01T00:00:00Z"
+	kid, active := keyIDOf(key), time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	envelope, err := seal.Encrypt(key[:], api.Raw(chat), seal.AAD{KeyIDHex: kid, Scope: "chat", ID: chat.ID, ClerkUserID: auth.ChatWorkspaceAccountID("alice", "org_b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace.SetBlob("chat", chat.ID, cpstub.Blob{ETag: 3, KeyID: kid, Body: envelope, ActivityAt: &active})
+	for _, read := range []string{"first", "second"} {
+		var got domain.ThreadSummary
+		w := workspaceRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": chat.ID}, "alice", "org_b")
+		if json.Unmarshal(w.Body.Bytes(), &got); w.Code != 200 || got.ID != chat.ID {
+			t.Fatalf("the %s read: HTTP %d %s", read, w.Code, w.Body)
+		}
+	}
+	workspace.Mu.Lock()
+	created, activity := workspace.CreatedAtBackfills, workspace.ActivityBackfills
+	workspace.Mu.Unlock()
+	rows.cp.Mu.Lock()
+	personal := rows.cp.CreatedAtBackfills
+	rows.cp.Mu.Unlock()
+	if want := []cpstub.CreatedAtBackfill{{ID: "old", ETag: "3", ChatCreatedAt: "2025-03-01T00:00:00Z"}}; !reflect.DeepEqual(created, want) || len(activity) != 0 || len(personal) != 0 {
+		t.Fatalf("two reads reported the workspace creation times %+v and activity times %+v, and the person's own account %+v, want %+v once and nothing else", created, activity, personal, want)
+	}
+}
+
+// The chat list comes newest first by each chat's latest activity, or by
+// when each was created when asked, page after page, for the account and
+// for a project. An order the harness does not know is refused, and lists
+// nothing.
+func TestChatsListByTheirLatestActivityOrByWhenTheyWereCreated(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	// The rows are stored at the control plane, which orders the list.
+	keptAtControlplane(h)
+	var project domain.Project
+	if w := postRoute(h, "/v1/projects/create", api.Object{"key": keyBase64(key), "name": "Trip"}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &project) != nil {
+		t.Fatalf("project: HTTP %d %s", w.Code, w.Body)
+	}
+	// The chats were created in the order of their names, and each was
+	// last active in another; all but c are in the project.
+	chats := []struct {
+		id, created, active string
+		filed               bool
+	}{
+		{"a", "2025-01-01T00:00:00Z", "2025-08-01T00:00:00Z", true},
+		{"b", "2025-02-01T00:00:00Z", "2025-05-01T00:00:00Z", true},
+		{"c", "2025-03-01T00:00:00Z", "2025-07-01T00:00:00Z", false},
+		{"d", "2025-04-01T00:00:00Z", "2025-06-01T00:00:00Z", true},
+	}
+	for _, chat := range chats {
+		thread := searchTestThread(chat.id, "hello")
+		thread.CreatedAt, thread.Messages[0].CreatedAt = chat.created, chat.active
+		if w := postRoute(h, "/v1/threads/import", api.Object{"key": keyBase64(key), "threadId": chat.id, "thread": thread}, "alice"); w.Code != 200 {
+			t.Fatalf("storing %s: HTTP %d %s", chat.id, w.Code, w.Body)
+		}
+		if !chat.filed {
+			continue
+		}
+		if w := postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": chat.id, "projectId": project.ID}, "alice"); w.Code != 200 {
+			t.Fatalf("filing %s: HTTP %d %s", chat.id, w.Code, w.Body)
+		}
+	}
+	// listed are the chats a client pages through, two to a page.
+	listed := func(in api.Object) []string {
+		t.Helper()
+		in["key"], in["limit"] = keyBase64(key), 2
+		ids := []string{}
+		for len(ids) <= len(chats) {
+			var page struct {
+				Threads    []domain.ThreadSummary `json:"threads"`
+				NextCursor string                 `json:"nextCursor"`
+			}
+			w := postRoute(h, "/v1/threads/list", in, "alice")
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Threads) > 2 {
+				t.Fatalf("listing after %v: HTTP %d %s", ids, w.Code, w.Body)
+			}
+			for _, thread := range page.Threads {
+				ids = append(ids, thread.ID)
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			in["cursor"] = page.NextCursor
+		}
+		return ids
+	}
+	for _, tc := range []struct {
+		name string
+		in   api.Object
+		want []string
+	}{
+		{"with no order named", api.Object{}, []string{"a", "c", "d", "b"}},
+		{"by activity", api.Object{"sort": "activity"}, []string{"a", "c", "d", "b"}},
+		{"by creation", api.Object{"sort": "created"}, []string{"d", "c", "b", "a"}},
+		{"of the project by creation", api.Object{"sort": "created", "projectId": project.ID}, []string{"d", "b", "a"}},
+	} {
+		if got := listed(tc.in); !slices.Equal(got, tc.want) {
+			t.Errorf("the chats listed %s are %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	w := postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key), "sort": "title"}, "alice")
+	if answer := api.Obj(api.Parsed(w.Body.Bytes())); w.Code != http.StatusBadRequest || api.Obj(answer["error"])["code"] != "BAD_REQUEST" || answer["threads"] != nil {
+		t.Errorf("listing in an order the harness does not know: HTTP %d %s", w.Code, w.Body)
 	}
 }

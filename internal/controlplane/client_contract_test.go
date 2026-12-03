@@ -31,6 +31,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"HeaderAttachmentRefs":      {HeaderAttachmentRefs, "X-Attachment-Refs"},
 			"HeaderDocumentFile":        {HeaderDocumentFile, "X-Document-File"},
 			"HeaderActivityAt":          {HeaderActivityAt, "X-Activity-At"},
+			"HeaderChatCreatedAt":       {HeaderChatCreatedAt, "X-Chat-Created-At"},
 			"HeaderUpdatedAt":           {HeaderUpdatedAt, "X-Updated-At"},
 			"HeaderETag":                {HeaderETag, "ETag"},
 			"HeaderRequestID":           {HeaderRequestID, "X-Request-ID"},

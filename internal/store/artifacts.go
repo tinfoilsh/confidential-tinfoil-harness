@@ -7,6 +7,7 @@ import (
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -47,7 +48,7 @@ func (s *Store) Artifacts(ctx context.Context, p *auth.Principal, key auth.Conte
 	kid, kept := keyID(key), s.keptArtifacts()
 	artifacts, seen, read := []domain.Artifact{}, map[string]bool{}, 0
 	for len(artifacts) < artifactPageTarget && read < artifactPageChats {
-		listed, next, err := s.Rows.Revisions(ctx, p, "chat", cursor, projectID, maxListPage)
+		listed, next, err := s.Rows.Revisions(ctx, p, "chat", cursor, projectID, controlplane.ListByActivity, maxListPage)
 		if err != nil {
 			return nil, "", err
 		}

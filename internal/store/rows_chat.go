@@ -68,18 +68,18 @@ func attachmentServerKey(raw map[string]json.RawMessage) string {
 	return ""
 }
 
-// chatActivityAt is a chat's last conversation activity: the later of its
-// creation time and its newest message timestamp. Clients order the chat
-// list by the same rule, so it must stay in step with the web app and
-// iOS. Timestamps that are missing or not RFC 3339 strings are ignored,
-// and ok is false when none remain.
-func chatActivityAt(plaintext []byte) (activityAt time.Time, ok bool) {
+// chatTimes are a chat's creation time and its last conversation activity:
+// the later of its creation time and its newest message timestamp. Clients
+// order the chat list by the same rules, so they must stay in step with the
+// web app and iOS. Timestamps that are missing or not RFC 3339 strings are
+// ignored, and a time is zero when none remain.
+func chatTimes(plaintext []byte) (createdAt, activityAt time.Time) {
 	var chat struct {
 		CreatedAt json.RawMessage   `json:"createdAt"`
 		Messages  []json.RawMessage `json:"messages"`
 	}
 	if err := json.Unmarshal(plaintext, &chat); err != nil {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}
 	}
 	consider := func(raw json.RawMessage) bool {
 		var value string
@@ -95,7 +95,9 @@ func chatActivityAt(plaintext []byte) (activityAt time.Time, ok bool) {
 		}
 		return true
 	}
-	consider(chat.CreatedAt)
+	if consider(chat.CreatedAt) {
+		createdAt = activityAt
+	}
 	for _, rawMessage := range chat.Messages {
 		var message struct {
 			Timestamp json.RawMessage `json:"timestamp"`
@@ -107,22 +109,25 @@ func chatActivityAt(plaintext []byte) (activityAt time.Time, ok bool) {
 			}
 		}
 	}
-	return activityAt, !activityAt.IsZero()
+	return createdAt, activityAt
 }
 
-// backfillChatActivity records the activity time of a chat whose row was
-// written before the control plane tracked it, from the plaintext just
-// opened. etag is the row's current etag, which differs from the one read
-// when the pull resealed the row. It is best effort: the control plane
-// applies it only while the row is still at etag and has no value, and a
-// failure leaves the row sorting by its write time until the next pull.
-func (r *Rows) backfillChatActivity(ctx context.Context, p *auth.Principal, scope, id string, blob *controlplane.GetBlobResponse, etag string, plaintext []byte) {
-	if scope != "chat" || blob.ActivityAt != nil {
+// backfillChatTimes records the activity time and the creation time of a
+// chat whose row was written before the control plane tracked them, from
+// the plaintext just opened. etag is the row's current etag, which differs
+// from the one read when the pull resealed the row. It is best effort: the
+// control plane applies each only while the row is still at etag and has
+// no value, and a failure leaves the row sorting by its write time until
+// the next pull.
+func (r *Rows) backfillChatTimes(ctx context.Context, p *auth.Principal, scope, id string, blob *controlplane.GetBlobResponse, etag string, plaintext []byte) {
+	if scope != "chat" || blob.ActivityAt != nil && blob.ChatCreatedAt != nil {
 		return
 	}
-	activityAt, ok := chatActivityAt(plaintext)
-	if !ok {
-		return
+	createdAt, activityAt := chatTimes(plaintext)
+	if blob.ActivityAt == nil && !activityAt.IsZero() {
+		_ = r.Controlplane.BackfillChatActivity(ctx, CallerOf(p), id, etag, activityAt)
 	}
-	_ = r.Controlplane.BackfillChatActivity(ctx, CallerOf(p), id, etag, activityAt)
+	if blob.ChatCreatedAt == nil && !createdAt.IsZero() {
+		_ = r.Controlplane.BackfillChatCreatedAt(ctx, CallerOf(p), id, etag, createdAt)
+	}
 }
