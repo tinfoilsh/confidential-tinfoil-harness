@@ -81,8 +81,8 @@ func (s *Store) Reseal(ctx context.Context, p *auth.Principal, keys []auth.Conte
 		}
 		seal.Zero(targetKey.Bytes)
 	}
-	caller := &auth.Principal{ID: p.ID, JWT: p.JWT}
-	job, started := s.Reseals.Start(ctx, p.ID, func(ctx context.Context, report func(ResealReport)) (ResealReport, error) {
+	caller := &auth.Principal{ID: p.ID, Org: p.Org, JWT: p.JWT}
+	job, started := s.Reseals.Start(ctx, p.Account(), func(ctx context.Context, report func(ResealReport)) (ResealReport, error) {
 		defer zero()
 		return s.reseal(ctx, caller, candidates, targetKey, report)
 	})
@@ -112,7 +112,7 @@ func (s *Store) reseal(ctx context.Context, p *auth.Principal, keys []seal.Key, 
 			if ctx.Err() != nil {
 				return cutShort()
 			}
-			list, err := s.Controlplane.ListNeedsMigration(ctx, string(scope), resealPage, string(p.JWT), p.ID)
+			list, err := s.Controlplane.ListNeedsMigration(ctx, string(scope), resealPage, CallerOf(p))
 			if err != nil {
 				if ctx.Err() != nil || credentialRefused(err) {
 					return cutShort()
@@ -164,7 +164,7 @@ func (s *Store) resealPage(ctx context.Context, rows *Rows, p *auth.Principal, s
 				return page
 			}
 			page.blocked++
-			_ = s.Controlplane.RecordMigrationFailure(ctx, string(scope), id, string(p.JWT), p.ID)
+			_ = s.Controlplane.RecordMigrationFailure(ctx, string(scope), id, CallerOf(p))
 		case resealStopped:
 			page.stopped = true
 			return page
@@ -187,14 +187,14 @@ const (
 // changed in between is read again; one already under target is done.
 func (s *Store) resealOne(ctx context.Context, rows *Rows, p *auth.Principal, scope seal.Scope, id string, keys []seal.Key, target seal.Key) resealOutcome {
 	for attempt := 0; attempt < resealAttempts; attempt++ {
-		blob, err := s.Controlplane.GetBlob(ctx, string(scope), id, string(p.JWT), p.ID)
+		blob, err := s.Controlplane.GetBlob(ctx, string(scope), id, CallerOf(p))
 		if err != nil {
 			return resealFailure(ctx, err)
 		}
 		if seal.Detect(blob.Ciphertext) == seal.VersionV2 && blob.KeyID == target.KeyIDHex {
 			return resealed
 		}
-		plaintext, ok := openRow(blob.Ciphertext, keys, scope, id, p.ID)
+		plaintext, ok := openRow(blob.Ciphertext, keys, scope, id, p.Account())
 		if !ok {
 			return resealBlocked
 		}

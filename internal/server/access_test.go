@@ -21,6 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -29,11 +30,11 @@ type renewal struct{ user, held string }
 
 // renewing has the tests' control plane answer every renewal of a run's
 // chat token as answer says, and returns the renewals it was asked for.
-func renewing(rows *memoryRows, answer func() (token string, refused int)) (asked func() []renewal) {
+func renewing(rows *memoryRows, answer func() (token string, refused *controlplane.Error)) (asked func() []renewal) {
 	var mu sync.Mutex
 	var renewals []renewal
 	rows.cp.Mu.Lock()
-	rows.cp.RenewChatToken = func(user, held string) (string, int) {
+	rows.cp.RenewChatToken = func(user, held string) (string, *controlplane.Error) {
 		mu.Lock()
 		renewals = append(renewals, renewal{user, held})
 		mu.Unlock()
@@ -75,7 +76,7 @@ func TestARunRenewsAnExpiredChatTokenBeforeItAsksTheModel(t *testing.T) {
 		mu.Unlock()
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 	})
-	asked := renewing(rows, func() (string, int) { return renewed, 0 })
+	asked := renewing(rows, func() (string, *controlplane.Error) { return renewed, nil })
 	events := eventsIn(t, turnWith(h, sendInput(key), expired))
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
 		t.Fatalf("the run ended with %+v", last)
@@ -112,7 +113,7 @@ func TestARefusedChatTokenIsRenewedAndTheTurnAskedAgain(t *testing.T) {
 				}
 				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 			})
-			asked := renewing(rows, func() (string, int) { return renewed, 0 })
+			asked := renewing(rows, func() (string, *controlplane.Error) { return renewed, nil })
 			events := eventsIn(t, turnWith(h, sendInput(key), held))
 			if modelCalls.Load() != 2 {
 				t.Fatalf("the model was asked %d times", modelCalls.Load())
@@ -151,7 +152,7 @@ func TestARunWhoseChatAccessIsNotRenewedSaysWhy(t *testing.T) {
 				modelCalls.Add(1)
 				w.WriteHeader(http.StatusUnauthorized)
 			})
-			renewing(rows, func() (string, int) { return "", tc.refused })
+			renewing(rows, func() (string, *controlplane.Error) { return "", &controlplane.Error{StatusCode: tc.refused} })
 			events := eventsIn(t, turnWith(h, sendInput(key), chatTokenExpiring(10*time.Minute)))
 			if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != "UPSTREAM_REFUSED" || last.Message != tc.message || last.Action != tc.action {
 				t.Fatalf("the run ended with %s %s %q, to %s", last.Type, last.Code, last.Message, last.Action)
@@ -186,7 +187,7 @@ func TestASearchRefusedForAnExpiredTokenIsSentAgainWithTheNextOne(t *testing.T) 
 		answer(w, r)
 		expired.Store(true)
 	})
-	asked := renewing(rows, func() (string, int) { return renewed, 0 })
+	asked := renewing(rows, func() (string, *controlplane.Error) { return renewed, nil })
 	events := eventsIn(t, turnWith(h, searchInput(key), held))
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
 		t.Fatalf("the run ended with %+v", last)

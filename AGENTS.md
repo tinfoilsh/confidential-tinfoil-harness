@@ -26,6 +26,7 @@ Use these instead of building new fakes:
 - `cloudImportHarness` and `importEnded`: a harness whose test key is the registered one, as a cloud import requires, and an import job waited for and read back as its client polls it.
 - `archiveRoute`, `importOf` and the archives in `internal/server/testdata`: multipart archive requests, an import's NDJSON lines, backups and exports written by the web app's own code (`web-*`, `tinfoil-export.zip`), and small exports in ChatGPT's and Claude's formats (`chatgpt-export.zip`, `claude-export.zip`, `claude-projects.json`).
 - `routerHarness`, `serveWebsearch`, `toolTurns`, `screenedBy`: the model router, the websearch enclave, a scripted tool turn, and the safeguards sidecar.
+- `workspaceRoute`, `inWorkspace` and `keptAtControlplane`, with `cpstub`'s `Seat` and `Workspace`: requests in an organization workspace with its chat token, rows kept at the control plane stub as the harness stores them, and the seats and workspace accounts the stub serves them from.
 
 ## Patterns that were removed
 

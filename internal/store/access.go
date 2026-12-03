@@ -19,13 +19,13 @@ func (s *Store) ChatAccess(authenticator *auth.Authenticator, p *auth.Principal,
 	if !credential.FirstParty {
 		return auth.NewAccess(credential, nil)
 	}
-	user := p.ID
+	user, org := p.ID, p.Org
 	return auth.NewAccess(credential, func(ctx context.Context, held auth.Secret) (auth.Credential, error) {
 		token, err := s.Controlplane.RenewChatToken(ctx, user, string(held))
 		if err != nil {
 			return auth.Credential{}, accessRefused(err)
 		}
-		fresh, err := authenticator.ChatCredential(user, auth.Secret(token))
+		fresh, err := authenticator.ChatCredential(user, org, auth.Secret(token))
 		if err != nil {
 			return auth.Credential{}, accessRefused(err)
 		}
@@ -41,6 +41,9 @@ func accessRefused(err error) *api.Error {
 	slog.Warn("chat access was not renewed", "error", err)
 	var refused *controlplane.Error
 	if errors.As(err, &refused) {
+		if refused.Code == controlplane.StatusChatSeatRequired {
+			return SeatRequired()
+		}
 		switch refused.StatusCode {
 		case http.StatusPaymentRequired:
 			return api.Err(403, "UPSTREAM_REFUSED", "The Tinfoil Chat subscription has ended").WithAction(api.ActionStop)

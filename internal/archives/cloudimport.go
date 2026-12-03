@@ -115,7 +115,7 @@ type importStatusView struct {
 }
 
 func (ar *Service) ImportStatus(_ context.Context, p *auth.Principal, _ auth.ContentKey, in *importStatusRequest) (any, error) {
-	job := ar.Imports.Get(p.ID)
+	job := ar.Imports.Get(p.Account())
 	if job == nil || job.ID() != in.JobID {
 		return nil, errImportNotFound
 	}
@@ -130,9 +130,9 @@ func (ar *Service) startImport(ctx context.Context, p *auth.Principal, key auth.
 	defer clear(key[:])
 	// The job outlives the request, so it takes copies of the key and of
 	// who the caller is, and the archive leaves the request's lease.
-	imp := &cloudImport{ar: ar, p: &auth.Principal{ID: p.ID, JWT: p.JWT}, key: key, file: archive, source: source, named: make(chan string, 1), held: map[string]map[string]bool{}}
+	imp := &cloudImport{ar: ar, p: &auth.Principal{ID: p.ID, Org: p.Org, JWT: p.JWT}, key: key, file: archive, source: source, named: make(chan string, 1), held: map[string]map[string]bool{}}
 	archive.lease.detach(archive)
-	job, started := ar.Imports.Restart(ctx, p.ID, imp.run)
+	job, started := ar.Imports.Restart(ctx, p.Account(), imp.run)
 	if !started {
 		archive.release()
 		clear(imp.key[:])
@@ -337,7 +337,7 @@ func (j *cloudImport) restore(ctx context.Context, entity cloudEntity, projectID
 		}
 	}
 	for generation := 0; generation < maxImportGenerations; generation++ {
-		id := importedID(j.p.ID, j.source, entity.Kind, entity.SourceID, generation)
+		id := importedID(j.p.Account(), j.source, entity.Kind, entity.SourceID, generation)
 		rowID := id
 		if entity.Kind == "document" {
 			rowID = projectID + "/" + id
@@ -412,7 +412,7 @@ func (j *cloudImport) hold(ctx context.Context, entities []cloudEntity, kind str
 	case err == nil:
 	case ctx.Err() != nil:
 		return j.fail(importFailureTimeout, ctx.Err())
-	case api.AsError(err).HTTP == http.StatusUnauthorized:
+	case accessRefused(err):
 		return j.fail(importFailureAuthorization, err)
 	default:
 		return j.fail(importFailureInternal, err)
@@ -433,13 +433,22 @@ func rowScope(kind string) string {
 	return kind
 }
 
+// accessRefused is whether the account refused the import's caller: their
+// session, or their seat in the workspace the import is for, which every
+// later call would be refused for too.
+func accessRefused(err error) bool {
+	refused := api.AsError(err)
+	return refused.HTTP == http.StatusUnauthorized || refused.Code == "SEAT_REQUIRED"
+}
+
 // conflicted is whether a create met a row already at its id.
 func conflicted(err error) bool { return api.AsError(err).Code == "REVISION_CONFLICT" }
 
 // importedID is the id an entity is stored under: a UUID-shaped digest of
-// who imports it, the import's source, the entity and which copy this is.
-func importedID(user, source, kind, sourceID string, generation int) string {
-	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s\x00%s\x00%d", importIDInfo, user, source, kind, sourceID, generation))
+// the account it is imported into, the import's source, the entity and which
+// copy this is.
+func importedID(account, source, kind, sourceID string, generation int) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%s\x00%s\x00%d", importIDInfo, account, source, kind, sourceID, generation))
 	h := hex.EncodeToString(sum[:])[:importIDHexLen]
 	return fmt.Sprintf("%s-%s-%s-%s-%s", h[:8], h[8:12], h[12:16], h[16:20], h[20:])
 }
@@ -575,7 +584,7 @@ func (j *cloudImport) count(ctx context.Context, kind string, outcome restored, 
 	switch {
 	case ctx.Err() != nil:
 		return j.fail(importFailureTimeout, ctx.Err())
-	case api.AsError(err).HTTP == http.StatusUnauthorized:
+	case accessRefused(err):
 		return j.fail(importFailureAuthorization, err)
 	}
 	return nil

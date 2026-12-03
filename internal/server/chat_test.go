@@ -64,6 +64,8 @@ type memoryRows struct {
 	// and in cp their index, the legacy attachments and the change ledger.
 	cp *cpstub.Store
 	bk *bucketstub.Store
+	// sbk holds the search indexes.
+	sbk *bucketstub.Store
 }
 
 const (
@@ -354,11 +356,12 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 	objects.HandleFunc("/"+testBucket+"/{key}", bk.Handle)
 	bkServer := httptest.NewServer(objects)
 	t.Cleanup(bkServer.Close)
+	sbk := bucketstub.NewStore()
 	searchObjects := http.NewServeMux()
-	searchObjects.HandleFunc("/"+testSearchBucket+"/{key}", bucketstub.NewStore().Handle)
+	searchObjects.HandleFunc("/"+testSearchBucket+"/{key}", sbk.Handle)
 	searchServer := httptest.NewServer(searchObjects)
 	t.Cleanup(searchServer.Close)
-	rows := &memoryRows{rows: map[string]domain.StoredRow{}, sealed: map[string]auth.ContentKey{}, loads: map[string]int{}, cp: storage, bk: bk}
+	rows := &memoryRows{rows: map[string]domain.StoredRow{}, sealed: map[string]auth.ContentKey{}, loads: map[string]int{}, cp: storage, bk: bk, sbk: sbk}
 	cpClient := controlplane.NewClient(cp.URL, nil, controlplane.WithServiceSecret(testStorageSecret))
 	h := &harness{models: &inference.Models{Controlplane: cp.URL, Services: map[string]*inference.Service{}}, controlplane: cp.URL,
 		store: &store.Store{Rows: rows, Controlplane: cpClient, Buckets: buckets.NewClient(bkServer.URL, testBucket, nil), Reseals: jobs.New[store.ResealReport](store.ResealBudget, store.ResealRetention)}}

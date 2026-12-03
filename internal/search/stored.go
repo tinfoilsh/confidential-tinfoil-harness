@@ -133,7 +133,7 @@ func (s *Service) apply(ctx context.Context, c caller, updates []chatUpdate) (ma
 	remade := map[string]bool{}
 	for _, u := range updates {
 		if u.removed {
-			_, err := s.Controlplane.GetBlob(ctx, "chat", u.id, string(c.p.JWT), owner)
+			_, err := s.Controlplane.GetBlob(ctx, "chat", u.id, store.CallerOf(c.p))
 			remade[u.id] = !controlplaneStatus(err, http.StatusNotFound)
 		}
 	}
@@ -284,11 +284,10 @@ func (s *Service) snapshotState(ctx context.Context, c caller, id, etag string) 
 // taking that for deleted would silently drop the chat from the index,
 // so the chat itself is read before a miss counts.
 func (s *Service) currentETag(ctx context.Context, c caller, id string) (etag string, exists bool, err error) {
-	owner := c.owner()
-	if meta, err := s.Controlplane.HeadBlob(ctx, "chat", id, string(c.p.JWT), owner); err == nil {
+	if meta, err := s.Controlplane.HeadBlob(ctx, "chat", id, store.CallerOf(c.p)); err == nil {
 		return meta.ETag, true, nil
 	}
-	blob, err := s.Controlplane.GetBlob(ctx, "chat", id, string(c.p.JWT), owner)
+	blob, err := s.Controlplane.GetBlob(ctx, "chat", id, store.CallerOf(c.p))
 	if err != nil {
 		if controlplaneStatus(err, http.StatusNotFound) {
 			return "", false, nil

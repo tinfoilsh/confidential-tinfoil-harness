@@ -45,10 +45,10 @@ func (s *Store) PutDocumentFile(ctx context.Context, p *auth.Principal, projectI
 		return nil, err
 	}
 	file := &domain.DocumentFile{ID: hex.EncodeToString(id), Key: base64.StdEncoding.EncodeToString(key)}
-	if err := s.Controlplane.RegisterDocumentFile(ctx, string(p.JWT), p.ID, file.ID, projectID, documentID); err != nil {
+	if err := s.Controlplane.RegisterDocumentFile(ctx, CallerOf(p), file.ID, projectID, documentID); err != nil {
 		return nil, FromControlplane(err)
 	}
-	if err := s.Buckets.Put(ctx, p.ID, file.ID, data, key); err != nil {
+	if err := s.Buckets.Put(ctx, p.Account(), file.ID, data, key); err != nil {
 		return nil, errDocumentFileNotStored
 	}
 	return file, nil
@@ -67,7 +67,7 @@ func (s *Store) DocumentFile(ctx context.Context, p *auth.Principal, doc *domain
 		return nil, errAttachmentKeyInvalid
 	}
 	defer seal.Zero(key)
-	data, err := s.Buckets.Get(ctx, p.ID, doc.File.ID, key)
+	data, err := s.Buckets.Get(ctx, p.Account(), doc.File.ID, key)
 	switch {
 	case errors.Is(err, buckets.ErrNotFound):
 		return nil, errDocumentFileMissing

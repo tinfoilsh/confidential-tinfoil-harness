@@ -7,7 +7,8 @@
 // reseal with their cooldowns, the search index's publication with the
 // objects retired from it, the imports reported ended, and the answers
 // to changes made under an idempotency key, which a retry gets again.
-// Tests seed its state, read it back after a call, and inject the
+// Each organization workspace a user holds a seat in is a store of its
+// own. Tests seed its state, read it back after a call, and inject the
 // failures the control plane can answer with.
 package cpstub
 
@@ -30,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 )
 
@@ -117,12 +119,13 @@ type Store struct {
 	// ImportOutcomes are the imports the enclave reported ended, in order.
 	ImportOutcomes []controlplane.ImportOutcome
 	// ResearchStarts are when each user last started a deep research, by
-	// user id; the stub allows one a researchWindow, as the control plane does.
+	// user id, or by chat account in a workspace's store; the stub allows one
+	// a researchWindow, as the control plane does.
 	ResearchStarts map[string]time.Time
 	// RenewChatToken answers a renewal of the chat token a user's run holds
-	// with the next token, or with the status the control plane refuses it
-	// by. Unset, every renewal is refused as not found.
-	RenewChatToken func(user, held string) (token string, refused int)
+	// with the next token, or with the status and code the control plane
+	// refuses it by. Unset, every renewal is refused as not found.
+	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
 	// answered are the changes made under an idempotency key, by the
 	// caller and the key. The control plane keeps them for a day, the
 	// stub for its life.
@@ -134,6 +137,15 @@ type Store struct {
 	// Secret signs the claim on a legacy attachment, as the control plane
 	// does when it shares one with the enclave. Empty omits the claim.
 	Secret string
+	// seats are the organizations whose Tinfoil Chat seat each user holds,
+	// by seatKey; workspaces are the stores of the workspaces' chat
+	// accounts, by account id. A request naming a workspace is refused
+	// without the seat, and otherwise served by the workspace's store.
+	seats      map[string]bool
+	workspaces map[string]*Store
+	// account is the chat account a workspace's store keeps; empty for the
+	// store of the users' personal workspaces.
+	account string
 
 	// Failure injection. A count is how many calls fail before the next
 	// succeeds; a list of statuses is answered in turn. A reservation
@@ -183,6 +195,8 @@ func New() *Store {
 		purgeClaims:                     map[string]string{},
 		searchClaims:                    map[string]string{},
 		answered:                        map[string]idempotentAnswer{},
+		seats:                           map[string]bool{},
+		workspaces:                      map[string]*Store{},
 		mux:                             http.NewServeMux(),
 	}
 	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}", s.idempotent(s.handlePutBlob("chat")))
@@ -227,7 +241,7 @@ func New() *Store {
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/purge", s.handlePurgeAttachments)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/claim", s.handleClaimAttachmentPurges)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/ack", s.handleAckAttachmentPurges)
-	s.mux.HandleFunc("POST /api/sync/notify-import-complete", s.handleNotifyImportOutcome)
+	s.mux.HandleFunc("POST "+controlplane.NotifyImportOutcomePath, s.handleNotifyImportOutcome)
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
@@ -243,8 +257,8 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, refused := s.RenewChatToken(r.Header.Get(controlplane.HeaderClerkUserID), in.Token)
-	if refused != 0 {
-		writeJSON(w, refused, map[string]string{"error": "refused"})
+	if refused != nil {
+		writeJSON(w, refused.StatusCode, map[string]string{"error": "refused", "code": refused.Code})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"key": token})
@@ -263,7 +277,7 @@ func (s *Store) researchLimit(user string) (time.Time, bool) {
 }
 
 func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) {
-	resets, limited := s.researchLimit(r.Header.Get(controlplane.HeaderClerkUserID))
+	resets, limited := s.researchLimit(s.owner(r))
 	if !limited {
 		writeJSON(w, http.StatusOK, controlplane.ResearchAllowance{Available: true})
 		return
@@ -272,7 +286,7 @@ func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
-	user := r.Header.Get(controlplane.HeaderClerkUserID)
+	user := s.owner(r)
 	if resets, limited := s.researchLimit(user); limited {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": controlplane.StatusDeepResearchLimitReached, "error": "deep research limit reached",
 			"resets_at": resets.UTC().Format(time.RFC3339), "retry_after_seconds": int64(time.Until(resets).Seconds()) + 1})
@@ -289,9 +303,78 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if capture != nil {
 		capture(r)
 	}
+	if org := r.Header.Get(controlplane.HeaderClerkOrgID); org != "" && s.account == "" && gated(r.URL.Path) {
+		user := r.Header.Get(controlplane.HeaderClerkUserID)
+		s.Mu.Lock()
+		seated := s.seats[seatKey(user, org)]
+		s.Mu.Unlock()
+		if !seated {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": controlplane.StatusChatSeatRequired, "error": "an active chat seat is required"})
+			return
+		}
+		s.Workspace(user, org).ServeHTTP(w, r)
+		return
+	}
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.mux.ServeHTTP(w, r)
+}
+
+// syncPrefix begins the routes the control plane puts behind its workspace
+// gate, apart from beforeTheGate, which it registers ahead of the gate: the
+// person's, which act for them in every workspace, and the service's own,
+// which no user calls. It serves those whatever workspace a request names,
+// as it does every route outside syncPrefix. A route ending in "/" stands for
+// every path below it.
+const syncPrefix = "/api/sync/"
+
+var beforeTheGate = []string{
+	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath,
+	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
+	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath,
+}
+
+// gated is whether the control plane serves path for the workspace a request
+// names, once it has checked the seat.
+func gated(path string) bool {
+	return strings.HasPrefix(path, syncPrefix) && !slices.ContainsFunc(beforeTheGate, func(route string) bool {
+		return path == route || strings.HasSuffix(route, "/") && strings.HasPrefix(path, route)
+	})
+}
+
+func seatKey(user, org string) string { return user + "\x00" + org }
+
+// Seat gives user an active Tinfoil Chat seat in org, or takes it away.
+// The workspace's store keeps its data either way.
+func (s *Store) Seat(user, org string, active bool) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.seats[seatKey(user, org)] = active
+}
+
+// Workspace is the store of user's workspace in org: its chat account's
+// own rows, keys, attachments and search index, as the control plane
+// keeps them apart from the user's.
+func (s *Store) Workspace(user, org string) *Store {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	account := auth.ChatWorkspaceAccountID(user, org)
+	workspace := s.workspaces[account]
+	if workspace == nil {
+		workspace = New()
+		workspace.account, workspace.Secret = account, s.Secret
+		s.workspaces[account] = workspace
+	}
+	return workspace
+}
+
+// owner is the chat account a request's data belongs to: the workspace's
+// this store keeps, or the user a personal request names.
+func (s *Store) owner(r *http.Request) string {
+	if s.account != "" {
+		return s.account
+	}
+	return r.Header.Get(controlplane.HeaderClerkUserID)
 }
 
 // Key is the Blobs key of a row.
@@ -361,7 +444,7 @@ func (s *Store) idempotent(change http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "X-Operation-Hash is required"})
 			return
 		}
-		key = r.Header.Get(controlplane.HeaderClerkUserID) + "\x00" + key
+		key = s.owner(r) + "\x00" + key
 		request := idempotentAnswer{method: r.Method, path: r.URL.Path, operationHash: r.Header.Get(controlplane.HeaderOperationHash)}
 		if answer, ok := s.answered[key]; ok {
 			for _, compared := range []struct{ field, expected, got string }{
@@ -462,7 +545,7 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 				stored.DocumentFile = blob.DocumentFile
 			}
 			if file, sent := r.Header[controlplane.HeaderDocumentFile]; sent {
-				named := DocumentFile{r.Header.Get(controlplane.HeaderClerkUserID), r.PathValue("pid"), r.PathValue("did")}
+				named := DocumentFile{s.owner(r), r.PathValue("pid"), r.PathValue("did")}
 				if file[0] != "" && s.DocumentFiles[file[0]] != named {
 					writeJSON(w, http.StatusConflict, map[string]any{"code": controlplane.StatusMissingAttachment, "missing_attachments": []string{file[0]}})
 					return
@@ -756,7 +839,7 @@ func (s *Store) handleNeedsMigration(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if scope == "profile" {
-			id = r.Header.Get(controlplane.HeaderClerkUserID)
+			id = s.owner(r)
 		}
 		if s.MigrationFailures[Key(scope, id)] > 0 {
 			resp.BlockedUnmigrated++
@@ -1227,7 +1310,7 @@ func (s *Store) handleRegisterAttachmentIndex(w http.ResponseWriter, r *http.Req
 		s.AttachmentIndex = map[string]string{}
 	}
 	s.AttachmentIndex[aid] = body.ChatID
-	s.AttachmentOwners[aid] = r.Header.Get(controlplane.HeaderClerkUserID)
+	s.AttachmentOwners[aid] = s.owner(r)
 	delete(s.LegacyAttachments, aid)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1257,6 +1340,15 @@ func (s *Store) handleAttachmentOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := s.AttachmentOwners[aid]
+	// The lookup is the service's own, across every chat account.
+	for _, workspace := range s.workspaces {
+		if ok {
+			break
+		}
+		workspace.Mu.Lock()
+		owner, ok = workspace.AttachmentOwners[aid]
+		workspace.Mu.Unlock()
+	}
 	if !ok || owner == "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -1278,7 +1370,7 @@ func (s *Store) handleRegisterDocumentFile(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	file := DocumentFile{r.Header.Get(controlplane.HeaderClerkUserID), body.ProjectID, body.DocumentID}
+	file := DocumentFile{s.owner(r), body.ProjectID, body.DocumentID}
 	if slices.ContainsFunc(s.AttachmentPurges, func(purge controlplane.AttachmentPurge) bool { return purge.AttachmentID == fid }) {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": controlplane.StatusAttachmentPurgeInProgress})
 		return

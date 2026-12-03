@@ -124,5 +124,5 @@ func (r *Rows) backfillChatActivity(ctx context.Context, p *auth.Principal, scop
 	if !ok {
 		return
 	}
-	_ = r.Controlplane.BackfillChatActivity(ctx, string(p.JWT), p.ID, id, etag, activityAt)
+	_ = r.Controlplane.BackfillChatActivity(ctx, CallerOf(p), id, etag, activityAt)
 }

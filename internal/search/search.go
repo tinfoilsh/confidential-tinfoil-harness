@@ -107,10 +107,10 @@ func (s *Service) callerOf(p *auth.Principal, key auth.ContentKey) (caller, erro
 // their credential, without the request's grant, with their own copies
 // of the keys.
 func (c caller) detached(key auth.ContentKey) caller {
-	return caller{p: &auth.Principal{ID: c.p.ID, JWT: c.p.JWT}, kid: c.kid, indexKey: bytes.Clone(c.indexKey), key: key}
+	return caller{p: &auth.Principal{ID: c.p.ID, Org: c.p.Org, JWT: c.p.JWT}, kid: c.kid, indexKey: bytes.Clone(c.indexKey), key: key}
 }
 
-func (c caller) owner() string { return c.p.ID }
+func (c caller) owner() string { return c.p.Account() }
 
 func (c *caller) zero() {
 	seal.Zero(c.indexKey)
