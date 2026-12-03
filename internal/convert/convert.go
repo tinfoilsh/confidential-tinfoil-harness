@@ -82,7 +82,8 @@ func beside(name string) string {
 // sizeBytes is the width and height Size answers with.
 const sizeBytes = 8
 
-// Size is an image's width and height, read from its header.
+// Size is an image's width and height, read from its header. A HEIC photo has
+// none: only an upload converts one.
 func Size(ctx context.Context, img []byte) (int, int, error) {
 	out, err := run(ctx, ModeSize, img, sizeBytes)
 	if err != nil || len(out) != sizeBytes {
@@ -95,10 +96,11 @@ func Size(ctx context.Context, img []byte) (int, int, error) {
 	return width, height, nil
 }
 
-// Copies is what an upload keeps of an image: the copy models read and its
-// thumbnail.
+// Copies is what an upload keeps of an image: the copy models read, its
+// thumbnail, and for a HEIC photo the JPEG it converts to, which is kept in its
+// place.
 type Copies struct {
-	Model, Thumbnail []byte
+	Model, Thumbnail, Converted []byte
 }
 
 // jpegBytes bounds a JPEG the converter writes of an image no longer than side
@@ -118,7 +120,7 @@ const partBytes = 4
 // MakeCopies converts an image to the copies an upload keeps of it, which are
 // JPEGs no larger than their bounds.
 func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
-	out, err := run(ctx, ModeCopies, img, 2*partBytes+jpegBytes(ModelImageSide)+jpegBytes(ThumbnailSide))
+	out, err := run(ctx, ModeCopies, img, 3*partBytes+jpegBytes(ModelImageSide)+jpegBytes(ThumbnailSide)+MaxImageBytes)
 	if err != nil {
 		return Copies{}, ErrUnconvertible
 	}
@@ -127,13 +129,20 @@ func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
 	for _, part := range []struct {
 		into        *[]byte
 		bytes, side int
+		pixels      int
+		mayBeAbsent bool
 	}{
-		{&c.Model, jpegBytes(ModelImageSide), ModelImageSide},
-		{&c.Thumbnail, jpegBytes(ThumbnailSide), ThumbnailSide},
+		{&c.Model, jpegBytes(ModelImageSide), ModelImageSide, ModelImageSide * ModelImageSide, false},
+		{&c.Thumbnail, jpegBytes(ThumbnailSide), ThumbnailSide, ThumbnailSide * ThumbnailSide, false},
+		{&c.Converted, MaxImageBytes, MaxImageDimension, MaxImagePixels, true},
 	} {
+		var b []byte
 		var ok bool
-		if *part.into, rest, ok = NextPart(rest); !ok || len(*part.into) > part.bytes || !jpegWithin(*part.into, part.side, part.side*part.side) {
+		if b, rest, ok = NextPart(rest); !ok || len(b) > part.bytes || !(len(b) == 0 && part.mayBeAbsent || jpegWithin(b, part.side, part.pixels)) {
 			return Copies{}, ErrUnconvertible
+		}
+		if len(b) > 0 {
+			*part.into = b
 		}
 	}
 	if len(rest) != 0 {

@@ -64,7 +64,7 @@ type UploadGroup struct {
 
 var (
 	TextUploads     = UploadGroup{Accept: strings.Fields(".txt .md .mdx .markdown .py .js .jsx .ts .tsx .vue .svelte .astro .css .scss .sass .less .json .jsonc .json5 .jsonl .ndjson .ipynb .xml .xsd .xsl .plist .yaml .yml .toml .sh .bash .zsh .fish .rb .java .cpp .c .h .hpp .go .rs .swift .kt .kts .r .sql .lua .pl .php .cs .csx .vb .fs .fsx .scala .dart .ex .exs .erl .hs .ml .mli .clj .cljs .groovy .gradle .m .mm .zig .nim .jl .ps1 .psm1 .bat .cmd .asm .s .proto .graphql .gql .tf .tfvars .hcl .dockerfile .makefile .cmake .bzl .nix .tex .bib .rst .adoc .org .svg .properties .lock .diff .patch .env .ini .cfg .conf .log .srt .vtt .html .htm .xhtml .csv .tsv .geojson .gpx .kml .qfx .qif .ofx .ifs .qbo .qbx .bai .bai2 .mt940 .sta .ics .vcf .eml"), MaxBytes: maxTextBytes, kind: "document"}
-	ImageUploads    = UploadGroup{Accept: strings.Fields(".jpg .jpeg .png .gif .webp .bmp .tiff .tif"), MaxBytes: convert.MaxImageBytes, ImageMaxSide: convert.ModelImageSide, kind: "image"}
+	ImageUploads    = UploadGroup{Accept: strings.Fields(".jpg .jpeg .png .gif .webp .bmp .tiff .tif .heic .heif"), MaxBytes: convert.MaxImageBytes, ImageMaxSide: convert.ModelImageSide, kind: "image"}
 	documentUploads = UploadGroup{Accept: strings.Fields(".pdf .docx .pptx .xlsx .xls .odt .ods .odp .epub .rtf"), MaxBytes: MaxUploadBytes, kind: "document"}
 	audioUploads    = UploadGroup{Accept: strings.Fields(".mp3 .wav .ogg .m4a .aac .flac .webm .wma"), MaxBytes: MaxUploadBytes, kind: "audio"}
 )
@@ -278,12 +278,13 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, api.Object{"text": text}, auth.WithQuota(p, cred.Limit, err))
 		return
 	}
-	descriptor, err := at.Preprocess(ctx, filename, file)
+	descriptor, kept, err := at.Preprocess(ctx, filename, file)
+	defer clear(kept)
 	if err != nil {
 		api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
 		return
 	}
-	source, sourceName, sourceType := file, filename, descriptor.MimeType
+	source, sourceName, sourceType := kept, descriptor.FileName, descriptor.MimeType
 	if original != nil {
 		source, sourceName = original, originalName
 		sourceType = http.DetectContentType(source)
@@ -467,29 +468,32 @@ const zipSignature = "PK\x03\x04"
 
 var errUndecodable = api.Err(415, "ATTACHMENT_UNSUPPORTED", "The image could not be decoded")
 
-func (at *Service) Preprocess(ctx context.Context, filename string, data []byte) (domain.Attachment, error) {
+// Preprocess converts an upload to the attachment a turn sends, and is the
+// file the upload keeps: the file itself, or the JPEG a HEIC photo converts
+// to, which the attachment then names.
+func (at *Service) Preprocess(ctx context.Context, filename string, data []byte) (domain.Attachment, []byte, error) {
 	ext := strings.ToLower(filepath.Ext(filename))
 	group := attachmentGroup(filename)
 	if group == nil && sniffsAsText(data) {
 		group = &TextUploads
 	}
 	if group == nil {
-		return domain.Attachment{}, errUnsupportedType
+		return domain.Attachment{}, nil, errUnsupportedType
 	}
 	descriptor := domain.Attachment{Kind: group.kind, FileName: filename, MimeType: http.DetectContentType(data), Size: new(int64(len(data)))}
 	if len(data) > group.MaxBytes {
-		return domain.Attachment{}, api.Err(413, "ATTACHMENT_TOO_LARGE", "The file exceeds the size limit for its type")
+		return domain.Attachment{}, nil, api.Err(413, "ATTACHMENT_TOO_LARGE", "The file exceeds the size limit for its type")
 	}
 	switch group {
 	case &TextUploads:
 		if bytes.ContainsRune(data, 0) {
-			return domain.Attachment{}, api.Err(415, "ATTACHMENT_UNSUPPORTED", "Text uploads must contain UTF-8 text")
+			return domain.Attachment{}, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "Text uploads must contain UTF-8 text")
 		}
 		// As the web client read text, what is not UTF-8 reads as U+FFFD,
 		// which can make the text longer than the file.
 		descriptor.TextContent = strings.ToValidUTF8(string(data), string(utf8.RuneError))
 		if len(descriptor.TextContent) > group.maxContent() {
-			return domain.Attachment{}, api.Err(413, "ATTACHMENT_TOO_LARGE", "The file exceeds the size limit for its type")
+			return domain.Attachment{}, nil, api.Err(413, "ATTACHMENT_TOO_LARGE", "The file exceeds the size limit for its type")
 		}
 		if m := mime.TypeByExtension(ext); m != "" {
 			descriptor.MimeType = m
@@ -497,16 +501,21 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 	case &ImageUploads:
 		copies, err := convert.MakeCopies(ctx, data)
 		if err != nil {
-			return domain.Attachment{}, errUnconvertible
+			return domain.Attachment{}, nil, errUnconvertible
 		}
 		descriptor.Base64, descriptor.Thumbnail = base64.StdEncoding.EncodeToString(copies.Model), base64.StdEncoding.EncodeToString(copies.Thumbnail)
+		if copies.Converted != nil {
+			descriptor.FileName = strings.TrimSuffix(filename, filepath.Ext(filename)) + convertedExt
+			descriptor.MimeType, descriptor.Size = http.DetectContentType(copies.Converted), new(int64(len(copies.Converted)))
+			return descriptor, copies.Converted, nil
+		}
 	case &documentUploads:
 		if !bytes.HasPrefix(data, []byte(cmp.Or(documentSignatures[ext], zipSignature))) {
-			return domain.Attachment{}, api.Err(415, "ATTACHMENT_UNSUPPORTED", "The file contents do not match the document type")
+			return domain.Attachment{}, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "The file contents do not match the document type")
 		}
 		result, err := at.Convert(ctx, filename, data)
 		if err != nil {
-			return domain.Attachment{}, err
+			return domain.Attachment{}, nil, err
 		}
 		// The converter answers with the document, or with it nested.
 		type conversion struct {
@@ -519,7 +528,7 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 		}
 		var mistyped *json.UnmarshalTypeError
 		if err := json.Unmarshal(result, &converted); err != nil && !errors.As(err, &mistyped) {
-			return domain.Attachment{}, api.Err(502, "UPSTREAM_REFUSED", "Invalid document response")
+			return domain.Attachment{}, nil, api.Err(502, "UPSTREAM_REFUSED", "Invalid document response")
 		}
 		document := converted.conversion
 		if converted.Document != nil {
@@ -532,11 +541,11 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 	case &audioUploads:
 		text, err := at.transcribe(ctx, filename, data)
 		if err != nil {
-			return domain.Attachment{}, err
+			return domain.Attachment{}, nil, err
 		}
 		descriptor.TextContent = text
 	}
-	return descriptor, nil
+	return descriptor, data, nil
 }
 
 // ResizeImage is an image's copy for models and its thumbnail, which the
@@ -546,10 +555,14 @@ func ResizeImage(ctx context.Context, data []byte) ([]byte, []byte, error) {
 	if err != nil {
 		return nil, nil, errUnconvertible
 	}
+	clear(copies.Converted)
 	return copies.Model, copies.Thumbnail, nil
 }
 
 var errUnconvertible = api.Err(415, "ATTACHMENT_UNSUPPORTED", "The image cannot be decoded within the pixel limit")
+
+// A HEIC photo's JPEG is named as the photo, with convertedExt.
+const convertedExt = ".jpg"
 
 // The document service queues conversions itself and answers a full queue
 // with a delay, which a conversion waits out while it fits the deadline.

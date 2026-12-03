@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"slices"
 
+	"github.com/gen2brain/h265/heic"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
@@ -17,32 +18,52 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-// The copies of an image are JPEGs of copyQuality.
-const copyQuality = 85
+// The copies of an image are JPEGs of copyQuality; a HEIC photo, which is
+// kept as the JPEG it converts to, is converted at convertedQuality.
+const (
+	copyQuality      = 85
+	convertedQuality = 90
+)
 
 // remoteFormats are the formats a fetched image may be in.
 var remoteFormats = []string{"png", "jpeg", "gif", "webp"}
 
 var errRefused = errors.New("the image is not one the mode takes")
 
-// size is an image's width and height, read from its header.
+// size is an image's width and height, read from its header. A HEIC photo is
+// refused: only an upload converts one.
 func size(input []byte) ([]byte, error) {
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(input))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(input))
+	if err != nil || format == "heic" || cfg.Width < 1 || cfg.Height < 1 {
 		return nil, errRefused
 	}
 	return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(cfg.Width)), uint32(cfg.Height)), nil
 }
 
-// copies are the copy of an image models read and its thumbnail, each after
-// its length.
+// copies are the copy of an image models read and its thumbnail, and for a
+// HEIC photo the JPEG it converts to, each after its length. A HEIC photo's
+// primary image is turned upright as the photo says, and none of its metadata
+// is kept.
 func copies(input []byte) ([]byte, error) {
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(input))
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(input))
 	if err != nil || !within(cfg, convert.MaxImageDimension, convert.MaxImagePixels) {
 		return nil, errRefused
 	}
-	decoded, _, err := image.Decode(bytes.NewReader(input))
-	if err != nil {
+	var decoded image.Image
+	var converted []byte
+	if format == "heic" {
+		if !still(input) {
+			return nil, errRefused
+		}
+		photo, err := heic.Decode(bytes.NewReader(input), heic.Options{AutoRotate: true, FrameSizeLimit: convert.MaxImagePixels, Threads: decoderThreads})
+		if err != nil {
+			return nil, err
+		}
+		decoded = onWhite(photo, photo.Bounds())
+		if converted, err = encodeJPEG(decoded, convertedQuality); err != nil {
+			return nil, err
+		}
+	} else if decoded, _, err = image.Decode(bytes.NewReader(input)); err != nil {
 		return nil, err
 	}
 	model, err := encodeJPEG(scaled(decoded, convert.ModelImageSide), copyQuality)
@@ -53,7 +74,7 @@ func copies(input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return convert.AppendPart(convert.AppendPart(nil, model), thumbnail), nil
+	return convert.AppendPart(convert.AppendPart(convert.AppendPart(nil, model), thumbnail), converted), nil
 }
 
 // remote is a fetched image as a PNG no larger than a fetched image may be,
@@ -113,6 +134,30 @@ func encodeJPEG(img image.Image, quality int) ([]byte, error) {
 	var b bytes.Buffer
 	err := jpeg.Encode(&b, img, &jpeg.Options{Quality: quality})
 	return b.Bytes(), err
+}
+
+// still reports whether a HEIC photo's top-level boxes walk as the decoder
+// walks them and hold no image sequence, which the decoder would read in place
+// of a still it cannot.
+func still(photo []byte) bool {
+	size := uint64(len(photo))
+	for off := uint64(0); off+8 <= size; {
+		box, head := uint64(binary.BigEndian.Uint32(photo[off:])), uint64(8)
+		switch box {
+		case 0:
+			box = size - off
+		case 1:
+			if off+16 > size {
+				return false
+			}
+			box, head = binary.BigEndian.Uint64(photo[off+8:]), 16
+		}
+		if box < head || box > size-off || string(photo[off+4:off+8]) == "moov" {
+			return false
+		}
+		off += box
+	}
+	return true
 }
 
 type boundedImage struct{ buffer bytes.Buffer }

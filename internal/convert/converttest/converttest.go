@@ -12,14 +12,15 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 )
 
-// converterPackage is the converter's main package.
+// converterPackage is the converter's main package, which the image builds
+// with the noasm tag.
 const converterPackage = "github.com/tinfoilsh/confidential-tinfoil-harness/cmd/image-convert"
 
 // Build builds the converter into dir with the go command the tests run under,
 // which keeps their GOFLAGS, and is where it is.
 func Build(dir string) (string, error) {
 	path := filepath.Join(dir, convert.Program)
-	build := exec.Command("go", "build", "-o", path, converterPackage)
+	build := exec.Command("go", "build", "-tags", "noasm", "-o", path, converterPackage)
 	if out, err := build.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("build the image converter: %v\n%s", err, out)
 	}

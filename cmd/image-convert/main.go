@@ -14,11 +14,15 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 )
 
-// A conversion runs on one processor, so it takes one core at most.
-const processors = 1
+// A conversion runs on one processor, and the HEIC decoder on one goroutine,
+// so a conversion takes one core at most.
+const (
+	processors     = 1
+	decoderThreads = 1
+)
 
 // Within the limits, a conversion maps at most about 1.4 GiB, for a 40 MP
-// 16-bit TIFF.
+// 16-bit TIFF, and 950 MiB for a 40 MP 10-bit HEIC photo turned a quarter.
 // The collector works to stay under softMemoryBytes, and an allocation past
 // hardMemoryBytes ends the process. The kernel counts memory the runtime maps
 // over address space it reserved once it is mapped, so the process may end a
