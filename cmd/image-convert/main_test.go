@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -77,23 +76,6 @@ func TestTheLargestImageConvertsWithinTheLimits(t *testing.T) {
 	}
 }
 
-// extentsBomb is a HEIC whose item locations give one item entries of 65,535
-// extents each, written in no bytes. The HEIC decoder holds 16 bytes for each
-// extent, about a MiB for each entry, before it finds the file unreadable.
-func extentsBomb(entries int) []byte {
-	box := func(kind string, payload ...[]byte) []byte {
-		body := bytes.Join(payload, nil)
-		return append(binary.BigEndian.AppendUint32(nil, uint32(8+len(body))), append([]byte(kind), body...)...)
-	}
-	locations := []byte{1, 0, 0, 0, 0, 0}
-	locations = binary.BigEndian.AppendUint16(locations, uint16(entries))
-	for range entries {
-		locations = append(locations, 0, 1, 0, 0, 0, 0, 0xff, 0xff)
-	}
-	fullBox := []byte{0, 0, 0, 0}
-	return append(box("ftyp", []byte("heic\x00\x00\x00\x00mif1heic")), box("meta", fullBox, box("pitm", fullBox, []byte{0, 1}), box("iloc", locations))...)
-}
-
 // A file that drives the decoder past the memory limit ends the converter
 // there, rather than once it holds the 4 GiB its 32 KiB ask for. Only Linux
 // enforces the limit. The kernel counts memory the runtime maps over address
@@ -103,7 +85,7 @@ func TestAMemoryBombEndsAtTheLimit(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the hard memory limit is a Linux resource limit")
 	}
-	_, took, state := converted(t, convert.ModeCopies, extentsBomb(4096))
+	_, took, state := converted(t, convert.ModeCopies, converttest.ExtentsBomb(4096))
 	if held := state.SysUsage().(*syscall.Rusage).Maxrss << 10; state.Success() || held >= 2*hardMemoryBytes {
 		t.Fatalf("a memory bomb: %v after %v, holding %d MiB", state, took, held>>20)
 	}

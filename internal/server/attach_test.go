@@ -745,23 +745,6 @@ func TestAHEICTheHarnessCannotConvertIsRefused(t *testing.T) {
 	}
 }
 
-// extentsBomb is a HEIC whose item locations give one item entries of 65,535
-// extents each, written in no bytes. The HEIC decoder holds 16 bytes for each
-// extent, about a MiB for each entry, before it finds the file unreadable.
-func extentsBomb(entries int) []byte {
-	box := func(kind string, payload ...[]byte) []byte {
-		body := bytes.Join(payload, nil)
-		return append(binary.BigEndian.AppendUint32(nil, uint32(8+len(body))), append([]byte(kind), body...)...)
-	}
-	locations := []byte{1, 0, 0, 0, 0, 0}
-	locations = binary.BigEndian.AppendUint16(locations, uint16(entries))
-	for range entries {
-		locations = append(locations, 0, 1, 0, 0, 0, 0, 0xff, 0xff)
-	}
-	fullBox := []byte{0, 0, 0, 0}
-	return append(box("ftyp", []byte("heic\x00\x00\x00\x00mif1heic")), box("meta", fullBox, box("pitm", fullBox, []byte{0, 1}), box("iloc", locations))...)
-}
-
 // The harness decodes no image's pixels itself: the converter decodes each
 // in a process of its own, so an image that drives it into exhausting memory
 // leaves the harness's memory as it was, and a converter that hangs or writes
@@ -783,7 +766,7 @@ func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
 	const harnessAllocation = 32 << 20
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	refused, took := refusal("IMG_2173.HEIC", extentsBomb(64))
+	refused, took := refusal("IMG_2173.HEIC", converttest.ExtentsBomb(64))
 	runtime.ReadMemStats(&after)
 	if refused.Message != unconvertible || after.TotalAlloc-before.TotalAlloc > harnessAllocation || took > convert.Deadline {
 		t.Fatalf("a HEIC that exhausts its decoder: %+v after %v, the harness allocating %d MiB", refused, took, (after.TotalAlloc-before.TotalAlloc)>>20)

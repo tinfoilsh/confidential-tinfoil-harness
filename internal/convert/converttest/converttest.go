@@ -3,6 +3,8 @@
 package converttest
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,6 +40,23 @@ func Fake(t testing.TB, script string) {
 	saved := convert.Path
 	convert.Path = path
 	t.Cleanup(func() { convert.Path = saved })
+}
+
+// ExtentsBomb is a HEIC whose item locations give one item entries of 65,535
+// extents each, written in no bytes. The HEIC decoder holds 16 bytes for each
+// extent, about a MiB for each entry, before it finds the file unreadable.
+func ExtentsBomb(entries int) []byte {
+	box := func(kind string, payload ...[]byte) []byte {
+		body := bytes.Join(payload, nil)
+		return append(binary.BigEndian.AppendUint32(nil, uint32(8+len(body))), append([]byte(kind), body...)...)
+	}
+	locations := []byte{1, 0, 0, 0, 0, 0}
+	locations = binary.BigEndian.AppendUint16(locations, uint16(entries))
+	for range entries {
+		locations = append(locations, 0, 1, 0, 0, 0, 0, 0xff, 0xff)
+	}
+	fullBox := []byte{0, 0, 0, 0}
+	return append(box("ftyp", []byte("heic\x00\x00\x00\x00mif1heic")), box("meta", fullBox, box("pitm", fullBox, []byte{0, 1}), box("iloc", locations))...)
 }
 
 // Main builds the converter, points the harness at it, and runs the tests.
