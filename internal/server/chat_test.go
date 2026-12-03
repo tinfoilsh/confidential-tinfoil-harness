@@ -2175,6 +2175,30 @@ func TestToolCapEndsWithOneTurnWithoutTools(t *testing.T) {
 	}
 }
 
+func TestCallsPastAResponsesCapAreDropped(t *testing.T) {
+	var flood strings.Builder
+	for index := range engine.MaxToolCalls + 1 {
+		flood.WriteString(toolCallChunk(index, "clock-"+strconv.Itoa(index), "render_clock", `{}`))
+	}
+	sent := make(chan []any, 1)
+	h, _, key := testChatHarness(t, toolTurns(flood.String(), sent))
+	h.models.Catalog.Get().EnabledWidgets = []string{"render_clock"}
+	in := sendInput(key)
+	in["widgets"] = []any{"render_clock"}
+	started := 0
+	for _, e := range finishedRun(t, h, "/v1/threads/turn", in) {
+		if e.Type == "TOOL_CALL_START" {
+			started++
+		}
+	}
+	messages := <-sent
+	last := "clock-" + strconv.Itoa(engine.MaxToolCalls-1)
+	past := "clock-" + strconv.Itoa(engine.MaxToolCalls)
+	if started != engine.MaxToolCalls || toolMessage(messages, last) == "" || toolMessage(messages, past) != "" {
+		t.Fatalf("%d calls were shown, and the model read %q of the last and %q past the cap", started, toolMessage(messages, last), toolMessage(messages, past))
+	}
+}
+
 func TestToolFailuresReachTheCallerOpaquely(t *testing.T) {
 	serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "upstream secret detail"}}}, nil

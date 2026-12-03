@@ -137,7 +137,7 @@ func TestBrowserToolsRoundTripAndReplay(t *testing.T) {
 	if rows.calls != 0 {
 		t.Fatalf("browser run persisted a local chat: %d writes", rows.calls)
 	}
-	conformance(t, "browser", "A device chat executes two browser tools, one a model turn, returning each observation before the model's next turn.", framesOf(t, w.Body.Bytes()), metadata.Thread)
+	conformance(t, "browser", "A device chat executes two browser tools, one per model turn, returning each observation before the model's next turn.", framesOf(t, w.Body.Bytes()), metadata.Thread)
 }
 
 func TestBrowserCancellationRejectsLateResults(t *testing.T) {

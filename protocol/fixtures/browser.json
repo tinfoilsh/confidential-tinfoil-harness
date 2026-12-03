@@ -1,5 +1,5 @@
 {
-  "description": "A device chat executes two browser tools, one a model turn, returning each observation before the model's next turn.",
+  "description": "A device chat executes two browser tools, one per model turn, returning each observation before the model's next turn.",
   "frames": [
     {
       "id": 0,

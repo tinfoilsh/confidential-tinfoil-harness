@@ -26,8 +26,8 @@ const (
 	// A tool result is bounded twice: what the model reads back, what the caller sees.
 	MaxToolOutput = 30000
 	maxSSEEvent   = 1 << 22
-	// maxToolCalls bounds the calls one model turn may open.
-	maxToolCalls = 128
+	// MaxToolCalls bounds the calls one model turn may open.
+	MaxToolCalls = 128
 
 	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
 	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
@@ -465,7 +465,7 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 				return nil, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model stream contains an invalid tool call")
 			}
 			// Calls past the cap are dropped, as if the model never made them.
-			if called.Index >= maxToolCalls {
+			if called.Index >= MaxToolCalls {
 				continue
 			}
 			calls = announce(out, message, calls, called, widgets)
