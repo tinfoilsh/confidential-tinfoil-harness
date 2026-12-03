@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -366,16 +365,23 @@ func (s *Store) ProjectPage(ctx context.Context, p *auth.Principal, key auth.Con
 	if err != nil {
 		return nil, "", err
 	}
-	activity := make(map[string]*time.Time, len(listed))
-	for _, row := range listed {
-		activity[row.ID] = row.ActivityAt
+	// A row fetched again comes after the others, so the rows are put back
+	// in the order listed.
+	opened := make(map[string]*domain.StoredRow, len(rows))
+	for i := range rows {
+		opened[rows[i].ID] = &rows[i]
 	}
 	projects := make([]domain.ListedProject, 0, len(rows))
-	for i := range rows {
+	for _, revision := range listed {
+		row, ok := opened[revision.ID]
+		if !ok {
+			continue
+		}
+		delete(opened, revision.ID)
 		// A project this harness cannot read is left out, as one the key cannot
 		// open is.
-		if project, err := domain.ReadProject(&rows[i]); err == nil {
-			projects = append(projects, project.Listed(activity[project.ID]))
+		if project, err := domain.ReadProject(row); err == nil {
+			projects = append(projects, project.Listed(revision.ActivityAt))
 		}
 	}
 	return projects, next, nil

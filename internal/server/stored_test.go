@@ -697,7 +697,8 @@ func TestChatsListByTheirLatestActivityOrByWhenTheyWereCreated(t *testing.T) {
 // when that was for each project: the time the control plane reports for
 // it, in UTC, or when the project was last updated where the control plane
 // reports none, as an older one does. A project the key cannot open is
-// left out without another taking its time.
+// left out without another taking its time, and one the control plane
+// serves only when asked again keeps its place.
 func TestProjectsListByTheirLatestActivity(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	// The rows are stored at the control plane, which orders the list.
@@ -721,6 +722,7 @@ func TestProjectsListByTheirLatestActivity(t *testing.T) {
 	for id, at := range reported {
 		rows.cp.Blobs[cpstub.Key("project", id)].ActivityAt = &at
 	}
+	rows.cp.GetBlobFailures[cpstub.Key("project", taxes.ID)] = []int{http.StatusServiceUnavailable}
 	rows.cp.Mu.Unlock()
 	var page struct {
 		Projects []domain.ListedProject `json:"projects"`
