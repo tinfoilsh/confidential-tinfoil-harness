@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -2353,18 +2354,60 @@ func TestCutModelStreamDoesNotCompleteItsToolCall(t *testing.T) {
 	}
 }
 
-func TestBusySlotTellsTheClientWhenToRetry(t *testing.T) {
-	slots := make(chan struct{}, 1)
-	slots <- struct{}{}
-	w := httptest.NewRecorder()
-	boundedHandler(slots, func(http.ResponseWriter, *http.Request) { t.Error("ran without a free slot") })(w, httptest.NewRequest("POST", "/v1/attachments/upload", nil))
-	var body struct {
-		Error api.Error `json:"error"`
-	}
-	json.Unmarshal(w.Body.Bytes(), &body)
-	if w.Code != 503 || w.Header().Get("Retry-After") != "5" || body.Error.RetryAfter != 5 {
-		t.Fatalf("HTTP %d Retry-After %q: %s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
-	}
+// An upload that finds every slot taken waits for one: it runs once a slot
+// frees within the wait, is told when to retry once the wait runs out, and
+// is not answered, nor takes a slot later, when its client leaves first.
+func TestAnUploadWaitsForABusySlotBeforeItIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slots := make(chan struct{}, 1)
+		slots <- struct{}{}
+		ran := make(chan struct{}, 3)
+		handler := boundedHandler(slots, uploadSlotWait, func(http.ResponseWriter, *http.Request) { ran <- struct{}{} })
+		// serve sends an upload and returns once it waits or has ended.
+		serve := func(ctx context.Context) (*httptest.ResponseRecorder, chan struct{}) {
+			w, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				handler(w, httptest.NewRequestWithContext(ctx, "POST", "/v1/attachments/upload", nil))
+			}()
+			synctest.Wait()
+			return w, done
+		}
+
+		_, done := serve(t.Context())
+		select {
+		case <-done:
+			t.Fatal("an upload ended without waiting for a busy slot")
+		default:
+		}
+		<-slots
+		<-done
+		if len(ran) != 1 || len(slots) != 0 {
+			t.Fatalf("an upload whose slot freed while it waited ran %d times and left %d slots held", len(ran), len(slots))
+		}
+
+		slots <- struct{}{}
+		start := time.Now()
+		w, done := serve(t.Context())
+		<-done
+		var body struct {
+			Error api.Error `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &body)
+		if len(ran) != 1 || time.Since(start) != uploadSlotWait || w.Code != 503 || w.Header().Get("Retry-After") != "5" || body.Error.RetryAfter != 5 {
+			t.Fatalf("an upload refused after %v, having run %d times: HTTP %d Retry-After %q: %s", time.Since(start), len(ran), w.Code, w.Header().Get("Retry-After"), w.Body.String())
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		w, done = serve(ctx)
+		cancel()
+		<-done
+		<-slots
+		synctest.Wait()
+		if len(ran) != 1 || w.Body.Len() != 0 || len(slots) != 0 {
+			t.Fatalf("an upload whose client left ran %d times, answered %q and left %d slots held", len(ran), w.Body.String(), len(slots))
+		}
+	})
 }
 
 // testAuth checks callers as the test harness does, against the control

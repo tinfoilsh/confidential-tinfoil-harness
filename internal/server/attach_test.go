@@ -417,6 +417,34 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 	}
 }
 
+// An upload refuses an image longer on one side than it may resize before
+// decoding it, and resizes one of that length.
+func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	const longestSide = 65_535
+	for _, size := range []image.Point{{1, longestSide + 1}, {longestSide + 1, 1}} {
+		w := uploadRoute(h, "/v1/attachments/upload", "long.png", declaredPNG(size.X, size.Y), nil, "alice")
+		var refused struct {
+			Error api.Error `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &refused)
+		if w.Code != 415 || refused.Error.Code != "ATTACHMENT_UNSUPPORTED" || !strings.Contains(refused.Error.Message, "pixel limit") {
+			t.Errorf("an image of %dx%d: HTTP %d %s", size.X, size.Y, w.Code, w.Body.String())
+		}
+	}
+	var source bytes.Buffer
+	png.Encode(&source, image.NewGray(image.Rect(0, 0, 1, longestSide)))
+	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", source.Bytes(), nil, "alice")
+	var uploaded struct {
+		Attachment domain.Attachment `json:"attachment"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &uploaded)
+	modelCopy, _ := base64.StdEncoding.DecodeString(uploaded.Attachment.Base64)
+	if config, _, err := image.DecodeConfig(bytes.NewReader(modelCopy)); err != nil || config.Width != 1 || config.Height != 1536 {
+		t.Fatalf("an image of 1x%d: HTTP %d, a copy for models of %+v: %v", longestSide, w.Code, config, err)
+	}
+}
+
 // An image keeps one form from its upload to every place a chat holds or
 // shows it: the upload's descriptor carries the copy models read, a stored
 // chat keeps that copy in its blob, and views and device chats name the
@@ -468,8 +496,8 @@ func TestAnImageKeepsOneFormFromUploadToView(t *testing.T) {
 
 // An upload whose body stops arriving is ended once it has sent nothing for
 // a while, freeing its slot, so uploads stalled on every slot do not refuse
-// the uploads after them; one whose body keeps arriving, however slowly, is
-// served.
+// the uploads after them, which wait for a slot to free; one whose body keeps
+// arriving, however slowly, is served.
 func TestStalledUploadsFreeTheirSlots(t *testing.T) {
 	idle := attach.UploadIdle
 	attach.UploadIdle = 500 * time.Millisecond
@@ -478,22 +506,33 @@ func TestStalledUploadsFreeTheirSlots(t *testing.T) {
 	server := httptest.NewServer(h.routes())
 	t.Cleanup(server.Close)
 
-	stalled := make([]net.Conn, cap(uploadSlots))
-	for i := range stalled {
-		stalled[i] = postRaw(t, server, "/v1/attachments/upload", "multipart/form-data; boundary=stall", 64<<10)
-		fmt.Fprintf(stalled[i], "--stall\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\n\r\n%s", strings.Repeat("x", 4<<10))
-	}
-	for _, conn := range stalled {
-		if r, body := rawResponse(t, conn); r.StatusCode != http.StatusRequestTimeout || !strings.Contains(body, "REQUEST_TIMEOUT") {
-			t.Fatalf("a stalled upload: HTTP %d %s", r.StatusCode, body)
-		}
-	}
-
 	var form bytes.Buffer
 	writer := multipart.NewWriter(&form)
 	file, _ := writer.CreateFormFile("file", "notes.txt")
 	file.Write([]byte("remember the blue door"))
 	writer.Close()
+
+	stalled := make([]net.Conn, cap(uploadSlots))
+	for i := range stalled {
+		stalled[i] = postRaw(t, server, "/v1/attachments/upload", "multipart/form-data; boundary=stall", 64<<10)
+		fmt.Fprintf(stalled[i], "--stall\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\n\r\n%s", strings.Repeat("x", 4<<10))
+	}
+	for start := time.Now(); len(uploadSlots) < cap(uploadSlots); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("stalled uploads hold %d of %d slots", len(uploadSlots), cap(uploadSlots))
+		}
+	}
+	waiting := postRaw(t, server, "/v1/attachments/upload", writer.FormDataContentType(), form.Len())
+	waiting.Write(form.Bytes())
+	for _, conn := range stalled {
+		if r, body := rawResponse(t, conn); r.StatusCode != http.StatusRequestTimeout || !strings.Contains(body, "REQUEST_TIMEOUT") {
+			t.Fatalf("a stalled upload: HTTP %d %s", r.StatusCode, body)
+		}
+	}
+	if r, body := rawResponse(t, waiting); r.StatusCode != 200 || !strings.Contains(body, "remember the blue door") {
+		t.Fatalf("an upload sent while uploads stalled on every slot: HTTP %d %s", r.StatusCode, body)
+	}
+
 	slow := postRaw(t, server, "/v1/attachments/upload", writer.FormDataContentType(), form.Len())
 	body := form.Bytes()
 	for piece := (len(body) + 7) / 8; len(body) > 0; body = body[min(piece, len(body)):] {

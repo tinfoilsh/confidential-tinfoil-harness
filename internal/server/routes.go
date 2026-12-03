@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -44,6 +45,9 @@ type routeSpec struct {
 const (
 	remoteImagePath   = "/v1/metadata/image"
 	maxImageResponses = 16
+	// A remote image does not wait for a slot: its fetch alone may take half
+	// the time its client gives it.
+	imageResponseWait = 0
 )
 
 var imageResponseSlots = make(chan struct{}, maxImageResponses)
@@ -71,16 +75,16 @@ var contractCheck func(http.Handler) http.Handler
 // handlers are every route the harness serves, by method and path.
 func (h *harness) handlers() map[string]http.HandlerFunc {
 	handlers := map[string]http.HandlerFunc{
-		"POST " + remoteImagePath:              boundedHandler(imageResponseSlots, h.jsonRoute(routeSpec{remoteImagePath, true, false, decoded(h.attachments.Image)})),
+		"POST " + remoteImagePath:              boundedHandler(imageResponseSlots, imageResponseWait, h.jsonRoute(routeSpec{remoteImagePath, true, false, decoded(h.attachments.Image)})),
 		"GET /healthz":                         func(w http.ResponseWriter, r *http.Request) { api.Respond(w, api.Object{"ok": true}, nil) },
 		"POST /v1/threads/turn":                h.engine.HandleTurn,
 		"POST /v1/threads/import":              h.engine.HandleThreadImport,
 		"POST /v1/threads/follow":              h.engine.HandleFollow,
 		"POST /v1/threads/upgrade":             h.handleUpgrade,
 		"POST /v1/speech":                      h.attachments.HandleSpeech,
-		"POST /v1/attachments/upload":          boundedHandler(uploadSlots, h.attachments.HandleUpload),
-		"POST /v1/projects/documents/upload":   boundedHandler(uploadSlots, h.attachments.HandleUpload),
-		"POST /v1/transcriptions":              boundedHandler(uploadSlots, h.attachments.HandleUpload),
+		"POST /v1/attachments/upload":          boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
+		"POST /v1/projects/documents/upload":   boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
+		"POST /v1/transcriptions":              boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
 		"POST /v1/import":                      h.archives.HandleImport,
 		"POST /v1/export":                      h.archives.HandleExport,
 		"POST /v1/attachments/get":             h.attachments.HandleAttachmentGet,
@@ -208,21 +212,44 @@ func (h *harness) runOperation(handler jsonEndpoint) http.HandlerFunc {
 	}
 }
 
-var uploadSlots = make(chan struct{}, 4)
+// An upload holds at most about 1.5 GiB at once: an image of the most pixels
+// uploads take, decoded whole, with what resizing it takes (most for a square
+// 16-bit TIFF), beside the files it was sent with. maxUploads of them hold
+// about 24 GiB of the enclave's 64, which leaves the rest of the harness and
+// its sidecars room; twice as many would not.
+const maxUploads = 16
 
-func boundedHandler(slots chan struct{}, handler http.HandlerFunc) http.HandlerFunc {
+var uploadSlots = make(chan struct{}, maxUploads)
+
+// An upload that finds every slot taken waits up to uploadSlotWait for one
+// to free, longer than an ordinary upload holds one and far shorter than
+// clients give an upload, before it is refused.
+const uploadSlotWait = 10 * time.Second
+
+// boundedHandler runs handler in one of slots, waiting up to wait for one to
+// free. A request that finds none in time is told when to retry; one whose
+// client leaves first is not answered.
+func boundedHandler(slots chan struct{}, wait time.Duration, handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case slots <- struct{}{}:
-			defer func() { <-slots }()
 		case <-r.Context().Done():
 			return
 		default:
-			e := api.Err(503, "UPSTREAM_REFUSED", "The service is at capacity; retry shortly")
-			e.RetryAfter = 5
-			api.Respond(w, nil, e)
-			return
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case slots <- struct{}{}:
+			case <-r.Context().Done():
+				return
+			case <-timer.C:
+				e := api.Err(503, "UPSTREAM_REFUSED", "The service is at capacity; retry shortly")
+				e.RetryAfter = 5
+				api.Respond(w, nil, e)
+				return
+			}
 		}
+		defer func() { <-slots }()
 		handler(w, r)
 	}
 }
