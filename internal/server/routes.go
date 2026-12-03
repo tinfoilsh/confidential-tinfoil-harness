@@ -213,11 +213,10 @@ func (h *harness) runOperation(handler jsonEndpoint) http.HandlerFunc {
 }
 
 // An upload holds at most about 1.5 GiB at once: an image of the most pixels
-// uploads take, decoded whole, with what resizing it takes (most for a 16-bit
-// TIFF), beside the files it was sent with. maxUploads of them hold about
-// 24 GiB of the enclave's 64, which leaves the rest of the harness and its
-// sidecars room; twice as many would not. Resizing a long, thin image takes
-// more.
+// uploads take, decoded whole, with what resizing it takes (most for a square
+// 16-bit TIFF), beside the files it was sent with. maxUploads of them hold
+// about 24 GiB of the enclave's 64, which leaves the rest of the harness and
+// its sidecars room; twice as many would not.
 const maxUploads = 16
 
 var uploadSlots = make(chan struct{}, maxUploads)

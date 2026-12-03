@@ -47,6 +47,10 @@ const MaxUploadBytes = 33 << 20
 const maxTextBytes = 50 << 20
 const maxImagePixels = 40_000_000
 
+// Resizing an image takes buffers that grow with its length as well as its
+// pixels, so no side of an image may be longer than maxImageSide.
+const maxImageSide = 16_384
+
 // An image is kept as the copy models read, no longer on either side than
 // modelImageSide, with a thumbnail no longer than thumbnailSide.
 const (
@@ -545,7 +549,7 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 }
 func ResizeImage(data []byte) ([]byte, []byte, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || max(cfg.Width, cfg.Height) > maxImageSide || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
 		return nil, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "The image cannot be decoded within the pixel limit")
 	}
 	im, _, err := image.Decode(bytes.NewReader(data))

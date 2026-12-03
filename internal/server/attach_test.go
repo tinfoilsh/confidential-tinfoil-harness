@@ -417,6 +417,32 @@ func TestATurnResizesNoMorePixelsThanOneImageHolds(t *testing.T) {
 	}
 }
 
+// An upload refuses an image longer on one side than it may resize before
+// decoding it, and resizes one of that length.
+func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	const longestSide = 16_384
+	w := uploadRoute(h, "/v1/attachments/upload", "tall.png", declaredPNG(1, longestSide+1), nil, "alice")
+	var refused struct {
+		Error api.Error `json:"error"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &refused)
+	if w.Code != 415 || refused.Error.Code != "ATTACHMENT_UNSUPPORTED" || !strings.Contains(refused.Error.Message, "pixel limit") {
+		t.Fatalf("an image of 1x%d: HTTP %d %s", longestSide+1, w.Code, w.Body.String())
+	}
+	var source bytes.Buffer
+	png.Encode(&source, image.NewGray(image.Rect(0, 0, 1, longestSide)))
+	w = uploadRoute(h, "/v1/attachments/upload", "tall.png", source.Bytes(), nil, "alice")
+	var uploaded struct {
+		Attachment domain.Attachment `json:"attachment"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &uploaded)
+	modelCopy, _ := base64.StdEncoding.DecodeString(uploaded.Attachment.Base64)
+	if config, _, err := image.DecodeConfig(bytes.NewReader(modelCopy)); err != nil || config.Width != 1 || config.Height != 1536 {
+		t.Fatalf("an image of 1x%d: HTTP %d, a copy for models of %+v: %v", longestSide, w.Code, config, err)
+	}
+}
+
 // An image keeps one form from its upload to every place a chat holds or
 // shows it: the upload's descriptor carries the copy models read, a stored
 // chat keeps that copy in its blob, and views and device chats name the
