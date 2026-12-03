@@ -51,7 +51,7 @@ type RowStore interface {
 	Pull(context.Context, *auth.Principal, auth.ContentKey, string, []string) ([]domain.StoredRow, map[string]error, error)
 	List(context.Context, *auth.Principal, auth.ContentKey, string, string, string, int) (Page, error)
 	// Revisions is one page of the rows List would open, unopened.
-	Revisions(context.Context, *auth.Principal, string, string, string, int) ([]Revision, string, error)
+	Revisions(context.Context, *auth.Principal, string, string, string, controlplane.ListSort, int) ([]Revision, string, error)
 	Push(context.Context, *auth.Principal, auth.ContentKey, string, *domain.StoredRow, string) (string, error)
 	// Remove deletes a row whatever its revision; a missing row is gone.
 	Remove(context.Context, *auth.Principal, auth.ContentKey, string, string) error
@@ -439,7 +439,7 @@ func (r *Rows) Load(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 // listStatus is one page of rows, newest first: a project's chats, or a
 // project's documents, or every row of a scope. It leaves deletes out,
 // which would otherwise page it and serve the same rows again.
-func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor, project string, limit int) ([]Revision, string, error) {
+func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor, project string, sort controlplane.ListSort, limit int) ([]Revision, string, error) {
 	if !seal.Scope(scope).Valid() {
 		return nil, "", api.Err(400, "BAD_REQUEST", "invalid scope")
 	}
@@ -450,7 +450,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 	if scope == "chat" {
 		chatsOf = project
 	}
-	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), chatsOf, "desc", true)
+	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), chatsOf, "desc", sort, true)
 	if err != nil {
 		return nil, "", FromControlplane(err)
 	}
@@ -478,7 +478,7 @@ func revisionIDs(listed []Revision) []string {
 func (r *Rows) IDs(ctx context.Context, p *auth.Principal, scope, project string) ([]string, error) {
 	all, cursor := []string{}, ""
 	for {
-		listed, next, err := r.listStatus(ctx, p, scope, cursor, project, ListStatusPage)
+		listed, next, err := r.listStatus(ctx, p, scope, cursor, project, controlplane.ListByActivity, ListStatusPage)
 		if err != nil {
 			return nil, err
 		}
@@ -493,16 +493,16 @@ func (r *Rows) IDs(ctx context.Context, p *auth.Principal, scope, project string
 	}
 }
 
-func (r *Rows) Revisions(ctx context.Context, p *auth.Principal, scope, cursor, project string, limit int) ([]Revision, string, error) {
+func (r *Rows) Revisions(ctx context.Context, p *auth.Principal, scope, cursor, project string, sort controlplane.ListSort, limit int) ([]Revision, string, error) {
 	if limit <= 0 || limit > maxListPage {
 		limit = defaultListPage
 	}
-	return r.listStatus(ctx, p, scope, cursor, project, limit)
+	return r.listStatus(ctx, p, scope, cursor, project, sort, limit)
 }
 
 func (r *Rows) List(ctx context.Context, p *auth.Principal, key auth.ContentKey, scope, cursor, project string, limit int) (Page, error) {
 	defer clear(key[:])
-	listed, next, err := r.Revisions(ctx, p, scope, cursor, project, limit)
+	listed, next, err := r.Revisions(ctx, p, scope, cursor, project, controlplane.ListByActivity, limit)
 	if err != nil {
 		return Page{}, err
 	}

@@ -592,13 +592,16 @@ func TestListStatusEncodesQuery(t *testing.T) {
 		if _, ok := r.URL.Query()["deletes"]; ok {
 			t.Errorf("deletes should be omitted unless left out: %q", r.URL.Query().Get("deletes"))
 		}
+		if _, ok := r.URL.Query()["sort"]; ok {
+			t.Errorf("sort should be omitted for the order listed unasked: %q", r.URL.Query().Get("sort"))
+		}
 		json.NewEncoder(w).Encode(ListStatusResponse{
 			Updates:    []BlobMeta{{ID: "a", ETag: "1", KeyID: strings.Repeat("a", 32)}},
 			NextCursor: "c2",
 		})
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.ListStatus(context.Background(), "chat", "c1", 50, Caller{JWT: "j", UserID: "user_x"}, "proj_1", "", false)
+	resp, err := c.ListStatus(context.Background(), "chat", "c1", 50, Caller{JWT: "j", UserID: "user_x"}, "proj_1", "", ListByActivity, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,7 +622,7 @@ func TestListStatusEncodesDirection(t *testing.T) {
 		json.NewEncoder(w).Encode(ListStatusResponse{})
 	})
 	c := NewClient(st.server.URL, nil)
-	if _, err := c.ListStatus(context.Background(), "project", "", 50, Caller{JWT: "j", UserID: "user_x"}, "", "desc", true); err != nil {
+	if _, err := c.ListStatus(context.Background(), "project", "", 50, Caller{JWT: "j", UserID: "user_x"}, "", "desc", ListByActivity, true); err != nil {
 		t.Fatal(err)
 	}
 }

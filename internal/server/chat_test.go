@@ -209,7 +209,7 @@ func (s *memoryRows) List(_ context.Context, p *auth.Principal, key auth.Content
 	}
 	return page, nil
 }
-func (s *memoryRows) Revisions(_ context.Context, p *auth.Principal, scope, _, project string, _ int) ([]store.Revision, string, error) {
+func (s *memoryRows) Revisions(_ context.Context, p *auth.Principal, scope, _, project string, _ controlplane.ListSort, _ int) ([]store.Revision, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++

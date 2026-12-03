@@ -576,3 +576,83 @@ func TestReadingAChatReportsTheCreationTimeItsRowLacks(t *testing.T) {
 		t.Fatalf("two reads reported the workspace creation times %+v and activity times %+v, and the person's own account %+v, want %+v once and nothing else", created, activity, personal, want)
 	}
 }
+
+// The chat list comes newest first by each chat's latest activity, or by
+// when each was created when asked, page after page, for the account and
+// for a project. An order the harness does not know is refused, and lists
+// nothing.
+func TestChatsListByTheirLatestActivityOrByWhenTheyWereCreated(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	// The rows are stored at the control plane, which orders the list.
+	keptAtControlplane(h)
+	var project domain.Project
+	if w := postRoute(h, "/v1/projects/create", api.Object{"key": keyBase64(key), "name": "Trip"}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &project) != nil {
+		t.Fatalf("project: HTTP %d %s", w.Code, w.Body)
+	}
+	// The chats were created in the order of their names, and each was
+	// last active in another; all but c are in the project.
+	chats := []struct {
+		id, created, active string
+		filed               bool
+	}{
+		{"a", "2025-01-01T00:00:00Z", "2025-08-01T00:00:00Z", true},
+		{"b", "2025-02-01T00:00:00Z", "2025-05-01T00:00:00Z", true},
+		{"c", "2025-03-01T00:00:00Z", "2025-07-01T00:00:00Z", false},
+		{"d", "2025-04-01T00:00:00Z", "2025-06-01T00:00:00Z", true},
+	}
+	for _, chat := range chats {
+		thread := searchTestThread(chat.id, "hello")
+		thread.CreatedAt, thread.Messages[0].CreatedAt = chat.created, chat.active
+		if w := postRoute(h, "/v1/threads/import", api.Object{"key": keyBase64(key), "threadId": chat.id, "thread": thread}, "alice"); w.Code != 200 {
+			t.Fatalf("storing %s: HTTP %d %s", chat.id, w.Code, w.Body)
+		}
+		if !chat.filed {
+			continue
+		}
+		if w := postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": chat.id, "projectId": project.ID}, "alice"); w.Code != 200 {
+			t.Fatalf("filing %s: HTTP %d %s", chat.id, w.Code, w.Body)
+		}
+	}
+	// listed are the chats a client pages through, two to a page.
+	listed := func(in api.Object) []string {
+		t.Helper()
+		in["key"], in["limit"] = keyBase64(key), 2
+		ids := []string{}
+		for len(ids) <= len(chats) {
+			var page struct {
+				Threads    []domain.ThreadSummary `json:"threads"`
+				NextCursor string                 `json:"nextCursor"`
+			}
+			w := postRoute(h, "/v1/threads/list", in, "alice")
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Threads) > 2 {
+				t.Fatalf("listing after %v: HTTP %d %s", ids, w.Code, w.Body)
+			}
+			for _, thread := range page.Threads {
+				ids = append(ids, thread.ID)
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			in["cursor"] = page.NextCursor
+		}
+		return ids
+	}
+	for _, tc := range []struct {
+		name string
+		in   api.Object
+		want []string
+	}{
+		{"with no order named", api.Object{}, []string{"a", "c", "d", "b"}},
+		{"by activity", api.Object{"sort": "activity"}, []string{"a", "c", "d", "b"}},
+		{"by creation", api.Object{"sort": "created"}, []string{"d", "c", "b", "a"}},
+		{"of the project by creation", api.Object{"sort": "created", "projectId": project.ID}, []string{"d", "b", "a"}},
+	} {
+		if got := listed(tc.in); !slices.Equal(got, tc.want) {
+			t.Errorf("the chats listed %s are %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	w := postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key), "sort": "title"}, "alice")
+	if answer := api.Obj(api.Parsed(w.Body.Bytes())); w.Code != http.StatusBadRequest || api.Obj(answer["error"])["code"] != "BAD_REQUEST" || answer["threads"] != nil {
+		t.Errorf("listing in an order the harness does not know: HTTP %d %s", w.Code, w.Body)
+	}
+}

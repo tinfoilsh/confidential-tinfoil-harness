@@ -13,6 +13,7 @@
 package cpstub
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -48,6 +49,9 @@ type Blob struct {
 	// ChatCreatedAt is when a chat's writes said it was created; nil when
 	// none did.
 	ChatCreatedAt *time.Time
+	// CreatedAt is when the row was first written, which is when a chat
+	// with no ChatCreatedAt lists as created.
+	CreatedAt time.Time
 	// AttachmentRefs is the attachments a chat's last write said it
 	// still names; nil when the write did not say.
 	AttachmentRefs []string
@@ -399,6 +403,9 @@ func (s *Store) SetBlob(scope, id string, blob Blob) {
 	if blob.UpdatedAt.IsZero() {
 		blob.UpdatedAt = time.Now().UTC()
 	}
+	if blob.CreatedAt.IsZero() {
+		blob.CreatedAt = blob.UpdatedAt
+	}
 	s.Blobs[Key(scope, id)] = &blob
 }
 
@@ -532,6 +539,7 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 			nextETag = blob.ETag + 1
 		}
 		stored := &Blob{ETag: nextETag, KeyID: r.Header.Get(controlplane.HeaderKeyID), Body: body, UpdatedAt: time.Now().UTC()}
+		stored.CreatedAt = stored.UpdatedAt
 		if blob != nil {
 			// A write that says nothing about the project leaves it as it is.
 			stored.ProjectIDSet, stored.ProjectID = blob.ProjectIDSet, blob.ProjectID
@@ -546,9 +554,9 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 			stored.ActivityAt = &activityAt
 		}
 		// A write that does not say when the chat was created keeps the
-		// time an earlier one gave.
+		// time an earlier one gave, and a row keeps when it was created.
 		if blob != nil {
-			stored.ChatCreatedAt = blob.ChatCreatedAt
+			stored.ChatCreatedAt, stored.CreatedAt = blob.ChatCreatedAt, blob.CreatedAt
 		}
 		if createdAt, err := time.Parse(time.RFC3339Nano, r.Header.Get(controlplane.HeaderChatCreatedAt)); err == nil {
 			stored.ChatCreatedAt = &createdAt
@@ -766,6 +774,8 @@ func (s *Store) handleBackfillChatCreatedAt(w http.ResponseWriter, r *http.Reque
 type listCursor struct {
 	At time.Time `json:"at"`
 	ID string    `json:"id"`
+	// Sort is the order the page was listed in, which the cursor continues.
+	Sort controlplane.ListSort `json:"sort"`
 }
 
 // handleListStatus lists a scope's rows, the last written first unless
@@ -782,11 +792,20 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, _ := strconv.Atoi(query.Get("limit"))
+	// As the control plane does, it lists by creation only chats, newest
+	// first and without their deletes, and refuses an order it does not
+	// know and a cursor another order issued.
+	order := controlplane.ListSort(cmp.Or(query.Get("sort"), string(controlplane.ListByActivity)))
+	byCreation := order == controlplane.ListByCreation
+	if order != controlplane.ListByActivity && !(byCreation && scope == "chat" && query.Get("direction") == "desc" && query.Get("deletes") == "omit") {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	var after *listCursor
 	if raw := query.Get("cursor"); raw != "" {
 		after = &listCursor{}
 		decoded, err := base64.RawURLEncoding.DecodeString(raw)
-		if err != nil || json.Unmarshal(decoded, after) != nil {
+		if err != nil || json.Unmarshal(decoded, after) != nil || after.Sort != order {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -811,6 +830,16 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		return b.UpdatedAt
 	}
+	if byCreation {
+		// Newest created first: a chat's creation time when it has one,
+		// else its row's, then id.
+		listedAt = func(b *Blob) time.Time {
+			if b.ChatCreatedAt != nil {
+				return *b.ChatCreatedAt
+			}
+			return b.CreatedAt
+		}
+	}
 	ascending := query.Get("direction") == "asc"
 	first := func(at time.Time, id string, other time.Time, otherID string) bool {
 		if !at.Equal(other) {
@@ -828,7 +857,7 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 	if limit > 0 && len(page) >= limit {
 		page = page[:limit]
 		last := page[len(page)-1]
-		raw, _ := json.Marshal(listCursor{listedAt(last.blob), last.id})
+		raw, _ := json.Marshal(listCursor{listedAt(last.blob), last.id, order})
 		next = base64.RawURLEncoding.EncodeToString(raw)
 	}
 	updates := []controlplane.BlobMeta{}

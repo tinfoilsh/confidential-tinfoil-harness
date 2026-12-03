@@ -86,11 +86,11 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		ProfileDefaults: domain.DefaultProfile(),
 		Composer:        attach.Composer(),
 		Presets:         presets,
-		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty},
+		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "threadSort": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty},
 	}, nil
 }
 
-func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *listRequest) (any, error) {
+func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *threadListRequest) (any, error) {
 	var (
 		list             []domain.ThreadSummary
 		next             string
@@ -99,7 +99,9 @@ func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.C
 		listErr, pinsErr error
 		loads            sync.WaitGroup
 	)
-	loads.Go(func() { list, next, listErr = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Limit) })
+	loads.Go(func() {
+		list, next, listErr = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Sort, in.Limit)
+	})
 	loads.Go(func() { pins, pinsErr = h.store.PinnedIDs(ctx, p, key) })
 	loads.Go(func() { flags = h.auth.FlaggedChats(ctx, p) })
 	loads.Wait()

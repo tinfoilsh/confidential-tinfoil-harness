@@ -6,6 +6,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 )
 
 // Change tokens tell a client whether what it stores changed, from the
@@ -44,7 +45,7 @@ func (s *Store) StorageChanges(ctx context.Context, p *auth.Principal) (any, err
 		if scope == "profile" {
 			direction = "asc"
 		}
-		list, err := s.Controlplane.ListStatus(ctx, scope, "", 1, CallerOf(p), "", direction, false)
+		list, err := s.Controlplane.ListStatus(ctx, scope, "", 1, CallerOf(p), "", direction, controlplane.ListByActivity, false)
 		if err != nil {
 			return nil, FromControlplane(err)
 		}

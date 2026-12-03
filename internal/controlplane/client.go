@@ -773,10 +773,29 @@ func (c *Client) DeleteAllProjects(ctx context.Context, req DeleteAllProjectsReq
 // and a cursor that pages past live rows only.
 const listStatusOmitDeletes = "omit"
 
+// ListSort is the order list-status lists rows in, which a cursor it
+// issues continues and no other.
+type ListSort string
+
+const (
+	// ListByActivity is the last active first, the order of a request
+	// that names none.
+	ListByActivity ListSort = "activity"
+	// ListByCreation is the last created first, which list-status offers
+	// for chats alone, listed newest first without their deletes.
+	ListByCreation ListSort = "created"
+)
+
+// Valid is whether s names an order list-status lists in, or none.
+func (s ListSort) Valid() bool {
+	return s == "" || s == ListByActivity || s == ListByCreation
+}
+
 // ListStatus is one page of a scope's rows and deletes. omitDeletes leaves
 // the deletes out, so a listing of what exists is not paged by them; a
-// control plane without the option still sends them.
-func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, caller Caller, projectID, direction string, omitDeletes bool) (*ListStatusResponse, error) {
+// control plane without the option still sends them. sort is sent only to
+// ask for another order than ListByActivity.
+func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, caller Caller, projectID, direction string, sort ListSort, omitDeletes bool) (*ListStatusResponse, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -792,6 +811,9 @@ func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int
 	}
 	if direction != "" {
 		q.Set("direction", direction)
+	}
+	if sort != "" && sort != ListByActivity {
+		q.Set("sort", string(sort))
 	}
 	if omitDeletes {
 		q.Set("deletes", listStatusOmitDeletes)
