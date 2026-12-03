@@ -104,8 +104,11 @@ func TestMoreDocumentTypesConvertWhenTheirContentsMatch(t *testing.T) {
 		{"letter.rtf", `{\rtf1\ansi Dear {\b Sam}}`, "# letter.rtf", "", nil},
 		{"guide.epub", zipped + "mimetypeapplication/epub+zip", "# guide.epub", "", project},
 		{"notes.odt", "Dear Sam", "", mismatch, nil},
-		{"letter.rtf", "Dear Sam", "", mismatch, nil},
+		{"budget.ods", "Dear Sam", "", mismatch, nil},
+		{"talk.odp", "Dear Sam", "", mismatch, nil},
 		{"budget.xls", "Dear Sam", "", mismatch, nil},
+		{"letter.rtf", "Dear Sam", "", mismatch, nil},
+		{"guide.epub", "Dear Sam", "", mismatch, project},
 	} {
 		route := "/v1/attachments/upload"
 		if tc.fields != nil {
