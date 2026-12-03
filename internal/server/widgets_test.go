@@ -256,9 +256,11 @@ func TestARetriedLinkPreviewReadsItsPage(t *testing.T) {
 }
 
 // A widget retry tells the model why its client could not draw the widget,
-// and a reason is refused on any other turn or past its size.
+// in a reason as large as allowed, and stores none of it. A reason is refused
+// on any other turn or past its size.
 func TestAWidgetRetryTellsTheModelWhyTheWidgetFailed(t *testing.T) {
-	const reason = "! Undefined control sequence.\nl.3 \\foo"
+	const failure = "! Undefined control sequence.\nl.3 \\foo"
+	reason := strings.Repeat("%", 4<<10-len(failure)) + failure
 	asked := make(chan string, 1)
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -289,8 +291,12 @@ func TestAWidgetRetryTellsTheModelWhyTheWidgetFailed(t *testing.T) {
 	if got := <-asked; !strings.HasSuffix(got, "The app could not display the current arguments:\n"+reason) {
 		t.Fatalf("the model was asked %q", got)
 	}
+	row, _ := rows.Load(context.Background(), &auth.Principal{ID: "alice"}, key, "chat", "chat")
+	if call := mustRead(domain.ReadThreadRow(row)).Messages[1].Timeline[1]; call.Arguments != `{"stats":[{"label":"Count","value":2}]}` || strings.Contains(string(row.Data), "Undefined control sequence") {
+		t.Fatalf("the retry stored %s", row.Data)
+	}
 	for _, tc := range []struct{ kind, reason, code string }{
-		{"regenerate", reason, "BAD_REQUEST"},
+		{"regenerate", failure, "BAD_REQUEST"},
 		{"retryToolCall", strings.Repeat("x", 4<<10+1), "PAYLOAD_TOO_LARGE"},
 	} {
 		if w := postRoute(h, "/v1/threads/turn", retry(tc.kind, tc.reason), "alice"); !strings.Contains(w.Body.String(), tc.code) {
