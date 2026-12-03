@@ -86,7 +86,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		ProfileDefaults: domain.DefaultProfile(),
 		Composer:        attach.Composer(),
 		Presets:         presets,
-		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "threadSort": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty},
+		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "threadSort": true, "keepPinned": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty},
 	}, nil
 }
 
@@ -425,7 +425,23 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 		if in.ProjectID != nil {
 			return nil, api.Err(400, "BAD_REQUEST", "Device chats are in no project")
 		}
-		return deletedCount{h.engine.StopDeviceThreads(p)}, nil
+		// A device keeps which of its own chats are favorites.
+		if in.KeepPinned {
+			return nil, api.Err(400, "BAD_REQUEST", "Device chats name the favorites they keep")
+		}
+		return deletedCount{h.engine.StopDeviceThreads(p, in.Keep)}, nil
+	}
+	if len(in.Keep) > 0 {
+		return nil, api.Err(400, "BAD_REQUEST", "keep names device chats")
+	}
+	// The favorites are read before any chat is deleted, so favorites that
+	// cannot be read stop the deletion rather than go with it.
+	var pins []string
+	if in.KeepPinned {
+		var err error
+		if pins, err = h.store.PinnedIDs(ctx, p, key); err != nil {
+			return nil, err
+		}
 	}
 	// Every id is listed before any is deleted, so a shrinking list cannot
 	// skip a page, and rows this key cannot open are deleted too.
@@ -433,12 +449,17 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	if err != nil {
 		return nil, err
 	}
+	deleted := 0
 	for _, id := range ids {
+		if slices.Contains(pins, id) {
+			continue
+		}
 		if _, err := h.deleteThread(ctx, p, key, &api.DeleteRequest{IDRequest: api.IDRequest{ID: id}}); err != nil {
 			return nil, err
 		}
+		deleted++
 	}
-	return deletedCount{len(ids)}, nil
+	return deletedCount{deleted}, nil
 }
 
 // deletedCount answers a bulk deletion.

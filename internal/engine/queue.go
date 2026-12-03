@@ -117,21 +117,21 @@ func (eng *Engine) StopDeviceThread(p *auth.Principal, id string) {
 	eng.Live.dropHeld(func(h *heldRun) bool { return h.owner == p.Scope() && h.threadID == id })
 }
 
-// StopDeviceThreads stops every device chat of the caller, as
-// StopDeviceThread stops one, when the caller deletes them all. It returns
-// how many chats it held anything of.
-func (eng *Engine) StopDeviceThreads(p *auth.Principal) int {
+// StopDeviceThreads stops every device chat of the caller but those keep
+// names, as StopDeviceThread stops one, when the caller deletes them. It
+// returns how many chats it held anything of.
+func (eng *Engine) StopDeviceThreads(p *auth.Principal, keep []string) int {
 	eng.Live.mu.Lock()
 	defer eng.Live.mu.Unlock()
 	chats := map[string]bool{}
 	for _, s := range eng.Live.threads {
-		if s.owner == p.Scope() && isDevice(s) {
+		if s.owner == p.Scope() && isDevice(s) && !slices.Contains(keep, s.ID) {
 			chats[s.ID] = true
 			eng.stop(s)
 		}
 	}
 	eng.Live.dropHeld(func(h *heldRun) bool {
-		if h.owner != p.Scope() {
+		if h.owner != p.Scope() || slices.Contains(keep, h.threadID) {
 			return false
 		}
 		chats[h.threadID] = true
