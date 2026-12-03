@@ -823,6 +823,46 @@ func TestDeletingDeviceChatsKeepsTheRepliesOfThoseKept(t *testing.T) {
 	}
 }
 
+// A device chat kept by name goes on replying while the replies of the rest
+// stop.
+func TestDeletingDeviceChatsLeavesTheRunningRepliesOfThoseKept(t *testing.T) {
+	model, release := heldModel()
+	defer release()
+	h, _, _ := testChatHarness(t, model)
+	alice := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	start := func() *engine.Run {
+		t.Helper()
+		run, err := h.engine.AcceptTurn(context.Background(), alice, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](localInput("", api.Object{"messages": []any{}})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+		run.Log.Frames.Detach()
+		return run
+	}
+	kept, dropped := start(), start()
+	if w := postRoute(h, "/v1/threads/delete-all", api.Object{"local": true, "keep": []any{kept.Thread.ID}}, "alice"); w.Code != 200 {
+		t.Fatalf("deleting all but one device chat answered HTTP %d %s", w.Code, w.Body.String())
+	}
+	select {
+	case <-dropped.Finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the deleted chat's reply did not end")
+	}
+	release()
+	select {
+	case <-kept.Finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kept chat's reply did not end")
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": kept.Thread.ID, "runId": kept.Log.ID}, "alice"))
+	last := events[len(events)-1]
+	messages := api.Arr(api.Obj(api.Obj(api.Parsed(last.Metadata))["thread"])["messages"])
+	if last.Type != "RUN_FINISHED" || len(messages) != 2 || api.Obj(messages[1])["content"] != "partial done" {
+		t.Fatalf("the kept chat's reply ended %s with messages %v", last.Type, messages)
+	}
+}
+
 // A device chat's delete carries no content key, so naming a stored chat
 // stops none of its reply.
 func TestADeviceChatsDeleteLeavesAStoredChatsReply(t *testing.T) {
