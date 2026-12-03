@@ -83,6 +83,7 @@ const (
 	HeaderAttachmentRefs      = "X-Attachment-Refs"
 	HeaderDocumentFile        = "X-Document-File"
 	HeaderActivityAt          = "X-Activity-At"
+	HeaderChatCreatedAt       = "X-Chat-Created-At"
 	HeaderUpdatedAt           = "X-Updated-At"
 	HeaderETag                = "ETag"
 	HeaderRequestID           = "X-Request-ID"
@@ -268,6 +269,10 @@ type PutBlobRequest struct {
 	// the plaintext, sent as X-Activity-At. Nil omits the header, which
 	// makes the controlplane order the row by its write time.
 	ActivityAt *time.Time
+	// ChatCreatedAt is when the chat was created, derived from the
+	// plaintext and sent as X-Chat-Created-At. Nil omits the header, which
+	// leaves the controlplane the value it holds.
+	ChatCreatedAt *time.Time
 }
 
 type PutBlobResponse struct {
@@ -320,6 +325,9 @@ type GetBlobResponse struct {
 	// ActivityAt is the chat row's recorded activity time. Nil means the
 	// row predates activity tracking and sorts by its write time.
 	ActivityAt *time.Time
+	// ChatCreatedAt is the chat row's recorded creation time. Nil means
+	// none was reported, and the row lists by when it was first written.
+	ChatCreatedAt *time.Time
 	// UpdatedAt is when the row was last written; zero when the control
 	// plane did not say.
 	UpdatedAt time.Time
@@ -467,6 +475,9 @@ func (c *Client) putBlobOnce(ctx context.Context, req PutBlobRequest) (*PutBlobR
 	}
 	if req.ActivityAt != nil {
 		httpReq.Header.Set(HeaderActivityAt, req.ActivityAt.UTC().Format(time.RFC3339Nano))
+	}
+	if req.ChatCreatedAt != nil {
+		httpReq.Header.Set(HeaderChatCreatedAt, req.ChatCreatedAt.UTC().Format(time.RFC3339Nano))
 	}
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -622,6 +633,9 @@ func (c *Client) GetBlob(ctx context.Context, scope, id string, caller Caller) (
 	if scope == "chat" {
 		if activityAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderActivityAt)); err == nil {
 			out.ActivityAt = &activityAt
+		}
+		if createdAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderChatCreatedAt)); err == nil {
+			out.ChatCreatedAt = &createdAt
 		}
 	}
 	if updatedAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderUpdatedAt)); err == nil {
@@ -1029,6 +1043,41 @@ func (c *Client) BackfillChatActivity(ctx context.Context, caller Caller, id, et
 		return err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+ChatActivityPath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	c.addAuth(httpReq, caller)
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	resp, err := c.doRequest(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return parseError(resp.StatusCode, respBody)
+	}
+	return nil
+}
+
+// ChatCreatedAtPath is the controlplane endpoint that fills in the
+// creation time of a chat row written before it was tracked.
+const ChatCreatedAtPath = "/api/sync/chat-created-at"
+
+// BackfillChatCreatedAt records the creation time derived from a chat
+// whose row has none. The controlplane applies it only while the row is
+// still at etag and has no creation time, so losing that race is not an
+// error.
+func (c *Client) BackfillChatCreatedAt(ctx context.Context, caller Caller, id, etag string, createdAt time.Time) error {
+	body, err := json.Marshal(map[string]string{
+		"id":              id,
+		"etag":            etag,
+		"chat_created_at": createdAt.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+ChatCreatedAtPath, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

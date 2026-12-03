@@ -222,8 +222,13 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 		if len(req.AttachmentRefs) > maxAttachmentRefsPerChat {
 			return "", api.Err(400, "BAD_REQUEST", fmt.Sprintf("The chat references more than %d attachments", maxAttachmentRefsPerChat))
 		}
-		if at, ok := chatActivityAt(row.Data); ok {
-			req.ActivityAt = &at
+		createdAt, activityAt := chatTimes(row.Data)
+		if !activityAt.IsZero() {
+			req.ActivityAt = &activityAt
+		}
+		// The creation time orders the list by the date chats were created.
+		if !createdAt.IsZero() {
+			req.ChatCreatedAt = &createdAt
 		}
 	}
 	if scope == "project_document" {
@@ -394,7 +399,7 @@ func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, 
 			row.ETag = etag
 		}
 	}
-	r.backfillChatActivity(ctx, p, scope, id, blob, row.ETag, row.Data)
+	r.backfillChatTimes(ctx, p, scope, id, blob, row.ETag, row.Data)
 	return pulled{row: row}
 }
 

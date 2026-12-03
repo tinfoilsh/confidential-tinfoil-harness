@@ -3,7 +3,7 @@
 // metadata, the key registry with its passkey bundles, the legacy
 // attachments and the attachment index with the purges, pending writes
 // and orphans its maintenance reclaims, project documents' files, chat
-// activity, the rows left to
+// activity and creation times, the rows left to
 // reseal with their cooldowns, the search index's publication with the
 // objects retired from it, the imports reported ended, and the answers
 // to changes made under an idempotency key, which a retry gets again.
@@ -45,6 +45,9 @@ type Blob struct {
 	ProjectID    *string
 	UpdatedAt    time.Time
 	ActivityAt   *time.Time
+	// ChatCreatedAt is when a chat's writes said it was created; nil when
+	// none did.
+	ChatCreatedAt *time.Time
 	// AttachmentRefs is the attachments a chat's last write said it
 	// still names; nil when the write did not say.
 	AttachmentRefs []string
@@ -64,6 +67,13 @@ type ActivityBackfill struct {
 	ID         string `json:"id"`
 	ETag       string `json:"etag"`
 	ActivityAt string `json:"activity_at"`
+}
+
+// CreatedAtBackfill is one request to record when a chat was created.
+type CreatedAtBackfill struct {
+	ID            string `json:"id"`
+	ETag          string `json:"etag"`
+	ChatCreatedAt string `json:"chat_created_at"`
 }
 
 // Store is the stub's state. Handlers run under Mu, and a test holds it
@@ -134,6 +144,7 @@ type Store struct {
 	// writers when set.
 	MinimumProfileSyncProtocol int
 	ActivityBackfills          []ActivityBackfill
+	CreatedAtBackfills         []CreatedAtBackfill
 	// Secret signs the claim on a legacy attachment, as the control plane
 	// does when it shares one with the enclave. Empty omits the claim.
 	Secret string
@@ -218,6 +229,7 @@ func New() *Store {
 	s.mux.HandleFunc("DELETE "+controlplane.DeleteAllProjectsPath, s.idempotent(s.handleDeleteAllProjects))
 	s.mux.HandleFunc("POST "+controlplane.RewrapPath, s.idempotent(s.handleRewrap))
 	s.mux.HandleFunc("POST "+controlplane.ChatActivityPath, s.handleBackfillChatActivity)
+	s.mux.HandleFunc("POST "+controlplane.ChatCreatedAtPath, s.handleBackfillChatCreatedAt)
 	s.mux.HandleFunc("GET /api/sync/list-status", s.handleListStatus)
 	s.mux.HandleFunc("GET "+controlplane.RevisionSummaryPath, s.handleRevisionSummary)
 	s.mux.HandleFunc("GET /api/sync/needs-migration", s.handleNeedsMigration)
@@ -533,6 +545,14 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 		if activityAt, err := time.Parse(time.RFC3339Nano, r.Header.Get(controlplane.HeaderActivityAt)); err == nil {
 			stored.ActivityAt = &activityAt
 		}
+		// A write that does not say when the chat was created keeps the
+		// time an earlier one gave.
+		if blob != nil {
+			stored.ChatCreatedAt = blob.ChatCreatedAt
+		}
+		if createdAt, err := time.Parse(time.RFC3339Nano, r.Header.Get(controlplane.HeaderChatCreatedAt)); err == nil {
+			stored.ChatCreatedAt = &createdAt
+		}
 		if refs, sent := r.Header[controlplane.HeaderAttachmentRefs]; sent {
 			stored.AttachmentRefs = []string{}
 			if refs[0] != "" {
@@ -586,6 +606,9 @@ func (s *Store) handleGetBlob(scope string) http.HandlerFunc {
 		}
 		if scope == "chat" && blob.ActivityAt != nil {
 			w.Header().Set(controlplane.HeaderActivityAt, blob.ActivityAt.Format(time.RFC3339Nano))
+		}
+		if scope == "chat" && blob.ChatCreatedAt != nil {
+			w.Header().Set(controlplane.HeaderChatCreatedAt, blob.ChatCreatedAt.Format(time.RFC3339Nano))
 		}
 		w.Header().Set(controlplane.HeaderUpdatedAt, blob.UpdatedAt.UTC().Format(time.RFC3339Nano))
 		_, _ = w.Write(blob.Body)
@@ -715,6 +738,24 @@ func (s *Store) handleBackfillChatActivity(w http.ResponseWriter, r *http.Reques
 			activityAt = blob.UpdatedAt
 		}
 		blob.ActivityAt = &activityAt
+		updated = true
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"updated": updated})
+}
+
+// handleBackfillChatCreatedAt records when a chat was created while its
+// row is at the revision named and no write has said.
+func (s *Store) handleBackfillChatCreatedAt(w http.ResponseWriter, r *http.Request) {
+	var req CreatedAtBackfill
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	s.CreatedAtBackfills = append(s.CreatedAtBackfills, req)
+	updated := false
+	createdAt, err := time.Parse(time.RFC3339Nano, req.ChatCreatedAt)
+	if blob := s.Blobs[Key("chat", req.ID)]; err == nil && blob != nil && blob.ChatCreatedAt == nil && FormatETag(blob.ETag) == req.ETag {
+		blob.ChatCreatedAt = &createdAt
 		updated = true
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"updated": updated})
