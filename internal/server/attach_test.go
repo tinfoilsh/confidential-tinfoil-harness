@@ -517,6 +517,11 @@ func TestStalledUploadsFreeTheirSlots(t *testing.T) {
 		stalled[i] = postRaw(t, server, "/v1/attachments/upload", "multipart/form-data; boundary=stall", 64<<10)
 		fmt.Fprintf(stalled[i], "--stall\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\n\r\n%s", strings.Repeat("x", 4<<10))
 	}
+	for start := time.Now(); len(uploadSlots) < cap(uploadSlots); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("stalled uploads hold %d of %d slots", len(uploadSlots), cap(uploadSlots))
+		}
+	}
 	waiting := postRaw(t, server, "/v1/attachments/upload", writer.FormDataContentType(), form.Len())
 	waiting.Write(form.Bytes())
 	for _, conn := range stalled {
