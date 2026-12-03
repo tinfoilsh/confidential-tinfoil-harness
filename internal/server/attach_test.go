@@ -74,6 +74,65 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 	}
 }
 
+// Spreadsheets, OpenDocument files, e-books and RTF are converted as the
+// other documents are, for a message and for a project, and one that does
+// not start as files of its type do is refused without being converted.
+func TestMoreDocumentTypesConvertWhenTheirContentsMatch(t *testing.T) {
+	var conversions atomic.Int32
+	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		conversions.Add(1)
+		_, header, err := r.FormFile("files")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		w.Write(api.Raw(api.Object{"document": api.Object{"md_content": "# " + header.Filename}, "status": "success"}))
+	})
+	rows := h.store.Rows.(*memoryRows)
+	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "project", "trip")] = domain.StoredRow{ID: "trip", ETag: "1", Data: api.Raw(api.Object{"name": "Trip"})}
+	project := map[string]string{"key": keyBase64(rows.key), "projectId": "trip"}
+	zipped := "PK\x03\x04\x14\x00\x00\x00\x00\x00"
+	const mismatch = "The file contents do not match the document type"
+	for _, tc := range []struct {
+		name, data, text, refusal string
+		fields                    map[string]string
+	}{
+		{"notes.odt", zipped + "mimetypeapplication/vnd.oasis.opendocument.text", "# notes.odt", "", nil},
+		{"budget.ods", zipped + "mimetypeapplication/vnd.oasis.opendocument.spreadsheet", "# budget.ods", "", nil},
+		{"talk.odp", zipped + "mimetypeapplication/vnd.oasis.opendocument.presentation", "# talk.odp", "", nil},
+		{"budget.xls", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00", "# budget.xls", "", nil},
+		{"letter.rtf", `{\rtf1\ansi Dear {\b Sam}}`, "# letter.rtf", "", nil},
+		{"guide.epub", zipped + "mimetypeapplication/epub+zip", "# guide.epub", "", project},
+		{"notes.odt", "Dear Sam", "", mismatch, nil},
+		{"budget.ods", "Dear Sam", "", mismatch, nil},
+		{"talk.odp", "Dear Sam", "", mismatch, nil},
+		{"budget.xls", "Dear Sam", "", mismatch, nil},
+		{"letter.rtf", "Dear Sam", "", mismatch, nil},
+		{"guide.epub", "Dear Sam", "", mismatch, project},
+	} {
+		route := "/v1/attachments/upload"
+		if tc.fields != nil {
+			route = "/v1/projects/documents/upload"
+		}
+		before := conversions.Load()
+		w := uploadRoute(h, route, tc.name, []byte(tc.data), tc.fields, "alice")
+		var got struct {
+			Attachment domain.Attachment `json:"attachment"`
+			Content    string            `json:"content"`
+			Error      api.Error         `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &got)
+		converted := conversions.Load() != before
+		status, code := http.StatusOK, ""
+		if tc.refusal != "" {
+			status, code = http.StatusUnsupportedMediaType, "ATTACHMENT_UNSUPPORTED"
+		}
+		if w.Code != status || got.Error.Code != code || got.Error.Message != tc.refusal || converted != (tc.refusal == "") || got.Attachment.TextContent+got.Content != tc.text || tc.fields == nil && tc.refusal == "" && got.Attachment.Kind != "document" {
+			t.Errorf("%s: converted=%v HTTP %d %s", tc.name, converted, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestDocumentConversionWaitsOutCapacityRejections(t *testing.T) {
 	for _, tc := range []struct {
 		name, retryAfter, body string
