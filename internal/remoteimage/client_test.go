@@ -19,6 +19,7 @@ import (
 	"code.dny.dev/ssrf"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 )
 
 const testImageURL = "https://image.example.test/private-token.png"
@@ -256,6 +257,18 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 				t.Fatalf("unsafe image was not refused: %v", err)
 			}
 		})
+	}
+}
+
+// A converter's output that is not a PNG is refused as an image that could not
+// be loaded.
+func TestFetchRefusesAConvertedImageThatIsNotAPNG(t *testing.T) {
+	converttest.Fake(t, "printf 'not a png'")
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(testPNG(t, image.NewGray(image.Rect(0, 0, 1, 1))))
+	})
+	if _, err := client.Fetch(t.Context(), testImageURL); api.AsError(err).HTTP != http.StatusBadGateway || api.AsError(err).Message != "The image could not be loaded" {
+		t.Fatalf("a PNG copy that is not a PNG: %v", err)
 	}
 }
 

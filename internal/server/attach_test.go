@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -29,6 +28,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
@@ -728,23 +728,11 @@ func extentsBomb(entries int) []byte {
 	return append(box("ftyp", []byte("heic\x00\x00\x00\x00mif1heic")), box("meta", fullBox, box("pitm", fullBox, []byte{0, 1}), box("iloc", locations))...)
 }
 
-// fakeConverter is a converter that runs command in place of converting, and
-// the harness runs it until the test ends.
-func fakeConverter(t *testing.T, command string) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), convert.Program)
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec "+command+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	saved := convert.Path
-	convert.Path = path
-	t.Cleanup(func() { convert.Path = saved })
-}
-
 // The harness decodes no image itself: the converter decodes each in a
 // process of its own, so an image that drives it into exhausting memory leaves
 // the harness's memory as it was, and a converter that hangs or writes without
-// end is killed. Each such image is refused as a bad image is.
+// end is killed. Each such image is refused as a bad image is, as is one whose
+// copies are not the JPEGs asked for.
 func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	refusal := func(name string, data []byte) (api.Error, time.Duration) {
@@ -770,13 +758,19 @@ func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
 	deadline := convert.Deadline
 	convert.Deadline = time.Second
 	t.Cleanup(func() { convert.Deadline = deadline })
-	fakeConverter(t, "/bin/sleep 60")
+	converttest.Fake(t, "exec /bin/sleep 60")
 	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took < convert.Deadline || took > 2*convert.Deadline {
 		t.Fatalf("a converter that hangs: %+v after %v", refused, took)
 	}
-	fakeConverter(t, "/usr/bin/yes")
+	converttest.Fake(t, "exec /usr/bin/yes")
 	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
 		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
+	}
+	// A model copy and a thumbnail of four bytes each, and no converted photo,
+	// framed as copies are.
+	converttest.Fake(t, `printf '\0\0\0\4abcd\0\0\0\4abcd\0\0\0\0'`)
+	if refused, _ := refusal("photo.png", photo); refused.Message != unconvertible {
+		t.Fatalf("copies that are not JPEGs: %+v", refused)
 	}
 }
 

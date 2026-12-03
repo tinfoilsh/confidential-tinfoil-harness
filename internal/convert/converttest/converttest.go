@@ -27,6 +27,19 @@ func Build(dir string) (string, error) {
 	return path, nil
 }
 
+// Fake points the harness at a converter that runs script, a shell script, in
+// place of converting, until the test ends.
+func Fake(t testing.TB, script string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), convert.Program)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saved := convert.Path
+	convert.Path = path
+	t.Cleanup(func() { convert.Path = saved })
+}
+
 // Main builds the converter, points the harness at it, and runs the tests.
 func Main(m *testing.M) int {
 	dir, err := os.MkdirTemp("", convert.Program)
