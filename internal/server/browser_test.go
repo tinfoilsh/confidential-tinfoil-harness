@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,33 +217,47 @@ func TestBrowserScreenshotReachesVisionWithoutEnteringHistory(t *testing.T) {
 	}
 }
 
-func TestBrowserActionBudgetStopsAtForty(t *testing.T) {
-	const limit = 40
-	var chunks strings.Builder
-	for index := range limit + 1 {
-		chunks.WriteString(toolCallChunk(index, fmt.Sprintf("read-%d", index), domain.BrowserTool, `{"action":"read","tabId":1}`))
-	}
+func TestBrowserTurnTakesAsManyActionsAsItsTaskNeeds(t *testing.T) {
+	// One action a model turn, for more turns than any other turn may take.
+	const actions = 3 * engine.MaxTurns
+	var turns atomic.Int32
+	var toolless atomic.Bool
 	sent := make(chan []any, 1)
-	h, _, _ := testChatHarness(t, toolTurns(chunks.String(), sent))
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		if body["tools"] == nil {
+			toolless.Store(true)
+		}
+		if turn := turns.Add(1); turn <= actions {
+			io.WriteString(w, toolCallChunk(0, fmt.Sprintf("read-%d", turn), domain.BrowserTool, `{"action":"read","tabId":1}`)+"data: [DONE]\n\n")
+			return
+		}
+		sent <- api.Arr(body["messages"])
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n")
+	})
 	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer run.Log.Frames.Detach()
-	for index := range limit {
-		request := awaitBrowser(t, run.Log, index+1)
+	for index := 1; index <= actions; index++ {
+		request := awaitBrowser(t, run.Log, index)
 		if request.ToolCallID != fmt.Sprintf("read-%d", index) {
 			t.Fatalf("wrong action at %d: %+v", index, request)
 		}
-		if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, "Page observed"), "alice"); w.Code != 200 {
+		if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, fmt.Sprintf("Page %d observed", index)), "alice"); w.Code != 200 {
 			t.Fatalf("action %d refused: %s", index, w.Body)
 		}
 	}
 	awaitFrame(t, run.Log, "RUN_FINISHED")
 	<-run.Finished
 	messages := <-sent
-	if toolMessage(messages, "read-39") != "Page observed" || !strings.Contains(toolMessage(messages, "read-40"), "budget is exhausted") {
-		t.Fatalf("wrong action boundary: %s", api.Raw(messages))
+	if toolless.Load() {
+		t.Fatal("a model turn was asked to answer without its tools")
+	}
+	if last := toolMessage(messages, fmt.Sprintf("read-%d", actions)); last != fmt.Sprintf("Page %d observed", actions) {
+		t.Fatalf("the last action was answered with %q", last)
 	}
 }
 
