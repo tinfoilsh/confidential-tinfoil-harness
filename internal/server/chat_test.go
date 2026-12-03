@@ -1829,10 +1829,16 @@ func TestArgumentsBeforeTheNameAreSentWhenTheCallOpens(t *testing.T) {
 // toolTurns answers the first model turn with chunks and every later one with
 // a plain answer, sending each later turn's messages to sent.
 func toolTurns(chunks string, sent chan<- []any) http.HandlerFunc {
+	return toolRounds(sent, chunks)
+}
+
+// toolRounds answers each of the first model turns with the calls of one
+// round, in order, and every later one as toolTurns does.
+func toolRounds(sent chan<- []any, rounds ...string) http.HandlerFunc {
 	var turns atomic.Int32
 	return func(w http.ResponseWriter, r *http.Request) {
-		if turns.Add(1) == 1 {
-			io.WriteString(w, chunks+"data: [DONE]\n\n")
+		if turn := int(turns.Add(1)); turn <= len(rounds) {
+			io.WriteString(w, rounds[turn-1]+"data: [DONE]\n\n")
 			return
 		}
 		if messages := lastRequest(r); sent != nil {
@@ -2167,6 +2173,30 @@ func TestToolCapEndsWithOneTurnWithoutTools(t *testing.T) {
 				t.Fatalf("the final turn ended with %v after %v", last, previous)
 			}
 		})
+	}
+}
+
+func TestCallsPastAResponsesCapAreDropped(t *testing.T) {
+	var flood strings.Builder
+	for index := range engine.MaxToolCalls + 1 {
+		flood.WriteString(toolCallChunk(index, "clock-"+strconv.Itoa(index), "render_clock", `{}`))
+	}
+	sent := make(chan []any, 1)
+	h, _, key := testChatHarness(t, toolTurns(flood.String(), sent))
+	h.models.Catalog.Get().EnabledWidgets = []string{"render_clock"}
+	in := sendInput(key)
+	in["widgets"] = []any{"render_clock"}
+	started := 0
+	for _, e := range finishedRun(t, h, "/v1/threads/turn", in) {
+		if e.Type == "TOOL_CALL_START" {
+			started++
+		}
+	}
+	messages := <-sent
+	last := "clock-" + strconv.Itoa(engine.MaxToolCalls-1)
+	past := "clock-" + strconv.Itoa(engine.MaxToolCalls)
+	if started != engine.MaxToolCalls || toolMessage(messages, last) == "" || toolMessage(messages, past) != "" {
+		t.Fatalf("%d calls were shown, and the model read %q of the last and %q past the cap", started, toolMessage(messages, last), toolMessage(messages, past))
 	}
 }
 
