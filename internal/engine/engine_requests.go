@@ -20,6 +20,27 @@ type RunRequest struct {
 	QueueID  string `json:"queueId"`
 }
 
+// NotifyRequest names a run, or a turn queued behind one, whose end its
+// caller asks to be notified of, and the tag the notification carries.
+type NotifyRequest struct {
+	api.KeyRequest
+	ThreadID string `json:"threadId"`
+	RunID    string `json:"runId"`
+	Tag      string `json:"tag"`
+}
+
+// notifyTagPattern is what a notification's tag is held to: the tag leaves
+// the enclave, so it is short and holds nothing but what a random value
+// needs.
+var notifyTagPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
+
+func (in *NotifyRequest) Validate() error {
+	if !notifyTagPattern.MatchString(in.Tag) {
+		return api.Err(400, "BAD_REQUEST", "tag must be 16 to 64 letters, digits, hyphens or underscores")
+	}
+	return nil
+}
+
 // ThreadImportRequest stores a device chat in the cloud under its id.
 type ThreadImportRequest struct {
 	api.KeyRequest

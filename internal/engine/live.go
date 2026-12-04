@@ -45,7 +45,8 @@ type liveRuns struct {
 	// held is the logs of device chats' runs that ended, by run, kept for
 	// clients that lost their stream.
 	held map[string]*heldRun
-	// working counts the runs that have started until their last write.
+	// working counts the runs that have started until their last write, and
+	// the notices of runs' ends until each is sent.
 	working sync.WaitGroup
 }
 
@@ -195,6 +196,11 @@ type Run struct {
 	// headers, which leave the enclave. The run's own id never does: for a
 	// keyless run it is the only secret that admits a follower.
 	usageID string
+
+	// notifyTag is the tag its caller asked to be notified of the run's end
+	// under, and empty when nobody asked. Only a signed-in caller's run has
+	// one.
+	notifyTag string
 }
 
 // HoldsKey reports whether the run still holds its caller's content key.

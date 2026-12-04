@@ -26,7 +26,8 @@ func (eng *Engine) Stop() {
 	}
 }
 
-// Wait waits until every started run has made its last write.
+// Wait waits until every started run has made its last write and every
+// notice of a run's end is sent.
 func (eng *Engine) Wait(ctx context.Context) bool {
 	done := make(chan struct{})
 	go func() {

@@ -256,6 +256,12 @@ func TestAFinishingRunsWritesBlockNothing(t *testing.T) {
 		}
 		return nil
 	})
+	within(t, "asking to be notified", func() error {
+		if w := postRoute(h, "/v1/threads/notify", notifyInput(key, run, firstTag), "alice"); w.Code != 409 || refusalOf(w).Code != "RUN_IN_FLIGHT" {
+			return fmt.Errorf("a finishing run answered HTTP %d %s", w.Code, w.Body.String())
+		}
+		return nil
+	})
 	within(t, "another chat", func() error {
 		if w := postRoute(h, "/v1/threads/turn", localInput("0000000000007_local", priorThread()), "alice"); !strings.Contains(w.Body.String(), `"type":"RUN_FINISHED"`) {
 			return fmt.Errorf("HTTP %d %s", w.Code, w.Body.String())
@@ -607,6 +613,7 @@ func TestAnotherCallerReachesNothingOfALiveRun(t *testing.T) {
 	}
 	for path, body := range map[string]api.Object{
 		"/v1/threads/cancel":       {"key": keyBase64(key), "threadId": run.Thread.ID, "runId": run.Log.ID},
+		"/v1/threads/notify":       notifyInput(key, run, firstTag),
 		"/v1/threads/queue/send":   {"key": keyBase64(key), "threadId": run.Thread.ID, "queueId": next.Log.ID},
 		"/v1/threads/queue/remove": {"key": keyBase64(key), "threadId": run.Thread.ID, "queueId": next.Log.ID},
 		"/v1/threads/transcript":   {"key": keyBase64(key), "threadId": run.Thread.ID},

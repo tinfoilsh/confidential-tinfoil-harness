@@ -12,8 +12,9 @@ import (
 )
 
 // finishRun commits what the run produced and frames its end, then hands the
-// chat to the next queued turn. Its slower work, the safeguards submission,
-// follows the terminal frame and holds no lock.
+// chat to the next queued turn. Its slower work, the notification its caller
+// asked for and the safeguards submission, follows the terminal frame and
+// holds no lock.
 func (eng *Engine) finishRun(r *Run, runErr error) {
 	defer eng.Live.working.Done()
 	defer close(r.Finished)
@@ -156,6 +157,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		queue = append([]domain.QueueItem{next.queueItem()}, queue...)
 	}
 	deleted = s.deleted
+	told := eng.takeNotice(r)
 	eng.Live.mu.Unlock()
 	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queue, RateLimit: limit}})
 	metadata.RateLimit = &limit
@@ -170,6 +172,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	if next != nil {
 		go eng.runQueue(next)
 	}
+	eng.sendNotice(told, runErr != nil)
 	eng.screen(r, messages, runErr)
 	r.release()
 }
