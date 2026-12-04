@@ -1594,6 +1594,62 @@ func (c *Client) NotifyImportOutcome(ctx context.Context, outcome ImportOutcome)
 	return nil
 }
 
+// ReplyOutcomeStatus tells the controlplane whether a reply its user
+// asked to be notified of was written or failed.
+type ReplyOutcomeStatus string
+
+const (
+	ReplyOutcomeCompleted ReplyOutcomeStatus = "completed"
+	ReplyOutcomeFailed    ReplyOutcomeStatus = "failed"
+)
+
+// ReplyOutcome is the payload for the reply notification callback. Tag is
+// the opaque value the user's client chose for the run, and all the
+// controlplane is told of it: never the run, its chat or what it said.
+type ReplyOutcome struct {
+	ClerkUserID string
+	Status      ReplyOutcomeStatus
+	Tag         string
+}
+
+// NotifyReplyOutcomePath is where the controlplane pushes a notification
+// to a user's browsers that a reply ended.
+const NotifyReplyOutcomePath = "/api/sync/notify-reply-ready"
+
+// NotifyReplyOutcome asks the controlplane to notify the user that a reply
+// ended. The run may outlast the JWT it started with, so like
+// NotifyImportOutcome this is a service-secret call that asserts the user
+// only via X-Clerk-User-Id.
+func (c *Client) NotifyReplyOutcome(ctx context.Context, outcome ReplyOutcome) error {
+	if outcome.ClerkUserID == "" {
+		return fmt.Errorf("controlplane: clerk user id is required")
+	}
+	body, err := json.Marshal(struct {
+		Status ReplyOutcomeStatus `json:"status"`
+		Tag    string             `json:"tag"`
+	}{outcome.Status, outcome.Tag})
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+NotifyReplyOutcomePath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	c.addAuth(httpReq, Caller{UserID: outcome.ClerkUserID})
+	resp, err := c.doRequest(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return parseError(resp.StatusCode, raw)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
 // ResearchPath is where the control plane counts each user's deep
 // researches, which it allows one an hour.
 const ResearchPath = "/api/sync/deep-research"

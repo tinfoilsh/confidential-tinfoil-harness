@@ -1069,6 +1069,37 @@ func TestNotifyImportOutcomeSendsFailureReason(t *testing.T) {
 	}
 }
 
+// A reply's notification tells the controlplane who to notify, the tag and
+// how the reply ended, and nothing else: any other body member or header
+// would be a part of the run leaving the enclave.
+func TestNotifyReplyOutcomeSendsOnlyTheUserStatusAndTag(t *testing.T) {
+	st := newStub(t)
+	st.handle1("POST", "/api/sync/notify-reply-ready", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	c := NewClient(st.server.URL, nil, WithServiceSecret("sync-secret"))
+	err := c.NotifyReplyOutcome(context.Background(), ReplyOutcome{ClerkUserID: "user_real", Status: ReplyOutcomeFailed, Tag: "tag_0123456789abcdef"})
+	if err != nil || len(st.requests) != 1 {
+		t.Fatalf("notify reply outcome: %v after %d requests", err, len(st.requests))
+	}
+	sent := st.requests[0]
+	var body map[string]any
+	if err := json.Unmarshal(sent.body, &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if want := map[string]any{"status": "failed", "tag": "tag_0123456789abcdef"}; !reflect.DeepEqual(body, want) {
+		t.Fatalf("the controlplane was sent %v, want %v", body, want)
+	}
+	// The transport's own headers say nothing of the run.
+	delete(sent.header, "Accept-Encoding")
+	delete(sent.header, "Content-Length")
+	delete(sent.header, "User-Agent")
+	want := http.Header{HeaderContentType: {"application/json"}, HeaderClerkUserID: {"user_real"}, HeaderServiceSecret: {"sync-secret"}}
+	if !reflect.DeepEqual(sent.header, want) {
+		t.Fatalf("the controlplane was sent the headers %v, want %v", sent.header, want)
+	}
+}
+
 func TestAddAuthOmitsClerkUserIDWhenCallerOmitsIt(t *testing.T) {
 	st := newStub(t)
 	st.handle1("DELETE", "/api/sync/attachment-index/att_1", func(w http.ResponseWriter, r *http.Request) {

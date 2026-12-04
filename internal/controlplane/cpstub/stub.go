@@ -5,8 +5,9 @@
 // and orphans its maintenance reclaims, project documents' files, chat
 // activity and creation times, the rows left to
 // reseal with their cooldowns, the search index's publication with the
-// objects retired from it, the imports reported ended, and the answers
-// to changes made under an idempotency key, which a retry gets again.
+// objects retired from it, the imports and the replies reported ended, and
+// the answers to changes made under an idempotency key, which a retry gets
+// again.
 // Each organization workspace a user holds a seat in is a store of its
 // own. Tests seed its state, read it back after a call, and inject the
 // failures the control plane can answer with.
@@ -135,6 +136,9 @@ type Store struct {
 	searchClaims         map[string]string // deletion id to the token that claimed it
 	// ImportOutcomes are the imports the enclave reported ended, in order.
 	ImportOutcomes []controlplane.ImportOutcome
+	// ReplyOutcomes are the replies the enclave reported ended, in order,
+	// whatever the stub answered each report with.
+	ReplyOutcomes []controlplane.ReplyOutcome
 	// ResearchStarts are when each user last started a deep research, by
 	// user id, or by chat account in a workspace's store; the stub allows one
 	// a researchWindow, as the control plane does.
@@ -185,6 +189,7 @@ type Store struct {
 	DeleteAttachmentIndexFailures   map[string]int
 	RegisterAttachmentIndexFailures map[string][]int
 	AttachmentOwnerFailures         map[string][]int
+	ReplyOutcomeFailures            []int
 	ReserveAttachmentPurges         map[string]int
 	SearchConflict                  func(controlplane.SearchIndexState) controlplane.SearchIndexState
 	// CaptureHeaders sees every request before it is served, outside Mu.
@@ -261,6 +266,7 @@ func New() *Store {
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/claim", s.handleClaimAttachmentPurges)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/ack", s.handleAckAttachmentPurges)
 	s.mux.HandleFunc("POST "+controlplane.NotifyImportOutcomePath, s.handleNotifyImportOutcome)
+	s.mux.HandleFunc("POST "+controlplane.NotifyReplyOutcomePath, s.handleNotifyReplyOutcome)
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
@@ -348,7 +354,7 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 const syncPrefix = "/api/sync/"
 
 var beforeTheGate = []string{
-	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath,
+	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath, controlplane.NotifyReplyOutcomePath,
 	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
 	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath,
 }
@@ -1649,5 +1655,28 @@ func (s *Store) handleNotifyImportOutcome(w http.ResponseWriter, r *http.Request
 	}
 	s.ImportOutcomes = append(s.ImportOutcomes, controlplane.ImportOutcome{ClerkUserID: user, JobID: body.JobID, Source: body.Source, Status: controlplane.ImportOutcomeStatus(body.Status),
 		Imported: body.Imported, Failed: body.Failed, FailureReason: body.FailureReason, FailureDetail: body.FailureDetail})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleNotifyReplyOutcome records each report that a reply ended, for the
+// user the request names, then answers it as a test has it fail or as the
+// control plane does before notifying them.
+func (s *Store) handleNotifyReplyOutcome(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Status controlplane.ReplyOutcomeStatus `json:"status"`
+		Tag    string                          `json:"tag"`
+	}
+	user := r.Header.Get(controlplane.HeaderClerkUserID)
+	err := json.NewDecoder(r.Body).Decode(&body)
+	s.ReplyOutcomes = append(s.ReplyOutcomes, controlplane.ReplyOutcome{ClerkUserID: user, Status: body.Status, Tag: body.Tag})
+	if pending := s.ReplyOutcomeFailures; len(pending) > 0 {
+		s.ReplyOutcomeFailures = pending[1:]
+		w.WriteHeader(pending[0])
+		return
+	}
+	if err != nil || user == "" || body.Tag == "" || body.Status != controlplane.ReplyOutcomeCompleted && body.Status != controlplane.ReplyOutcomeFailed {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "invalid reply outcome"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
