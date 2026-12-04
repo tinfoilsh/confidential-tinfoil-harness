@@ -138,30 +138,35 @@ func TestARefusedNotificationIsNotSentAgain(t *testing.T) {
 	}
 }
 
-// A reply nobody asked about, and one stopped after its caller asked, tell
-// the control plane nothing.
+// A reply nobody asked about tells the control plane nothing, and neither
+// does a reply stopped after its caller asked, nor the turn queued behind
+// it, which ends with it.
 func TestARunNotAskedAboutOrStoppedNotifiesNobody(t *testing.T) {
-	for name, tc := range map[string]struct{ asks, stops bool }{
-		"not asked about": {},
-		"stopped":         {asks: true, stops: true},
-	} {
+	for name, stopped := range map[string]bool{"not asked about": false, "stopped": true} {
 		t.Run(name, func(t *testing.T) {
 			model, release := heldModel()
 			h, rows, key := testChatHarness(t, model)
 			t.Cleanup(release)
-			run := heldReply(t, h, key)
-			if tc.asks {
-				if w := postRoute(h, "/v1/threads/notify", notifyInput(key, run, firstTag), "alice"); w.Code != http.StatusOK {
-					t.Fatalf("asking: HTTP %d %s", w.Code, w.Body.String())
+			runs := []*engine.Run{heldReply(t, h, key)}
+			if stopped {
+				queued, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), key, requestOf[engine.TurnRequest](continueInput(key, runs[0].Thread.ID)))
+				if err != nil || !queued.Queued {
+					t.Fatalf("turn not queued: %v", err)
 				}
-			}
-			if tc.stops {
-				if w := postRoute(h, "/v1/threads/cancel", api.Object{"key": keyBase64(key), "threadId": run.Thread.ID, "runId": run.Log.ID}, "alice"); w.Code != http.StatusOK {
+				runs = append(runs, queued)
+				for i, run := range runs {
+					if w := postRoute(h, "/v1/threads/notify", notifyInput(key, run, []string{firstTag, latestTag}[i]), "alice"); w.Code != http.StatusOK {
+						t.Fatalf("asking: HTTP %d %s", w.Code, w.Body.String())
+					}
+				}
+				if w := postRoute(h, "/v1/threads/cancel", api.Object{"key": keyBase64(key), "threadId": runs[0].Thread.ID, "runId": runs[0].Log.ID}, "alice"); w.Code != http.StatusOK {
 					t.Fatalf("stopping: HTTP %d %s", w.Code, w.Body.String())
 				}
 			}
 			release()
-			<-run.Finished
+			for _, run := range runs {
+				<-run.Finished
+			}
 			if told := notified(t, h, rows); len(told) != 0 {
 				t.Fatalf("the control plane was told %+v", told)
 			}
