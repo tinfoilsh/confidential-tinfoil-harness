@@ -45,7 +45,8 @@ type liveRuns struct {
 	// held is the logs of device chats' runs that ended, by run, kept for
 	// clients that lost their stream.
 	held map[string]*heldRun
-	// working counts the runs that have started until their last write.
+	// working counts the runs that have started until their last write, and
+	// the notices of runs' ends until each is sent.
 	working sync.WaitGroup
 }
 

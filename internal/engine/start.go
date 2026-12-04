@@ -377,11 +377,13 @@ func (eng *Engine) endUnstarted(r *Run, err error) *Run {
 	eng.Metrics.FinishRun(r.admittedAt, false, true)
 	eng.Live.mu.Lock()
 	next := eng.advance(r, true)
+	told := eng.takeNotice(r)
 	eng.Live.mu.Unlock()
 	e := api.AsError(auth.WithQuota(r.Principal, r.credential.Limit, err))
 	limit := domain.ValueOr(e.RateLimit, r.credential.Limit)
 	r.out.emit(domain.FailedRun(r.Thread.ID, r.Log.ID, e, &domain.RunMetadata{RateLimit: &limit}))
 	r.Log.Frames.close(ErrDone)
+	eng.sendNotice(told, true)
 	r.release()
 	close(r.Finished)
 	return next
