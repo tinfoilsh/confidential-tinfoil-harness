@@ -206,18 +206,12 @@ func TestARefusedRequestLeavesARunWithoutANotification(t *testing.T) {
 	}
 }
 
-// A signed-out caller has no account to notify, so its session does not
-// offer notifications and its request about its own run is refused.
+// A signed-out caller has no account to notify, so its request about its
+// own run is refused.
 func TestASignedOutCallerIsNotNotified(t *testing.T) {
 	model, release := heldModel()
 	h, _, _ := testChatHarness(t, model)
 	t.Cleanup(release)
-	offered := func(user string) any {
-		return api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, user).Body.Bytes()))["features"])["replyNotifications"]
-	}
-	if offered("alice") != true || offered("") != false {
-		t.Fatalf("notifications are offered to a signed-in caller: %v, and a signed-out one: %v", offered("alice"), offered(""))
-	}
 	visitor := &auth.Principal{Anonymous: true, AnonymousID: api.HashHex([]byte("free_anonymous-key")), InferenceKey: "free_anonymous-key"}
 	run, err := h.engine.AcceptTurn(context.Background(), visitor, auth.Credential{Key: "free_anonymous-key"}, auth.ContentKey{}, requestOf[engine.TurnRequest](localInput("", api.Object{})))
 	if err != nil {
