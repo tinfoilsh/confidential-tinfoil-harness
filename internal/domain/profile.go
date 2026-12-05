@@ -238,7 +238,7 @@ const (
 	defaultEffort       = "medium"
 	defaultTheme        = "system"
 	defaultFont         = "system"
-	defaultAccent       = "blue"
+	defaultAccent       = "teal"
 )
 
 // Read-aloud audio plays from MinSpeechSpeed to MaxSpeechSpeed times as fast
