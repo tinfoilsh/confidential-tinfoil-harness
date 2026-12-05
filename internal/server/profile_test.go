@@ -390,3 +390,27 @@ func TestAnOfferedChatFontIsKeptWithTheProfile(t *testing.T) {
 		t.Fatalf("choosing a font the harness does not offer: HTTP %d, then read %v", code, font())
 	}
 }
+
+// An accent follows the account: one that never chose reads blue, each
+// offered accent is kept and read back, and one not offered is refused.
+func TestAnOfferedAccentIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	accent := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["accent"]
+	}
+	choose := func(value string) int {
+		return postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"accent": value}}, "alice").Code
+	}
+	if got := accent(); got != "blue" {
+		t.Fatalf("an account that never chose an accent reads %v", got)
+	}
+	for _, offered := range []string{"oak", "teal", "twilight", "neutral", "blue"} {
+		if code := choose(offered); code != 200 || accent() != offered {
+			t.Fatalf("choosing %s: HTTP %d, then read %v", offered, code, accent())
+		}
+	}
+	if code := choose("orange"); code != 400 || accent() != "blue" {
+		t.Fatalf("choosing an accent the harness does not offer: HTTP %d, then read %v", code, accent())
+	}
+}

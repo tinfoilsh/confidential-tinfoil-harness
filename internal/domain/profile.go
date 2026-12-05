@@ -17,6 +17,7 @@ import (
 type Profile struct {
 	ThemeMode                        *string         `json:"themeMode,omitempty"`
 	ChatFont                         *string         `json:"chatFont,omitempty"`
+	Accent                           *string         `json:"accent,omitempty"`
 	Language                         *string         `json:"language,omitempty"`
 	Nickname                         *string         `json:"nickname,omitempty"`
 	Profession                       *string         `json:"profession,omitempty"`
@@ -227,6 +228,7 @@ const maxProfileList = 500
 var (
 	themeModes = []string{"light", "dark", "system"}
 	chatFonts  = []string{"system", "serif", "mono", "dyslexic", "hyperlegible", "book", "code"}
+	accents    = []string{"blue", "oak", "teal", "twilight", "neutral"}
 )
 
 // The defaults of profile fields that hold a choice.
@@ -236,6 +238,7 @@ const (
 	defaultEffort       = "medium"
 	defaultTheme        = "system"
 	defaultFont         = "system"
+	defaultAccent       = "blue"
 )
 
 // Read-aloud audio plays from MinSpeechSpeed to MaxSpeechSpeed times as fast
@@ -250,7 +253,7 @@ const (
 // unset. An empty default prompt preset is none. Thinking has no default:
 // left unset, it follows each model's own.
 func DefaultProfile() Profile {
-	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
+	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Accent: new(defaultAccent), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
 		IsUsingPersonalization: new(true), IsUsingCustomPrompt: new(false), CustomSystemPrompt: new(""), CustomPromptPresets: []CustomPreset{}, FavoritePromptPresetIDs: []string{}, DefaultPromptPresetID: new(""),
 		SelectedModel: new(AutoModelName), AutoIntelligence: new(DefaultIntelligence), ReasoningEffort: new(defaultEffort), WebSearchEnabled: new(true),
 		WebSearchAvailable: new(true), PIICheckEnabled: new(true), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false),
@@ -286,7 +289,7 @@ func (p *Profile) dropInvalid() *api.Error {
 		name    string
 		value   **string
 		choices []string
-	}{{"themeMode", &p.ThemeMode, themeModes}, {"chatFont", &p.ChatFont, chatFonts}, {"reasoningEffort", &p.ReasoningEffort, ReasoningEfforts}, {"autoIntelligence", &p.AutoIntelligence, intelligenceIDs()}} {
+	}{{"themeMode", &p.ThemeMode, themeModes}, {"chatFont", &p.ChatFont, chatFonts}, {"accent", &p.Accent, accents}, {"reasoningEffort", &p.ReasoningEffort, ReasoningEfforts}, {"autoIntelligence", &p.AutoIntelligence, intelligenceIDs()}} {
 		if *choice.value != nil && !slices.Contains(choice.choices, **choice.value) {
 			refuse("Invalid " + choice.name)
 			*choice.value = nil
