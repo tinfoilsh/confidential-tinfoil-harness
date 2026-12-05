@@ -34,8 +34,6 @@ type Store struct {
 
 	summariesOnce sync.Once
 	summaries     *expirable.LRU[summaryKey, keptSummary]
-	artifactsOnce sync.Once
-	artifacts     *expirable.LRU[summaryKey, keptArtifacts]
 }
 
 // CallerOf is who the control plane's calls for p's request act for: the

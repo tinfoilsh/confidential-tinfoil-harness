@@ -598,26 +598,23 @@ func (h *harness) listArtifacts(ctx context.Context, p *auth.Principal, key auth
 			return nil, err
 		}
 	}
-	artifacts, next, err := h.store.Artifacts(ctx, p, key, in.ProjectID, in.Cursor)
+	page, err := h.store.Artifacts(ctx, p, key, in.ProjectID, in.Cursor)
 	if err != nil {
 		return nil, err
 	}
 	return struct {
 		Artifacts  []domain.Artifact `json:"artifacts"`
 		NextCursor string            `json:"nextCursor"`
-	}{artifacts, next}, nil
+		Indexing   bool              `json:"indexing"`
+	}{page.Artifacts, page.NextCursor, page.Indexing}, nil
 }
 
 // getArtifact is one artifact of a stored chat, with the arguments its reply
 // drew it with.
 func (h *harness) getArtifact(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *artifactRequest) (any, error) {
-	row, err := h.store.LoadThread(ctx, p, key, in.ThreadID)
+	artifact, arguments, err := h.store.Artifact(ctx, p, key, in.ThreadID, in.MessageID, in.ToolCallID)
 	if err != nil {
 		return nil, err
-	}
-	artifact, arguments, found := row.Artifact(in.MessageID, in.ToolCallID)
-	if !found {
-		return nil, api.Err(404, "THREAD_NOT_FOUND", "The artifact was not found")
 	}
 	return struct {
 		Artifact  domain.Artifact `json:"artifact"`
