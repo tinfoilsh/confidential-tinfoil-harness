@@ -2,7 +2,6 @@ package domain
 
 import (
 	"encoding/json"
-	"slices"
 )
 
 // Artifact is an artifact a reply in a chat showed: where it is, and what
@@ -18,15 +17,21 @@ type Artifact struct {
 	CreatedAt   string  `json:"createdAt"`
 }
 
-// Artifacts are the artifacts the replies a chat shows drew, newest first.
-func (t *Thread) Artifacts() []Artifact {
-	artifacts := []Artifact{}
-	t.eachArtifact(func(artifact Artifact, _ string) bool {
-		artifacts = append(artifacts, artifact)
+// DrawnArtifact is an artifact and the arguments its reply drew it with.
+type DrawnArtifact struct {
+	Artifact
+	Arguments string
+}
+
+// DrawnArtifacts are the artifacts the replies a chat shows drew, oldest
+// first.
+func (t *Thread) DrawnArtifacts() []DrawnArtifact {
+	drawn := []DrawnArtifact{}
+	t.eachArtifact(func(artifact Artifact, arguments string) bool {
+		drawn = append(drawn, DrawnArtifact{artifact, arguments})
 		return true
 	})
-	slices.Reverse(artifacts)
-	return artifacts
+	return drawn
 }
 
 // Artifact is the artifact the chat's reply messageID drew in the call
