@@ -2,8 +2,9 @@
 // API as the harness uses it: sealed blobs with their revisions and
 // metadata, the key registry with its passkey bundles, the legacy
 // attachments and the attachment index with the purges, pending writes
-// and orphans its maintenance reclaims, project documents' files, chat
-// activity and creation times, the rows left to
+// and orphans its maintenance reclaims, project documents' files, the
+// artifacts each chat names with their cards, chat activity and creation
+// times, the rows left to
 // reseal with their cooldowns, the search index's publication with the
 // objects retired from it, the imports and the replies reported ended, and
 // the answers to changes made under an idempotency key, which a retry gets
@@ -62,6 +63,10 @@ type Blob struct {
 	// DocumentFile is the file a project document's writes last named;
 	// empty when none did.
 	DocumentFile string
+	// Card is a chat's sealed card, and ArtifactRefsETag the revision its
+	// artifacts were last named at; 0 when they never were.
+	Card             []byte
+	ArtifactRefsETag int64
 }
 
 // DocumentFile is a project document's file the control plane knows of:
@@ -117,6 +122,9 @@ type Store struct {
 	// owner it drops for the next, each handed over once.
 	PendingAttachmentWrites []controlplane.PendingAttachmentRow
 	OrphanAttachments       []controlplane.OrphanAttachmentRow
+	// Artifacts are the artifacts each chat's writes named, by chat id and
+	// artifact id.
+	Artifacts map[string]map[string]*Artifact
 	// MigrationFailures counts the recorded reseal failures by "scope/id",
 	// the id as the needs-migration list names it; a row with one is in
 	// its cooldown and is not listed.
@@ -192,6 +200,9 @@ type Store struct {
 	ReplyOutcomeFailures            []int
 	ReserveAttachmentPurges         map[string]int
 	SearchConflict                  func(controlplane.SearchIndexState) controlplane.SearchIndexState
+	// PutArtifactFailures is how many artifact writes are answered with a
+	// server error before the stub stores one again.
+	PutArtifactFailures int
 	// CaptureHeaders sees every request before it is served, outside Mu.
 	CaptureHeaders func(r *http.Request)
 
@@ -205,6 +216,7 @@ func New() *Store {
 		AttachmentIndex:                 map[string]string{},
 		AttachmentOwners:                map[string]string{},
 		DocumentFiles:                   map[string]DocumentFile{},
+		Artifacts:                       map[string]map[string]*Artifact{},
 		MigrationFailures:               map[string]int{},
 		PutBlobFailures:                 map[string]int{},
 		ListStatusFailures:              map[string]int{},
@@ -238,6 +250,10 @@ func New() *Store {
 	s.mux.HandleFunc("DELETE /api/sync/blob/profile", s.idempotent(s.handleDeleteBlob("profile")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/project/{id}", s.idempotent(s.handleDeleteBlob("project")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/project_document/{pid}/{did}", s.idempotent(s.handleDeleteBlob("project_document")))
+	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}/artifacts", s.handleSetChatArtifacts)
+	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}/artifacts/{aid}", s.handlePutArtifact)
+	s.mux.HandleFunc("GET /api/sync/blob/chat/{id}/artifacts/{aid}", s.handleGetArtifact)
+	s.mux.HandleFunc("GET "+controlplane.ArtifactsPath, s.handleListArtifacts)
 	s.mux.HandleFunc("DELETE "+controlplane.DeleteAllProjectsPath, s.idempotent(s.handleDeleteAllProjects))
 	s.mux.HandleFunc("POST "+controlplane.RewrapPath, s.idempotent(s.handleRewrap))
 	s.mux.HandleFunc("POST "+controlplane.ChatActivityPath, s.handleBackfillChatActivity)
@@ -576,6 +592,16 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 				stored.AttachmentRefs = strings.Split(refs[0], ",")
 			}
 		}
+		// A write that does not name the chat's artifacts leaves them, and
+		// its card, as they were.
+		if blob != nil {
+			stored.Card, stored.ArtifactRefsETag = blob.Card, blob.ArtifactRefsETag
+		}
+		artifacts, refused := readArtifactRefs(r)
+		if scope == "chat" && refused != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": refused})
+			return
+		}
 		if scope == "project_document" {
 			// A write that does not name a file keeps the one named before.
 			if blob != nil {
@@ -591,12 +617,17 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 			}
 		}
 		s.Blobs[key] = stored
+		answer := map[string]any{"etag": FormatETag(nextETag)}
 		if scope == "chat" {
 			s.SourceRevision++
+			if artifacts != nil {
+				answer["pending_artifacts"] = s.nameArtifacts(s.owner(r), id, stored, artifacts)
+			}
 		}
+		answer["source_revision"] = s.SourceRevision
 		w.Header().Set(controlplane.HeaderETag, FormatETag(nextETag))
 		w.Header().Set(controlplane.HeaderKeyID, stored.KeyID)
-		writeJSON(w, http.StatusOK, map[string]any{"etag": FormatETag(nextETag), "source_revision": s.SourceRevision})
+		writeJSON(w, http.StatusOK, answer)
 	}
 }
 
@@ -673,6 +704,7 @@ func (s *Store) handleDeleteBlob(scope string) http.HandlerFunc {
 		wiped := []string{}
 		if scope == "chat" {
 			s.SourceRevision++
+			delete(s.Artifacts, id)
 			for aid, cid := range s.AttachmentIndex {
 				if cid == id {
 					wiped = append(wiped, aid)
