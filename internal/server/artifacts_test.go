@@ -277,10 +277,10 @@ func sealedChat(t *testing.T, rows *memoryRows, key auth.ContentKey, thread doma
 }
 
 // A chat stored before its artifacts were kept apart opens a version from
-// the chat until a listing indexes it, and is read once: the listings and
+// the chat until a listing indexes it, which reads it once: the listings and
 // opens after it read no chat, nor one sealed to another key, which shows
 // no artifacts.
-func TestAChatStoredBeforeArtifactsWereKeptIsReadOnce(t *testing.T) {
+func TestAChatStoredBeforeArtifactsWereKeptIsIndexedOnce(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	keptAtControlplane(h)
 	report := markdownArtifact("Report")
@@ -373,7 +373,7 @@ func (m *artifactModel) serve(w http.ResponseWriter, r *http.Request) {
 	messages := api.Arr(body["messages"])
 	marker := ""
 	for i := len(messages) - 1; i >= 0 && marker == ""; i-- {
-		for _, candidate := range []string{"DRAW", "REVISE", "AGAIN"} {
+		for _, candidate := range []string{"DRAW", "REVISE", "AGAIN", "FIND"} {
 			if message := api.Obj(messages[i]); api.Str(message["role"]) == "user" && strings.Contains(fmt.Sprint(message["content"]), candidate) {
 				marker = candidate
 			}
@@ -392,6 +392,8 @@ func (m *artifactModel) serve(w http.ResponseWriter, r *http.Request) {
 		answer = toolCallChunk(0, "draw", domain.ArtifactWidget, markdownArtifact("Plan"))
 	case marker == "REVISE" && read == "":
 		answer = toolCallChunk(0, "find", "find_artifacts", `{"query":"plan"}`)
+	case marker == "FIND" && read == "":
+		answer = toolCallChunk(0, "find", "find_artifacts", `{"query":"garden"}`)
 	case marker == "REVISE" && strings.Contains(read, `"artifacts"`):
 		var found struct {
 			Artifacts []struct {
@@ -462,3 +464,20 @@ func TestAModelRevisesAnArtifactAnotherChatDrew(t *testing.T) {
 // artifactChangedNote is what a model reads of an artifact its chat drew
 // that another chat changed since.
 const artifactChangedNote = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call read_artifact before you revise it]"
+
+// Finding artifacts finds those of a chat stored before artifacts were kept
+// apart, which it indexes first.
+func TestFindingArtifactsIndexesTheChatsStoredBefore(t *testing.T) {
+	model := &artifactModel{bodies: map[string][]api.Object{}}
+	h, rows, key := testChatHarness(t, model.serve)
+	keptAtControlplane(h)
+	h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+	sealedChat(t, rows, key, drawnChat("old", "Garden", drawing{"2026-03-02T00:00:00Z", "plan", markdownArtifact("Garden plan")}), time.Now())
+	in := sendInput(key)
+	in["content"], in["widgets"] = "FIND", []any{domain.ArtifactWidget}
+	found := toolResult(finishedRun(t, h, "/v1/threads/turn", in), "find")
+	artifacts := api.Arr(found["artifacts"])
+	if len(artifacts) != 1 || api.Obj(artifacts[0])["title"] != "Garden plan" || api.Obj(artifacts[0])["chat"] != "Garden" {
+		t.Fatalf("finding artifacts answered %v", found)
+	}
+}

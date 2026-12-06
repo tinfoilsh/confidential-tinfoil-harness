@@ -341,16 +341,28 @@ func (s *Store) Artifacts(ctx context.Context, p *auth.Principal, key auth.Conte
 // FindArtifacts are the user's artifacts, newest first, whose title or
 // chat's title holds every word of query, or all of them for an empty
 // query, at most limit, among the newest the control plane lists within
-// maxArtifactSearchPages pages.
+// maxArtifactSearchPages pages. The chats the control plane names as not
+// indexed are indexed first, as a listing indexes them.
 func (s *Store) FindArtifacts(ctx context.Context, p *auth.Principal, key auth.ContentKey, query string, limit int) ([]domain.Artifact, error) {
 	defer clear(key[:])
 	words := strings.Fields(strings.ToLower(query))
 	found := []domain.Artifact{}
 	cursor := ""
-	for range maxArtifactSearchPages {
+	for pages := range maxArtifactSearchPages {
 		page, err := s.Controlplane.ListArtifacts(ctx, CallerOf(p), "", cursor, 0)
 		if err != nil {
 			return nil, FromControlplane(err)
+		}
+		if pages == 0 && len(page.Unindexed) > 0 {
+			indexed, err := s.indexChats(ctx, p, key, page.Unindexed)
+			if err != nil {
+				return nil, err
+			}
+			if indexed > 0 {
+				if page, err = s.Controlplane.ListArtifacts(ctx, CallerOf(p), "", cursor, 0); err != nil {
+					return nil, FromControlplane(err)
+				}
+			}
 		}
 		opener := newArtifactOpener(key, p.Account(), page.Chats)
 		for _, listed := range page.Artifacts {
@@ -597,9 +609,15 @@ func (a *RunArtifacts) Exists(ctx context.Context, artifactID string) (bool, err
 	return a.store.ArtifactExists(ctx, a.p, artifactID)
 }
 
-// Find are the caller's artifacts a search finds, at most limit.
+// Find are the caller's artifacts a search finds, at most limit. A run's
+// grant covers its own chat alone, so the search indexes the caller's other
+// chats as their artifacts list would, under the caller's own authority: it
+// reads them only to write their artifacts' cards, and none of their text
+// reaches the run.
 func (a *RunArtifacts) Find(ctx context.Context, query string, limit int) ([]domain.Artifact, error) {
-	return a.store.FindArtifacts(ctx, a.p, a.key, query, limit)
+	caller := *a.p
+	caller.Grant = nil
+	return a.store.FindArtifacts(ctx, &caller, a.key, query, limit)
 }
 
 // Read is an artifact's latest version and its arguments.
