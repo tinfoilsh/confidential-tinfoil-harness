@@ -51,13 +51,22 @@ func (eng *Engine) retryWidget(ctx context.Context, r *Run, req *Request, m *inf
 		return api.Err(502, "UPSTREAM_REFUSED", "The replacement widget arguments do not match the schema")
 	}
 	id := r.input.ToolCallID
+	// The widget's result is the one a call with these arguments returns.
+	var result any
+	if declaration.Name == domain.ArtifactWidget {
+		shown, _, refused := drawArtifact(ctx, req.artifacts, r.retryTarget.parentID, ToolCall{ID: id, Name: declaration.Name, Args: content})
+		if refused != nil {
+			return api.Err(502, "UPSTREAM_REFUSED", "The replacement widget arguments name an artifact the user does not hold")
+		}
+		result = shown
+	}
 	r.out.callStart(id, declaration.Name, r.retryTarget.parentID)
 	r.out.callArgs(id, content)
 	r.out.callEnd(id)
-	// The widget's result is the one a call with these arguments returns.
-	result, err := eng.widgetResult(ctx, ToolCall{ID: id, Name: declaration.Name, Args: content})
-	if err != nil {
-		result = api.Object{"error": api.AsError(err).Message}
+	if result == nil {
+		if result, err = eng.widgetResult(ctx, ToolCall{ID: id, Name: declaration.Name, Args: content}); err != nil {
+			result = api.Object{"error": api.AsError(err).Message}
+		}
 	}
 	r.replacement = domain.ReplacedWidget{Arguments: content, Result: api.Raw(result)}
 	r.out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: id, Role: "tool", Content: r.replacement.Result})

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -356,3 +358,107 @@ func TestAnArtifactWhoseWriteFailedIsWrittenByTheNextListing(t *testing.T) {
 		t.Fatalf("listing after a failed write = %+v after %d reads", got, traffic.chatReads.Load())
 	}
 }
+
+// artifactModel answers a chat's model turns as a script does: by the
+// marker in the run's question, and by the result the model last read.
+type artifactModel struct {
+	mu       sync.Mutex
+	bodies   map[string][]api.Object // the requests each marker's run sent
+	artifact string                  // the artifact find_artifacts last named
+}
+
+func (m *artifactModel) serve(w http.ResponseWriter, r *http.Request) {
+	var body api.Object
+	json.NewDecoder(r.Body).Decode(&body)
+	messages := api.Arr(body["messages"])
+	marker := ""
+	for i := len(messages) - 1; i >= 0 && marker == ""; i-- {
+		for _, candidate := range []string{"DRAW", "REVISE", "AGAIN"} {
+			if message := api.Obj(messages[i]); api.Str(message["role"]) == "user" && strings.Contains(fmt.Sprint(message["content"]), candidate) {
+				marker = candidate
+			}
+		}
+	}
+	last := api.Obj(messages[len(messages)-1])
+	read := ""
+	if api.Str(last["role"]) == "tool" {
+		read = api.Str(last["content"])
+	}
+	m.mu.Lock()
+	m.bodies[marker] = append(m.bodies[marker], body)
+	answer := "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"
+	switch {
+	case marker == "DRAW" && read == "":
+		answer = toolCallChunk(0, "draw", domain.ArtifactWidget, markdownArtifact("Plan"))
+	case marker == "REVISE" && read == "":
+		answer = toolCallChunk(0, "find", "find_artifacts", `{"query":"plan"}`)
+	case marker == "REVISE" && strings.Contains(read, `"artifacts"`):
+		var found struct {
+			Artifacts []struct {
+				ArtifactID string `json:"artifactId"`
+			} `json:"artifacts"`
+		}
+		json.Unmarshal([]byte(read), &found)
+		if len(found.Artifacts) > 0 {
+			m.artifact = found.Artifacts[0].ArtifactID
+		}
+		answer = toolCallChunk(0, "read", "read_artifact", `{"artifactId":"`+m.artifact+`"}`)
+	case marker == "REVISE" && strings.Contains(read, `"source"`):
+		answer = toolCallChunk(0, "stray", domain.ArtifactWidget, revisedArtifact("Plan v2", "ffffffffffffffff"))
+	case marker == "REVISE" && strings.Contains(read, "No artifact"):
+		answer = toolCallChunk(0, "revise", domain.ArtifactWidget, revisedArtifact("Plan v2", m.artifact))
+	}
+	m.mu.Unlock()
+	io.WriteString(w, answer+"data: [DONE]\n\n")
+}
+
+// A model in one chat finds an artifact another chat drew, reads it and
+// revises it, after being refused a revision of an artifact the user does
+// not hold. The artifact then shows the revision, and the first chat's
+// model is told, on its next turn, that its artifact changed elsewhere.
+func TestAModelRevisesAnArtifactAnotherChatDrew(t *testing.T) {
+	model := &artifactModel{bodies: map[string][]api.Object{}}
+	h, _, key := testChatHarness(t, model.serve)
+	keptAtControlplane(h)
+	h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+	turn := func(thread, marker string) []event {
+		t.Helper()
+		in := sendInput(key)
+		in["threadId"], in["content"], in["widgets"] = thread, marker, []any{domain.ArtifactWidget}
+		return finishedRun(t, h, "/v1/threads/turn", in)
+	}
+	first, second := domain.RowID(), domain.RowID()
+	drawn := toolResult(turn(first, "DRAW"), "draw")
+	listed := listArtifacts(t, h, key, "", "").Artifacts
+	if len(listed) != 1 || !reflect.DeepEqual(drawn, api.Object{"artifactId": listed[0].ArtifactID}) {
+		t.Fatalf("a drawing answered %v, and the artifacts are %+v", drawn, listed)
+	}
+	id := listed[0].ArtifactID
+
+	revising := turn(second, "REVISE")
+	tools := fmt.Sprint(model.bodies["REVISE"][0]["tools"])
+	if !strings.Contains(tools, "find_artifacts") || !strings.Contains(tools, "read_artifact") {
+		t.Fatalf("a stored chat's run was not offered the artifact tools: %s", tools)
+	}
+	if refused := toolResult(revising, "stray"); refused["status"] != "error" {
+		t.Fatalf("a revision of an artifact the user does not hold answered %v", refused)
+	}
+	if got := toolResult(revising, "revise"); !reflect.DeepEqual(got, api.Object{"artifactId": id}) {
+		t.Fatalf("the revision answered %v", got)
+	}
+	listed = listArtifacts(t, h, key, "", "").Artifacts
+	if len(listed) != 1 || listed[0].ArtifactID != id || listed[0].ThreadID != second || listed[0].Title != "Plan v2" {
+		t.Fatalf("after the revision, artifacts = %+v", listed)
+	}
+
+	turn(first, "AGAIN")
+	again := model.bodies["AGAIN"][0]
+	want := fmt.Sprintf(artifactChangedNote, id, listed[0].ThreadTitle)
+	if !strings.Contains(string(api.Raw(again["messages"])), string(api.Raw(want))) {
+		t.Fatalf("the first chat's model was not told its artifact changed: %s", api.Raw(again["messages"]))
+	}
+}
+
+// artifactChangedNote is what a model reads of an artifact its chat drew
+// that another chat changed since.
+const artifactChangedNote = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call read_artifact before you revise it]"

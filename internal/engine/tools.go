@@ -21,6 +21,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
 // The web search enclave's tools are named here rather than discovered, so an
@@ -73,6 +74,12 @@ type Toolset struct {
 
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
+
+	// artifacts are the caller's artifacts the run's drawings make or
+	// revise, nil unless it is a run of a stored chat; artifactTools has
+	// the model find and read them too.
+	artifacts     *store.RunArtifacts
+	artifactTools bool
 }
 
 // retry counts a widget call whose arguments failed validation, reporting
