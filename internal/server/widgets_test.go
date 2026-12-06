@@ -226,8 +226,9 @@ func TestTheWeatherCardIsOfferedOnlyWhenTheClientDrawsIt(t *testing.T) {
 	if len(sent) != 2 || !reflect.DeepEqual(offered(sent[0]), []string{"render_weather"}) || len(offered(sent[1])) != 0 {
 		t.Fatalf("the turns were offered %v", sent)
 	}
-	if system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"]); !strings.Contains(system, "\n- render_weather: ") {
-		t.Fatalf("the system prompt names no weather card: %s", system)
+	hint := catalogWidgets("render_weather")["render_weather"].Hint
+	if system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"]); hint == "" || !strings.Contains(system, "\n- render_weather: "+hint) {
+		t.Fatalf("the system prompt gives no weather card hint: %s", system)
 	}
 }
 
