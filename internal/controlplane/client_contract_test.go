@@ -36,6 +36,11 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"HeaderETag":                {HeaderETag, "ETag"},
 			"HeaderRequestID":           {HeaderRequestID, "X-Request-ID"},
 			"HeaderSearchIndexFenced":   {HeaderSearchIndexFenced, "X-Search-Index-Fenced"},
+			"HeaderArtifactRefs":        {HeaderArtifactRefs, "X-Artifact-Refs"},
+			"HeaderChatCard":            {HeaderChatCard, "X-Chat-Card"},
+			"HeaderArtifactCard":        {HeaderArtifactCard, "X-Artifact-Card"},
+			"HeaderArtifactDigest":      {HeaderArtifactDigest, "X-Artifact-Digest"},
+			"HeaderDrawnAt":             {HeaderDrawnAt, "X-Drawn-At"},
 			"HeaderLegacyClaim":         {HeaderLegacyClaim, "X-Legacy-Claim"},
 			"HeaderClerkUserID":         {HeaderClerkUserID, "X-Clerk-User-Id"},
 			"HeaderClerkOrgID":          {HeaderClerkOrgID, "X-Clerk-Org-Id"},
@@ -76,6 +81,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"StatusMissingAttachment":          {StatusMissingAttachment, "MISSING_ATTACHMENT"},
 			"StatusAttachmentPurgeInProgress":  {StatusAttachmentPurgeInProgress, "ATTACHMENT_PURGE_IN_PROGRESS"},
 			"StatusDeepResearchLimitReached":   {StatusDeepResearchLimitReached, "DEEP_RESEARCH_LIMIT_REACHED"},
+			"StatusStaleArtifact":              {StatusStaleArtifact, "STALE_ARTIFACT"},
 			"StatusChatSeatRequired":           {StatusChatSeatRequired, "CHAT_SEAT_REQUIRED"},
 		}
 		for name, c := range cases {
