@@ -323,6 +323,7 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		if call.Name == domain.ArtifactWidget {
 			shown, read, refused := drawArtifact(ctx, set.artifacts, out.replyID, call)
 			if refused != nil {
+				set.refuse(call.ID)
 				out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: refused})
 				if !set.retry(call.Name) {
 					return answered(call.ID, `{"status":"executed"}`)

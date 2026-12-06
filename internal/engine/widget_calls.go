@@ -56,7 +56,7 @@ func (eng *Engine) retryWidget(ctx context.Context, r *Run, req *Request, m *inf
 	if declaration.Name == domain.ArtifactWidget {
 		shown, _, refused := drawArtifact(ctx, req.artifacts, r.retryTarget.parentID, ToolCall{ID: id, Name: declaration.Name, Args: content})
 		if refused != nil {
-			return api.Err(502, "UPSTREAM_REFUSED", "The replacement widget arguments name an artifact the user does not hold")
+			return api.Err(502, "UPSTREAM_REFUSED", "The replacement widget arguments revise an artifact this chat cannot revise")
 		}
 		result = shown
 	}
