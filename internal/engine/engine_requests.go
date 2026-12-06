@@ -21,12 +21,14 @@ type RunRequest struct {
 }
 
 // NotifyRequest names a run, or a turn queued behind one, whose end its
-// caller asks to be notified of, and the tag the notification carries.
+// caller asks to be notified of, the tag the notification carries, and the
+// device that asked, which alone is notified when it is named.
 type NotifyRequest struct {
 	api.KeyRequest
 	ThreadID string `json:"threadId"`
 	RunID    string `json:"runId"`
 	Tag      string `json:"tag"`
+	Device   string `json:"device"`
 }
 
 // notifyTagPattern is what a notification's tag is held to: the tag leaves
@@ -34,9 +36,20 @@ type NotifyRequest struct {
 // needs.
 var notifyTagPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
+// notifyDevicePattern and maxNotifyDevice are what the device a notification
+// goes to is held to: the push token the control plane registered for it,
+// which leaves the enclave, so it is printable and no longer than the
+// control plane keeps.
+var notifyDevicePattern = regexp.MustCompile(`^[!-~]+$`)
+
+const maxNotifyDevice = 2048
+
 func (in *NotifyRequest) Validate() error {
 	if !notifyTagPattern.MatchString(in.Tag) {
 		return api.Err(400, "BAD_REQUEST", "tag must be 16 to 64 letters, digits, hyphens or underscores")
+	}
+	if in.Device != "" && (len(in.Device) > maxNotifyDevice || !notifyDevicePattern.MatchString(in.Device)) {
+		return api.Err(400, "BAD_REQUEST", "device must be a push token of at most 2048 printable characters")
 	}
 	return nil
 }
