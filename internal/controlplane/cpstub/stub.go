@@ -1309,6 +1309,7 @@ func (s *Store) wipeAll() []string {
 	clear(s.AttachmentIndex)
 	clear(s.AttachmentOwners)
 	clear(s.LegacyAttachments)
+	clear(s.Versions)
 	return wiped
 }
 
