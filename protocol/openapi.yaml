@@ -61,9 +61,10 @@ info:
       written, reads one without a version as an older client kept it, and
       refuses any other with RECORD_UNSUPPORTED. It knows versions 1 and 2;
       version 2 adds compaction markers to chats and is otherwise version 1.
-      A version 2 profile row may also hold readAloudSpeed and accent, which a
-      harness that does not name them keeps, as it keeps any profile member it
-      does not name; the next version names them. A version 2 chat's reply may also hold
+      A version 2 profile row may also hold readAloudSpeed, accent and
+      alwaysNotifyEnabled, which a harness that does not name them keeps, as
+      it keeps any profile member it does not name; the next version names
+      them. A version 2 chat's reply may also hold
       research, which a harness that does not name it leaves out when it
       writes the chat back, reading the reply with its steps; the next
       version names it. A version 2 chat's attachment may also hold
@@ -828,6 +829,7 @@ paths:
                     pixelateSidebarChatTitlesEnabled: {type: boolean}
                     browserTabChatTitleEnabled: {type: boolean}
                     enterToNewlineEnabled: {type: boolean}
+                    alwaysNotifyEnabled: {type: boolean}
                     readAloudSpeed: {type: number, minimum: 0.5, maximum: 2}
                     hasSeenOnboarding: {type: boolean}
                     hasSeenWebSearchIntro: {type: boolean}
@@ -3145,6 +3147,7 @@ components:
         pixelateSidebarChatTitlesEnabled: {type: boolean}
         browserTabChatTitleEnabled: {type: boolean}
         enterToNewlineEnabled: {type: boolean}
+        alwaysNotifyEnabled: {type: boolean, description: "Whether a client asks to be notified of every reply still running after a short wait, instead of offering to each time. A client asks only on a device that may show notifications."}
         readAloudSpeed: {type: number, minimum: 0.5, maximum: 2, description: "How fast replies are read aloud, as the speed a speech request sends."}
         hasSeenOnboarding: {type: boolean}
         hasSeenWebSearchIntro: {type: boolean}
@@ -3190,6 +3193,7 @@ components:
         pixelateSidebarChatTitlesEnabled: {type: boolean}
         browserTabChatTitleEnabled: {type: boolean}
         enterToNewlineEnabled: {type: boolean}
+        alwaysNotifyEnabled: {type: boolean, description: "Whether a client asks to be notified of every reply still running after a short wait, instead of offering to each time. A client asks only on a device that may show notifications."}
         readAloudSpeed: {type: number, minimum: 0.5, maximum: 2, description: "How fast replies are read aloud, as the speed a speech request sends."}
         hasSeenOnboarding: {type: boolean}
         hasSeenWebSearchIntro: {type: boolean}

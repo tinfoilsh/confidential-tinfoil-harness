@@ -40,6 +40,7 @@ type Profile struct {
 	PixelateSidebarChatTitlesEnabled *bool           `json:"pixelateSidebarChatTitlesEnabled,omitempty"`
 	BrowserTabChatTitleEnabled       *bool           `json:"browserTabChatTitleEnabled,omitempty"`
 	EnterToNewlineEnabled            *bool           `json:"enterToNewlineEnabled,omitempty"`
+	AlwaysNotifyEnabled              *bool           `json:"alwaysNotifyEnabled,omitempty"`
 	ReadAloudSpeed                   *float64        `json:"readAloudSpeed,omitempty"`
 	HasSeenOnboarding                *bool           `json:"hasSeenOnboarding,omitempty"`
 	HasSeenWebSearchIntro            *bool           `json:"hasSeenWebSearchIntro,omitempty"`
@@ -256,7 +257,7 @@ func DefaultProfile() Profile {
 	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Accent: new(defaultAccent), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
 		IsUsingPersonalization: new(true), IsUsingCustomPrompt: new(false), CustomSystemPrompt: new(""), CustomPromptPresets: []CustomPreset{}, FavoritePromptPresetIDs: []string{}, DefaultPromptPresetID: new(""),
 		SelectedModel: new(AutoModelName), AutoIntelligence: new(DefaultIntelligence), ReasoningEffort: new(defaultEffort), WebSearchEnabled: new(true),
-		WebSearchAvailable: new(true), PIICheckEnabled: new(true), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false),
+		WebSearchAvailable: new(true), PIICheckEnabled: new(true), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false), AlwaysNotifyEnabled: new(false),
 		ReadAloudSpeed: new(float64(VoiceSpeed)), HasSeenOnboarding: new(false), HasSeenWebSearchIntro: new(false), Dismissed: map[string]bool{}}
 }
 
