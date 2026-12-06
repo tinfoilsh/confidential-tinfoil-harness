@@ -1555,7 +1555,7 @@ func TestPromptEscapingReasoningAndBudget(t *testing.T) {
 		t.Fatal("oversized final message accepted")
 	}
 	message := &domain.Message{Role: "assistant", Timeline: []domain.Block{{Type: "thinking", Content: "reason"}, {Type: "tool_call", ToolCallID: "c", Name: "render_chart", Arguments: "{}"}}}
-	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC)
+	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC, nil)
 	if len(group) != 2 || !strings.Contains(string(group[0]), "reasoning_content") {
 		t.Fatal("tool reasoning policy lost")
 	}
@@ -1782,7 +1782,7 @@ func TestStringifiedWidgetArgumentsAreUnwrappedBeforeValidation(t *testing.T) {
 		t.Fatalf("the caller was sent %q", got)
 	}
 	for _, e := range events {
-		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "w" && string(e.Content) != `"[rendered for the user]"` {
+		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "w" && api.Obj(api.Parsed(e.Content))["status"] == "error" {
 			t.Fatalf("unwrapped arguments failed validation: %s", e.Content)
 		}
 	}

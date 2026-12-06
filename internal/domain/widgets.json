@@ -307,6 +307,11 @@
         "footer": {
           "type": "string",
           "description": "Optional small footnote text"
+        },
+        "artifactId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$",
+          "description": "Omit to create a new artifact. To revise an existing artifact, from this chat or another, pass its id (each artifact's result names it, and find_artifacts lists the user's artifacts) and the complete new content: the artifact then shows this version wherever it appears."
         }
       },
       "required": [
@@ -315,7 +320,7 @@
       "additionalProperties": false
     },
     "name": "render_artifact_preview",
-    "description": "Display a visual artifact in a side panel: a hosted URL, a self-contained HTML snippet, or Markdown. Use for content worth inspecting at full size — interactive demos, long-form documents, or rich HTML mockups. For SVG illustrations and Mermaid diagrams, emit a fenced `svg` or `mermaid` code block in the regular assistant message instead. The chat shows a compact summary card; clicking it opens the full artifact in the right sidebar.",
+    "description": "Display a visual artifact in a side panel: a hosted URL, a self-contained HTML snippet, or Markdown. Use for content worth inspecting at full size — interactive demos, long-form documents, or rich HTML mockups. For SVG illustrations and Mermaid diagrams, emit a fenced `svg` or `mermaid` code block in the regular assistant message instead. The chat shows a compact summary card; clicking it opens the full artifact in the right sidebar. To change an artifact, revise it with its artifactId rather than creating a near-copy.",
     "promptHint": "large artifacts (markdown/html/url) opened in a side panel",
     "surface": "inline"
   },

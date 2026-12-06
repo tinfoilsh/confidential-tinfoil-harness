@@ -153,6 +153,12 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	if err != nil {
 		return nil, err
 	}
+	// The artifacts a stored chat draws live apart from it, under its
+	// caller's key.
+	if !s.keyless && !s.local && turn.Kind != "ask" {
+		request.artifacts = eng.Store.RunArtifacts(p, r.key, s.ID)
+		request.noteArtifacts(ctx, &working)
+	}
 	if turn.Kind == "compact" {
 		if !compactable(request.messages, turn.CompactLatest) {
 			return nil, errNothingToCompactNow()

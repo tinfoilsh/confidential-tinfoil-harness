@@ -21,6 +21,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
 // The web search enclave's tools are named here rather than discovered, so an
@@ -73,6 +74,13 @@ type Toolset struct {
 
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
+
+	// artifacts are the caller's artifacts the run's drawings make or
+	// revise, nil unless it is a run of a stored chat; artifactTools has
+	// the model find and read them too.
+	artifacts     *store.RunArtifacts
+	artifactTools bool
+	refused       map[string]bool // artifact drawings refused, by call id
 }
 
 // retry counts a widget call whose arguments failed validation, reporting
@@ -88,6 +96,23 @@ func (t *Toolset) retry(name string) bool {
 	}
 	t.rejected[name]++
 	return true
+}
+
+// refuse records an artifact drawing that was refused.
+func (t *Toolset) refuse(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.refused == nil {
+		t.refused = map[string]bool{}
+	}
+	t.refused[id] = true
+}
+
+// wasRefused is whether an artifact drawing was refused.
+func (t *Toolset) wasRefused(id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.refused[id]
 }
 
 type session struct {

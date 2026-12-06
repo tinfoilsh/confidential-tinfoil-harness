@@ -2,12 +2,13 @@ package domain
 
 import (
 	"encoding/json"
-	"slices"
+	"regexp"
 )
 
-// Artifact is an artifact a reply in a chat showed: where it is, and what
-// its card shows, without its source.
+// Artifact is a version of an artifact a reply in a chat drew: the artifact,
+// where the version is, and what its card shows, without its source.
 type Artifact struct {
+	ArtifactID  string  `json:"artifactId"`
 	ThreadID    string  `json:"threadId"`
 	ThreadTitle string  `json:"threadTitle"`
 	ProjectID   *string `json:"projectId"`
@@ -18,15 +19,41 @@ type Artifact struct {
 	CreatedAt   string  `json:"createdAt"`
 }
 
-// Artifacts are the artifacts the replies a chat shows drew, newest first.
-func (t *Thread) Artifacts() []Artifact {
-	artifacts := []Artifact{}
-	t.eachArtifact(func(artifact Artifact, _ string) bool {
-		artifacts = append(artifacts, artifact)
+// artifactIDPattern is the shape of an artifact's id.
+var artifactIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// IsArtifactID is whether id has the shape of an artifact's id.
+func IsArtifactID(id string) bool { return artifactIDPattern.MatchString(id) }
+
+// RevisedArtifact is the id of the artifact a call's arguments revise, or ""
+// when they draw a new one.
+func RevisedArtifact(arguments string) string {
+	var args struct {
+		ArtifactID string `json:"artifactId"`
+	}
+	if json.Unmarshal([]byte(arguments), &args) != nil || !IsArtifactID(args.ArtifactID) {
+		return ""
+	}
+	return args.ArtifactID
+}
+
+// DrawnArtifact is an artifact a reply drew, the arguments it drew it with,
+// and the artifact they revise, if any.
+type DrawnArtifact struct {
+	Artifact
+	Arguments string
+	Revises   string
+}
+
+// DrawnArtifacts are the artifacts the replies a chat shows drew, oldest
+// first.
+func (t *Thread) DrawnArtifacts() []DrawnArtifact {
+	drawn := []DrawnArtifact{}
+	t.eachArtifact(func(artifact Artifact, arguments string) bool {
+		drawn = append(drawn, DrawnArtifact{artifact, arguments, RevisedArtifact(arguments)})
 		return true
 	})
-	slices.Reverse(artifacts)
-	return artifacts
+	return drawn
 }
 
 // Artifact is the artifact the chat's reply messageID drew in the call
@@ -43,6 +70,15 @@ func (t *Thread) Artifact(messageID, toolCallID string) (Artifact, string, bool)
 		return false
 	})
 	return found, arguments, arguments != ""
+}
+
+// refused is whether a widget call's result says it was not displayed, as
+// one whose arguments name an artifact the user does not hold is.
+func refused(result json.RawMessage) bool {
+	var answer struct {
+		Status string `json:"status"`
+	}
+	return json.Unmarshal(result, &answer) == nil && answer.Status == "error"
 }
 
 // eachArtifact visits each artifact call of the replies a chat shows whose
@@ -63,7 +99,7 @@ func (t *Thread) eachArtifact(visit func(artifact Artifact, arguments string) bo
 			continue
 		}
 		for _, b := range m.Timeline {
-			if b.Type != "tool_call" || b.Name != ArtifactWidget || b.ToolCallID == "" || WidgetFailure(*widget, b.Arguments) != nil {
+			if b.Type != "tool_call" || b.Name != ArtifactWidget || b.ToolCallID == "" || WidgetFailure(*widget, b.Arguments) != nil || refused(b.Result) {
 				continue
 			}
 			var args struct {

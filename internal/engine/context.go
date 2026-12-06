@@ -20,6 +20,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 	"golang.org/x/text/language"
 	"golang.org/x/text/language/display"
@@ -63,6 +64,12 @@ type Request struct {
 	clock, instruction string
 	compacts           bool
 	usage              *domain.ContextUsage // what the prompt fills, as the reminder and the chat state it
+
+	// artifacts are the caller's artifacts, which a run of a stored chat
+	// draws, finds and reads; nil for any other run. drawn is what the model
+	// reads as the result of each artifact the chat's replies drew.
+	artifacts *store.RunArtifacts
+	drawn     map[drawing]string
 }
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
@@ -344,7 +351,7 @@ func (req *Request) render() {
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		group := RenderMessage(m, req.vision, req.policy, req.loc)
+		group := RenderMessage(m, req.vision, req.policy, req.loc, req.drawn)
 		req.history = append(req.history, group)
 		if i > latest {
 			req.Groups = append(req.Groups, group)
@@ -380,7 +387,7 @@ func withSummary(groups [][]json.RawMessage, summary string) [][]json.RawMessage
 	return append([][]json.RawMessage{first}, groups[1:]...)
 }
 
-func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location) []json.RawMessage {
+func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string) []json.RawMessage {
 	if message.Role == "user" {
 		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, vision, loc)})}
 	}
@@ -405,7 +412,9 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 			id := block.CallID()
 			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))}})
 			result := "executed"
-			if block.Result != nil && !strings.HasPrefix(block.Name, "render_") {
+			if note, ok := drawn[drawing{message.ID, id}]; ok {
+				result = note
+			} else if block.Result != nil && !strings.HasPrefix(block.Name, "render_") {
 				// Results are replayed as the harness has always written them.
 				value := api.Parsed(block.Result)
 				if text, ok := value.(string); ok {

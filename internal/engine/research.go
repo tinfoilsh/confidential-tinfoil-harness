@@ -143,7 +143,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	}
 	defer set.close()
 	// The artifact is drawn only once the report is asked for.
-	set.Widgets, set.Local = map[string]domain.Widget{}, eng.widgetResult
+	set.Widgets, set.Local, set.artifacts = map[string]domain.Widget{}, eng.widgetResult, req.artifacts
 	var asking []json.RawMessage
 	var artifact *domain.Widget
 	for _, w := range req.widgets {
@@ -209,7 +209,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			}
 			s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
 			drawn = slices.ContainsFunc(calls, func(call ToolCall) bool {
-				return call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil
+				return call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil && !set.wasRefused(call.ID)
 			})
 			// A report the artifact never showed is written as the reply.
 			if !drawn && drafts == reportTurns {

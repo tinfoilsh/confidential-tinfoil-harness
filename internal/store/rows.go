@@ -195,6 +195,7 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	if row.ETag != "" {
 		ifMatch = row.ETag
 	}
+	var artifacts *chatArtifacts
 	protocol := 0
 	if scope == "profile" {
 		protocol = profileSyncProtocol
@@ -233,6 +234,12 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 		if !createdAt.IsZero() {
 			req.ChatCreatedAt = &createdAt
 		}
+		// The artifacts the chat shows go with it, so a listing need not
+		// open it. Without them the chat is indexed when a listing finds
+		// it.
+		if indexed, err := artifactsOf(key, p.Account(), row); err == nil {
+			artifacts, req.ArtifactRefs, req.ChatCard = indexed, indexed.refs, indexed.card
+		}
 	}
 	if scope == "project_document" {
 		// The file the document keeps tells the control plane which of
@@ -243,6 +250,11 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	resp, err := r.Controlplane.PutBlob(ctx, req)
 	if err != nil {
 		return "", FromControlplane(err)
+	}
+	if artifacts != nil && len(resp.PendingArtifacts) > 0 {
+		// A failure leaves the chat to be indexed when a listing finds it,
+		// rather than failing a stored write.
+		_ = writeArtifacts(ctx, r.Controlplane, p, key, row.ID, artifacts, resp.PendingArtifacts)
 	}
 	if scope == "chat" && r.Index != nil {
 		// The plaintext and key exist only for this request, so the index

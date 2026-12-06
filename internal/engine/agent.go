@@ -55,6 +55,8 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	set.Local = eng.widgetResult
 	set.browser, set.vision = req.browser, req.vision
+	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
+	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
 
 	defs, err := offer(set, req.rendered)
 	if err != nil {
@@ -248,6 +250,9 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 		defs = append(defs, set.search.defs...)
 	}
 	defs = append(defs, rendered...)
+	if set.artifactTools {
+		defs = append(defs, findArtifactsDeclaration, readArtifactDeclaration)
+	}
 	if len(defs) == 0 {
 		return nil, nil
 	}
@@ -298,6 +303,9 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		}
 		return answered(call.ID, clip(result.Text, MaxToolOutput))
 	}
+	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
+		return callArtifactTool(ctx, out, set.artifacts, call)
+	}
 	// A widget is drawn by the caller from TOOL_CALL_ARGS; the model just needs a result.
 	if !set.searches(call.Name) {
 		w, ok := set.Widgets[call.Name]
@@ -311,6 +319,19 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 				return answered(call.ID, `{"status":"executed"}`)
 			}
 			return answered(call.ID, string(failure))
+		}
+		if call.Name == domain.ArtifactWidget {
+			shown, read, refused := drawArtifact(ctx, set.artifacts, out.replyID, call)
+			if refused != nil {
+				set.refuse(call.ID)
+				out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: refused})
+				if !set.retry(call.Name) {
+					return answered(call.ID, `{"status":"executed"}`)
+				}
+				return answered(call.ID, string(refused))
+			}
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown)})
+			return answered(call.ID, read)
 		}
 		content, err := set.Local(ctx, call)
 		if err != nil {

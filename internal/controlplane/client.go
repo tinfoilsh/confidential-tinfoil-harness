@@ -88,6 +88,11 @@ const (
 	HeaderETag                = "ETag"
 	HeaderRequestID           = "X-Request-ID"
 	HeaderSearchIndexFenced   = "X-Search-Index-Fenced"
+	HeaderArtifactRefs        = "X-Artifact-Refs"
+	HeaderChatCard            = "X-Chat-Card"
+	HeaderArtifactCard        = "X-Artifact-Card"
+	HeaderArtifactDigest      = "X-Artifact-Digest"
+	HeaderDrawnAt             = "X-Drawn-At"
 	HeaderContentType         = "Content-Type"
 	HeaderServiceSecret       = "X-Sync-Enclave-Secret"
 	// HeaderClerkUserID carries the user id the enclave already
@@ -122,6 +127,9 @@ const (
 	StatusProfileSyncUpgradeRequired = "PROFILE_SYNC_UPGRADE_REQUIRED"
 	StatusLegacyBlobNotMigrated      = "LEGACY_BLOB_NOT_MIGRATED"
 	StatusDeepResearchLimitReached   = "DEEP_RESEARCH_LIMIT_REACHED"
+	// StatusStaleArtifact refuses an artifact's write once its chat no
+	// longer shows it, or shows it changed since.
+	StatusStaleArtifact = "STALE_ARTIFACT"
 	// StatusChatSeatRequired refuses a request for an organization's
 	// workspace, or the renewal of a chat token minted for one, whose user
 	// holds no active Tinfoil Chat seat there.
@@ -276,12 +284,22 @@ type PutBlobRequest struct {
 	// plaintext and sent as X-Chat-Created-At. Nil omits the header, which
 	// leaves the controlplane the value it holds.
 	ChatCreatedAt *time.Time
+	// ArtifactRefs are the artifacts the chat shows, each "id:digest",
+	// sent as X-Artifact-Refs with the chat's sealed card in X-Chat-Card;
+	// the controlplane drops the chat's other artifacts and names those
+	// it does not hold at their digest. Nil sends neither header, which
+	// leaves the chat's artifacts to be indexed again.
+	ArtifactRefs []string
+	ChatCard     []byte
 }
 
 type PutBlobResponse struct {
 	ETag           string `json:"etag"`
 	KeyID          string `json:"key_id"`
 	SourceRevision int64  `json:"source_revision,omitempty"`
+	// PendingArtifacts are the ids of the artifacts the write named that
+	// the controlplane does not hold at their digest, to be written next.
+	PendingArtifacts []string `json:"pending_artifacts,omitempty"`
 }
 
 type PutBlobAmbiguity string
@@ -481,6 +499,9 @@ func (c *Client) putBlobOnce(ctx context.Context, req PutBlobRequest) (*PutBlobR
 	}
 	if req.ChatCreatedAt != nil {
 		httpReq.Header.Set(HeaderChatCreatedAt, req.ChatCreatedAt.UTC().Format(time.RFC3339Nano))
+	}
+	if req.ArtifactRefs != nil {
+		setArtifactRefs(httpReq, req.ArtifactRefs, req.ChatCard)
 	}
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
