@@ -62,7 +62,17 @@ func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Mod
 	var unsized []string
 	var models []*Model
 	for _, definition := range config {
-		if !api.Bool(definition["chat"], false) || api.Str(definition["type"]) != "chat" {
+		if api.Str(definition["type"]) != "chat" {
+			continue
+		}
+		if !api.Bool(definition["chat"], false) {
+			// A model kept off the chat list still runs the harness's own
+			// tasks, within the window the API serves it with.
+			if window := api.Int(definition["contextWindowTokens"]); window > 0 && !api.Bool(definition["deprecated"], false) {
+				def := maps.Clone(definition)
+				def["budgetWindow"] = window
+				c.Unlisted = append(c.Unlisted, def)
+			}
 			continue
 		}
 		name := api.Str(definition["modelName"])
