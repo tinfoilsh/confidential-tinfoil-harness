@@ -81,6 +81,36 @@ func TestAReplyAskedAboutNotifiesItsCallerOnceItEnds(t *testing.T) {
 	}
 }
 
+// A reply asked about from a device is told for that device alone, and a
+// run asked about again goes to the device of the latest request: another
+// device, or every device when the latest request, as an older client's,
+// names none.
+func TestAReplyAskedAboutFromADeviceNotifiesTheLatestRequestsDevice(t *testing.T) {
+	for name, latestDevice := range map[string]string{"another device": "browser-token", "no device": ""} {
+		t.Run(name, func(t *testing.T) {
+			model, release := heldModel()
+			h, rows, key := testChatHarness(t, model)
+			t.Cleanup(release)
+			run := heldReply(t, h, key)
+			for _, ask := range []struct{ tag, device string }{{firstTag, "phone-token"}, {latestTag, latestDevice}} {
+				in := notifyInput(key, run, ask.tag)
+				if ask.device != "" {
+					in["device"] = ask.device
+				}
+				if w := postRoute(h, "/v1/threads/notify", in, "alice"); w.Code != http.StatusOK {
+					t.Fatalf("asking under %s: HTTP %d %s", ask.tag, w.Code, w.Body.String())
+				}
+			}
+			release()
+			<-run.Finished
+			want := []controlplane.ReplyOutcome{{ClerkUserID: "alice", Status: controlplane.ReplyOutcomeCompleted, Tag: latestTag, Device: latestDevice}}
+			if told := notified(t, h, rows); !reflect.DeepEqual(told, want) {
+				t.Fatalf("the control plane was told %+v", told)
+			}
+		})
+	}
+}
+
 // A reply that fails is told as failed.
 func TestAFailedReplyNotifiesItsCallerOfTheFailure(t *testing.T) {
 	fail := make(chan struct{})
@@ -174,9 +204,9 @@ func TestARunNotAskedAboutOrStoppedNotifiesNobody(t *testing.T) {
 	}
 }
 
-// A request that does not prove the run is its caller's, or whose tag could
-// hold more than a random value, is refused and leaves the run with no
-// notification to send.
+// A request that does not prove the run is its caller's, whose tag could
+// hold more than a random value, or whose device is not a push token, is
+// refused and leaves the run with no notification to send.
 func TestARefusedRequestLeavesARunWithoutANotification(t *testing.T) {
 	model, release := heldModel()
 	h, rows, key := testChatHarness(t, model)
@@ -189,9 +219,10 @@ func TestARefusedRequestLeavesARunWithoutANotification(t *testing.T) {
 		status int
 		code   string
 	}{
-		"another key":        {func(in api.Object) { in["key"] = keyBase64(otherKey) }, http.StatusConflict, "KEY_MISMATCH"},
-		"another run":        {func(in api.Object) { in["runId"] = "another-run" }, http.StatusNotFound, "RUN_NOT_FOUND"},
-		"a tag that is text": {func(in api.Object) { in["tag"] = "my chat about cats" }, http.StatusBadRequest, "BAD_REQUEST"},
+		"another key":           {func(in api.Object) { in["key"] = keyBase64(otherKey) }, http.StatusConflict, "KEY_MISMATCH"},
+		"another run":           {func(in api.Object) { in["runId"] = "another-run" }, http.StatusNotFound, "RUN_NOT_FOUND"},
+		"a tag that is text":    {func(in api.Object) { in["tag"] = "my chat about cats" }, http.StatusBadRequest, "BAD_REQUEST"},
+		"a device that is text": {func(in api.Object) { in["device"] = "my phone" }, http.StatusBadRequest, "BAD_REQUEST"},
 	} {
 		in := notifyInput(key, run, firstTag)
 		tc.edit(in)

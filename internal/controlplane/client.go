@@ -1627,10 +1627,13 @@ const (
 // ReplyOutcome is the payload for the reply notification callback. Tag is
 // the opaque value the user's client chose for the run, and all the
 // controlplane is told of it: never the run, its chat or what it said.
+// Device is the push token of the device that asked, which alone is
+// notified, or empty for every device the user registered.
 type ReplyOutcome struct {
 	ClerkUserID string
 	Status      ReplyOutcomeStatus
 	Tag         string
+	Device      string
 }
 
 // NotifyReplyOutcomePath is where the controlplane pushes a notification
@@ -1648,7 +1651,8 @@ func (c *Client) NotifyReplyOutcome(ctx context.Context, outcome ReplyOutcome) e
 	body, err := json.Marshal(struct {
 		Status ReplyOutcomeStatus `json:"status"`
 		Tag    string             `json:"tag"`
-	}{outcome.Status, outcome.Tag})
+		Device string             `json:"device,omitempty"`
+	}{outcome.Status, outcome.Tag, outcome.Device})
 	if err != nil {
 		return err
 	}

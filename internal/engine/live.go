@@ -201,6 +201,10 @@ type Run struct {
 	// under, and empty when nobody asked. Only a signed-in caller's run has
 	// one.
 	notifyTag string
+	// notifyDevice is the device that asked, which alone is notified, and
+	// empty when the request named none, which notifies every device the
+	// caller registered.
+	notifyDevice string
 }
 
 // HoldsKey reports whether the run still holds its caller's content key.

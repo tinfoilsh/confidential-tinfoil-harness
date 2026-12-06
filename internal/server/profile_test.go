@@ -414,3 +414,31 @@ func TestAnOfferedAccentIsKeptWithTheProfile(t *testing.T) {
 		t.Fatalf("choosing an accent the harness does not offer: HTTP %d, then read %v", code, accent())
 	}
 }
+
+// Always being notified follows the account, as the session announces to a
+// signed-in caller: one that never chose is offered a notification each
+// time, and the choice either way is kept and read back.
+func TestAlwaysNotifyIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	offered := func(user string) bool {
+		t.Helper()
+		return api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, user).Body.Bytes()))["features"])["alwaysNotify"] == true
+	}
+	// A signed-out caller has no account to notify.
+	if !offered("alice") || offered("") {
+		t.Fatalf("always being notified offered to alice: %v, and to a signed-out caller: %v", offered("alice"), offered(""))
+	}
+	alwaysNotify := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["alwaysNotifyEnabled"]
+	}
+	if got := alwaysNotify(); got != false {
+		t.Fatalf("an account that never chose reads %v", got)
+	}
+	for _, choice := range []bool{true, false} {
+		w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"alwaysNotifyEnabled": choice}}, "alice")
+		if w.Code != 200 || alwaysNotify() != choice {
+			t.Fatalf("choosing %v: HTTP %d, then read %v", choice, w.Code, alwaysNotify())
+		}
+	}
+}

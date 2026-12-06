@@ -1699,10 +1699,11 @@ func (s *Store) handleNotifyReplyOutcome(w http.ResponseWriter, r *http.Request)
 	var body struct {
 		Status controlplane.ReplyOutcomeStatus `json:"status"`
 		Tag    string                          `json:"tag"`
+		Device string                          `json:"device"`
 	}
 	user := r.Header.Get(controlplane.HeaderClerkUserID)
 	err := json.NewDecoder(r.Body).Decode(&body)
-	s.ReplyOutcomes = append(s.ReplyOutcomes, controlplane.ReplyOutcome{ClerkUserID: user, Status: body.Status, Tag: body.Tag})
+	s.ReplyOutcomes = append(s.ReplyOutcomes, controlplane.ReplyOutcome{ClerkUserID: user, Status: body.Status, Tag: body.Tag, Device: body.Device})
 	if pending := s.ReplyOutcomeFailures; len(pending) > 0 {
 		s.ReplyOutcomeFailures = pending[1:]
 		w.WriteHeader(pending[0])

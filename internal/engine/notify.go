@@ -20,7 +20,8 @@ const notifyTimeout = 10 * time.Second
 var errNotifySignedOut = api.Err(401, "UNAUTHENTICATED", "Notifications require an account").WithAction(api.ActionStop)
 
 // NotifyThread has a run's caller notified once it ends, under the tag the
-// request names. A run asked about again is notified under the latest tag.
+// request names and on the device it names. A run asked about again is
+// notified under the latest tag, on the latest request's device.
 func (eng *Engine) NotifyThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *NotifyRequest) (any, error) {
 	if p.Anonymous {
 		return nil, errNotifySignedOut
@@ -41,13 +42,14 @@ func (eng *Engine) NotifyThread(ctx context.Context, p *auth.Principal, _ auth.C
 		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is no longer active")
 	}
 	r.notifyTag = in.Tag
+	r.notifyDevice = in.Device
 	return struct{}{}, nil
 }
 
 // notice is what the control plane is told of a run's end for the caller
-// who asked to be notified of it: who they are and the tag they chose, and
-// nothing else of the run.
-type notice struct{ user, tag string }
+// who asked to be notified of it: who they are, the tag they chose and the
+// device they asked from, and nothing else of the run.
+type notice struct{ user, tag, device string }
 
 // takeNotice is the notice a run that is ending owes its caller, or nil
 // when it owes none: nobody asked, the run was stopped, its chat was
@@ -55,13 +57,13 @@ type notice struct{ user, tag string }
 // once, so a run's end is told once, and the service waits for one taken to
 // be sent before it stops.
 func (eng *Engine) takeNotice(r *Run) *notice {
-	tag := r.notifyTag
-	r.notifyTag = ""
+	tag, device := r.notifyTag, r.notifyDevice
+	r.notifyTag, r.notifyDevice = "", ""
 	if tag == "" || r.cancelled || r.Thread.deleted || eng.Live.closing {
 		return nil
 	}
 	eng.Live.working.Add(1)
-	return &notice{user: r.Principal.ID, tag: tag}
+	return &notice{user: r.Principal.ID, tag: tag, device: device}
 }
 
 // sendNotice tells the control plane that a run ended, once its terminal
@@ -73,7 +75,7 @@ func (eng *Engine) sendNotice(n *notice, failed bool) {
 	if n == nil {
 		return
 	}
-	outcome := controlplane.ReplyOutcome{ClerkUserID: n.user, Status: controlplane.ReplyOutcomeCompleted, Tag: n.tag}
+	outcome := controlplane.ReplyOutcome{ClerkUserID: n.user, Status: controlplane.ReplyOutcomeCompleted, Tag: n.tag, Device: n.device}
 	if failed {
 		outcome.Status = controlplane.ReplyOutcomeFailed
 	}
