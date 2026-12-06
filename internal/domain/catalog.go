@@ -91,14 +91,28 @@ func (w Widget) Declaration() json.RawMessage {
 type Catalog struct {
 	Models                      []api.Object
 	Deprecated                  []api.Object
-	Listed                      []string // every chat model the control plane lists, offered or not
+	Listed                      []string     // every chat model the control plane lists, offered or not
+	Unlisted                    []api.Object // the chat models kept off the chat list, which the harness's own tasks still run on
 	Prompt, Rules, WidgetHeader string
 	EnabledWidgets              []string
 	Presets                     []Preset
 }
 
 func (c *Catalog) Definition(name string) api.Object {
-	for _, m := range c.Models {
+	return named(c.Models, name)
+}
+
+// TaskDefinition is how the catalog describes a model the harness's own
+// tasks run on, offered to chats or not.
+func (c *Catalog) TaskDefinition(name string) api.Object {
+	if definition := c.Definition(name); definition != nil {
+		return definition
+	}
+	return named(c.Unlisted, name)
+}
+
+func named(models []api.Object, name string) api.Object {
+	for _, m := range models {
 		if api.Str(m["modelName"]) == name {
 			return m
 		}
