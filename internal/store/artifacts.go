@@ -116,12 +116,16 @@ type chatArtifacts struct {
 }
 
 // artifactsOf are the versions a chat's row shows. A chat this harness
-// cannot read shows none.
+// cannot read shows none, and one waiting for its generated title is
+// listed untitled, as clients show it.
 func artifactsOf(key auth.ContentKey, owner string, row *domain.StoredRow) (*chatArtifacts, error) {
 	defer clear(key[:])
 	title, drawn := "", []domain.DrawnArtifact(nil)
 	if t, err := domain.ReadThread(row.ID, row.Data); err == nil {
-		title, drawn = t.Title, t.DrawnArtifacts()
+		drawn = t.DrawnArtifacts()
+		if t.TitleState != "placeholder" {
+			title = t.Title
+		}
 	}
 	return indexArtifacts(key, owner, row.ID, title, drawn)
 }

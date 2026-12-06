@@ -418,6 +418,7 @@ func (m *artifactModel) serve(w http.ResponseWriter, r *http.Request) {
 // revises it, after being refused a revision of an artifact the user does
 // not hold. The artifact then shows the revision, and the first chat's
 // model is told, on its next turn, that its artifact changed elsewhere.
+// The revising chat, waiting for its title, is untitled until it is named.
 func TestAModelRevisesAnArtifactAnotherChatDrew(t *testing.T) {
 	model := &artifactModel{bodies: map[string][]api.Object{}}
 	h, _, key := testChatHarness(t, model.serve)
@@ -449,21 +450,32 @@ func TestAModelRevisesAnArtifactAnotherChatDrew(t *testing.T) {
 		t.Fatalf("the revision answered %v", got)
 	}
 	listed = listArtifacts(t, h, key, "", "").Artifacts
-	if len(listed) != 1 || listed[0].ArtifactID != id || listed[0].ThreadID != second || listed[0].Title != "Plan v2" {
-		t.Fatalf("after the revision, artifacts = %+v", listed)
+	if len(listed) != 1 || listed[0].ArtifactID != id || listed[0].ThreadID != second || listed[0].Title != "Plan v2" || listed[0].ThreadTitle != "" {
+		t.Fatalf("after the revision in a chat waiting for its title, artifacts = %+v", listed)
 	}
 
-	turn(first, "AGAIN")
-	again := model.bodies["AGAIN"][0]
-	want := fmt.Sprintf(artifactChangedNote, id, listed[0].ThreadTitle)
-	if !strings.Contains(string(api.Raw(again["messages"])), string(api.Raw(want))) {
-		t.Fatalf("the first chat's model was not told its artifact changed: %s", api.Raw(again["messages"]))
+	toldChanged := func(want string) {
+		t.Helper()
+		turn(first, "AGAIN")
+		runs := model.bodies["AGAIN"]
+		if messages := api.Raw(runs[len(runs)-1]["messages"]); !strings.Contains(string(messages), string(api.Raw(want))) {
+			t.Fatalf("the first chat's model was not told its artifact changed: %s", messages)
+		}
 	}
+	toldChanged(fmt.Sprintf(artifactChangedUntitledNote, id))
+	if w := postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": second, "title": "Edits"}, "alice"); w.Code != 200 {
+		t.Fatalf("renaming the revising chat: HTTP %d %s", w.Code, w.Body)
+	}
+	toldChanged(fmt.Sprintf(artifactChangedNote, id, "Edits"))
 }
 
 // artifactChangedNote is what a model reads of an artifact its chat drew
-// that another chat changed since.
-const artifactChangedNote = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call read_artifact before you revise it]"
+// that another chat changed since, and artifactChangedUntitledNote that
+// for another chat with no title.
+const (
+	artifactChangedNote         = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call read_artifact before you revise it]"
+	artifactChangedUntitledNote = "[rendered for the user as artifact %s, which has since been changed in another chat: call read_artifact before you revise it]"
+)
 
 // Finding artifacts finds those of a chat stored before artifacts were kept
 // apart, which it indexes first.

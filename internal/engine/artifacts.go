@@ -27,6 +27,8 @@ const (
 
 	artifactDrawn   = "[rendered for the user as artifact %s]"
 	artifactChanged = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call " + readArtifactTool + " before you revise it]"
+	// artifactChangedUntitled is artifactChanged for a chat with no title.
+	artifactChangedUntitled = "[rendered for the user as artifact %s, which has since been changed in another chat: call " + readArtifactTool + " before you revise it]"
 	// artifactShown is what a drawing answers in a chat that keeps no
 	// artifacts, as every widget does.
 	artifactShown = "[rendered for the user]"
@@ -74,7 +76,9 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 			continue
 		}
 		note := fmt.Sprintf(artifactDrawn, id)
-		if latest, ok := changed[id]; ok {
+		if latest, ok := changed[id]; ok && latest.ThreadTitle == "" {
+			note = fmt.Sprintf(artifactChangedUntitled, id)
+		} else if ok {
 			note = fmt.Sprintf(artifactChanged, id, latest.ThreadTitle)
 		}
 		req.drawn[drawing{a.MessageID, a.ToolCallID}] = note
