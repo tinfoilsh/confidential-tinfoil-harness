@@ -3280,7 +3280,7 @@ components:
       properties:
         artifactId: {type: string, description: "The artifact this is a version of, which every version of it names."}
         threadId: {type: string, description: "The chat the version is in."}
-        threadTitle: {type: string}
+        threadTitle: {type: string, description: "The chat's title; empty while the chat waits for its generated title or when its title cannot be read."}
         projectId: {type: [string, "null"], description: "The project the chat is in."}
         messageId: {type: string, description: "The reply that drew it."}
         toolCallId: {type: string, description: "The call that drew it, as the reply's timeline names it."}
