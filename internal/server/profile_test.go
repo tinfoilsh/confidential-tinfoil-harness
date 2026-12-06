@@ -415,11 +415,15 @@ func TestAnOfferedAccentIsKeptWithTheProfile(t *testing.T) {
 	}
 }
 
-// Always being notified follows the account: one that never chose is
-// offered a notification each time, and the choice either way is kept and
-// read back.
+// Always being notified follows the account, as the session announces: one
+// that never chose is offered a notification each time, and the choice
+// either way is kept and read back.
 func TestAlwaysNotifyIsKeptWithTheProfile(t *testing.T) {
 	h, _, key := testChatHarness(t, nil)
+	features := api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))["features"])
+	if features["alwaysNotify"] != true {
+		t.Fatalf("the session does not offer always being notified: %v", features)
+	}
 	alwaysNotify := func() any {
 		t.Helper()
 		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["alwaysNotifyEnabled"]
