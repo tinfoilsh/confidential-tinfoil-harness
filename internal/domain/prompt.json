@@ -14,6 +14,7 @@
       "render_recipe_card",
       "render_message_compose",
       "render_sports_data",
+      "render_weather",
       "render_map",
       "render_questions"
     ]
