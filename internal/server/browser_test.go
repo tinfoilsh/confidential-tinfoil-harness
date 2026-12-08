@@ -315,6 +315,8 @@ func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T)
 		toolCallChunk(0, "no-ref", domain.BrowserTool, `{"action":"fill","tabId":1,"text":"example"}`),
 		// A member in another case names the same field as it is sent.
 		toolCallChunk(0, "recased", domain.BrowserTool, `{"action":"read","tabId":1,"ACTION":"press","KEY":"F5"}`),
+		// A tab the schema refuses is not left out, which would name the current tab.
+		toolCallChunk(0, "no-tab", domain.BrowserTool, `{"action":"read","tabId":0}`),
 	))
 	w := postRoute(h, "/v1/threads/turn", browserInput(), "alice")
 	events := eventsIn(t, w)
@@ -322,7 +324,7 @@ func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T)
 		t.Fatalf("dispatched invalid arguments: %s", w.Body)
 	}
 	messages := <-sent
-	for _, call := range []string{"bad-key", "no-ref", "recased"} {
+	for _, call := range []string{"bad-key", "no-ref", "recased", "no-tab"} {
 		if !strings.Contains(toolMessage(messages, call), "parameter schema") {
 			t.Fatalf("the model was not told to correct %s: %s", call, api.Raw(messages))
 		}
