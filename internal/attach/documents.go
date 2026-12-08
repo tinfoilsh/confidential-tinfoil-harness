@@ -217,19 +217,10 @@ func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *d
 				a.TextContent = UnavailableDocument(a)
 			}
 			read[blob] = Content(a)
-			total += documentSize(a)
+			total += a.ContentSize()
 		}
 	}
 	return nil
-}
-
-// documentSize is how many bytes a document's content holds.
-func documentSize(a *domain.Attachment) int {
-	size := len(a.TextContent)
-	for _, page := range a.Pages {
-		size += len(page.Text) + len(page.Image)
-	}
-	return size
 }
 
 // InflateDocument reads a document's content from its blob into it.

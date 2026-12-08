@@ -407,6 +407,16 @@ func (a *Attachment) StorageKey() string {
 
 func (a *Attachment) HasContent() bool { return a.TextContent != "" || len(a.Pages) > 0 }
 
+// ContentSize is how many bytes of content an attachment holds inline: its
+// image's, base64, and its document's text and pages.
+func (a *Attachment) ContentSize() int {
+	size := len(a.Base64) + len(a.TextContent)
+	for _, page := range a.Pages {
+		size += len(page.Text) + len(page.Image)
+	}
+	return size
+}
+
 // ValueOr is what p points at, or fallback when p is nil.
 func ValueOr[T any](p *T, fallback T) T {
 	if p == nil {

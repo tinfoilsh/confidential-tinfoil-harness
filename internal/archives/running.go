@@ -11,8 +11,9 @@ import (
 // signed-out caller's exports hold only the chats its browser tab keeps,
 // which last as long as the tab: each is smaller than a signed-in caller's,
 // so together they hold a small share of the scratch space signed-in callers
-// need. An account's imports each hold a chat of the archive at a time in
-// memory, so a handful of them run at once.
+// need. An import holds a chat of its archive at a time: at most
+// maxChatContent of its attachments, and as much again as it writes the
+// chat, so maxImports of them hold about 8 GiB of the enclave's 64.
 
 const (
 	maxAnonymousExportBody = 32 << 20

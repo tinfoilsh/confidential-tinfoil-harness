@@ -763,6 +763,107 @@ func TestClaudeImagesAreFoundByTheirID(t *testing.T) {
 	}
 }
 
+// zipOf is a ZIP archive of the files given.
+func zipOf(files map[string][]byte) []byte {
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	for name, data := range files {
+		w, _ := zw.Create(name)
+		w.Write(data)
+	}
+	zw.Close()
+	return archive.Bytes()
+}
+
+// largestImage is the largest image an archive holds, a bitmap of nothing
+// that compresses to a few kilobytes.
+func largestImage() []byte {
+	return append([]byte("BM"), make([]byte, attach.MaxUploadBytes-2)...)
+}
+
+// An export's chat whose attachments name one image again and again is
+// read once, and refused once the chat would write more of it than an
+// import does; one that names an image twice imports with it on both.
+func TestAnImageAnExportNamesAgainIsReadOnceAndBounded(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	export := func(image []byte, times int) []byte {
+		attachments := []api.Object{}
+		for i := range times {
+			attachments = append(attachments, api.Object{"id": "photo-" + strconv.Itoa(i), "type": "image", "fileName": "photo", "exportPath": "attachments/photo"})
+		}
+		conversation := api.Object{"uuid": "photos", "name": "Photos", "chat_messages": []api.Object{{"sender": "human", "text": "Look", "attachments": attachments}}}
+		return zipOf(map[string][]byte{"conversations.json": api.Raw([]api.Object{conversation}), "attachments/photo": image})
+	}
+	photo := pngFixture(t, 3, 3, 90)
+	result := importOf(t, h, "alice", export(photo, 2), "tinfoil-export.zip", api.Object{"target": "device"})
+	if attachments := result.threads[0].Messages[0].Attachments; len(attachments) != 2 || !bytes.Equal(result.originals[attachments[0].ID], photo) || !bytes.Equal(result.originals[attachments[1].ID], photo) {
+		t.Fatalf("the twice named image imported as %+v", attachments)
+	}
+	if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: "tinfoil-export.zip", data: export(largestImage(), 12)}); w.Code != http.StatusRequestEntityTooLarge || refusalOf(w).Code != "IMPORT_TOO_LARGE" {
+		t.Fatalf("an image named past what a chat writes: HTTP %d %.300s", w.Code, w.Body.String())
+	}
+}
+
+// A backup's document whose pages name one image again and again is
+// refused once the chat would write more of it than an import does; one
+// whose two attachments name an image restores with it on both.
+func TestAnImageABackupNamesAgainIsBounded(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	photo := base64.StdEncoding.EncodeToString(pngFixture(t, 3, 3, 90))
+	device := api.Object{"id": "local-chat", "title": "Scans", "messages": []any{api.Object{"id": "m", "role": "user", "content": "Look", "attachments": []any{
+		api.Object{"id": "att_photo", "kind": "image", "fileName": "photo.png", "base64": photo},
+		api.Object{"id": "att_scan", "kind": "document", "fileName": "scan.pdf", "textContent": "Scanned", "pages": []any{api.Object{"page": 1, "text": "One", "image": photo}}},
+	}}}}
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native"}), threadPart(device))
+	files, _ := unzipped(t, w.Body.Bytes())
+	chatPath := archives.BackupEntityPath("local_chats", "local-chat")
+	var chat api.Object
+	json.Unmarshal(files[chatPath], &chat)
+	attachments := api.Arr(api.Obj(api.Arr(chat["messages"])[0])["attachments"])
+	photoID, page := api.Str(api.Obj(attachments[0])["imageId"]), api.Obj(api.Arr(api.Obj(attachments[1])["pages"])[0])
+	// The scan's page and a second attachment show the photo.
+	second := api.Obj(api.Parsed(api.Raw(attachments[0])))
+	second["id"] = "att_again"
+	page["imageId"] = photoID
+	api.Obj(api.Arr(chat["messages"])[0])["attachments"] = append(attachments, second)
+	twice := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{chatPath: api.Raw(chat)})
+	result := importOf(t, h, "alice", twice, "backup.zip", api.Object{"target": "device"})
+	restored := result.threads[0].Messages[0].Attachments
+	if len(restored) != 3 || result.originals[restored[0].ID] == nil || !bytes.Equal(result.originals[restored[2].ID], result.originals[restored[0].ID]) || restored[1].Pages[0].Image == "" {
+		t.Fatalf("the image shown twice restored as %+v", restored)
+	}
+	pages := []any{}
+	for i := range 12 {
+		pages = append(pages, api.Object{"page": i + 1, "text": "Page", "imageId": photoID})
+	}
+	api.Obj(attachments[1])["pages"] = pages
+	api.Obj(api.Arr(chat["messages"])[0])["attachments"] = attachments
+	again := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{chatPath: api.Raw(chat), archives.BackupImagePath(photoID, ".bin"): largestImage()})
+	if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: "backup.zip", data: again}); w.Code != http.StatusRequestEntityTooLarge || refusalOf(w).Code != "IMPORT_TOO_LARGE" {
+		t.Fatalf("an image shown past what a chat writes: HTTP %d %.300s", w.Code, w.Body.String())
+	}
+}
+
+// A conversation or a backup's chat holding more values than a chat is read
+// with is refused before it is read: here as many empty messages, each of
+// which would be read into a whole message.
+func TestAnArchivesChatTooLargeToReadIsRefused(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	empty := strings.Repeat("{},", domain.MaxRecordValues) + "{}"
+	for _, tc := range []struct {
+		name    string
+		archive []byte
+		code    string
+	}{
+		{"conversations.json", []byte(`[{"uuid":"c","name":"Large","chat_messages":[` + empty + `]}]`), "IMPORT_TOO_LARGE"},
+		{"backup.zip", withBackupEntries(t, fixture(t, "web-backup-v1.zip"), map[string][]byte{archives.BackupEntityPath("cloud_chats", "chat-1"): []byte(`{"id":"chat-1","messages":[` + empty + `]}`)}), "RECORD_UNSUPPORTED"},
+	} {
+		if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: tc.name, data: tc.archive}); w.Code < 400 || refusalOf(w).Code != tc.code {
+			t.Errorf("%s: HTTP %d %.300s", tc.name, w.Code, w.Body.String())
+		}
+	}
+}
+
 // A record whose format's key is null is not an export of that format.
 func TestNullFormatKeysAreNotExports(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)

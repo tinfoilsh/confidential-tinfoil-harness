@@ -171,7 +171,7 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 	if err != nil {
 		return "", domain.Thread{}, err
 	}
-	images := domain.BackupImages{}
+	images, loaded := domain.BackupImages{}, 0
 	for _, id := range b.chatImages[chatID] {
 		bytes, err := readEntry(b.entries[BackupImagePath(id, ".bin")], maxArchiveImage)
 		if err != nil {
@@ -180,6 +180,9 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 		meta := b.images[id]
 		if kind := http.DetectContentType(bytes); slices.Contains(sniffedImages, kind) {
 			images[id] = domain.HeldImage{FileName: meta.FileName, MimeType: kind, Description: meta.Description, Size: int64(len(bytes)), Base64: base64.StdEncoding.EncodeToString(bytes)}
+			if loaded += len(images[id].Base64); loaded > maxChatContent {
+				return "", domain.Thread{}, errContentTooLarge
+			}
 		} else if meta.Page != nil || meta.LegacyIndex != nil {
 			warnings.imagesLeftOut++
 		}

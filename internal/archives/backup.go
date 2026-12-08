@@ -322,6 +322,9 @@ func decodeEntry(f *zip.File, v any) error {
 	if err != nil {
 		return err
 	}
+	if api.Values(b) > domain.MaxRecordValues {
+		return errRecordTooLarge
+	}
 	if err := json.Unmarshal(b, v); err != nil {
 		return api.Err(400, "IMPORT_INVALID", "An archive entry is not valid JSON: "+f.Name)
 	}
