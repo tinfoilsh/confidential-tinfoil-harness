@@ -202,6 +202,11 @@ func TestAMessageIsReadAloudInOrderWithoutItsCode(t *testing.T) {
 			t.Fatalf("%v was read as %q", tc.in, pieces)
 		}
 	}
+	// A dollar sign no later one closes in its paragraph leaves math in the
+	// next paragraph as math.
+	if _, pieces := read(api.Object{"text": "It costs $5.\n\nCompute $x^2$ now."}, ""); !slices.Equal(pieces, []string{"It costs $5. Compute x^2 now."}) {
+		t.Fatalf("math after an open dollar sign was read as %q", pieces)
+	}
 	for _, in := range []api.Object{{"key": keyBase64(key), "threadId": "chat-1", "messageId": "long"}, {"text": long.String()}} {
 		audio, pieces := read(in, "alice")
 		slices.SortFunc(pieces, func(a, b string) int { return cmp.Compare(leadingNumber(a), leadingNumber(b)) })
