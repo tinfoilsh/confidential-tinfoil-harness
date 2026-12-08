@@ -12,7 +12,8 @@ const embedBatch = 32
 
 // embedChunks prefixes each chunk with the model's task and embeds them
 // in batches; wait is whether the call may wait its turn at the gate.
-func (s *Service) embedChunks(ctx context.Context, owner, prefix string, chunks []string, wait bool) ([][]float32, error) {
+func (s *Service) embedChunks(ctx context.Context, owner string, chunks []string, wait bool) ([][]float32, error) {
+	prefix, _ := retrievalPrefixes(s.Embedder.Model())
 	out := make([][]float32, 0, len(chunks))
 	for start := 0; start < len(chunks); start += embedBatch {
 		end := min(start+embedBatch, len(chunks))

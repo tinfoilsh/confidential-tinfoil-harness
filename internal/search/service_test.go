@@ -249,9 +249,25 @@ func TestAnIndexUnderAnotherKeyOrModelIsNotServed(t *testing.T) {
 		}
 	}
 
-	h.embedder.setModel("test-embed-v2")
+	h.embedder.setModel(qwenEmbeddingModel)
+	before := h.embedder.callCount()
 	if ids, rebuildNeeded := h.query(t, "duck"); !rebuildNeeded || len(ids) != 0 {
 		t.Fatalf("query after a model change = %v (rebuild %v), want nothing and a rebuild", ids, rebuildNeeded)
+	}
+	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.TotalIndexed != 1 {
+		t.Fatalf("rebuild after a model change = %+v", status)
+	}
+	if ix := h.index(t); ix.Model != qwenEmbeddingModel || len(ix.Chats["chat_duck"].Vectors) != 1 {
+		t.Fatal("the rebuilt index must contain a chat vector from the new model")
+	}
+	if ids, rebuildNeeded := h.query(t, "animal"); rebuildNeeded || !slices.Equal(ids, []string{"chat_duck"}) {
+		t.Fatalf("semantic query after the rebuild = %v (rebuild %v)", ids, rebuildNeeded)
+	}
+	h.embedder.mu.Lock()
+	defer h.embedder.mu.Unlock()
+	batches := h.embedder.batches[before:]
+	if len(batches) != 2 || !slices.Equal(batches[0], []string{"Pond\na duck swam by"}) || !slices.Equal(batches[1], []string{"Instruct: Given a search query, retrieve relevant passages from past conversations.\nQuery: animal"}) {
+		t.Fatalf("unexpected document and query inputs for Qwen: %q", batches)
 	}
 }
 

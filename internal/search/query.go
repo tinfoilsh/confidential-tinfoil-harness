@@ -62,7 +62,8 @@ func (s *Service) Query(ctx context.Context, p *auth.Principal, key auth.Content
 	runlock()
 
 	var queryVector []float32
-	vectors, err := s.embed(ctx, owner, []string{queryPrefix + query}, false)
+	_, prefix := retrievalPrefixes(s.Embedder.Model())
+	vectors, err := s.embed(ctx, owner, []string{prefix + query}, false)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()

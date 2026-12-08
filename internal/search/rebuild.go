@@ -349,7 +349,7 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 	var vectors [][]float32
 	embeddingFailed := len(texts) > 0 && !embed
 	if len(texts) > 0 && embed {
-		vectors, err = s.embedChunks(ctx, owner, docPrefix, texts, true)
+		vectors, err = s.embedChunks(ctx, owner, texts, true)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -566,7 +566,7 @@ func (s *Service) repairEmbeddings(ctx context.Context, c caller, report func(Re
 
 		var vectors [][]float32
 		if len(texts) > 0 {
-			vectors, err = s.embedChunks(ctx, owner, docPrefix, texts, true)
+			vectors, err = s.embedChunks(ctx, owner, texts, true)
 			if err != nil {
 				if ctx.Err() != nil {
 					out.Partial = true
