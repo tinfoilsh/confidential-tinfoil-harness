@@ -1609,7 +1609,7 @@ func TestSignedOutCallersExportTheirTabsChats(t *testing.T) {
 // callers' archives still do.
 func TestSignedOutArchivesAreBounded(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
-	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "OK") }))
+	cp := httptest.NewServer(tradingNoFreeKeys(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "OK") }))
 	t.Cleanup(cp.Close)
 	h.useAuth(testAuth(cp))
 	dir := t.TempDir()

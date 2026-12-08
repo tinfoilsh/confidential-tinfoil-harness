@@ -169,7 +169,7 @@ func TestAnAPIKeySignsInAsASignedOutCaller(t *testing.T) {
 func TestSessionReadsFreeQuotaOncePerRequest(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	var calls atomic.Int32
-	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cp := httptest.NewServer(tradingNoFreeKeys(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(api.Object{"ok": true, "rate_limit": api.Object{"max_requests": 10, "remaining": 10 - calls.Add(1)}})
 	}))
 	defer cp.Close()
@@ -569,7 +569,7 @@ func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 	})
 	router := routerHarness(t, func(w http.ResponseWriter, r *http.Request) { refusing(w) })
 	resets := api.Now().Add(5 * time.Hour).Format(time.RFC3339)
-	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
+	cp := httptest.NewServer(unflagged(tradingNoFreeKeys(func(w http.ResponseWriter, r *http.Request) {
 		var in api.Object
 		json.NewDecoder(r.Body).Decode(&in)
 		if in["include_rate_limit"] != true {
@@ -578,7 +578,7 @@ func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 		}
 		json.NewEncoder(w).Encode(api.Object{"ok": true, "rate_limit": api.Object{"max_requests": 10, "remaining": 7, "max_input_tokens": 1000, "input_tokens_used": 100, "input_tokens_remaining": 900,
 			"max_output_tokens": 500, "output_tokens_used": 0, "output_tokens_remaining": 500, "resets_at": resets}})
-	}))
+	})))
 	defer cp.Close()
 	for _, harness := range []*harness{h, router} {
 		harness.useAuth(testAuth(cp))

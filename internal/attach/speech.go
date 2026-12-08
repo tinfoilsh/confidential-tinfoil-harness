@@ -52,6 +52,10 @@ func (at *Service) HandleSpeech(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, auth.WithQuota(p, credential.Limit, err))
 		return
 	}
+	if credential.Limit.Exhausted() {
+		api.Respond(w, nil, api.QuotaExhausted(credential.Limit))
+		return
+	}
 	body, err := api.ReadBody(w, r, domain.MaxTurnBody)
 	defer clear(body)
 	if err != nil {

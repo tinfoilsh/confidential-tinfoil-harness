@@ -143,11 +143,14 @@ type Config struct {
 	Controlplane string
 	// Flags lists the chats the safeguards flagged for a user.
 	Flags func(ctx context.Context, userID string) ([]string, error)
+	// FreeKeys trades the free key a chat app holds for the key the enclaves
+	// accept in its place, answering as key validation answers.
+	FreeKeys func(ctx context.Context, key string) (*http.Response, error)
 }
 
 // Configured is an Authenticator checking callers as c says.
 func Configured(c Config) *Authenticator {
-	return &Authenticator{verify: c.Verify, chatKeys: c.ChatKeys, chatIssuer: c.ChatIssuer, client: c.Client, controlplane: c.Controlplane, readFlags: c.Flags}
+	return &Authenticator{verify: c.Verify, chatKeys: c.ChatKeys, chatIssuer: c.ChatIssuer, client: c.Client, controlplane: c.Controlplane, readFlags: c.Flags, tradeFreeKey: c.FreeKeys}
 }
 
 type Authenticator struct {
@@ -161,6 +164,7 @@ type Authenticator struct {
 	flagsOnce    sync.Once
 	flags        *expirable.LRU[string, ChatFlags]
 	readFlags    func(ctx context.Context, userID string) ([]string, error)
+	tradeFreeKey func(ctx context.Context, key string) (*http.Response, error)
 }
 
 func (a *Authenticator) validKeys() *expirable.LRU[string, struct{}] {
@@ -168,7 +172,7 @@ func (a *Authenticator) validKeys() *expirable.LRU[string, struct{}] {
 	return a.valid
 }
 
-func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error)) (*Authenticator, error) {
+func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, key string) (*http.Response, error)) (*Authenticator, error) {
 	if !strings.HasPrefix(issuer, "https://") {
 		return nil, errors.New("CLERK_ISSUER must be an HTTPS issuer URL")
 	}
@@ -184,7 +188,7 @@ func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context,
 	c := Config{Client: &http.Client{
 		Timeout:       15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, Controlplane: cp, ChatKeys: chatKeys.Keyfunc, ChatIssuer: cp, Flags: flags}
+	}, Controlplane: cp, ChatKeys: chatKeys.Keyfunc, ChatIssuer: cp, Flags: flags, FreeKeys: freeKeys}
 	c.Verify = SessionVerifier(issuer, kf.KeyfuncCtx)
 	return Configured(c), nil
 }
@@ -331,6 +335,8 @@ type keyValidation struct {
 type validatedKey struct {
 	OK        bool       `json:"ok"`
 	RateLimit *api.Quota `json:"rate_limit"`
+	// Key is, for a traded free key, the key the enclaves accept in its place.
+	Key Secret `json:"key"`
 }
 
 // issuedKey validates a key the control plane issued: a free key, a
@@ -351,7 +357,24 @@ func (a *Authenticator) issuedKey(ctx context.Context, p *Principal) (Credential
 	return credential, err
 }
 
+// validateIssuedKey validates a key the control plane issued. A free key a
+// chat app holds is traded for the key the enclaves accept in its place,
+// which the caller's model calls carry instead; the app's own reaches no
+// enclave.
 func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Credential, error) {
+	if isKey(string(p.InferenceKey), "free_") && a.tradeFreeKey != nil {
+		resp, err := a.tradeFreeKey(ctx, string(p.InferenceKey))
+		if err != nil {
+			return Credential{}, err
+		}
+		// The control plane answers 404 for a free key it did not hand an
+		// app, and one that does not trade keys refuses the route for want of
+		// a user. Either way the key is one the enclaves accept themselves.
+		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusUnauthorized {
+			return readKeyValidation(resp, p, true)
+		}
+		resp.Body.Close()
+	}
 	// Reuse the validation endpoint already used by shims on Tinfoil hosts,
 	// asking it for the key's quota. No key issuance, client IP, or expiry
 	// metadata comes from this call.
@@ -364,6 +387,13 @@ func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Cr
 	if err != nil {
 		return Credential{}, err
 	}
+	return readKeyValidation(resp, p, false)
+}
+
+// readKeyValidation reads the control plane's answer about p's key: its
+// validation, or, when traded, the trade of a free key, whose answer names
+// the key the enclaves accept in its place.
+func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credential, error) {
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 	if err != nil {
@@ -371,12 +401,15 @@ func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Cr
 	}
 	// Downstream shims still check validity, model access, and quota on each
 	// call. A control plane that does not report the quota answers "OK".
-	if resp.StatusCode == http.StatusOK && string(body) == "OK" {
+	if resp.StatusCode == http.StatusOK && string(body) == "OK" && !traded {
 		return Credential{Key: p.InferenceKey}, nil
 	}
 	var validated validatedKey
-	if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &validated) == nil && validated.OK {
+	if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &validated) == nil && validated.OK && (!traded || validated.Key != "") {
 		credential := Credential{Key: p.InferenceKey}
+		if traded {
+			credential.Key = validated.Key
+		}
 		if validated.RateLimit != nil {
 			credential.Limit = validated.RateLimit.Limit("free_daily")
 		}

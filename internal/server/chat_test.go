@@ -458,6 +458,18 @@ func signIn(r *http.Request, user string) {
 	r.Header.Set(auth.InferenceKeyHeader, chatTokenOf(user))
 }
 
+// tradingNoFreeKeys is a control plane that hands apps no free keys of their
+// own, so it knows none to trade, and answers everything else with handler.
+func tradingNoFreeKeys(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == controlplane.FreeKeyPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		handler(w, r)
+	}
+}
+
 // unflagged is a control plane that lists no safeguard flags and answers
 // everything else with handler.
 func unflagged(handler http.HandlerFunc) http.HandlerFunc {
@@ -2505,13 +2517,14 @@ func TestAnUploadWaitsForABusySlotBeforeItIsRefused(t *testing.T) {
 // testAuth checks callers as the test harness does, against the control
 // plane cp stands in for: a Clerk session is "clerk-" and the user's name.
 func testAuth(cp *httptest.Server) *auth.Authenticator {
+	client := controlplane.NewClient(cp.URL, cp.Client(), controlplane.WithServiceSecret(testStorageSecret))
 	return auth.Configured(auth.Config{Verify: func(_ context.Context, s string) (string, error) {
 		if !strings.HasPrefix(s, "clerk-") {
 			return "", errors.New("bad session")
 		}
 		return strings.TrimPrefix(s, "clerk-"), nil
 	}, ChatKeys: func(*jwt.Token) (any, error) { return testChatKeys().Public(), nil }, ChatIssuer: testChatIssuer, Client: cp.Client(), Controlplane: cp.URL,
-		Flags: controlplane.NewClient(cp.URL, cp.Client(), controlplane.WithServiceSecret(testStorageSecret)).SafeguardFlags})
+		Flags: client.SafeguardFlags, FreeKeys: client.TradeFreeKey})
 }
 
 // useAuth has the harness and every layer that checks callers use a.
