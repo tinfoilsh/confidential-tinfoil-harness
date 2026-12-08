@@ -45,9 +45,12 @@ func pieceEnd(s string) int {
 	if space := strings.LastIndexAny(s[:tokenizedPiece], " \t\r\n"); space > 0 {
 		return space
 	}
-	end := tokenizedPiece
-	for !utf8.RuneStart(s[end]) {
-		end--
+	// A rune's first byte is within utf8.UTFMax of each of its bytes. Text
+	// that is not UTF-8 has none to cut at, and is cut where the piece ends.
+	for end := tokenizedPiece; end > tokenizedPiece-utf8.UTFMax; end-- {
+		if utf8.RuneStart(s[end]) {
+			return end
+		}
 	}
-	return end
+	return tokenizedPiece
 }

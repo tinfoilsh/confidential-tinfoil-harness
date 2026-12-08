@@ -21,6 +21,14 @@ func TestALongWordIsCountedAtOnce(t *testing.T) {
 	}
 }
 
+// Text that is not UTF-8 has no rune for a piece to end at, and is counted
+// all the same.
+func TestTextThatIsNotUTF8IsCounted(t *testing.T) {
+	if count := Tokens(strings.Repeat("\x80", 4*tokenizedPiece)); count == 0 {
+		t.Fatal("bytes that are no text were counted as nothing")
+	}
+}
+
 // BenchmarkTokens counts the tokens of one unbroken run of letters, the
 // tokenizer's hardest text, and of prose, at sizes a request can hold.
 func BenchmarkTokens(b *testing.B) {
