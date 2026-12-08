@@ -278,6 +278,26 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	}
 }
 
+// A row another client wrote with a negative hidden count lists and opens
+// with every message shown.
+func TestANegativeHiddenCountShowsEveryMessage(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	storedThread(rows, "alice", "chat-1")
+	row := rows.rows[rowMapKey(p, "chat", "chat-1")]
+	editRow(&row, func(data api.Object) { data["harnessHiddenCount"] = -1 })
+	rows.rows[rowMapKey(p, "chat", "chat-1")] = row
+	var list struct {
+		Threads []domain.ThreadSummary `json:"threads"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key)}, "alice").Body.Bytes(), &list)
+	var window domain.ThreadWindow
+	json.Unmarshal(postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": "chat-1"}, "alice").Body.Bytes(), &window)
+	if len(list.Threads) != 1 || list.Threads[0].MessageCount != 2 || len(window.Messages) != 2 {
+		t.Fatalf("listed %+v, opened %d messages", list.Threads, len(window.Messages))
+	}
+}
+
 // pagedDocuments serves a project's documents in the pages a test scripts,
 // as the control plane lists them, and every other scope from the rows.
 type pagedDocuments struct {

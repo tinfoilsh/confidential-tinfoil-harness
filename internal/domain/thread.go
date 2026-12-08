@@ -352,6 +352,12 @@ func clonedSlice[T any](s []T) []T {
 	return append(make([]T, 0, len(s)), s...)
 }
 
+// shown are the messages after the hidden ones. A row's count is held to
+// the messages it has, as another client may have written any number.
+func (t *Thread) shown() []Message {
+	return t.Messages[max(0, min(len(t.Messages), t.HiddenCount)):]
+}
+
 func (t *Thread) MessageIndex(id string) int {
 	return slices.IndexFunc(t.Messages, func(m Message) bool { return m.ID == id })
 }

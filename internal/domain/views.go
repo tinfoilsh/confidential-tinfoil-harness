@@ -54,7 +54,7 @@ func (s ThreadSummary) Current() ThreadSummary {
 // shown, but is not one of its messages.
 func (t *Thread) MessageCount() int {
 	count := 0
-	for _, m := range t.Messages[min(len(t.Messages), t.HiddenCount):] {
+	for _, m := range t.shown() {
 		if m.Role != CompactionRole {
 			count++
 		}
@@ -101,7 +101,7 @@ const (
 // Window shows the messages before the one named, or the latest.
 func Window(row *ThreadRow, before string, limit int) ThreadWindow {
 	t := &row.Thread
-	all := t.Messages[min(len(t.Messages), t.HiddenCount):]
+	all := t.shown()
 	end := len(all)
 	if before != "" {
 		for i, m := range all {
