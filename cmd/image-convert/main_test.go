@@ -54,15 +54,17 @@ func converted(t *testing.T, mode string, input []byte) ([]byte, time.Duration, 
 
 // The largest images within the limits, 40 MP of 16-bit samples, which a TIFF
 // holds raw beside the decoded image, convert under the converter's own
-// memory and CPU limits, as a photo and as a long strip, to the copy models
-// read.
+// memory and CPU limits, as a photo and as a long strip: to the copy models
+// read, and to the parts models read of it, which cover the copy, each part
+// overlapping the next by TileOverlap.
 func TestTheLargestImageConvertsWithinTheLimits(t *testing.T) {
 	for _, tc := range []struct {
 		width, height int
 		copied        image.Point
+		parts         int
 	}{
-		{8000, 5000, image.Pt(convert.ModelImageSide, 960)},
-		{2500, 16000, image.Pt(convert.ModelImageSide, 9831)},
+		{8000, 5000, image.Pt(convert.ModelImageSide, 960), 1},
+		{2500, 16000, image.Pt(convert.ModelImageSide, 9831), 7},
 	} {
 		samples := image.NewRGBA64(image.Rect(0, 0, tc.width, tc.height))
 		for y := range tc.height {
@@ -79,6 +81,22 @@ func TestTheLargestImageConvertsWithinTheLimits(t *testing.T) {
 		cfg, err := jpeg.DecodeConfig(bytes.NewReader(model))
 		if !state.Success() || !ok || err != nil || image.Pt(cfg.Width, cfg.Height) != tc.copied {
 			t.Fatalf("a %dx%d 16-bit TIFF: %v after %v, a copy for models of %+v: %v", tc.width, tc.height, state, took, cfg, err)
+		}
+		out, took, state = converted(t, convert.ModeTiles, input.Bytes())
+		parts, rows := 0, 0
+		for rest := out; len(rest) > 0; parts++ {
+			var part []byte
+			if part, rest, ok = convert.NextPart(rest); !ok {
+				t.Fatalf("a %dx%d 16-bit TIFF: %v after %v, parts cut short", tc.width, tc.height, state, took)
+			}
+			cfg, err := jpeg.DecodeConfig(bytes.NewReader(part))
+			if err != nil || cfg.Width != tc.copied.X || cfg.Height > convert.ModelImageSide {
+				t.Fatalf("a %dx%d 16-bit TIFF: part %d of %+v: %v", tc.width, tc.height, parts, cfg, err)
+			}
+			rows += cfg.Height
+		}
+		if covered := rows - (parts-1)*convert.TileOverlap; !state.Success() || parts != tc.parts || covered != tc.copied.Y {
+			t.Fatalf("a %dx%d 16-bit TIFF: %v after %v, %d parts covering %d rows", tc.width, tc.height, state, took, parts, covered)
 		}
 	}
 }

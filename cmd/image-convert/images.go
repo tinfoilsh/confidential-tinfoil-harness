@@ -66,6 +66,25 @@ func copies(input []byte) ([]byte, error) {
 	return convert.AppendPart(convert.AppendPart(convert.AppendPart(nil, model), thumbnail), converted), nil
 }
 
+// tiles are the images models read of an image, each after its length: its
+// copy, or the parts of a strip's.
+func tiles(input []byte) ([]byte, error) {
+	decoded, _, err := decode(input)
+	if err != nil {
+		return nil, err
+	}
+	strip := modelCopy(decoded)
+	var out []byte
+	for _, part := range parts(strip.Bounds()) {
+		tile, err := encodeJPEG(strip.SubImage(part), copyQuality)
+		if err != nil {
+			return nil, err
+		}
+		out = convert.AppendPart(out, tile)
+	}
+	return out, nil
+}
+
 // decode is an image within the limits, and whether it is a HEIC photo, whose
 // primary image is turned upright as the photo says and drawn on white.
 func decode(input []byte) (image.Image, bool, error) {
@@ -91,6 +110,38 @@ func decode(input []byte) (image.Image, bool, error) {
 func modelCopy(img image.Image) *image.RGBA {
 	width, height := convert.ModelCopySize(img.Bounds().Dx(), img.Bounds().Dy())
 	return onWhite(img, image.Rect(0, 0, width, height))
+}
+
+// codingUnit is the side of the squares the JPEG encoder codes an image in,
+// keeping their colors at half resolution.
+const codingUnit = 16
+
+// parts are the parts models read of a copy within bounds: the copy whole,
+// or for a strip longer than ModelImageSide, the fewest parts no longer than
+// that which overlap by TileOverlap, alike in length. Each starts a whole
+// number of coding units into the strip, so a part of a strip read back from
+// its JPEG is coded in the blocks that JPEG was, and loses little more.
+func parts(bounds image.Rectangle) []image.Rectangle {
+	width, height := bounds.Dx(), bounds.Dy()
+	long := max(width, height)
+	if long <= convert.ModelImageSide {
+		return []image.Rectangle{bounds}
+	}
+	reach := convert.ModelImageSide - convert.TileOverlap
+	count := (long - convert.TileOverlap + reach - 1) / reach
+	length := (long + (count-1)*convert.TileOverlap + count - 1) / count
+	length = (length + codingUnit - 1) / codingUnit * codingUnit
+	step := length - convert.TileOverlap
+	out := make([]image.Rectangle, count)
+	for i := range out {
+		start, end := i*step, min(long, i*step+length)
+		if height > width {
+			out[i] = image.Rect(0, start, width, end).Add(bounds.Min)
+		} else {
+			out[i] = image.Rect(start, 0, end, height).Add(bounds.Min)
+		}
+	}
+	return out
 }
 
 // remote is a fetched image as a PNG no larger than a fetched image may be,

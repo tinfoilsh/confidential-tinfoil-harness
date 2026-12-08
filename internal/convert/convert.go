@@ -86,11 +86,12 @@ const (
 )
 
 // The converter's modes, the one argument it is run with: an image's size,
-// read from its header; the copies an upload keeps of an image; and a fetched
-// image as an upright PNG.
+// read from its header; the copies an upload keeps of an image; the images
+// models read of one; and a fetched image as an upright PNG.
 const (
 	ModeSize   = "size"
 	ModeCopies = "copies"
+	ModeTiles  = "tiles"
 	ModeRemote = "remote"
 )
 
@@ -199,6 +200,29 @@ func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
 		return Copies{}, ErrUnconvertible
 	}
 	return c, nil
+}
+
+// Tiles are the images models read of an image, in reading order: its copy,
+// or the parts of a strip's, each a JPEG no longer on either side than
+// ModelImageSide. Together they are no larger than an image may be.
+func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
+	out, err := run(ctx, ModeTiles, img, MaxImageTiles*partBytes+MaxImageBytes)
+	if err != nil {
+		return nil, err
+	}
+	var tiles [][]byte
+	for rest := out; len(rest) > 0; {
+		var tile []byte
+		var ok bool
+		if tile, rest, ok = NextPart(rest); !ok || len(tiles) == MaxImageTiles || len(tile) > jpegBytes(ModelImageSide) || !jpegWithin(tile, bounded(ModelImageSide, ModelImageSide*ModelImageSide)) {
+			return nil, ErrUnconvertible
+		}
+		tiles = append(tiles, tile)
+	}
+	if len(tiles) == 0 {
+		return nil, ErrUnconvertible
+	}
+	return tiles, nil
 }
 
 // Remote converts a fetched image to an upright PNG.
