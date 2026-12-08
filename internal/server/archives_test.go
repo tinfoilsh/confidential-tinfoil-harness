@@ -1068,6 +1068,24 @@ func TestConversationsExportMatchesTheWebApp(t *testing.T) {
 			t.Fatalf("%s differs from the web app's:\n%s\nwant\n%s", name, gotEntry, wantEntry)
 		}
 	}
+	// Images of one id and name are numbered on, past a name one of them
+	// already has.
+	photo := base64.StdEncoding.EncodeToString(pngFixture(t, 2, 2, 1))
+	attachments := []any{}
+	for _, name := range []string{"photo.png", "photo-2.png", "photo.png", "photo.png"} {
+		attachments = append(attachments, api.Object{"id": "att", "kind": "image", "fileName": name, "base64": photo})
+	}
+	w = archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "conversations"}), threadPart(api.Object{"id": "photos", "title": "Photos", "messages": []any{api.Object{"id": "m", "role": "user", "content": "Look", "attachments": attachments}}}))
+	files, _ := unzipped(t, w.Body.Bytes())
+	var manifest archives.ConversationsManifest
+	json.Unmarshal(files[archives.ManifestPath], &manifest)
+	paths := []string{}
+	for _, file := range manifest.Attachments {
+		paths = append(paths, strings.TrimPrefix(file.ExportPath, "attachments/att/"))
+	}
+	if !slices.Equal(paths, []string{"photo.png", "photo-2.png", "photo-3.png", "photo-4.png"}) {
+		t.Fatalf("the images were written to %v", paths)
+	}
 }
 
 // decodedOr is base64 text decoded, or fallback when there is none.

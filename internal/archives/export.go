@@ -822,6 +822,7 @@ type conversationsExport struct {
 	conversations io.Writer
 	deflate       *flate.Writer
 	used          map[string]bool
+	suffixes      map[string]int // the number each image path is next tried with
 	manifest      ConversationsManifest
 	// images are those the chats written so far show, in the order they
 	// are written.
@@ -856,7 +857,7 @@ type heldImage struct {
 const imagesPerGrant = 100
 
 func (ar *Service) writeConversations(ctx context.Context, p *auth.Principal, key *auth.ContentKey, form *exportForm, out *archiveResponse, started time.Time) (err error) {
-	e := &conversationsExport{zip: zip.NewWriter(out), out: out, used: map[string]bool{}, manifest: ConversationsManifest{Version: 1, Attachments: []exportedFile{}, Warnings: []string{}}}
+	e := &conversationsExport{zip: zip.NewWriter(out), out: out, used: map[string]bool{}, suffixes: map[string]int{}, manifest: ConversationsManifest{Version: 1, Attachments: []exportedFile{}, Warnings: []string{}}}
 	e.zip.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) {
 		fw, err := flate.NewWriter(w, flate.DefaultCompression)
 		e.deflate = fw
@@ -1107,10 +1108,11 @@ func (e *conversationsExport) uniquePath(safeID, safeName string) string {
 	if dot := strings.LastIndex(safeName, "."); dot > 0 {
 		root, extension = safeName[:dot], safeName[dot:]
 	}
-	for suffix := 2; ; suffix++ {
+	for suffix := max(2, e.suffixes[base]); ; suffix++ {
 		candidate := fmt.Sprintf("attachments/%s/%s-%d%s", safeID, root, suffix, extension)
 		if !e.used[candidate] {
 			e.used[candidate] = true
+			e.suffixes[base] = suffix + 1
 			return candidate
 		}
 	}
