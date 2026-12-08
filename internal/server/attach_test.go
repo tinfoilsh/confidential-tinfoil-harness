@@ -1087,16 +1087,16 @@ func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
 		t.Fatalf("a HEIC that exhausts its decoder: %+v after %v, the harness allocating %d MiB", refused, took, (after.TotalAlloc-before.TotalAlloc)>>20)
 	}
 	photo := pngFixture(t, 16, 8, 110)
+	converttest.Fake(t, "exec /usr/bin/yes")
+	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
+		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
+	}
 	deadline := convert.Deadline
 	convert.Deadline = time.Second
 	t.Cleanup(func() { convert.Deadline = deadline })
 	converttest.Fake(t, "exec /bin/sleep 60")
 	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took < convert.Deadline || took > 2*convert.Deadline {
 		t.Fatalf("a converter that hangs: %+v after %v", refused, took)
-	}
-	converttest.Fake(t, "exec /usr/bin/yes")
-	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
-		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
 	}
 	// A model copy and a thumbnail of four bytes each, and no converted photo,
 	// framed as copies are.
