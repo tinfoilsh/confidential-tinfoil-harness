@@ -223,8 +223,9 @@ type ProfileView struct {
 	UpdatedAt string `json:"updatedAt,omitempty"`
 }
 
-// maxProfileList bounds each list a profile holds.
-const maxProfileList = 500
+// maxProfileList bounds each list a profile holds, and each list of edits
+// to one.
+const maxProfileList = 1000
 
 var (
 	themeModes = []string{"light", "dark", "system"}
@@ -438,8 +439,12 @@ func (u PresetUpdate) applied(preset CustomPreset) CustomPreset {
 	return preset
 }
 
-// Validate refuses edits that name a prompt without an id or name.
+// Validate refuses edits that name a prompt without an id or name, or more
+// prompts than a profile holds.
 func (e *PromptEdits) Validate() error {
+	if max(len(e.SavePromptPresets), len(e.UpdatePromptPresets), len(e.DeletePromptPresetIDs), len(e.AddFavoritePromptPresetIDs), len(e.RemoveFavoritePromptPresetIDs)) > maxProfileList {
+		return api.Err(400, "BAD_REQUEST", "The edits name more prompts than a profile holds")
+	}
 	if slices.ContainsFunc(e.SavePromptPresets, unnamedPreset) {
 		return api.Err(400, "BAD_REQUEST", "A custom preset requires an id and name")
 	}
