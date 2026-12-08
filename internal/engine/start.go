@@ -194,6 +194,13 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	return plan, nil
 }
 
+// start launches the chat's active turn. A chat that makes the launch panic
+// fails the turn, which ends as one that could not start, so the chat goes
+// on.
+func (eng *Engine) start(ctx context.Context, r *Run) error {
+	return api.Recovered("turn start", func() error { return eng.launch(ctx, r) })
+}
+
 // launch starts the chat's active turn. It commits the turn and the active
 // run's marker before any model I/O, and holds no lock while it reads or
 // writes; a chat being deleted or the service stopping refuses it at the end.
@@ -368,7 +375,7 @@ func usageForRun(r *Run) usagereporting.Context {
 func (eng *Engine) runQueue(next *Run) {
 	for next != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), CommitTimeout)
-		err := eng.launch(ctx, next)
+		err := eng.start(ctx, next)
 		cancel()
 		if err == nil {
 			return
@@ -380,6 +387,13 @@ func (eng *Engine) runQueue(next *Run) {
 // endUnstarted ends a turn that failed to start and returns the queued turn
 // to start after it.
 func (eng *Engine) endUnstarted(r *Run, err error) *Run {
+	next := eng.fail(r, err)
+	close(r.Finished)
+	return next
+}
+
+// fail ends a run with err, and returns the queued turn to start after it.
+func (eng *Engine) fail(r *Run, err error) *Run {
 	eng.Metrics.FinishRun(r.admittedAt, false, true)
 	eng.Live.mu.Lock()
 	next := eng.advance(r, true)
@@ -391,6 +405,5 @@ func (eng *Engine) endUnstarted(r *Run, err error) *Run {
 	r.Log.Frames.close(ErrDone)
 	eng.sendNotice(told, true)
 	r.release()
-	close(r.Finished)
 	return next
 }

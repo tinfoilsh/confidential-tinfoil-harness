@@ -92,6 +92,12 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	}, nil
 }
 
+// load runs one of a request's reads beside the others. A row that makes
+// the read panic fails the request, not the process.
+func load(loads *sync.WaitGroup, err *error, read func() error) {
+	loads.Go(func() { *err = api.Recovered("chat read", read) })
+}
+
 func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *threadListRequest) (any, error) {
 	var (
 		list             []domain.ThreadSummary
@@ -101,10 +107,14 @@ func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.C
 		listErr, pinsErr error
 		loads            sync.WaitGroup
 	)
-	loads.Go(func() {
-		list, next, listErr = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Sort, in.Limit)
+	load(&loads, &listErr, func() (err error) {
+		list, next, err = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Sort, in.Limit)
+		return err
 	})
-	loads.Go(func() { pins, pinsErr = h.store.PinnedIDs(ctx, p, key) })
+	load(&loads, &pinsErr, func() (err error) {
+		pins, err = h.store.PinnedIDs(ctx, p, key)
+		return err
+	})
 	loads.Go(func() { flags = h.auth.FlaggedChats(ctx, p) })
 	loads.Wait()
 	if listErr != nil {
@@ -138,8 +148,14 @@ func (h *harness) getThread(ctx context.Context, p *auth.Principal, key auth.Con
 		rowErr, pinsErr error
 		loads           sync.WaitGroup
 	)
-	loads.Go(func() { row, rowErr = h.store.LoadThread(ctx, p, key, in.ID) })
-	loads.Go(func() { pins, pinsErr = h.store.PinnedIDs(ctx, p, key) })
+	load(&loads, &rowErr, func() (err error) {
+		row, err = h.store.LoadThread(ctx, p, key, in.ID)
+		return err
+	})
+	load(&loads, &pinsErr, func() (err error) {
+		pins, err = h.store.PinnedIDs(ctx, p, key)
+		return err
+	})
 	loads.Go(func() { flags = h.auth.FlaggedChats(ctx, p) })
 	loads.Wait()
 	if rowErr != nil {

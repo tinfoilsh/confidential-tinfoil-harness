@@ -419,7 +419,12 @@ func (s *Store) indexChats(ctx context.Context, p *auth.Principal, key auth.Cont
 		for i := range rows {
 			row := &rows[i]
 			group.Go(func() error {
-				artifacts, err := artifactsOf(key, p.Account(), row)
+				var artifacts *chatArtifacts
+				// A row that makes reading it panic is left unindexed.
+				err := api.Recovered("artifact index", func() (err error) {
+					artifacts, err = artifactsOf(key, p.Account(), row)
+					return err
+				})
 				seal.Zero(row.Data)
 				if err == nil && s.indexChat(ctx, p, key, row.ID, row.ETag, artifacts) == nil {
 					done.Add(1)
