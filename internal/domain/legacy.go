@@ -28,9 +28,24 @@ import (
 // read, as a later harness writes, or that breaks the format it names.
 var errRecordUnsupported = api.Err(409, "RECORD_UNSUPPORTED", "The record is in a format this harness cannot read")
 
+// MaxRecordValues bounds the values a record holds, as api.Values counts
+// them, so that reading one holds a small multiple of its size: a value is
+// read into at most about 300 bytes, the legacy reader's two forms of it
+// counted. The apps' chats hold a value every 20 bytes or more, and a long
+// one some hundred thousand, so a record is read into 300 MB at most.
+const MaxRecordValues = 1_000_000
+
+// errRecordTooLarge refuses a record that holds more values than a record
+// is read with.
+var errRecordTooLarge = api.Err(409, "RECORD_UNSUPPORTED", "The record holds more than this harness reads")
+
 // currentFormat reports whether a record is in a format of readVersions,
-// as opposed to one written before formats were named.
+// as opposed to one written before formats were named. A record too large
+// to read is refused before anything is read of it.
 func currentFormat(data []byte) (bool, error) {
+	if api.Values(data) > MaxRecordValues {
+		return false, errRecordTooLarge
+	}
 	var marker struct {
 		RecordVersion int `json:"recordVersion"`
 	}
@@ -315,8 +330,11 @@ func upgradeThread(id string, data []byte, created string) Thread {
 
 // ReadBackupThread reads a chat of a backup, whose images the backup holds
 // apart from it.
-func ReadBackupThread(id string, data []byte, images BackupImages) Thread {
-	return readThreadWith(id, data, api.Timestamp(), images)
+func ReadBackupThread(id string, data []byte, images BackupImages) (Thread, error) {
+	if api.Values(data) > MaxRecordValues {
+		return Thread{}, errRecordTooLarge
+	}
+	return readThreadWith(id, data, api.Timestamp(), images), nil
 }
 
 func readThreadWith(id string, data []byte, created string, images BackupImages) Thread {

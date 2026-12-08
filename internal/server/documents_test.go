@@ -131,6 +131,22 @@ func (s *shareStore) uploaded(id string) ([]byte, int) {
 	return s.shares[id], len(s.shares)
 }
 
+// A share holding more values than a record is read with, as its sharer
+// could upload, is refused when opened before it is read.
+func TestAShareTooLargeToReadIsRefusedWhenOpened(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	shares := fakeShares(t, h)
+	payload := []byte(`{"v":1,"title":"Large","messages":[{"role":"user","content":"hi","attachments":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}]}`)
+	ciphertext, key, err := seal.SealShare(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shares.shares["chat-1"] = ciphertext
+	if w := postRoute(h, "/v1/shares/open", api.Object{"shareId": "chat-1", "fragment": "v2:" + key}, ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RECORD_UNSUPPORTED") {
+		t.Fatalf("open: HTTP %d %.200s", w.Code, w.Body.String())
+	}
+}
+
 func TestPublicAttachmentPropagatesMissingBlob(t *testing.T) {
 	h, _, key := testChatHarness(t, nil)
 	w := postRoute(h, "/v1/attachments/get-public", api.Object{"id": "missing", "attKey": keyBase64(key)}, "")

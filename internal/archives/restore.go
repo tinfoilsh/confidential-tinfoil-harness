@@ -184,7 +184,8 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 			warnings.imagesLeftOut++
 		}
 	}
-	return chatID, domain.ReadBackupThread(chatID, data, images), nil
+	t, err := domain.ReadBackupThread(chatID, data, images)
+	return chatID, t, err
 }
 
 // native restores a backup. With cloud storage its projects, documents and

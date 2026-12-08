@@ -82,3 +82,20 @@ func TestKeyBufferGrowthErasesPreviousAllocation(t *testing.T) {
 		t.Fatal("growing the key buffer retained the old allocation or lost the key")
 	}
 }
+
+// A value is counted wherever JSON holds one, and never inside a string,
+// whatever the string escapes.
+func TestValuesCountsWhatDecodingMakes(t *testing.T) {
+	for text, want := range map[string]int{
+		`{}`:                       1,
+		`{"a":[{},{},{}]}`:         7,
+		`{"a":"x,y[{","b":[1,2]}`:  4,
+		`{"a":"\",[{","b":1}`:      2,
+		`{"a":"\\","b":[1,2,3]}`:   5,
+		`{"a":"\\\"],{\\","b":{}}`: 3,
+	} {
+		if got := Values([]byte(text)); got != want {
+			t.Errorf("Values(%s) = %d, want %d", text, got, want)
+		}
+	}
+}

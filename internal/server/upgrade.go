@@ -25,6 +25,11 @@ func (h *harness) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, err)
 		return
 	}
+	// The chats of a batch are held together until it is answered.
+	if err := domain.CheckLocalSize(body); err != nil {
+		api.Respond(w, nil, err)
+		return
+	}
 	var in upgradeRequest
 	if err := api.DecodeBody(body, &in); err != nil || in.Threads == nil {
 		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "threads must be an array"))
