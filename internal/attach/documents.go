@@ -265,7 +265,7 @@ func retireAttachment(a *domain.Attachment) {
 // blob.
 func StripInlineAttachments(t *domain.Thread) {
 	t.EachAttachment(func(a *domain.Attachment) error {
-		a.InferenceMimeType = ""
+		a.InferenceMimeType, a.Tiles = "", nil
 		if a.StorageKey() == "" {
 			return nil
 		}

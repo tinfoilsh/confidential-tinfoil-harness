@@ -90,6 +90,9 @@ func cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 // imageTokens is what one image costs; sizing its base64 as text fits nothing.
 const imageTokens = 1500
 
+// imagePartsNote introduces the parts a long image is read in, which follow it.
+const imagePartsNote = "[%s: one image in %d parts, in order, each overlapping the next]"
+
 // promptLanguage is the language a prompt names for a user who chose none.
 const promptLanguage = "English"
 
@@ -460,8 +463,13 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 	for i := range message.Attachments {
 		a := &message.Attachments[i]
 		if a.IsImage() {
-			if vision && a.Base64 != "" {
-				images = append(images, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:" + cmp.Or(a.InferenceMimeType, a.MimeType) + ";base64," + a.Base64}})
+			if vision && len(a.Tiles) > 0 {
+				if len(a.Tiles) > 1 {
+					images = append(images, api.Object{"type": "text", "text": fmt.Sprintf(imagePartsNote, a.FileName, len(a.Tiles))})
+				}
+				for _, tile := range a.Tiles {
+					images = append(images, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:" + cmp.Or(a.InferenceMimeType, a.MimeType) + ";base64," + tile}})
+				}
 			} else if a.Description != "" {
 				descriptions = append(descriptions, "Image: "+a.FileName+"\nDescription:\n"+a.Description)
 			}

@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"hash/crc32"
 	"image"
+	"image/color"
+	"image/draw"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"maps"
@@ -21,6 +24,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -316,6 +320,48 @@ func TestTheComposerOffersWhatUploadsAccept(t *testing.T) {
 	}
 }
 
+// A client that scales an image down as the session's composer says before
+// uploading it keeps all the copy models read would keep of the image: the
+// copy of what it uploads is the size of the image's own. A long image it
+// uploads no larger than that copy, which the harness keeps as it is.
+func TestAnImageScaledAsTheComposerSaysKeepsWhatModelsRead(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	var session struct {
+		Composer struct {
+			Attachments []attach.UploadGroup
+		} `json:"composer"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
+	var images attach.UploadGroup
+	for _, g := range session.Composer.Attachments {
+		if slices.Contains(g.Accept, ".png") {
+			images = g
+		}
+	}
+	for _, tc := range []struct {
+		width, height int
+		long          bool
+	}{
+		{4096, 3072, false},
+		{1179, 2556, false},
+		{1024, 2 * convert.ModelStripSide, true},
+		{3072, 12000, true},
+	} {
+		scale := min(1, float64(images.ImageMaxSide)/float64(min(tc.width, tc.height)), float64(images.ImageMaxLongSide)/float64(max(tc.width, tc.height)))
+		width, height := max(1, int(float64(tc.width)*scale)), max(1, int(float64(tc.height)*scale))
+		var source bytes.Buffer
+		png.Encode(&source, image.NewGray(image.Rect(0, 0, width, height)))
+		var uploaded struct {
+			Attachment domain.Attachment `json:"attachment"`
+		}
+		json.Unmarshal(uploadRoute(h, "/v1/attachments/upload", "image.png", source.Bytes(), nil, "alice").Body.Bytes(), &uploaded)
+		copyWidth, copyHeight := convert.ModelCopySize(tc.width, tc.height)
+		if copied := decodedImage(uploaded.Attachment.Base64); copied != fmt.Sprintf("jpeg %dx%d <nil>", copyWidth, copyHeight) || tc.long && (copyWidth != width || copyHeight != height) {
+			t.Errorf("an image of %dx%d uploaded at %dx%d: a copy for models of %s, not %dx%d", tc.width, tc.height, width, height, copied, copyWidth, copyHeight)
+		}
+	}
+}
+
 // A file of a type uploads do not take is read as text when it sniffs as
 // text, and text that is not all UTF-8 is read with replacement characters,
 // as the web client read both. A turn takes such a file back.
@@ -389,12 +435,13 @@ func TestTextTypesAreReadWholeUnlessBinary(t *testing.T) {
 // An upload a turn sends back is held to what uploads make: a file of a
 // type they take, of a kind its type makes, no larger than they take, and an
 // image with its bytes, no larger than the copy an upload makes for models. A
-// copy already within it is kept as it is.
+// copy already within it is kept as it is, as a long strip longer than a
+// photo's copy is.
 func TestATurnsUploadIsHeldToWhatUploadsMake(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
-	picture := func(width int) []byte {
+	picture := func(width, height int) []byte {
 		var b bytes.Buffer
-		png.Encode(&b, image.NewRGBA(image.Rect(0, 0, width, 10)))
+		png.Encode(&b, image.NewRGBA(image.Rect(0, 0, width, height)))
 		return b.Bytes()
 	}
 	turn := func(attachments ...api.Object) *httptest.ResponseRecorder {
@@ -407,9 +454,10 @@ func TestATurnsUploadIsHeldToWhatUploadsMake(t *testing.T) {
 		in["attachments"] = sent
 		return postRoute(h, "/v1/threads/turn", in, "alice")
 	}
-	large, small := picture(2000), picture(100)
+	large, small, strip := picture(2000, 1000), picture(100, 10), picture(2000, 10)
 	events := eventsIn(t, turn(api.Object{"id": "att_large", "kind": "image", "fileName": "large.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(large), "thumbnail": "dGh1bWI="},
-		api.Object{"id": "att_small", "kind": "image", "fileName": "small.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(small), "thumbnail": "dGh1bWI="}))
+		api.Object{"id": "att_small", "kind": "image", "fileName": "small.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(small), "thumbnail": "dGh1bWI="},
+		api.Object{"id": "att_strip", "kind": "image", "fileName": "strip.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(strip), "thumbnail": "dGh1bWI="}))
 	chat := storedChat(t, rows, key, events[0].ThreadID)
 	dimensions := func(encoded []byte) string {
 		config, format, err := image.DecodeConfig(bytes.NewReader(encoded))
@@ -417,11 +465,13 @@ func TestATurnsUploadIsHeldToWhatUploadsMake(t *testing.T) {
 	}
 	stored := chat.Messages[0].Attachments
 	thumbnail, _ := base64.StdEncoding.DecodeString(stored[0].Thumbnail)
-	if copied := attachmentBytes(t, rows, stored[0]); dimensions(copied) != "jpeg 1536x7 <nil>" || dimensions(thumbnail) != "jpeg 256x1 <nil>" {
+	if copied := attachmentBytes(t, rows, stored[0]); dimensions(copied) != "jpeg 1536x768 <nil>" || dimensions(thumbnail) != "jpeg 256x128 <nil>" {
 		t.Fatalf("a large image was kept as %s with a thumbnail of %s", dimensions(copied), dimensions(thumbnail))
 	}
-	if !bytes.Equal(attachmentBytes(t, rows, stored[1]), small) || stored[1].Thumbnail != "dGh1bWI=" {
-		t.Fatalf("an image within the bounds was changed: %+v", stored[1])
+	for i, sent := range [][]byte{small, strip} {
+		if kept := stored[i+1]; !bytes.Equal(attachmentBytes(t, rows, kept), sent) || kept.Thumbnail != "dGh1bWI=" {
+			t.Fatalf("an image within the bounds was changed: %+v", kept)
+		}
 	}
 	// Small limits stand in for the real ones, which take tens of MiB to reach.
 	for _, g := range []*attach.UploadGroup{&attach.TextUploads, &attach.ImageUploads} {
@@ -559,8 +609,36 @@ func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 	}
 	json.Unmarshal(w.Body.Bytes(), &uploaded)
 	modelCopy, _ := base64.StdEncoding.DecodeString(uploaded.Attachment.Base64)
-	if config, _, err := image.DecodeConfig(bytes.NewReader(modelCopy)); err != nil || config.Width != 1 || config.Height != 1536 {
+	if config, _, err := image.DecodeConfig(bytes.NewReader(modelCopy)); err != nil || config.Width != 1 || config.Height != convert.ModelStripSide {
 		t.Fatalf("an image of 1x%d: HTTP %d, a copy for models of %+v: %v", longestSide, w.Code, config, err)
+	}
+}
+
+// An upload keeps the copy models read of a photo, and of a phone's
+// screenshot, no longer than ModelImageSide, as it always has, and of a long
+// image as a strip that keeps its width up to ModelImageSide, so its text
+// stays legible.
+func TestALongImageKeepsItsWidthForModels(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	for _, tc := range []struct {
+		name          string
+		width, height int
+		copied        string
+	}{
+		{"photo.png", 4000, 3000, "jpeg 1536x1152 <nil>"},
+		{"screenshot.png", 1179, 2556, "jpeg 708x1536 <nil>"},
+		{"scrolling.png", 1000, 8000, "jpeg 1000x8000 <nil>"},
+		{"retina.png", 2000, 8000, "jpeg 1536x6144 <nil>"},
+	} {
+		var source bytes.Buffer
+		png.Encode(&source, image.NewGray(image.Rect(0, 0, tc.width, tc.height)))
+		var uploaded struct {
+			Attachment domain.Attachment `json:"attachment"`
+		}
+		w := uploadRoute(h, "/v1/attachments/upload", tc.name, source.Bytes(), nil, "alice")
+		if json.Unmarshal(w.Body.Bytes(), &uploaded); decodedImage(uploaded.Attachment.Base64) != tc.copied {
+			t.Errorf("an image of %dx%d: HTTP %d, a copy for models of %s", tc.width, tc.height, w.Code, decodedImage(uploaded.Attachment.Base64))
+		}
 	}
 }
 
@@ -571,7 +649,7 @@ func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 func TestAnImageKeepsOneFormFromUploadToView(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	var source bytes.Buffer
-	png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2000, 10)))
+	png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2000, 1000)))
 	upload := uploadRoute(h, "/v1/attachments/upload", "photo.png", source.Bytes(), nil, "alice")
 	var uploaded struct {
 		Attachment api.Object `json:"attachment"`
@@ -609,6 +687,243 @@ func TestAnImageKeepsOneFormFromUploadToView(t *testing.T) {
 	for _, view := range views {
 		if got := fieldsOf(view); !slices.Equal(got, shown) || api.Obj(view)["thumbnail"] != sent["thumbnail"] || api.Obj(view)["fileName"] != "photo.png" {
 			t.Fatalf("an attachment is shown as %v", view)
+		}
+	}
+}
+
+// bandColors are the colors banded paints, far enough apart that a JPEG of
+// them reads back as the band each pixel is in.
+var bandColors = []color.RGBA{{255, 0, 0, 255}, {0, 160, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}, {255, 0, 255, 255}, {0, 255, 255, 255}, {0, 0, 0, 255}, {255, 255, 255, 255}}
+
+// banded is an image of width by height painted in bands of bandColors, alike
+// in height, from top to bottom.
+func banded(width, height int) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := range height {
+		band := bandColors[y*len(bandColors)/height]
+		for x := range width {
+			img.SetRGBA(x, y, band)
+		}
+	}
+	return img
+}
+
+func pngOf(img image.Image) []byte {
+	var b bytes.Buffer
+	png.Encode(&b, img)
+	return b.Bytes()
+}
+
+// stitched is the image parts of one image were cut from, each part read
+// past the TileOverlap rows it shares with the part above it. It is empty
+// unless the parts are alike in width.
+func stitched(t *testing.T, parts [][]byte) *image.RGBA {
+	t.Helper()
+	decoded := []image.Image{}
+	height := convert.TileOverlap
+	for _, data := range parts {
+		img, _, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(decoded) > 0 && img.Bounds().Dx() != decoded[0].Bounds().Dx() {
+			return &image.RGBA{}
+		}
+		decoded, height = append(decoded, img), height+img.Bounds().Dy()-convert.TileOverlap
+	}
+	if len(decoded) == 0 {
+		return &image.RGBA{}
+	}
+	whole := image.NewRGBA(image.Rect(0, 0, decoded[0].Bounds().Dx(), height))
+	y := 0
+	for i, img := range decoded {
+		from := img.Bounds().Min
+		if i > 0 {
+			from.Y += convert.TileOverlap
+		}
+		draw.Draw(whole, image.Rect(0, y, whole.Bounds().Dx(), height), img, from, draw.Src)
+		y += img.Bounds().Max.Y - from.Y
+	}
+	return whole
+}
+
+// bandsDown are the bands an image shows down its middle, from the top; a
+// pixel a JPEG blurred between bands is passed over.
+func bandsDown(img image.Image) []int {
+	const blurred = 3 * 48 * 48
+	seen := []int{}
+	for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y += 4 {
+		r, g, b, _ := img.At(img.Bounds().Min.X+img.Bounds().Dx()/2, y).RGBA()
+		nearest, distance := 0, math.MaxInt
+		for i, c := range bandColors {
+			dr, dg, db := int(r>>8)-int(c.R), int(g>>8)-int(c.G), int(b>>8)-int(c.B)
+			if d := dr*dr + dg*dg + db*db; d < distance {
+				nearest, distance = i, d
+			}
+		}
+		if distance < blurred && (len(seen) == 0 || seen[len(seen)-1] != nearest) {
+			seen = append(seen, nearest)
+		}
+	}
+	return seen
+}
+
+// promptParts are the parts of a message a model was sent: its shape, a T for
+// each text part and an I for each image, what each text part says, and the
+// JPEG each image is.
+func promptParts(t *testing.T, content []any) (shape string, texts []string, images [][]byte) {
+	t.Helper()
+	for _, part := range content {
+		p := api.Obj(part)
+		switch p["type"] {
+		case "text":
+			shape, texts = shape+"T", append(texts, api.Str(p["text"]))
+		case "image_url":
+			encoded, ok := strings.CutPrefix(api.Str(api.Obj(p["image_url"])["url"]), "data:image/jpeg;base64,")
+			if !ok {
+				t.Fatalf("an image sent as %.40s", api.Str(api.Obj(p["image_url"])["url"]))
+			}
+			shape, images = shape+"I", append(images, base64Bytes(t, encoded))
+		}
+	}
+	return shape, texts, images
+}
+
+// withinOneImage reports whether every image is no longer on either side
+// than a model reads one image.
+func withinOneImage(images [][]byte) bool {
+	for _, data := range images {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err != nil || max(cfg.Width, cfg.Height) > convert.ModelImageSide {
+			return false
+		}
+	}
+	return true
+}
+
+// A vision model reads a long image's copy in parts no longer on either side
+// than one image it reads, from the top of the image down, after a note that
+// they are one image, and the longest such image in at most MaxImageTiles. A
+// photo, a phone's screenshot, and the copy an older app made of a long
+// image are each read whole, as they always have been.
+func TestAVisionModelReadsALongImageInParts(t *testing.T) {
+	var mu sync.Mutex
+	var question []any
+	h, _, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt := lastRequest(r)
+		mu.Lock()
+		question = api.Arr(api.Obj(prompt[len(prompt)-2])["content"])
+		mu.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	definition := h.models.Catalog.Get().Models[0]
+	definition["multimodal"], definition["budgetWindow"] = true, 65536
+	upload := func(name string, img image.Image) api.Object {
+		t.Helper()
+		w := uploadRoute(h, "/v1/attachments/upload", name, pngOf(img), nil, "alice")
+		var body struct {
+			Attachment api.Object `json:"attachment"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("upload %s: HTTP %d %s", name, w.Code, w.Body)
+		}
+		return body.Attachment
+	}
+	var older bytes.Buffer
+	jpeg.Encode(&older, banded(192, convert.ModelImageSide), nil)
+	photo, screenshot := upload("photo.png", banded(2000, 1500)), upload("screenshot.png", banded(1179, 2556))
+	in := sendInput(key)
+	in["attachments"] = []any{upload("scrolling.png", banded(1000, 8000)), photo, screenshot, upload("receipt.png", banded(400, 40000)),
+		api.Object{"id": "att_older", "kind": "image", "fileName": "older.jpg", "mimeType": "image/jpeg", "base64": base64.StdEncoding.EncodeToString(older.Bytes())}}
+	finishedRun(t, h, "/v1/threads/turn", in)
+	mu.Lock()
+	defer mu.Unlock()
+	// The question's own text, then each image in turn.
+	shape, notes, images := promptParts(t, question)
+	if want := "TT" + strings.Repeat("I", 6) + "II" + "T" + strings.Repeat("I", convert.MaxImageTiles) + "I"; shape != want {
+		t.Fatalf("the model was sent parts shaped %s, not %s", shape, want)
+	}
+	for i, long := range []struct {
+		name  string
+		parts [][]byte
+		strip image.Point
+	}{{"scrolling.png", images[:6], image.Pt(1000, 8000)}, {"receipt.png", images[8:16], image.Pt(116, convert.ModelStripSide)}} {
+		if note := notes[i+1]; !strings.Contains(note, long.name) || !strings.Contains(note, fmt.Sprintf("%d parts", len(long.parts))) {
+			t.Errorf("%s was introduced as %q", long.name, note)
+		}
+		whole := stitched(t, long.parts)
+		if bands := bandsDown(whole); !withinOneImage(long.parts) || whole.Bounds().Size() != long.strip || !slices.Equal(bands, []int{0, 1, 2, 3, 4, 5, 6, 7}) {
+			t.Errorf("%s was read in parts that make up a %v image showing bands %v", long.name, whole.Bounds().Size(), bands)
+		}
+	}
+	// What a model read of an image before long ones were read in parts: its
+	// copy, converted again.
+	for _, whole := range []struct {
+		name       string
+		sent, read []byte
+	}{
+		{"photo.png", base64Bytes(t, api.Str(photo["base64"])), images[6]},
+		{"screenshot.png", base64Bytes(t, api.Str(screenshot["base64"])), images[7]},
+		{"older.jpg", older.Bytes(), images[16]},
+	} {
+		if before, _, err := attach.ResizeImage(context.Background(), whole.sent); err != nil || !bytes.Equal(whole.read, before) {
+			t.Errorf("%s was read as a %d-byte image, not the %d bytes it was read as: %v", whole.name, len(whole.read), len(before), err)
+		}
+	}
+}
+
+// A model that reads no images reads a long image through a description a
+// vision model writes of all its parts, in order, with room for each part's
+// text, as a long image a project keeps is described.
+func TestALongImageIsDescribedFromAllItsParts(t *testing.T) {
+	var mu sync.Mutex
+	var described []api.Object
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		if body["stream"] == false {
+			mu.Lock()
+			described = append(described, body)
+			mu.Unlock()
+			json.NewEncoder(w).Encode(api.Object{"choices": []api.Object{{"message": api.Object{"content": "A long page."}}}})
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	h.models.Offer.Get()[0].Vision = true
+	long := pngOf(banded(1000, 8000))
+	attachments := []any{}
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{{"scrolling.png", long}, {"photo.png", pngOf(banded(2000, 1500))}} {
+		var body struct {
+			Attachment api.Object `json:"attachment"`
+		}
+		if w := uploadRoute(h, "/v1/attachments/upload", file.name, file.data, nil, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("upload %s: HTTP %d %s", file.name, w.Code, w.Body)
+		}
+		attachments = append(attachments, body.Attachment)
+	}
+	in := sendInput(key)
+	in["attachments"] = attachments
+	finishedRun(t, h, "/v1/threads/turn", in)
+	rows.rows["user:alice/project/plan"] = domain.StoredRow{ID: "plan", ETag: "1", Data: api.Raw(domain.Project{ID: "plan", Name: "Homework"})}
+	if w := uploadRoute(h, "/v1/projects/documents/upload", "scrolling.png", long, map[string]string{"key": keyBase64(key), "projectId": "plan"}, "alice"); w.Code != 200 {
+		t.Fatalf("project upload: HTTP %d %s", w.Code, w.Body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// The turn's long image and photo, in order, then the project's image.
+	if len(described) != 3 {
+		t.Fatalf("%d descriptions were asked for", len(described))
+	}
+	photoTokens := api.Int(described[1]["max_tokens"])
+	for _, asked := range []api.Object{described[0], described[2]} {
+		shape, texts, images := promptParts(t, api.Arr(api.Obj(api.Arr(asked["messages"])[0])["content"]))
+		whole := stitched(t, images)
+		bands := bandsDown(whole)
+		if shape != "T"+strings.Repeat("I", 6) || !strings.Contains(texts[0], "6 parts") || !withinOneImage(images) || whole.Bounds().Size() != image.Pt(1000, 8000) || !slices.Equal(bands, []int{0, 1, 2, 3, 4, 5, 6, 7}) || api.Int(asked["max_tokens"]) != 6*photoTokens {
+			t.Errorf("a description was asked of parts shaped %s that make up a %v image showing bands %v, in %d tokens, beside %d for a photo: %q", shape, whole.Bounds().Size(), bands, api.Int(asked["max_tokens"]), photoTokens, texts)
 		}
 	}
 }
@@ -772,16 +1087,16 @@ func TestAnImageTheConverterFailsOnIsRefused(t *testing.T) {
 		t.Fatalf("a HEIC that exhausts its decoder: %+v after %v, the harness allocating %d MiB", refused, took, (after.TotalAlloc-before.TotalAlloc)>>20)
 	}
 	photo := pngFixture(t, 16, 8, 110)
+	converttest.Fake(t, "exec /usr/bin/yes")
+	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
+		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
+	}
 	deadline := convert.Deadline
 	convert.Deadline = time.Second
 	t.Cleanup(func() { convert.Deadline = deadline })
 	converttest.Fake(t, "exec /bin/sleep 60")
 	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took < convert.Deadline || took > 2*convert.Deadline {
 		t.Fatalf("a converter that hangs: %+v after %v", refused, took)
-	}
-	converttest.Fake(t, "exec /usr/bin/yes")
-	if refused, took := refusal("photo.png", photo); refused.Message != unconvertible || took > convert.Deadline {
-		t.Fatalf("a converter that writes without end: %+v after %v", refused, took)
 	}
 	// A model copy and a thumbnail of four bytes each, and no converted photo,
 	// framed as copies are.

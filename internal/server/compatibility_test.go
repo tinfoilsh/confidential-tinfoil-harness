@@ -54,7 +54,7 @@ func TestImagePreprocessingBoundsAndTransparency(t *testing.T) {
 		t.Fatal("pixel limit was not checked before decoding", err)
 	}
 	source.Reset()
-	if err := png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2000, 2))); err != nil {
+	if err := png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 12000, 2))); err != nil {
 		t.Fatal(err)
 	}
 	resized, thumb, err = attach.ResizeImage(context.Background(), source.Bytes())
@@ -63,7 +63,7 @@ func TestImagePreprocessingBoundsAndTransparency(t *testing.T) {
 	}
 	for index, encoded := range [][]byte{resized, thumb} {
 		cfg, _, err := image.DecodeConfig(bytes.NewReader(encoded))
-		if err != nil || cfg.Height != 1 || cfg.Width != []int{1536, 256}[index] {
+		if err != nil || cfg.Height != 1 || cfg.Width != []int{convert.ModelStripSide, 256}[index] {
 			t.Fatal("unexpected resized dimensions", cfg, err)
 		}
 	}

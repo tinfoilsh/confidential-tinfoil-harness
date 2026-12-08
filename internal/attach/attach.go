@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -56,15 +57,16 @@ var UploadIdle = 30 * time.Second
 // UploadGroup is a kind of file uploads accept, named by extension, and the
 // largest file of that kind. Clients pick a file's group by its extension.
 type UploadGroup struct {
-	Accept       []string `json:"accept"`
-	MaxBytes     int      `json:"maxBytes"`
-	ImageMaxSide int      `json:"imageMaxSide,omitempty"`
-	kind         string   // the kind of attachment an upload of the group makes
+	Accept           []string `json:"accept"`
+	MaxBytes         int      `json:"maxBytes"`
+	ImageMaxSide     int      `json:"imageMaxSide,omitempty"`
+	ImageMaxLongSide int      `json:"imageMaxLongSide,omitempty"`
+	kind             string   // the kind of attachment an upload of the group makes
 }
 
 var (
 	TextUploads     = UploadGroup{Accept: strings.Fields(".txt .md .mdx .markdown .py .js .jsx .ts .tsx .vue .svelte .astro .css .scss .sass .less .json .jsonc .json5 .jsonl .ndjson .ipynb .xml .xsd .xsl .plist .yaml .yml .toml .sh .bash .zsh .fish .rb .java .cpp .c .h .hpp .go .rs .swift .kt .kts .r .sql .lua .pl .php .cs .csx .vb .fs .fsx .scala .dart .ex .exs .erl .hs .ml .mli .clj .cljs .groovy .gradle .m .mm .zig .nim .jl .ps1 .psm1 .bat .cmd .asm .s .proto .graphql .gql .tf .tfvars .hcl .dockerfile .makefile .cmake .bzl .nix .tex .bib .rst .adoc .org .svg .properties .lock .diff .patch .env .ini .cfg .conf .log .srt .vtt .html .htm .xhtml .csv .tsv .geojson .gpx .kml .qfx .qif .ofx .ifs .qbo .qbx .bai .bai2 .mt940 .sta .ics .vcf .eml"), MaxBytes: maxTextBytes, kind: "document"}
-	ImageUploads    = UploadGroup{Accept: strings.Fields(".jpg .jpeg .png .gif .webp .bmp .tiff .tif .heic .heif"), MaxBytes: convert.MaxImageBytes, ImageMaxSide: convert.ModelImageSide, kind: "image"}
+	ImageUploads    = UploadGroup{Accept: strings.Fields(".jpg .jpeg .png .gif .webp .bmp .tiff .tif .heic .heif"), MaxBytes: convert.MaxImageBytes, ImageMaxSide: convert.ModelImageSide, ImageMaxLongSide: convert.ModelStripSide, kind: "image"}
 	documentUploads = UploadGroup{Accept: strings.Fields(".pdf .docx .pptx .xlsx .xls .odt .ods .odp .epub .rtf"), MaxBytes: MaxUploadBytes, kind: "document"}
 	audioUploads    = UploadGroup{Accept: strings.Fields(".mp3 .wav .ogg .m4a .aac .flac .webm .wma"), MaxBytes: MaxUploadBytes, kind: "audio"}
 )
@@ -344,7 +346,10 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 			documentID = domain.RowID()
 		}
 		if descriptor.IsImage() {
-			descriptor.TextContent, err = at.describeImage(ctx, descriptor.Base64)
+			var tiles []string
+			if tiles, err = imageTiles(ctx, kept); err == nil {
+				descriptor.TextContent, err = at.describeImage(ctx, tiles)
+			}
 			if err != nil {
 				api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
 				return
@@ -459,7 +464,7 @@ func (d *Sent) pixels(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, refusedImage(err, errUndecodable)
 	}
-	if max(width, height) <= convert.ModelImageSide {
+	if copyWidth, copyHeight := convert.ModelCopySize(width, height); copyWidth == width && copyHeight == height {
 		return 0, nil
 	}
 	// A header may declare sides whose product overflows the count, which
@@ -937,18 +942,16 @@ func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *dom
 		if err != nil {
 			return err
 		}
-		resized, _, err := ResizeImage(ctx, data)
+		tiles, err := imageTiles(ctx, data)
 		clear(data)
 		if err != nil {
 			return err
 		}
-		encoded := base64.StdEncoding.EncodeToString(resized)
-		clear(resized)
 		if vision {
-			a.Base64, a.InferenceMimeType = encoded, "image/jpeg"
+			a.Tiles, a.InferenceMimeType = tiles, "image/jpeg"
 			return nil
 		}
-		response, err := at.describeImage(ctx, encoded)
+		response, err := at.describeImage(ctx, tiles)
 		if err != nil {
 			return err
 		}
@@ -957,12 +960,39 @@ func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *dom
 	})
 }
 
+// imageTiles are the images models read of an image, base64, which the
+// converter makes: its copy, or the parts of a strip's.
+func imageTiles(ctx context.Context, data []byte) ([]string, error) {
+	tiles, err := convert.Tiles(ctx, data)
+	if err != nil {
+		return nil, refusedImage(err, errUnconvertible)
+	}
+	encoded := make([]string, len(tiles))
+	for i, tile := range tiles {
+		encoded[i] = base64.StdEncoding.EncodeToString(tile)
+		clear(tile)
+	}
+	return encoded, nil
+}
+
+// A description may take imageDescriptionTokens for each image models read of
+// an image, so a long screenshot's text fits in it.
 const imageDescriptionTokens = 2048
 
-func (at *Service) describeImage(ctx context.Context, encoded string) (string, error) {
+// describeImage is a vision model's description of an image, from the images
+// models read of it.
+func (at *Service) describeImage(ctx context.Context, tiles []string) (string, error) {
+	prompt := "Describe this image faithfully for a text-only assistant. Include visible text and details relevant to understanding it."
+	if len(tiles) > 1 {
+		prompt += fmt.Sprintf(" The image is sent in %d parts, in order, each overlapping the next.", len(tiles))
+	}
+	content := []api.Object{{"type": "text", "text": prompt}}
+	for _, tile := range tiles {
+		content = append(content, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/jpeg;base64," + tile}})
+	}
 	for _, m := range at.Models.Offer.Get() {
 		if m.Vision {
-			return at.Models.Completion(ctx, m, api.Object{"model": m.Name, "messages": []api.Object{{"role": "user", "content": []api.Object{{"type": "text", "text": "Describe this image faithfully for a text-only assistant. Include visible text and details relevant to understanding it."}, {"type": "image_url", "image_url": api.Object{"url": "data:image/jpeg;base64," + encoded}}}}}, "max_tokens": imageDescriptionTokens})
+			return at.Models.Completion(ctx, m, api.Object{"model": m.Name, "messages": []api.Object{{"role": "user", "content": content}}, "max_tokens": imageDescriptionTokens * len(tiles)})
 		}
 	}
 	return "", api.Err(404, "MODEL_UNAVAILABLE", "No vision model can describe the image")

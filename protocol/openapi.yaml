@@ -2008,7 +2008,8 @@ components:
       properties:
         accept: {type: array, items: {type: string}}
         maxBytes: {type: integer}
-        imageMaxSide: {type: integer}
+        imageMaxSide: {type: integer, description: "The longest side a client scales an image of the group down to before it uploads it, unless the group has imageMaxLongSide: then imageMaxSide bounds the image's shorter side, and imageMaxLongSide its longer."}
+        imageMaxLongSide: {type: integer, description: "With imageMaxSide, how far a client scales an image of the group down before it uploads it: by min(1, imageMaxSide / its shorter side, imageMaxLongSide / its longer side), keeping its proportions, each side rounded down and at least 1. An image that scale leaves as it is uploads as it is. The harness makes the copy models read of what is uploaded, which keeps a long screenshot's width so its text stays legible."}
 
     RateLimit:
       description: A free key's daily request quota, or a subscriber's hourly token budgets.

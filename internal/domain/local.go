@@ -12,7 +12,7 @@ func DeviceThread(t *Thread) Thread {
 	thread.RecordVersion = RecordVersion
 	thread.CheckWidgets()
 	thread.EachAttachment(func(a *Attachment) error {
-		a.Base64, a.InferenceMimeType = "", ""
+		a.Base64, a.InferenceMimeType, a.Tiles = "", "", nil
 		for i := range a.Pages {
 			a.Pages[i].Image = ""
 		}

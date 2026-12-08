@@ -237,6 +237,9 @@ type Attachment struct {
 	// inferenceMimeType is the type of the copy a model reads, set while a
 	// turn's prompt is built.
 	InferenceMimeType string `json:"-"`
+	// Tiles are the images a model reads of an image, base64, set while a
+	// turn's prompt is built: its copy, or the parts of a strip's.
+	Tiles []string `json:"-"`
 }
 
 // OriginalFile is an attachment's uploaded file as buckets keeps it under a

@@ -44,6 +44,7 @@ var modes = map[string]struct {
 }{
 	convert.ModeSize:   {convert.MaxImageBytes, size},
 	convert.ModeCopies: {convert.MaxImageBytes, copies},
+	convert.ModeTiles:  {convert.MaxImageBytes, tiles},
 	convert.ModeRemote: {convert.MaxRemoteBytes, remote},
 }
 
