@@ -390,9 +390,8 @@ func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Cr
 			return Credential{}, err
 		}
 		// The control plane answers 404 for a free key it did not hand an
-		// app, and one that does not trade keys refuses the route for want of
-		// a user. Either way the key is one the enclaves accept themselves.
-		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusUnauthorized {
+		// app, which is one the enclaves accept themselves.
+		if resp.StatusCode != http.StatusNotFound {
 			return readKeyValidation(resp, p, true)
 		}
 		resp.Body.Close()
