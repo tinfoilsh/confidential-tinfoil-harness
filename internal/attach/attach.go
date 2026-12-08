@@ -459,7 +459,7 @@ func (d *Sent) pixels(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, refusedImage(err, errUndecodable)
 	}
-	if max(width, height) <= convert.ModelImageSide {
+	if copyWidth, copyHeight := convert.ModelCopySize(width, height); copyWidth == width && copyHeight == height {
 		return 0, nil
 	}
 	// A header may declare sides whose product overflows the count, which

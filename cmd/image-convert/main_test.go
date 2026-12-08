@@ -52,26 +52,34 @@ func converted(t *testing.T, mode string, input []byte) ([]byte, time.Duration, 
 	return out.Bytes(), time.Since(began), run.ProcessState
 }
 
-// The largest image within the limits, 40 MP of 16-bit samples, which a TIFF
-// holds raw beside the decoded image, converts under the converter's own
-// memory and CPU limits.
+// The largest images within the limits, 40 MP of 16-bit samples, which a TIFF
+// holds raw beside the decoded image, convert under the converter's own
+// memory and CPU limits, as a photo and as a long strip, to the copy models
+// read.
 func TestTheLargestImageConvertsWithinTheLimits(t *testing.T) {
-	const width, height = 8000, 5000
-	samples := image.NewRGBA64(image.Rect(0, 0, width, height))
-	for y := range height {
-		for x := range width {
-			samples.SetRGBA64(x, y, color.RGBA64{uint16(x / 1000 * 8000), 0x8000, uint16(y / 1000 * 12000), 0xffff})
+	for _, tc := range []struct {
+		width, height int
+		copied        image.Point
+	}{
+		{8000, 5000, image.Pt(convert.ModelImageSide, 960)},
+		{2500, 16000, image.Pt(convert.ModelImageSide, 9831)},
+	} {
+		samples := image.NewRGBA64(image.Rect(0, 0, tc.width, tc.height))
+		for y := range tc.height {
+			for x := range tc.width {
+				samples.SetRGBA64(x, y, color.RGBA64{uint16(x / 1000 * 8000), 0x8000, uint16(y / 1000 * 12000), 0xffff})
+			}
 		}
-	}
-	var input bytes.Buffer
-	if err := tiff.Encode(&input, samples, &tiff.Options{Compression: tiff.Deflate}); err != nil {
-		t.Fatal(err)
-	}
-	out, took, state := converted(t, convert.ModeCopies, input.Bytes())
-	model, _, ok := convert.NextPart(out)
-	cfg, err := jpeg.DecodeConfig(bytes.NewReader(model))
-	if !state.Success() || !ok || err != nil || cfg.Width != convert.ModelImageSide || cfg.Height != convert.ModelImageSide*height/width {
-		t.Fatalf("a 40 MP 16-bit TIFF: %v after %v, a copy for models of %+v: %v", state, took, cfg, err)
+		var input bytes.Buffer
+		if err := tiff.Encode(&input, samples, &tiff.Options{Compression: tiff.Deflate}); err != nil {
+			t.Fatal(err)
+		}
+		out, took, state := converted(t, convert.ModeCopies, input.Bytes())
+		model, _, ok := convert.NextPart(out)
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(model))
+		if !state.Success() || !ok || err != nil || image.Pt(cfg.Width, cfg.Height) != tc.copied {
+			t.Fatalf("a %dx%d 16-bit TIFF: %v after %v, a copy for models of %+v: %v", tc.width, tc.height, state, took, cfg, err)
+		}
 	}
 }
 

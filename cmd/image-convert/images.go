@@ -45,28 +45,17 @@ func size(input []byte) ([]byte, error) {
 // primary image is turned upright as the photo says, and none of its metadata
 // is kept.
 func copies(input []byte) ([]byte, error) {
-	cfg, format, err := image.DecodeConfig(bytes.NewReader(input))
-	if err != nil || !within(cfg, convert.MaxImageDimension, convert.MaxImagePixels) {
-		return nil, errRefused
+	decoded, photo, err := decode(input)
+	if err != nil {
+		return nil, err
 	}
-	var decoded image.Image
 	var converted []byte
-	if format == "heic" {
-		if !still(input) {
-			return nil, errRefused
-		}
-		photo, err := heic.Decode(bytes.NewReader(input), heic.Options{AutoRotate: true, FrameSizeLimit: convert.MaxImagePixels, Threads: decoderThreads})
-		if err != nil {
-			return nil, err
-		}
-		decoded = onWhite(photo, photo.Bounds())
+	if photo {
 		if converted, err = encodeJPEG(decoded, convertedQuality); err != nil {
 			return nil, err
 		}
-	} else if decoded, _, err = image.Decode(bytes.NewReader(input)); err != nil {
-		return nil, err
 	}
-	model, err := encodeJPEG(scaled(decoded, convert.ModelImageSide), copyQuality)
+	model, err := encodeJPEG(modelCopy(decoded), copyQuality)
 	if err != nil {
 		return nil, err
 	}
@@ -75,6 +64,33 @@ func copies(input []byte) ([]byte, error) {
 		return nil, err
 	}
 	return convert.AppendPart(convert.AppendPart(convert.AppendPart(nil, model), thumbnail), converted), nil
+}
+
+// decode is an image within the limits, and whether it is a HEIC photo, whose
+// primary image is turned upright as the photo says and drawn on white.
+func decode(input []byte) (image.Image, bool, error) {
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(input))
+	if err != nil || !within(cfg, convert.MaxImageDimension, convert.MaxImagePixels) {
+		return nil, false, errRefused
+	}
+	if format != "heic" {
+		decoded, _, err := image.Decode(bytes.NewReader(input))
+		return decoded, false, err
+	}
+	if !still(input) {
+		return nil, false, errRefused
+	}
+	photo, err := heic.Decode(bytes.NewReader(input), heic.Options{AutoRotate: true, FrameSizeLimit: convert.MaxImagePixels, Threads: decoderThreads})
+	if err != nil {
+		return nil, false, err
+	}
+	return onWhite(photo, photo.Bounds()), true, nil
+}
+
+// modelCopy is img as the copy models read, on white.
+func modelCopy(img image.Image) *image.RGBA {
+	width, height := convert.ModelCopySize(img.Bounds().Dx(), img.Bounds().Dy())
+	return onWhite(img, image.Rect(0, 0, width, height))
 }
 
 // remote is a fetched image as a PNG no larger than a fetched image may be,

@@ -389,12 +389,13 @@ func TestTextTypesAreReadWholeUnlessBinary(t *testing.T) {
 // An upload a turn sends back is held to what uploads make: a file of a
 // type they take, of a kind its type makes, no larger than they take, and an
 // image with its bytes, no larger than the copy an upload makes for models. A
-// copy already within it is kept as it is.
+// copy already within it is kept as it is, as a long strip longer than a
+// photo's copy is.
 func TestATurnsUploadIsHeldToWhatUploadsMake(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
-	picture := func(width int) []byte {
+	picture := func(width, height int) []byte {
 		var b bytes.Buffer
-		png.Encode(&b, image.NewRGBA(image.Rect(0, 0, width, 10)))
+		png.Encode(&b, image.NewRGBA(image.Rect(0, 0, width, height)))
 		return b.Bytes()
 	}
 	turn := func(attachments ...api.Object) *httptest.ResponseRecorder {
@@ -407,9 +408,10 @@ func TestATurnsUploadIsHeldToWhatUploadsMake(t *testing.T) {
 		in["attachments"] = sent
 		return postRoute(h, "/v1/threads/turn", in, "alice")
 	}
-	large, small := picture(2000), picture(100)
+	large, small, strip := picture(2000, 1000), picture(100, 10), picture(2000, 10)
 	events := eventsIn(t, turn(api.Object{"id": "att_large", "kind": "image", "fileName": "large.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(large), "thumbnail": "dGh1bWI="},
-		api.Object{"id": "att_small", "kind": "image", "fileName": "small.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(small), "thumbnail": "dGh1bWI="}))
+		api.Object{"id": "att_small", "kind": "image", "fileName": "small.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(small), "thumbnail": "dGh1bWI="},
+		api.Object{"id": "att_strip", "kind": "image", "fileName": "strip.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(strip), "thumbnail": "dGh1bWI="}))
 	chat := storedChat(t, rows, key, events[0].ThreadID)
 	dimensions := func(encoded []byte) string {
 		config, format, err := image.DecodeConfig(bytes.NewReader(encoded))
@@ -417,11 +419,13 @@ func TestATurnsUploadIsHeldToWhatUploadsMake(t *testing.T) {
 	}
 	stored := chat.Messages[0].Attachments
 	thumbnail, _ := base64.StdEncoding.DecodeString(stored[0].Thumbnail)
-	if copied := attachmentBytes(t, rows, stored[0]); dimensions(copied) != "jpeg 1536x7 <nil>" || dimensions(thumbnail) != "jpeg 256x1 <nil>" {
+	if copied := attachmentBytes(t, rows, stored[0]); dimensions(copied) != "jpeg 1536x768 <nil>" || dimensions(thumbnail) != "jpeg 256x128 <nil>" {
 		t.Fatalf("a large image was kept as %s with a thumbnail of %s", dimensions(copied), dimensions(thumbnail))
 	}
-	if !bytes.Equal(attachmentBytes(t, rows, stored[1]), small) || stored[1].Thumbnail != "dGh1bWI=" {
-		t.Fatalf("an image within the bounds was changed: %+v", stored[1])
+	for i, sent := range [][]byte{small, strip} {
+		if kept := stored[i+1]; !bytes.Equal(attachmentBytes(t, rows, kept), sent) || kept.Thumbnail != "dGh1bWI=" {
+			t.Fatalf("an image within the bounds was changed: %+v", kept)
+		}
 	}
 	// Small limits stand in for the real ones, which take tens of MiB to reach.
 	for _, g := range []*attach.UploadGroup{&attach.TextUploads, &attach.ImageUploads} {
@@ -559,8 +563,36 @@ func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 	}
 	json.Unmarshal(w.Body.Bytes(), &uploaded)
 	modelCopy, _ := base64.StdEncoding.DecodeString(uploaded.Attachment.Base64)
-	if config, _, err := image.DecodeConfig(bytes.NewReader(modelCopy)); err != nil || config.Width != 1 || config.Height != 1536 {
+	if config, _, err := image.DecodeConfig(bytes.NewReader(modelCopy)); err != nil || config.Width != 1 || config.Height != convert.ModelStripSide {
 		t.Fatalf("an image of 1x%d: HTTP %d, a copy for models of %+v: %v", longestSide, w.Code, config, err)
+	}
+}
+
+// An upload keeps the copy models read of a photo, and of a phone's
+// screenshot, no longer than ModelImageSide, as it always has, and of a long
+// image as a strip that keeps its width up to ModelImageSide, so its text
+// stays legible.
+func TestALongImageKeepsItsWidthForModels(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	for _, tc := range []struct {
+		name          string
+		width, height int
+		copied        string
+	}{
+		{"photo.png", 4000, 3000, "jpeg 1536x1152 <nil>"},
+		{"screenshot.png", 1179, 2556, "jpeg 708x1536 <nil>"},
+		{"scrolling.png", 1000, 8000, "jpeg 1000x8000 <nil>"},
+		{"retina.png", 2000, 8000, "jpeg 1536x6144 <nil>"},
+	} {
+		var source bytes.Buffer
+		png.Encode(&source, image.NewGray(image.Rect(0, 0, tc.width, tc.height)))
+		var uploaded struct {
+			Attachment domain.Attachment `json:"attachment"`
+		}
+		w := uploadRoute(h, "/v1/attachments/upload", tc.name, source.Bytes(), nil, "alice")
+		if json.Unmarshal(w.Body.Bytes(), &uploaded); decodedImage(uploaded.Attachment.Base64) != tc.copied {
+			t.Errorf("an image of %dx%d: HTTP %d, a copy for models of %s", tc.width, tc.height, w.Code, decodedImage(uploaded.Attachment.Base64))
+		}
 	}
 }
 
@@ -571,7 +603,7 @@ func TestAnUploadRefusesAnImageTooLongToResize(t *testing.T) {
 func TestAnImageKeepsOneFormFromUploadToView(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	var source bytes.Buffer
-	png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2000, 10)))
+	png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2000, 1000)))
 	upload := uploadRoute(h, "/v1/attachments/upload", "photo.png", source.Bytes(), nil, "alice")
 	var uploaded struct {
 		Attachment api.Object `json:"attachment"`

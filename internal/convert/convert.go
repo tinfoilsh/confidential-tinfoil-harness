@@ -34,11 +34,49 @@ const (
 )
 
 // An image is kept as the copy models read, no longer on either side than
-// ModelImageSide, with a thumbnail no longer than ThumbnailSide.
+// ModelImageSide unless it is a strip, with a thumbnail no longer than
+// ThumbnailSide.
 const (
 	ModelImageSide = 1536
 	ThumbnailSide  = 256
 )
+
+// An image more than MaxSingleImageAspect times as long one way as the
+// other, as a long screenshot is, is a strip: its copy is no longer than
+// ModelImageSide across and ModelStripSide along, so its text stays legible,
+// and models read it in up to MaxImageTiles parts no longer on either side
+// than ModelImageSide. A phone's screen is less than MaxSingleImageAspect
+// times as tall as it is wide, so a screenshot of one is read whole, as a
+// photo is. Each part overlaps the next by TileOverlap, which holds a line of
+// a phone's text at full size, so a line a cut crosses is whole in one part;
+// it is a whole number of the 16-pixel squares a JPEG codes, as the parts'
+// starts are.
+const (
+	MaxSingleImageAspect = 2.5
+	MaxImageTiles        = 8
+	TileOverlap          = 96
+	ModelStripSide       = MaxImageTiles*ModelImageSide - (MaxImageTiles-1)*TileOverlap
+)
+
+// ModelCopySize is the size of the copy models read of an image of width by
+// height, whose own copy is the same size. A strip's long side is rounded
+// up, so its copy is a strip too.
+func ModelCopySize(width, height int) (int, int) {
+	long, short := max(width, height), min(width, height)
+	if float64(long) <= MaxSingleImageAspect*float64(short) {
+		if long > ModelImageSide {
+			long, short = ModelImageSide, max(1, short*ModelImageSide/long)
+		}
+	} else if long > ModelStripSide && long*ModelImageSide >= short*ModelStripSide {
+		long, short = ModelStripSide, max(1, short*ModelStripSide/long)
+	} else if short > ModelImageSide {
+		long, short = (long*ModelImageSide+short-1)/short, ModelImageSide
+	}
+	if width >= height {
+		return long, short
+	}
+	return short, long
+}
 
 // Limits on an image fetched from the internet, and on the PNG made of it.
 const (
@@ -128,9 +166,11 @@ const jpegHeaderBytes = 1 << 10
 const partBytes = 4
 
 // MakeCopies converts an image to the copies an upload keeps of it, which are
-// JPEGs no larger than their bounds.
+// JPEGs no larger than their bounds. The copy models read is one a turn keeps
+// as it is: the size of its own copy, and no larger than a turn takes of an
+// image.
 func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
-	out, err := run(ctx, ModeCopies, img, 3*partBytes+jpegBytes(ModelImageSide)+jpegBytes(ThumbnailSide)+MaxImageBytes)
+	out, err := run(ctx, ModeCopies, img, 3*partBytes+MaxImageBytes+jpegBytes(ThumbnailSide)+MaxImageBytes)
 	if err != nil {
 		return Copies{}, err
 	}
@@ -138,17 +178,17 @@ func MakeCopies(ctx context.Context, img []byte) (Copies, error) {
 	rest := out
 	for _, part := range []struct {
 		into        *[]byte
-		bytes, side int
-		pixels      int
+		bytes       int
+		fits        func(image.Config) bool
 		mayBeAbsent bool
 	}{
-		{&c.Model, jpegBytes(ModelImageSide), ModelImageSide, ModelImageSide * ModelImageSide, false},
-		{&c.Thumbnail, jpegBytes(ThumbnailSide), ThumbnailSide, ThumbnailSide * ThumbnailSide, false},
-		{&c.Converted, MaxImageBytes, MaxImageDimension, MaxImagePixels, true},
+		{&c.Model, MaxImageBytes, isModelCopy, false},
+		{&c.Thumbnail, jpegBytes(ThumbnailSide), bounded(ThumbnailSide, ThumbnailSide*ThumbnailSide), false},
+		{&c.Converted, MaxImageBytes, bounded(MaxImageDimension, MaxImagePixels), true},
 	} {
 		var b []byte
 		var ok bool
-		if b, rest, ok = NextPart(rest); !ok || len(b) > part.bytes || !(len(b) == 0 && part.mayBeAbsent || jpegWithin(b, part.side, part.pixels)) {
+		if b, rest, ok = NextPart(rest); !ok || len(b) > part.bytes || !(len(b) == 0 && part.mayBeAbsent || jpegWithin(b, part.fits)) {
 			return Copies{}, ErrUnconvertible
 		}
 		if len(b) > 0 {
@@ -188,9 +228,21 @@ func NextPart(out []byte) (part, rest []byte, ok bool) {
 	return out[partBytes:end], out[end:], true
 }
 
-func jpegWithin(b []byte, side, pixels int) bool {
+func jpegWithin(b []byte, fits func(image.Config) bool) bool {
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(b))
-	return err == nil && within(cfg, side, pixels)
+	return err == nil && fits(cfg)
+}
+
+// bounded is whether an image is no longer on either side than side, and holds
+// no more than pixels.
+func bounded(side, pixels int) func(image.Config) bool {
+	return func(cfg image.Config) bool { return within(cfg, side, pixels) }
+}
+
+// isModelCopy is whether an image is the size of its copy models read.
+func isModelCopy(cfg image.Config) bool {
+	width, height := ModelCopySize(cfg.Width, cfg.Height)
+	return cfg.Width >= 1 && cfg.Height >= 1 && width == cfg.Width && height == cfg.Height
 }
 
 func within(cfg image.Config, side, pixels int) bool {
