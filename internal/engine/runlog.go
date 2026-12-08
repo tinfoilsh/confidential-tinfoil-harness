@@ -238,6 +238,17 @@ func (l *FrameLog) wipe() {
 	l.checkpoint, l.frames, l.retired = nil, nil, nil
 }
 
+// size is how many bytes the log's frames and their checkpoint hold.
+func (l *FrameLog) size() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	size := l.bytes
+	for _, e := range l.checkpoint {
+		size += len(e.data)
+	}
+	return size
+}
+
 func (l *FrameLog) hold() {
 	l.mu.Lock()
 	defer l.mu.Unlock()

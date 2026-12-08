@@ -63,5 +63,8 @@ func (eng *Engine) HandleTurn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer accepted.Log.Frames.Detach()
-	Follow(w, r, accepted.Log, 0)
+	// A client sent its run to the end needs nothing kept for it.
+	if Follow(w, r, accepted.Log, 0) {
+		eng.Live.release(liveKey(p, accepted.Log.ID), accepted.Log)
+	}
 }

@@ -183,6 +183,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.emit(domain.RunFinished{ThreadID: s.ID, RunID: r.Log.ID, Metadata: metadata})
 	}
 	r.Log.Frames.close(ErrDone)
+	eng.Live.weigh(r)
 	if next != nil {
 		go eng.runQueue(next)
 	}

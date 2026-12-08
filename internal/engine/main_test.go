@@ -314,3 +314,36 @@ func followed(t *testing.T, w *httptest.ResponseRecorder) []followedFrame {
 	}
 	return frames
 }
+
+// Held logs are let go, the oldest first, past their caller's share, then
+// past what the enclave keeps of anyone's.
+func TestHeldLogsAreBoundedPerCallerAndInAll(t *testing.T) {
+	perCaller, inAll := heldPerCaller, heldInAll
+	heldPerCaller, heldInAll = 3000, 5000
+	t.Cleanup(func() { heldPerCaller, heldInAll = perCaller, inAll })
+	var live liveRuns
+	ended := func(owner string, size int) *Run {
+		r := &Run{Thread: &threadSession{ID: api.Token(), owner: owner}, Log: NewLog(api.Token())}
+		r.Log.Frames.grow(make([]byte, size), frameKept, "")
+		live.Locked(func() { live.hold(r) })
+		r.Log.Frames.close(ErrDone)
+		live.weigh(r)
+		return r
+	}
+	kept := func(runs ...*Run) []bool {
+		held := []bool{}
+		for _, r := range runs {
+			held = append(held, live.held[r.Thread.owner+"/"+r.Log.ID] != nil)
+		}
+		return held
+	}
+	bob := ended("bob", 1000)
+	alice := []*Run{ended("alice", 1000), ended("alice", 1000), ended("alice", 1000), ended("alice", 1000)}
+	if held := kept(append([]*Run{bob}, alice...)...); !slices.Equal(held, []bool{true, false, true, true, true}) {
+		t.Fatalf("past alice's share, kept %v", held)
+	}
+	carol := ended("carol", 2000)
+	if held := kept(bob, carol); !slices.Equal(held, []bool{false, true}) || live.heldBytes != 5000 {
+		t.Fatalf("past what is kept in all, kept %v, %d bytes", held, live.heldBytes)
+	}
+}
