@@ -21,7 +21,7 @@ type Images interface {
 	Fetch(context.Context, string) (*remoteimage.Image, error)
 }
 
-// A remote image takes one of imageResponses from when its caller is known
+// A remote image takes one of imageResponses from when its request is read
 // until its answer is written: an image fetched and the PNG made of it,
 // about 30 MiB at most, so together they hold under 2 GiB. A caller takes
 // at most a quarter of them, so one whose images come from a slow host, or
@@ -35,32 +35,21 @@ const (
 	maxImageRequest = 16 << 10
 )
 
+// An image's request arrives within ImageRequestRead, before it takes a
+// slot, and its answer is written within ImageResponseWrite, half the time
+// clients give the whole request.
+var (
+	ImageRequestRead   = 5 * time.Second
+	ImageResponseWrite = 15 * time.Second
+)
+
 // HandleImage fetches an image from the web for a caller with chat access,
 // as a PNG made of it, so its client never reveals itself to the image's
 // host.
 func (at *Service) HandleImage(w http.ResponseWriter, r *http.Request) {
-	p, err := at.Auth.Caller(r, true)
+	p, url, err := at.imageRequest(w, r)
 	if err != nil {
 		api.Respond(w, nil, err)
-		return
-	}
-	body, err := api.ReadBody(w, r, maxImageRequest)
-	defer clear(body)
-	if err != nil {
-		api.Respond(w, nil, err)
-		return
-	}
-	var in PageRequest
-	if err := api.DecodeBody(body, &in); err != nil {
-		api.Respond(w, nil, err)
-		return
-	}
-	if err := in.Validate(); err != nil {
-		api.Respond(w, nil, err)
-		return
-	}
-	if credential, err := at.Auth.Inference(r.Context(), p); err != nil {
-		api.Respond(w, nil, auth.WithQuota(p, credential.Limit, err))
 		return
 	}
 	release, err := imageResponses.Take(r.Context(), p.Scope(), imageResponseWait)
@@ -69,8 +58,33 @@ func (at *Service) HandleImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	image, err := at.Images.Fetch(r.Context(), in.URL)
+	image, err := at.Images.Fetch(r.Context(), url)
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(ImageResponseWrite))
 	api.Respond(w, image, err)
+}
+
+// imageRequest is the caller asking for an image, and the image's URL.
+func (at *Service) imageRequest(w http.ResponseWriter, r *http.Request) (*auth.Principal, string, error) {
+	p, err := at.Auth.Caller(r, true)
+	if err != nil {
+		return nil, "", err
+	}
+	if credential, err := at.Auth.Inference(r.Context(), p); err != nil {
+		return nil, "", auth.WithQuota(p, credential.Limit, err)
+	}
+	// The server lifts the deadline once the body ends, to watch for its
+	// client leaving.
+	http.NewResponseController(w).SetReadDeadline(time.Now().Add(ImageRequestRead))
+	body, err := api.ReadBody(w, r, maxImageRequest)
+	defer clear(body)
+	if err != nil {
+		return nil, "", err
+	}
+	var in PageRequest
+	if err := api.DecodeBody(body, &in); err != nil {
+		return nil, "", err
+	}
+	return p, in.URL, in.Validate()
 }
 
 // Favicon reads a site's favicon for a caller with chat access.

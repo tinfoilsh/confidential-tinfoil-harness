@@ -233,9 +233,7 @@ func boundedHandler(slots chan struct{}, wait time.Duration, handler http.Handle
 			case <-r.Context().Done():
 				return
 			case <-timer.C:
-				e := api.Err(503, "UPSTREAM_REFUSED", "The service is at capacity; retry shortly")
-				e.RetryAfter = 5
-				api.Respond(w, nil, e)
+				api.Respond(w, nil, api.AtCapacity())
 				return
 			}
 		}

@@ -18,9 +18,17 @@ type Slots struct {
 	freed chan struct{}
 }
 
-// atCapacitySeconds is when a request that found no slot is worth sending
+// atCapacitySeconds is when a request that found no room is worth sending
 // again.
 const atCapacitySeconds = 5
+
+// AtCapacity refuses a request that found no room to run, and tells its
+// client when to retry.
+func AtCapacity() *Error {
+	e := Err(503, "UPSTREAM_REFUSED", "The service is at capacity; retry shortly")
+	e.RetryAfter = atCapacitySeconds
+	return e
+}
 
 // Take takes a slot for caller, waiting up to wait for one to free, and
 // returns what gives it back. A request that finds none in time is told when
@@ -46,9 +54,7 @@ func (s *Slots) Take(ctx context.Context, caller string, wait time.Duration) (re
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timer.C:
-			e := Err(503, "UPSTREAM_REFUSED", "The service is at capacity; retry shortly")
-			e.RetryAfter = atCapacitySeconds
-			return nil, e
+			return nil, AtCapacity()
 		}
 	}
 }

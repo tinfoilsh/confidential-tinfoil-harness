@@ -114,8 +114,13 @@ var converters = make(chan struct{}, maxConverters)
 
 // Images fetched from the web, whose host anyone may choose, take at most
 // half the converters, so the images a user uploads or sends always find
-// one.
+// one. A fetched image waits at most remoteWait for one of them.
 var remoteConverters = make(chan struct{}, maxConverters/2)
+
+var remoteWait = 10 * time.Second
+
+// ErrBusy is a fetched image that found no converter in time.
+var ErrBusy = errors.New("every converter for fetched images is busy")
 
 // ErrUnconvertible is every way a conversion fails but its caller leaving: an
 // image the converter refuses or cannot decode, a converter that crashed, hit
@@ -232,8 +237,12 @@ func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
 
 // Remote converts a fetched image to an upright PNG.
 func Remote(ctx context.Context, img []byte) ([]byte, error) {
+	wait := time.NewTimer(remoteWait)
+	defer wait.Stop()
 	select {
 	case remoteConverters <- struct{}{}:
+	case <-wait.C:
+		return nil, ErrBusy
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

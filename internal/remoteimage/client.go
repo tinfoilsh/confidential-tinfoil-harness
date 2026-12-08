@@ -126,6 +126,9 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (*Image, error) {
 		return nil, unavailable
 	}
 	encoded, err := convert.Remote(ctx, body)
+	if errors.Is(err, convert.ErrBusy) {
+		return nil, api.AtCapacity()
+	}
 	if err != nil {
 		return nil, unavailable
 	}
