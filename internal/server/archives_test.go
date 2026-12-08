@@ -714,8 +714,8 @@ func TestCloudImportedImagesAreShownByThumbnails(t *testing.T) {
 	}
 }
 
-// A ChatGPT reply keeps the reasoning recorded nearest to it in its own
-// turn, and a reply without any keeps none of an earlier turn's.
+// A ChatGPT turn's first reply keeps the reasoning recorded nearest to it in
+// its turn, and a reply without any keeps none of an earlier turn's.
 func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	node := func(parent, role, kind string, content api.Object) api.Object {
@@ -729,14 +729,16 @@ func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 		"older":  node("u1", "assistant", "thoughts", thoughts("Older thought")),
 		"nearer": node("older", "assistant", "thoughts", thoughts("Nearer thought")),
 		"a1":     node("nearer", "assistant", "text", text("First answer")),
-		"u2":     node("a1", "user", "text", text("Second question")),
+		"more":   node("a1", "assistant", "text", text("More of the first answer")),
+		"u2":     node("more", "user", "text", text("Second question")),
 		"a2":     node("u2", "assistant", "text", text("Second answer")),
 	}}
 	result := importOf(t, h, "alice", api.Raw([]api.Object{conversation}), "conversations.json", api.Object{"target": "device"})
-	if len(result.threads) != 1 || len(result.threads[0].Messages) != 4 {
+	if len(result.threads) != 1 || len(result.threads[0].Messages) != 5 {
 		t.Fatalf("threads: %s", api.Raw(result.threads))
 	}
-	if messages := result.threads[0].Messages; archives.TimelineText(messages[1].Timeline, "thinking") != "Nearer thought" || archives.TimelineText(messages[3].Timeline, "thinking") != "" {
+	// Only the turn's first reply carries its reasoning.
+	if messages := result.threads[0].Messages; archives.TimelineText(messages[1].Timeline, "thinking") != "Nearer thought" || archives.TimelineText(messages[2].Timeline, "thinking") != "" || archives.TimelineText(messages[4].Timeline, "thinking") != "" {
 		t.Fatalf("reasoning: %s", api.Raw(messages))
 	}
 }
