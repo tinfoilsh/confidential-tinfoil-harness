@@ -44,6 +44,9 @@ func accessRefused(err error) *api.Error {
 		if refused.Code == controlplane.StatusChatSeatRequired {
 			return SeatRequired()
 		}
+		if refused.Code == controlplane.StatusChatCreditsUnavailable {
+			return CreditsExhausted()
+		}
 		switch refused.StatusCode {
 		case http.StatusPaymentRequired:
 			return api.Err(403, "UPSTREAM_REFUSED", "The Tinfoil Chat subscription has ended").WithAction(api.ActionStop)

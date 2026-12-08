@@ -164,6 +164,30 @@ func TestARunWhoseChatAccessIsNotRenewedSaysWhy(t *testing.T) {
 	}
 }
 
+// A run paid with API credits that can no longer pay ends as their exhausted
+// quota, for the client to say so, not as a subscription that ended.
+func TestARunWhoseCreditsCanNoLongerPayEndsWithTheirQuota(t *testing.T) {
+	var modelCalls atomic.Int32
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		modelCalls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	asked := renewing(rows, func() (string, *controlplane.Error) {
+		return "", &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatCreditsUnavailable}
+	})
+	held := creditsChatToken("alice")
+	events := eventsIn(t, turnWith(h, sendInput(key), held))
+	if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != "QUOTA_EXHAUSTED" || last.Kind != "credits" || last.Action != api.ActionStop {
+		t.Fatalf("the run ended with %s %s of kind %q, to %s", last.Type, last.Code, last.Kind, last.Action)
+	}
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
+		t.Fatalf("the control plane was asked for %d renewals, not one of the run's own token", len(got))
+	}
+	if modelCalls.Load() != 1 {
+		t.Fatalf("the model was asked %d times", modelCalls.Load())
+	}
+}
+
 // A search the enclave refuses for a token that expired while the model was
 // writing its turn is sent again with the renewed one, so the model reads
 // its results and the run's search session goes on.

@@ -83,6 +83,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"StatusDeepResearchLimitReached":   {StatusDeepResearchLimitReached, "DEEP_RESEARCH_LIMIT_REACHED"},
 			"StatusStaleArtifact":              {StatusStaleArtifact, "STALE_ARTIFACT"},
 			"StatusChatSeatRequired":           {StatusChatSeatRequired, "CHAT_SEAT_REQUIRED"},
+			"StatusChatCreditsUnavailable":     {StatusChatCreditsUnavailable, "CHAT_CREDITS_UNAVAILABLE"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {

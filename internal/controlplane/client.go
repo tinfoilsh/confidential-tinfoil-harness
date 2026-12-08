@@ -134,6 +134,10 @@ const (
 	// workspace, or the renewal of a chat token minted for one, whose user
 	// holds no active Tinfoil Chat seat there.
 	StatusChatSeatRequired = "CHAT_SEAT_REQUIRED"
+	// StatusChatCreditsUnavailable refuses the renewal of a chat token paid
+	// with API credits once the account its workspace bills can no longer
+	// pay.
+	StatusChatCreditsUnavailable = "CHAT_CREDITS_UNAVAILABLE"
 )
 
 // maxLegacyAttachmentBytes caps the body read for legacy attachment
@@ -1739,7 +1743,8 @@ const maxChatTokenResponseBytes = 32 << 10
 // whether or not the user's client is there to mint another. The control
 // plane refuses it once the user's subscription ends or their account is
 // suspended, and not for their hourly cap, which a reply already started
-// may finish past.
+// may finish past. A token paid with API credits is also refused once they
+// can no longer pay.
 func (c *Client) RenewChatToken(ctx context.Context, clerkUserID, held string) (string, error) {
 	if clerkUserID == "" {
 		return "", fmt.Errorf("controlplane: clerk user id is required")
