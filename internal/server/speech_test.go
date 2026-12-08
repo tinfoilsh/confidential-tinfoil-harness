@@ -86,6 +86,8 @@ func TestSpeechRefusesWhatTheClientWouldNotSend(t *testing.T) {
 		{api.Object{"threadId": "chat-1", "messageId": "m1", "key": keyBase64(randomKey())}, 401, "UNAUTHENTICATED"},
 		{api.Object{"threadId": "chat-1", "messageId": "m1", "local": true}, 400, "BAD_REQUEST"},
 		{api.Object{"threadId": "chat-1", "messageId": "m9", "local": true, "thread": priorThread()}, 404, "THREAD_NOT_FOUND"},
+		// A device chat named by the id it holds is named by one a row could have.
+		{api.Object{"messageId": "m1", "local": true, "thread": api.Object{"id": strings.Repeat("a", 129), "messages": []any{api.Object{"id": "m1", "role": "user", "content": "Hello"}}}}, 400, "BAD_REQUEST"},
 		// A reply of only code has nothing to read, which its client tells apart from a request it got wrong.
 		{api.Object{"threadId": "chat-1", "messageId": "m2", "local": true, "thread": api.Object{"messages": []any{api.Object{"id": "m2", "role": "assistant", "content": "```\ncode\n```"}}}}, 400, "NOTHING_TO_READ"},
 	} {
@@ -175,7 +177,7 @@ func TestAMessageIsReadAloudInOrderWithoutItsCode(t *testing.T) {
 	for i := 1; i <= 12; i++ {
 		fmt.Fprintf(&long, "Sentence %d walks through the plan in enough detail to fill a piece. ", i)
 	}
-	thread := api.Object{"title": "Trip", "messages": []any{api.Object{"id": "q", "role": "user", "content": "Plan it"}, api.Object{"id": "short", "role": "assistant", "content": reply}, api.Object{"id": "long", "role": "assistant", "content": long.String()}}}
+	thread := api.Object{"id": "chat-1", "title": "Trip", "messages": []any{api.Object{"id": "q", "role": "user", "content": "Plan it"}, api.Object{"id": "short", "role": "assistant", "content": reply}, api.Object{"id": "long", "role": "assistant", "content": long.String()}}}
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-1")] = domain.StoredRow{ID: "chat-1", ETag: "1", Data: api.Raw(thread)}
 	read := func(in api.Object, user string) (string, []string) {
 		t.Helper()

@@ -23,7 +23,8 @@ func (in *PageRequest) Validate() error {
 // speechRequest names a message to read aloud: one of a stored chat, named
 // with the content key, or of a device chat its client sends. Text a client
 // selected, or a shared chat's message, is sent as it is. A device chat may
-// leave its id out, as clients released before it was asked for do.
+// leave its id out, as clients released before it was asked for do, and is
+// then named by the id it holds.
 type speechRequest struct {
 	domain.ThreadSource
 	api.KeyRequest
@@ -43,10 +44,15 @@ func (in *speechRequest) Validate() error {
 		}
 		return nil
 	}
-	if !in.Local || in.ThreadID != "" {
-		if err := api.RequireID("threadId", in.ThreadID); err != nil {
+	if in.Local && in.ThreadID == "" {
+		id, err := domain.ThreadIDOf(in.Thread)
+		if err != nil {
 			return err
 		}
+		in.ThreadID = id
+	}
+	if err := api.RequireID("threadId", in.ThreadID); err != nil {
+		return err
 	}
 	if err := api.RequireID("messageId", in.MessageID); err != nil {
 		return err

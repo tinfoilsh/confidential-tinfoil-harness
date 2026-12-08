@@ -55,6 +55,14 @@ type messageInput struct {
 	Timeline    []json.RawMessage `json:"timeline"`
 }
 
+// ThreadIDOf is the id a chat's JSON names it by, refused unless a row
+// could have it.
+func ThreadIDOf(data []byte) (string, error) {
+	var named api.IDRequest
+	json.Unmarshal(data, &named)
+	return named.ID, named.Validate()
+}
+
 // maxLocalMessages bounds the messages a client's thread may hold.
 const maxLocalMessages = 10000
 

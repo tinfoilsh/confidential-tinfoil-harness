@@ -375,18 +375,17 @@ func readExportForm(r *http.Request, lease *Lease, authorize func(exportOptions)
 			if !api.IsObject(data) {
 				return nil, api.Err(400, "BAD_REQUEST", "Each thread must be an object")
 			}
-			var named api.IDRequest
-			json.Unmarshal(data, &named)
-			if err := named.Validate(); err != nil {
+			id, err := domain.ThreadIDOf(data)
+			if err != nil {
 				return nil, err
 			}
 			if err := domain.ValidateLocalThread(data); err != nil {
 				return nil, err
 			}
-			if ids[named.ID] {
+			if ids[id] {
 				return nil, api.Err(400, "BAD_REQUEST", "Each thread is sent once")
 			}
-			ids[named.ID] = true
+			ids[id] = true
 			spooled, err := form.spoolPart(bytes.NewReader(data))
 			if err != nil {
 				return nil, err
@@ -441,9 +440,11 @@ func (f *exportForm) thread(i int) (domain.Thread, error) {
 	if err != nil {
 		return domain.Thread{}, err
 	}
-	var named api.IDRequest
-	json.Unmarshal(data, &named)
-	return domain.ReadDeviceThread(named.ID, data)
+	id, err := domain.ThreadIDOf(data)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	return domain.ReadDeviceThread(id, data)
 }
 
 // deviceImage is a device chat image's bytes: the original its client

@@ -335,7 +335,9 @@ func readThreadWith(id string, data []byte, created string, images BackupImages)
 	t.Messages = make([]Message, len(stored.Messages))
 	for i, item := range stored.Messages {
 		m := item.Message
-		m.ID = cmp.Or(m.ID, id+"-message-"+strconv.Itoa(i))
+		if m.ID == "" {
+			m.ID = id + "-message-" + strconv.Itoa(i)
+		}
 		m.CreatedAt = cmp.Or(m.CreatedAt, string(item.Timestamp), t.CreatedAt)
 		m.Timeline = item.timeline(m)
 		m.Attachments = item.attachments(m.ID, images)
@@ -491,7 +493,9 @@ func (m *legacyMessage) attachments(messageID string, images BackupImages) []Att
 		attachments = m.flatAttachments(images)
 	}
 	for i := range attachments {
-		attachments[i].ID = cmp.Or(attachments[i].ID, messageID+"-attachment-"+strconv.Itoa(i))
+		if attachments[i].ID == "" {
+			attachments[i].ID = messageID + "-attachment-" + strconv.Itoa(i)
+		}
 	}
 	return attachments
 }

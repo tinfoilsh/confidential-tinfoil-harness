@@ -155,13 +155,11 @@ func chatData(f *zip.File) (string, []byte, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	var head struct {
-		ID string `json:"id"`
-	}
-	if json.Unmarshal(data, &head) != nil || head.ID == "" || BackupEntityPath(BackupKind(f.Name), head.ID) != f.Name {
+	id, err := domain.ThreadIDOf(data)
+	if err != nil || BackupEntityPath(BackupKind(f.Name), id) != f.Name {
 		return "", nil, errInvalidBackup("a chat is filed under another id")
 	}
-	return head.ID, data, nil
+	return id, data, nil
 }
 
 // chat reads one of the backup's chats with its images, leaving out each

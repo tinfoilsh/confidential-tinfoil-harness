@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -37,9 +36,8 @@ func (h *harness) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 			api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "Each thread must be an object"))
 			return
 		}
-		var named api.IDRequest
-		json.Unmarshal(item, &named)
-		if err := named.Validate(); err != nil {
+		id, err := domain.ThreadIDOf(item)
+		if err != nil {
 			api.Respond(w, nil, err)
 			return
 		}
@@ -48,7 +46,7 @@ func (h *harness) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The thread is one its client can send back with a turn.
-		thread, err := domain.ReadDeviceThread(named.ID, item)
+		thread, err := domain.ReadDeviceThread(id, item)
 		if err != nil {
 			api.Respond(w, nil, err)
 			return
