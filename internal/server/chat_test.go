@@ -343,7 +343,7 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 		json.NewDecoder(r.Body).Decode(&in)
 		switch api.Str(in["api_key"]) {
 		case "free_anonymous-key":
-			io.WriteString(w, "OK")
+			io.WriteString(w, `{"ok":true}`)
 		case testAPIKey:
 			// The control plane reports no quota for an API key.
 			io.WriteString(w, `{"ok":true}`)

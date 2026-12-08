@@ -693,7 +693,7 @@ func TestDeleteBlobSendsHeaders(t *testing.T) {
 		if r.Header.Get("X-Idempotency-Key") != "del-1" {
 			t.Errorf("idem: %q", r.Header.Get("X-Idempotency-Key"))
 		}
-		w.WriteHeader(http.StatusNoContent)
+		io.WriteString(w, `{"ok":true}`)
 	})
 	c := NewClient(st.server.URL, nil)
 	if _, err := c.DeleteBlob(context.Background(), DeleteBlobRequest{

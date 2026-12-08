@@ -66,8 +66,7 @@ func turnWith(h *harness, in api.Object, token string) *httptest.ResponseRecorde
 // A signed-out caller's free key is traded at the control plane for the key
 // the enclaves accept, which the model is asked with instead. The app's own
 // key is carried only when the control plane knows no trade for it, as for a
-// key issued before apps had keys of their own, or refuses the route, as one
-// that trades no keys does.
+// key issued before apps had keys of their own.
 func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -82,9 +81,6 @@ func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 		}, "free_enclave-key"},
 		{"issued before apps had keys of their own", func(string) (string, *controlplane.Error) {
 			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
-		}, "free_anonymous-key"},
-		{"control plane that trades no keys", func(string) (string, *controlplane.Error) {
-			return "", &controlplane.Error{StatusCode: http.StatusUnauthorized}
 		}, "free_anonymous-key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

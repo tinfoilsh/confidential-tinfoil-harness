@@ -68,9 +68,7 @@ func NewClient(baseURL string, httpClient *http.Client, opts ...Option) *Client 
 //
 // HeaderContentType / HeaderServiceSecret / HeaderAuth are enclave-only
 // (not part of the public /api/sync/* contract) and live here for
-// convenience; the same applies to StatusLegacyBlobNotMigrated, which
-// the enclave returns to its own clients but the controlplane does not
-// emit.
+// convenience.
 const (
 	HeaderAuth                = "Authorization"
 	HeaderKeyID               = "X-Key-Id"
@@ -111,7 +109,6 @@ const (
 const (
 	IfMatchCreateOnly     = "0"
 	IfMatchAnyKey         = "*"
-	SyncProtocolV3        = 3
 	ProfileSyncProtocolV2 = 2
 )
 
@@ -125,7 +122,6 @@ const (
 	StatusIdempotencyConflict        = "IDEMPOTENCY_CONFLICT"
 	StatusSearchIndexConflict        = "SEARCH_INDEX_CONFLICT"
 	StatusProfileSyncUpgradeRequired = "PROFILE_SYNC_UPGRADE_REQUIRED"
-	StatusLegacyBlobNotMigrated      = "LEGACY_BLOB_NOT_MIGRATED"
 	StatusDeepResearchLimitReached   = "DEEP_RESEARCH_LIMIT_REACHED"
 	// StatusStaleArtifact refuses an artifact's write once its chat no
 	// longer shows it, or shows it changed since.
@@ -746,13 +742,8 @@ func (c *Client) DeleteBlob(ctx context.Context, req DeleteBlobRequest) (*Delete
 		return nil, parseError(resp.StatusCode, body)
 	}
 	out := &DeleteBlobResponse{}
-	if len(body) > 0 {
-		// The controlplane may return an empty body on older
-		// deploys; treat that as a successful no-attachments delete
-		// rather than an error.
-		if err := json.Unmarshal(body, out); err != nil {
-			return nil, fmt.Errorf("controlplane: decode delete response: %w", err)
-		}
+	if err := json.Unmarshal(body, out); err != nil {
+		return nil, fmt.Errorf("controlplane: decode delete response: %w", err)
 	}
 	return out, nil
 }
@@ -820,9 +811,8 @@ func (s ListSort) Valid() bool {
 }
 
 // ListStatus is one page of a scope's rows and deletes. omitDeletes leaves
-// the deletes out, so a listing of what exists is not paged by them; a
-// control plane without the option still sends them. sort is sent only to
-// ask for another order than ListByActivity.
+// the deletes out, so a listing of what exists is not paged by them. sort is
+// sent only to ask for another order than ListByActivity.
 func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, caller Caller, projectID, direction string, sort ListSort, omitDeletes bool) (*ListStatusResponse, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100

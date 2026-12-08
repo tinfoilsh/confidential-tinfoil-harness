@@ -390,9 +390,8 @@ func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Cr
 			return Credential{}, err
 		}
 		// The control plane answers 404 for a free key it did not hand an
-		// app, and one that does not trade keys refuses the route for want of
-		// a user. Either way the key is one the enclaves accept themselves.
-		if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusUnauthorized {
+		// app, which is one the enclaves accept themselves.
+		if resp.StatusCode != http.StatusNotFound {
 			return readKeyValidation(resp, p, true)
 		}
 		resp.Body.Close()
@@ -420,11 +419,6 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
 	if err != nil {
 		return Credential{}, err
-	}
-	// Downstream shims still check validity, model access, and quota on each
-	// call. A control plane that does not report the quota answers "OK".
-	if resp.StatusCode == http.StatusOK && string(body) == "OK" && !traded {
-		return Credential{Key: p.InferenceKey}, nil
 	}
 	var validated validatedKey
 	if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &validated) == nil && validated.OK && (!traded || validated.Key != "") {
