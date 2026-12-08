@@ -442,7 +442,7 @@ paths:
                 thread: {$ref: "#/components/schemas/ThreadInput"}
                 profile: {$ref: "#/components/schemas/ProfileInput"}
                 id: {$ref: "#/components/schemas/Identifier"}
-                title: {type: string}
+                title: {type: string, maxLength: 256}
                 model: {type: string}
                 webSearchEnabled: {type: boolean}
                 pinned: {type: boolean, description: "Cloud chats only."}
@@ -2632,7 +2632,7 @@ components:
       required: [id, title, titleState, createdAt, updatedAt, activityAt, projectId, model, webSearchEnabled, pinned, contextUsage, activeRun, messageCount]
       properties:
         id: {type: string}
-        title: {type: string}
+        title: {type: string, maxLength: 256}
         titleState: {$ref: "#/components/schemas/TitleState"}
         createdAt: {type: [string, "null"]}
         updatedAt: {type: [string, "null"]}
@@ -2666,7 +2666,7 @@ components:
       required: [id, title, titleState, createdAt, updatedAt, activityAt, projectId, model, webSearchEnabled, pinned, contextUsage, activeRun, messageCount, revision, presetId, messages, hasOlder]
       properties:
         id: {type: string}
-        title: {type: string}
+        title: {type: string, maxLength: 256}
         titleState: {$ref: "#/components/schemas/TitleState"}
         createdAt: {type: [string, "null"]}
         updatedAt: {type: [string, "null"]}
@@ -3007,7 +3007,7 @@ components:
       additionalProperties: true
       properties:
         recordVersion: {type: integer, description: "The version of the ThreadRecord the harness returned. Absent from a record an older client kept or a client made."}
-        title: {type: string}
+        title: {type: string, description: "Read cut to its first 256 characters."}
         titleState: {type: string}
         model: {type: string}
         lastRequestId: {type: string}

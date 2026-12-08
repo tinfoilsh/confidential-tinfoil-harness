@@ -298,6 +298,30 @@ func TestANegativeHiddenCountShowsEveryMessage(t *testing.T) {
 	}
 }
 
+// A title is at most MaxTitleLength characters: a longer one a user types
+// is refused, and one a row already holds is read cut to it.
+func TestAChatTitleHasAMaximumLength(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	storedThread(rows, "alice", "chat-1")
+	row := rows.rows[rowMapKey(p, "chat", "chat-1")]
+	editRow(&row, func(data api.Object) { data["title"] = strings.Repeat("é", domain.MaxTitleLength+1) })
+	rows.rows[rowMapKey(p, "chat", "chat-1")] = row
+	var list struct {
+		Threads []domain.ThreadSummary `json:"threads"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key)}, "alice").Body.Bytes(), &list)
+	if len(list.Threads) != 1 || list.Threads[0].Title != strings.Repeat("é", domain.MaxTitleLength) {
+		t.Fatalf("listed %+v", list.Threads)
+	}
+	rename := func(title string) int {
+		return postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": "chat-1", "title": title}, "alice").Code
+	}
+	if longest, longer := rename(strings.Repeat("é", domain.MaxTitleLength)), rename(strings.Repeat("é", domain.MaxTitleLength+1)); longest != http.StatusOK || longer != http.StatusBadRequest {
+		t.Fatalf("renaming to the longest title: HTTP %d, to a longer one: HTTP %d", longest, longer)
+	}
+}
+
 // pagedDocuments serves a project's documents in the pages a test scripts,
 // as the control plane lists them, and every other scope from the rows.
 type pagedDocuments struct {

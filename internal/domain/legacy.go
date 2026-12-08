@@ -109,6 +109,7 @@ func readCurrentThread(data []byte, v any, t *Thread) error {
 	if !slices.Contains(titleStates, t.TitleState) || slices.ContainsFunc(t.Messages, func(m Message) bool { return !slices.Contains(MessageRoles, m.Role) }) {
 		return errRecordUnsupported
 	}
+	t.Title = clippedTitle(t.Title)
 	return nil
 }
 
@@ -323,7 +324,7 @@ func readThreadWith(id string, data []byte, created string, images BackupImages)
 	readLenient(data, &stored)
 	t := stored.Thread
 	t.ID, t.CreatedAt, t.UpdatedAt = id, cmp.Or(string(stored.CreatedAt), created), string(stored.UpdatedAt)
-	t.Title = cmp.Or(t.Title, "New Chat")
+	t.Title = clippedTitle(cmp.Or(t.Title, "New Chat"))
 	if t.TitleState == "" {
 		t.TitleState = "generated"
 		if t.Title == "New Chat" {
