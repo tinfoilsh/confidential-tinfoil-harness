@@ -320,6 +320,48 @@ func TestTheComposerOffersWhatUploadsAccept(t *testing.T) {
 	}
 }
 
+// A client that scales an image down as the session's composer says before
+// uploading it keeps all the copy models read would keep of the image: the
+// copy of what it uploads is the size of the image's own. A long image it
+// uploads no larger than that copy, which the harness keeps as it is.
+func TestAnImageScaledAsTheComposerSaysKeepsWhatModelsRead(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	var session struct {
+		Composer struct {
+			Attachments []attach.UploadGroup
+		} `json:"composer"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
+	var images attach.UploadGroup
+	for _, g := range session.Composer.Attachments {
+		if slices.Contains(g.Accept, ".png") {
+			images = g
+		}
+	}
+	for _, tc := range []struct {
+		width, height int
+		long          bool
+	}{
+		{4096, 3072, false},
+		{1179, 2556, false},
+		{1024, 2 * convert.ModelStripSide, true},
+		{3072, 12000, true},
+	} {
+		scale := min(1, float64(images.ImageMaxSide)/float64(min(tc.width, tc.height)), float64(images.ImageMaxLongSide)/float64(max(tc.width, tc.height)))
+		width, height := max(1, int(float64(tc.width)*scale)), max(1, int(float64(tc.height)*scale))
+		var source bytes.Buffer
+		png.Encode(&source, image.NewGray(image.Rect(0, 0, width, height)))
+		var uploaded struct {
+			Attachment domain.Attachment `json:"attachment"`
+		}
+		json.Unmarshal(uploadRoute(h, "/v1/attachments/upload", "image.png", source.Bytes(), nil, "alice").Body.Bytes(), &uploaded)
+		copyWidth, copyHeight := convert.ModelCopySize(tc.width, tc.height)
+		if copied := decodedImage(uploaded.Attachment.Base64); copied != fmt.Sprintf("jpeg %dx%d <nil>", copyWidth, copyHeight) || tc.long && (copyWidth != width || copyHeight != height) {
+			t.Errorf("an image of %dx%d uploaded at %dx%d: a copy for models of %s, not %dx%d", tc.width, tc.height, width, height, copied, copyWidth, copyHeight)
+		}
+	}
+}
+
 // A file of a type uploads do not take is read as text when it sniffs as
 // text, and text that is not all UTF-8 is read with replacement characters,
 // as the web client read both. A turn takes such a file back.
