@@ -51,6 +51,17 @@ func SeatRequired() *api.Error {
 	return api.Err(403, "SEAT_REQUIRED", "This organization's Tinfoil Chat seat is not active")
 }
 
+// creditsQuota is the kind of quota a chat paid with API credits exhausts.
+const creditsQuota = "credits"
+
+// CreditsExhausted ends a run paid with API credits once the account its
+// workspace bills can no longer pay. No reset lifts it.
+func CreditsExhausted() *api.Error {
+	e := api.Err(402, "QUOTA_EXHAUSTED", "API credits can no longer pay for this chat").WithAction(api.ActionStop)
+	e.Kind = creditsQuota
+	return e
+}
+
 // FromControlplane is the harness's error for what the control plane, or
 // the sealing of a row, refused.
 func FromControlplane(err error) *api.Error {
