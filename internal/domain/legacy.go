@@ -330,11 +330,8 @@ func upgradeThread(id string, data []byte, created string) Thread {
 
 // ReadBackupThread reads a chat of a backup, whose images the backup holds
 // apart from it.
-func ReadBackupThread(id string, data []byte, images BackupImages) (Thread, error) {
-	if api.Values(data) > MaxRecordValues {
-		return Thread{}, errRecordTooLarge
-	}
-	return readThreadWith(id, data, api.Timestamp(), images), nil
+func ReadBackupThread(id string, data []byte, images BackupImages) Thread {
+	return readThreadWith(id, data, api.Timestamp(), images)
 }
 
 func readThreadWith(id string, data []byte, created string, images BackupImages) Thread {

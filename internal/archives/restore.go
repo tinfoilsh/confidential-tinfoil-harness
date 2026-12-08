@@ -149,11 +149,15 @@ func (b *nativeBackup) listed(kind string) []*zip.File {
 }
 
 // chatData reads one of the backup's chats, which must be filed under its
-// id. Its images were checked when the backup was opened.
+// id and hold no more than a chat is read with. Its images were checked
+// when the backup was opened.
 func chatData(f *zip.File) (string, []byte, error) {
 	data, err := readEntry(f, maxArchiveJSONEntry)
 	if err != nil {
 		return "", nil, err
+	}
+	if api.Values(data) > domain.MaxRecordValues {
+		return "", nil, errRecordTooLarge
 	}
 	id, err := domain.ThreadIDOf(data)
 	if err != nil || BackupEntityPath(BackupKind(f.Name), id) != f.Name {
@@ -187,8 +191,7 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 			warnings.imagesLeftOut++
 		}
 	}
-	t, err := domain.ReadBackupThread(chatID, data, images)
-	return chatID, t, err
+	return chatID, domain.ReadBackupThread(chatID, data, images), nil
 }
 
 // native restores a backup. With cloud storage its projects, documents and

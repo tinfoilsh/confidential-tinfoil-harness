@@ -442,15 +442,19 @@ func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
-	archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): api.Raw(api.Object{"id": "another-chat", "title": "On my device"})})
-
-	restored, restoredRows, _ := cloudImportHarness(t)
-	r := archiveRoute(restored, "/v1/import", "alice", optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "backup.zip", data: archive})
-	if r.Code != 400 || !strings.Contains(r.Body.String(), "a chat is filed under another id") {
-		t.Fatalf("restore: HTTP %d %s", r.Code, r.Body.String())
-	}
-	if stored := storedChats(restoredRows, "alice"); len(stored) != 0 || restored.archives.Imports.Get("alice") != nil {
-		t.Fatalf("a failed restore stored the cloud's chats: %v", stored)
+	for refusal, chat := range map[string][]byte{
+		"a chat is filed under another id": api.Raw(api.Object{"id": "another-chat", "title": "On my device"}),
+		"IMPORT_TOO_LARGE":                 []byte(`{"id":"local-chat","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`),
+	} {
+		archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): chat})
+		restored, restoredRows, _ := cloudImportHarness(t)
+		r := archiveRoute(restored, "/v1/import", "alice", optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "backup.zip", data: archive})
+		if r.Code < 400 || !strings.Contains(r.Body.String(), refusal) {
+			t.Fatalf("restore: HTTP %d %.300s, want %s", r.Code, r.Body.String(), refusal)
+		}
+		if stored := storedChats(restoredRows, "alice"); len(stored) != 0 || restored.archives.Imports.Get("alice") != nil {
+			t.Fatalf("a restore refused for %q stored the cloud's chats: %v", refusal, stored)
+		}
 	}
 }
 
@@ -852,16 +856,12 @@ func TestAnImageABackupNamesAgainIsBounded(t *testing.T) {
 func TestAnArchivesChatTooLargeToReadIsRefused(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	empty := strings.Repeat("{},", domain.MaxRecordValues) + "{}"
-	for _, tc := range []struct {
-		name    string
-		archive []byte
-		code    string
-	}{
-		{"conversations.json", []byte(`[{"uuid":"c","name":"Large","chat_messages":[` + empty + `]}]`), "IMPORT_TOO_LARGE"},
-		{"backup.zip", withBackupEntries(t, fixture(t, "web-backup-v1.zip"), map[string][]byte{archives.BackupEntityPath("cloud_chats", "chat-1"): []byte(`{"id":"chat-1","messages":[` + empty + `]}`)}), "RECORD_UNSUPPORTED"},
+	for name, archive := range map[string][]byte{
+		"conversations.json": []byte(`[{"uuid":"c","name":"Large","chat_messages":[` + empty + `]}]`),
+		"backup.zip":         withBackupEntries(t, fixture(t, "web-backup-v1.zip"), map[string][]byte{archives.BackupEntityPath("cloud_chats", "chat-1"): []byte(`{"id":"chat-1","messages":[` + empty + `]}`)}),
 	} {
-		if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: tc.name, data: tc.archive}); w.Code < 400 || refusalOf(w).Code != tc.code {
-			t.Errorf("%s: HTTP %d %.300s", tc.name, w.Code, w.Body.String())
+		if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: name, data: archive}); w.Code != http.StatusRequestEntityTooLarge || refusalOf(w).Code != "IMPORT_TOO_LARGE" {
+			t.Errorf("%s: HTTP %d %.300s", name, w.Code, w.Body.String())
 		}
 	}
 }
