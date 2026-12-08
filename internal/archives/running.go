@@ -11,9 +11,11 @@ import (
 // signed-out caller's exports hold only the chats its browser tab keeps,
 // which last as long as the tab: each is smaller than a signed-in caller's,
 // so together they hold a small share of the scratch space signed-in callers
-// need. An import holds a chat of its archive at a time: at most
-// maxChatContent of its attachments, and as much again as it writes the
-// chat, so maxImports of them hold about 8 GiB of the enclave's 64.
+// need. An import's request holds a chat of its archive at a time while it
+// reads it: at most maxChatContent of its attachments, and as much again as
+// it writes the chat, so maxImports of them hold about 8 GiB of the
+// enclave's 64. The job that then stores a cloud import runs past the
+// request, one an account at a time, and is not counted among them.
 
 const (
 	maxAnonymousExportBody = 32 << 20

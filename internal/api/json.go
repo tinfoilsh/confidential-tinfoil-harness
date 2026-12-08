@@ -66,10 +66,11 @@ func FirstString(values ...any) string {
 	return ""
 }
 
-// Values is how many values JSON text holds, counted without decoding it:
-// each comma, bracket and brace outside its strings. In valid JSON that is
-// at least one for each array element and object member, so a reader
-// bounds by it what decoding the text would make, before it does.
+// Values bounds how many values JSON text holds, counted without decoding
+// it: each comma, and each opening bracket and brace, outside its strings.
+// In valid JSON that is at least one for each array element and object
+// member, so a reader bounds by it what decoding the text would make,
+// before it does.
 func Values(data []byte) int {
 	count, quoted, escaped := 0, false, false
 	for _, c := range data {
