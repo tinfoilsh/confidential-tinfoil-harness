@@ -421,11 +421,6 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 	if err != nil {
 		return Credential{}, err
 	}
-	// Downstream shims still check validity, model access, and quota on each
-	// call. A control plane that does not report the quota answers "OK".
-	if resp.StatusCode == http.StatusOK && string(body) == "OK" && !traded {
-		return Credential{Key: p.InferenceKey}, nil
-	}
 	var validated validatedKey
 	if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &validated) == nil && validated.OK && (!traded || validated.Key != "") {
 		credential := Credential{Key: p.InferenceKey}

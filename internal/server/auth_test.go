@@ -79,7 +79,7 @@ func TestAnonymousInferenceValidatesTheClientKey(t *testing.T) {
 				t.Errorf("forwarded an unexpected header: %s", header)
 			}
 		}
-		io.WriteString(w, "OK")
+		io.WriteString(w, `{"ok":true}`)
 	}))
 	defer cp.Close()
 	a := auth.Configured(auth.Config{Client: cp.Client(), Controlplane: cp.URL, Verify: func(context.Context, string) (string, error) {
@@ -334,7 +334,7 @@ func TestAnExpiredFreeKeyStillReachesTheRunItStarted(t *testing.T) {
 			io.WriteString(w, `{"error":{"code":"invalid_api_key"}}`)
 			return
 		}
-		io.WriteString(w, "OK")
+		io.WriteString(w, `{"ok":true}`)
 	}))
 	t.Cleanup(cp.Close)
 	h.useAuth(testAuth(cp))
@@ -550,8 +550,7 @@ func TestASignedInSessionOpensWithoutChatAccess(t *testing.T) {
 }
 
 // A free key's validation reports the key's quota, which the session shows
-// and each run's spend comes off, as a subscriber's does. A control plane
-// that reports none still validates the key.
+// and each run's spend comes off, as a subscriber's does.
 func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 	var refuse atomic.Bool
 	quotaRefusal := `{"error":{"message":"Daily request limit reached.","type":"insufficient_quota","code":"insufficient_quota"}}`
@@ -570,12 +569,6 @@ func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 	router := routerHarness(t, func(w http.ResponseWriter, r *http.Request) { refusing(w) })
 	resets := api.Now().Add(5 * time.Hour).Format(time.RFC3339)
 	cp := httptest.NewServer(unflagged(tradingNoFreeKeys(func(w http.ResponseWriter, r *http.Request) {
-		var in api.Object
-		json.NewDecoder(r.Body).Decode(&in)
-		if in["include_rate_limit"] != true {
-			io.WriteString(w, "OK")
-			return
-		}
 		json.NewEncoder(w).Encode(api.Object{"ok": true, "rate_limit": api.Object{"max_requests": 10, "remaining": 7, "max_input_tokens": 1000, "input_tokens_used": 100, "input_tokens_remaining": 900,
 			"max_output_tokens": 500, "output_tokens_used": 0, "output_tokens_remaining": 500, "resets_at": resets}})
 	})))
