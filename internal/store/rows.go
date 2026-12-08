@@ -177,6 +177,11 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	if p.Grant != nil && !(*grantScope)(p.Grant).permitsPush(key, scope, row) {
 		return "", errRunScope
 	}
+	// A row holding more values than a record is read with could not be
+	// read back, so it is not stored in place of one that can.
+	if api.Values(row.Data) > domain.MaxRecordValues {
+		return "", rowTooLarge()
+	}
 	path, err := controlplane.PathFor(scope, row.ID)
 	if err != nil {
 		return "", api.Err(400, "BAD_REQUEST", "invalid row id")
