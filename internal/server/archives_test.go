@@ -442,15 +442,18 @@ func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
-	for refusal, chat := range map[string][]byte{
-		"a chat is filed under another id": api.Raw(api.Object{"id": "another-chat", "title": "On my device"}),
-		"IMPORT_TOO_LARGE":                 []byte(`{"id":"local-chat","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`),
+	for refusal, tc := range map[string]struct {
+		status int
+		chat   []byte
+	}{
+		"a chat is filed under another id": {http.StatusBadRequest, api.Raw(api.Object{"id": "another-chat", "title": "On my device"})},
+		"IMPORT_TOO_LARGE":                 {http.StatusRequestEntityTooLarge, []byte(`{"id":"local-chat","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`)},
 	} {
-		archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): chat})
+		archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): tc.chat})
 		restored, restoredRows, _ := cloudImportHarness(t)
 		r := archiveRoute(restored, "/v1/import", "alice", optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "backup.zip", data: archive})
-		if r.Code < 400 || !strings.Contains(r.Body.String(), refusal) {
-			t.Fatalf("restore: HTTP %d %.300s, want %s", r.Code, r.Body.String(), refusal)
+		if r.Code != tc.status || !strings.Contains(r.Body.String(), refusal) {
+			t.Fatalf("restore: HTTP %d %.300s, want %d %s", r.Code, r.Body.String(), tc.status, refusal)
 		}
 		if stored := storedChats(restoredRows, "alice"); len(stored) != 0 || restored.archives.Imports.Get("alice") != nil {
 			t.Fatalf("a restore refused for %q stored the cloud's chats: %v", refusal, stored)

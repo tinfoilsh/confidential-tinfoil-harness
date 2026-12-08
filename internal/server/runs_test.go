@@ -755,8 +755,8 @@ func TestADeviceChatDeletedAsItsReplyRunsIsNotKept(t *testing.T) {
 // A device chat's reply stays kept once the stream that started it has been
 // sent to its end, which does not tell the harness that its client kept the
 // reply: an app that could not store it follows the run again. A turn that
-// waited behind a reply leaves that reply kept too, for a client that knows
-// only the run it saw start.
+// waited behind a reply is kept as well, and leaves that reply kept, for a
+// client that knows only the run it saw start.
 func TestADeviceChatsReplyIsKeptAfterItsStreamEnds(t *testing.T) {
 	model, release := heldModel()
 	h, _, _ := testChatHarness(t, model)
@@ -786,8 +786,8 @@ func TestADeviceChatsReplyIsKeptAfterItsStreamEnds(t *testing.T) {
 		}
 		return len(metadata.Thread.Messages)
 	}
-	if earlier := returned(first, run.Log.ID); earlier != 4 {
-		t.Fatalf("the reply a turn waited behind returned %d messages", earlier)
+	if earlier, later := returned(first, run.Log.ID), returned(first, queued.Log.ID); earlier != 4 || later != 6 {
+		t.Fatalf("the reply a turn waited behind returned %d messages, and that turn's %d", earlier, later)
 	}
 	alone := localInput("", priorThread())
 	started := eventOfType(eventsIn(t, postRoute(h, "/v1/threads/turn", alone, "alice")), "RUN_STARTED")
