@@ -47,16 +47,24 @@ func (s *Store) RequireSubscription(ctx context.Context, authenticator *auth.Aut
 	if _, err := authenticator.ChatCredential(p.ID, p.Org, p.InferenceKey); err == nil {
 		return nil
 	}
-	if _, err := s.Controlplane.RenewChatToken(ctx, p.ID, string(p.InferenceKey)); err != nil {
-		// A workspace's seat that has ended is refused as one, which has
-		// its client leave the workspace.
-		var refused *controlplane.Error
-		if errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired && refused.Code != controlplane.StatusChatSeatRequired {
-			return errSubscriptionRequired
-		}
+	_, err := s.Controlplane.RenewChatToken(ctx, p.ID, string(p.InferenceKey))
+	var refused *controlplane.Error
+	switch {
+	case err == nil:
+		return nil
+	case !errors.As(err, &refused):
 		return accessRefused(err)
+	case refused.Code == controlplane.StatusChatCreditsUnavailable:
+		// A token paid with API credits that can no longer pay is a
+		// subscriber's all the same: the control plane refuses it for its
+		// credits only once it has found the subscription.
+		return nil
+	case refused.StatusCode == http.StatusPaymentRequired && refused.Code != controlplane.StatusChatSeatRequired:
+		return errSubscriptionRequired
 	}
-	return nil
+	// A workspace's seat that has ended is refused as one, which has its
+	// client leave the workspace.
+	return accessRefused(err)
 }
 
 // accessRefused is why chat access was not renewed, which the run or the

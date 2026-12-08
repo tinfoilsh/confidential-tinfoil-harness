@@ -1234,6 +1234,7 @@ func TestArchivesNeedNoChatAccessButImportsASubscription(t *testing.T) {
 	})
 	ended := &controlplane.Error{StatusCode: http.StatusPaymentRequired}
 	unseated := &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatSeatRequired}
+	outOfCredits := &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatCreditsUnavailable}
 	for name, tc := range map[string]struct {
 		credential string
 		renewal    *controlplane.Error
@@ -1242,6 +1243,7 @@ func TestArchivesNeedNoChatAccessButImportsASubscription(t *testing.T) {
 		"a free user":                       {"free_anonymous-key", nil, "SUBSCRIPTION_REQUIRED"},
 		"a caller without chat access":      {"", nil, "SUBSCRIPTION_REQUIRED"},
 		"a subscriber at its cap":           {expired, nil, ""},
+		"a subscriber out of API credits":   {expired, outOfCredits, ""},
 		"a subscriber whose plan has ended": {expired, ended, "SUBSCRIPTION_REQUIRED"},
 		"a member whose seat has ended":     {expired, unseated, "SEAT_REQUIRED"},
 	} {
