@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -349,6 +350,29 @@ func continueInput(key auth.ContentKey, thread string) api.Object {
 	in := sendInput(key)
 	in["threadId"] = thread
 	return in
+}
+
+// A document the chat names, and a turn names twice again, is read back
+// from storage once for the turn, and shown wherever it is named.
+func TestADocumentNamedAgainIsReadBackOnce(t *testing.T) {
+	var prompt string
+	h, rows, key := testChatHarness(t, capturePrompt(&prompt))
+	id, blobKey := seedAttachment(rows, "alice", "chat-1", []byte(`{"textContent":"the quarterly numbers"}`))
+	storedThread(rows, "alice", "chat-1", api.Object{"id": id, "type": "document", "fileName": "report.pdf", "encryptionKey": blobKey})
+	var reads atomic.Int32
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path == "/api/sync/attachment-owner/"+id {
+			reads.Add(1)
+		}
+	}
+	rows.cp.Mu.Unlock()
+	in := continueInput(key, "chat-1")
+	in["attachments"] = []any{api.Object{"id": id}, api.Object{"id": id}}
+	eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+	if n := reads.Load(); n != 1 || strings.Count(prompt, "the quarterly numbers") != 3 {
+		t.Fatalf("the document was read %d times for a prompt of %q", n, prompt)
+	}
 }
 
 func TestOffloadedDocumentIsReadBackForEachTurn(t *testing.T) {

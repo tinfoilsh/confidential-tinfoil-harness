@@ -184,26 +184,52 @@ func UnavailableDocument(a *domain.Attachment) string {
 	return "[The document " + cmp.Or(a.FileName, "attachment") + " is no longer available.]"
 }
 
-// HydrateDocuments reads offloaded documents into a working copy of a thread.
-// A document whose blob is gone is described as unavailable rather than
-// failing every later turn in its chat.
+// maxHydratedBytes bounds the documents a turn reads back for its prompt:
+// far more text and page images than a model's window holds.
+const maxHydratedBytes = 256 << 20
+
+// HydrateDocuments reads offloaded documents into a working copy of a
+// thread, the latest messages' first, and each blob once however many
+// attachments name it. A document whose blob is gone, or that comes past
+// maxHydratedBytes, is described as unavailable rather than failing every
+// later turn in its chat.
 func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread) error {
-	return t.EachAttachment(func(a *domain.Attachment) error {
-		if a.IsImage() || a.HasContent() {
-			return nil
-		}
-		if a.StorageKey() == "" {
-			a.TextContent = UnavailableDocument(a)
-			return nil
-		}
-		if err := at.InflateDocument(ctx, p, a); err != nil {
-			if !Unreachable(err) {
-				return err
+	read, total := map[[2]string]DocumentBlob{}, 0
+	for i := len(t.Messages) - 1; i >= 0; i-- {
+		for j := range t.Messages[i].Attachments {
+			a := &t.Messages[i].Attachments[j]
+			if a.IsImage() || a.HasContent() {
+				continue
 			}
-			a.TextContent = UnavailableDocument(a)
+			blob := [2]string{a.ID, a.StorageKey()}
+			if content, ok := read[blob]; ok {
+				a.TextContent, a.Pages = content.TextContent, content.Pages
+				continue
+			}
+			if a.StorageKey() == "" || total > maxHydratedBytes {
+				a.TextContent = UnavailableDocument(a)
+				continue
+			}
+			if err := at.InflateDocument(ctx, p, a); err != nil {
+				if !Unreachable(err) {
+					return err
+				}
+				a.TextContent = UnavailableDocument(a)
+			}
+			read[blob] = Content(a)
+			total += documentSize(a)
 		}
-		return nil
-	})
+	}
+	return nil
+}
+
+// documentSize is how many bytes a document's content holds.
+func documentSize(a *domain.Attachment) int {
+	size := len(a.TextContent)
+	for _, page := range a.Pages {
+		size += len(page.Text) + len(page.Image)
+	}
+	return size
 }
 
 // InflateDocument reads a document's content from its blob into it.
