@@ -118,7 +118,7 @@ func (s *Service) apply(ctx context.Context, c caller, updates []chatUpdate) (ma
 			// or failed, the rest of the batch goes without.
 			entries[i].EmbeddingPending, entries[i].EmbeddingKeyID = true, c.kid
 			if embed {
-				vectors, err := s.embedChunks(ctx, owner, docPrefix, u.chunks, false)
+				vectors, err := s.embedChunks(ctx, owner, u.chunks, false)
 				if embed = err == nil; embed {
 					entries[i].Vectors, entries[i].EmbeddingPending, entries[i].EmbeddingKeyID = quantizeAll(vectors), false, ""
 				}

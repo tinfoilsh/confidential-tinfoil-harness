@@ -35,10 +35,10 @@ const (
 // synonym table so "animal" lands near "duck" and "dog" as a real model
 // would, and no network.
 type stubEmbedder struct {
-	mu    sync.Mutex
-	model string
-	fail  error
-	calls int
+	mu      sync.Mutex
+	model   string
+	fail    error
+	batches [][]string
 }
 
 const stubDims = 16
@@ -68,12 +68,12 @@ func (e *stubEmbedder) setFail(err error) {
 func (e *stubEmbedder) callCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.calls
+	return len(e.batches)
 }
 
 func (e *stubEmbedder) Embed(_ context.Context, inputs []string) ([][]float32, error) {
 	e.mu.Lock()
-	e.calls++
+	e.batches = append(e.batches, inputs)
 	fail := e.fail
 	e.mu.Unlock()
 	if fail != nil {
@@ -255,7 +255,7 @@ func (h *searchHarness) put(t *testing.T, id string, plaintext []byte, etag stri
 		t.Fatal(err)
 	}
 	u := storedUpdate(id, plaintext, etag, at, 0)
-	vectors, err := h.service.embedChunks(ctx, h.p.ID, docPrefix, u.chunks, false)
+	vectors, err := h.service.embedChunks(ctx, h.p.ID, u.chunks, false)
 	if err != nil {
 		t.Fatal(err)
 	}

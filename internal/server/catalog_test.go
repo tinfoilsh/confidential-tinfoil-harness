@@ -25,7 +25,7 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 		{"modelName": "gemma4-31b", "repo": "tinfoilsh/confidential-gemma4-31b", "type": "chat", "chat": true, "multimodal": true, "chatConfig": api.Object{"contextWindowTokens": 262144}},
 		{"modelName": "llama3-3-70b", "repo": "tinfoilsh/confidential-llama3-3-70b", "type": "chat", "chat": false, "contextWindowTokens": 131072},
 		{"modelName": "new-model", "repo": "tinfoilsh/confidential-new-model", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 65536}},
-		{"modelName": "nomic-embed-text", "repo": "tinfoilsh/confidential-nomic-embed-text", "type": "embedding", "chatConfig": api.Object{"contextWindowTokens": 8192}},
+		{"modelName": "qwen-embed-text", "type": "embedding", "contextWindowTokens": 4096},
 		{"modelName": "deepseek-v4-flash", "repo": "tinfoilsh/confidential-deepseek-v4-flash", "type": "chat", "chat": true, "deprecated": true},
 	}
 	var mode atomic.Int32
