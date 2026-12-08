@@ -112,6 +112,11 @@ const maxConverters = 4
 
 var converters = make(chan struct{}, maxConverters)
 
+// Images fetched from the web, whose host anyone may choose, take at most
+// half the converters, so the images a user uploads or sends always find
+// one.
+var remoteConverters = make(chan struct{}, maxConverters/2)
+
 // ErrUnconvertible is every way a conversion fails but its caller leaving: an
 // image the converter refuses or cannot decode, a converter that crashed, hit
 // a limit or ran past its deadline, and output that is not what was asked for.
@@ -227,6 +232,12 @@ func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
 
 // Remote converts a fetched image to an upright PNG.
 func Remote(ctx context.Context, img []byte) ([]byte, error) {
+	select {
+	case remoteConverters <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-remoteConverters }()
 	out, err := run(ctx, ModeRemote, img, MaxRemoteBytes)
 	if err != nil {
 		return nil, err

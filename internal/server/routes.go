@@ -42,16 +42,6 @@ type routeSpec struct {
 	handler     jsonEndpoint
 }
 
-const (
-	remoteImagePath   = "/v1/metadata/image"
-	maxImageResponses = 16
-	// A remote image does not wait for a slot: its fetch alone may take half
-	// the time its client gives it.
-	imageResponseWait = 0
-)
-
-var imageResponseSlots = make(chan struct{}, maxImageResponses)
-
 const metricsPattern = "GET /metrics"
 
 func (h *harness) routes() http.Handler {
@@ -75,7 +65,7 @@ var contractCheck func(http.Handler) http.Handler
 // handlers are every route the harness serves, by method and path.
 func (h *harness) handlers() map[string]http.HandlerFunc {
 	handlers := map[string]http.HandlerFunc{
-		"POST " + remoteImagePath:              boundedHandler(imageResponseSlots, imageResponseWait, h.jsonRoute(routeSpec{remoteImagePath, true, false, decoded(h.attachments.Image)})),
+		"POST /v1/metadata/image":              h.attachments.HandleImage,
 		"GET /healthz":                         func(w http.ResponseWriter, r *http.Request) { api.Respond(w, api.Object{"ok": true}, nil) },
 		"POST /v1/threads/turn":                h.engine.HandleTurn,
 		"POST /v1/threads/import":              h.engine.HandleThreadImport,

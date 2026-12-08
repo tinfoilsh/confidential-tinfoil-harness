@@ -20,10 +20,9 @@ import (
 const (
 	maxURLBytes   = 8192
 	maxImageBytes = convert.MaxRemoteBytes
-	// Decoding and orientation can each hold a full-size raster.
-	maxConcurrentFetches = 8
+	// A host is fetched from over at most maxConnectionsToHost at once.
+	maxConnectionsToHost = 8
 	maxRedirects         = 3
-	busyRetrySeconds     = 5
 	fetchTimeout         = 15 * time.Second
 	idleTimeout          = time.Minute
 	maxHeaderBytes       = 32 << 10
@@ -39,8 +38,7 @@ type Image struct {
 }
 
 type Client struct {
-	http  *http.Client
-	slots chan struct{}
+	http *http.Client
 }
 
 func New() *Client {
@@ -54,14 +52,13 @@ func New() *Client {
 				DialContext:            dialer.DialContext,
 				ForceAttemptHTTP2:      true,
 				DisableCompression:     true,
-				MaxConnsPerHost:        maxConcurrentFetches,
-				MaxIdleConns:           maxConcurrentFetches,
-				MaxIdleConnsPerHost:    maxConcurrentFetches,
+				MaxConnsPerHost:        maxConnectionsToHost,
+				MaxIdleConns:           maxConnectionsToHost,
+				MaxIdleConnsPerHost:    maxConnectionsToHost,
 				IdleConnTimeout:        idleTimeout,
 				MaxResponseHeaderBytes: maxHeaderBytes,
 			},
 		},
-		slots: make(chan struct{}, maxConcurrentFetches),
 	}
 }
 
@@ -103,14 +100,6 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (*Image, error) {
 	target, err := imageURL(rawURL)
 	if err != nil {
 		return nil, api.Err(400, "BAD_REQUEST", "The image URL is not allowed")
-	}
-	select {
-	case c.slots <- struct{}{}:
-		defer func() { <-c.slots }()
-	default:
-		e := api.Err(503, "UPSTREAM_REFUSED", "Image loading is at capacity; retry shortly")
-		e.RetryAfter = busyRetrySeconds
-		return nil, e
 	}
 	unavailable := api.Err(502, "UPSTREAM_REFUSED", "The image could not be loaded")
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
