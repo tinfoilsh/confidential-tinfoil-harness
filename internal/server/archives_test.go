@@ -1229,15 +1229,18 @@ func TestArchivesNeedNoChatAccessButImportsASubscription(t *testing.T) {
 	expired := mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
 		claims["iat"], claims["exp"] = time.Now().Add(-2*time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
 	})
+	ended := &controlplane.Error{StatusCode: http.StatusPaymentRequired}
+	unseated := &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatSeatRequired}
 	for name, tc := range map[string]struct {
 		credential string
-		ended      bool
+		renewal    *controlplane.Error
 		refused    string
 	}{
-		"a free user":                       {"free_anonymous-key", false, "SUBSCRIPTION_REQUIRED"},
-		"a caller without chat access":      {"", false, "SUBSCRIPTION_REQUIRED"},
-		"a subscriber at its cap":           {expired, false, ""},
-		"a subscriber whose plan has ended": {expired, true, "SUBSCRIPTION_REQUIRED"},
+		"a free user":                       {"free_anonymous-key", nil, "SUBSCRIPTION_REQUIRED"},
+		"a caller without chat access":      {"", nil, "SUBSCRIPTION_REQUIRED"},
+		"a subscriber at its cap":           {expired, nil, ""},
+		"a subscriber whose plan has ended": {expired, ended, "SUBSCRIPTION_REQUIRED"},
+		"a member whose seat has ended":     {expired, unseated, "SEAT_REQUIRED"},
 	} {
 		signedIn := func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer clerk-alice")
@@ -1252,10 +1255,10 @@ func TestArchivesNeedNoChatAccessButImportsASubscription(t *testing.T) {
 		restored, restoredRows, _ := cloudImportHarness(t)
 		restoredRows.cp.Mu.Lock()
 		restoredRows.cp.RenewChatToken = func(user, held string) (string, *controlplane.Error) {
-			if user != "alice" || held != expired || tc.ended {
-				return "", &controlplane.Error{StatusCode: http.StatusPaymentRequired}
+			if user != "alice" || held != expired {
+				return "", ended
 			}
-			return chatTokenOf("alice"), nil
+			return chatTokenOf("alice"), tc.renewal
 		}
 		restoredRows.cp.Mu.Unlock()
 		w := archiveRequest(restored, "/v1/import", signedIn, optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "tinfoil-backup.zip", data: export.Body.Bytes()})

@@ -48,8 +48,10 @@ func (s *Store) RequireSubscription(ctx context.Context, authenticator *auth.Aut
 		return nil
 	}
 	if _, err := s.Controlplane.RenewChatToken(ctx, p.ID, string(p.InferenceKey)); err != nil {
+		// A workspace's seat that has ended is refused as one, which has
+		// its client leave the workspace.
 		var refused *controlplane.Error
-		if errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired {
+		if errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired && refused.Code != controlplane.StatusChatSeatRequired {
 			return errSubscriptionRequired
 		}
 		return accessRefused(err)
