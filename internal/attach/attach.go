@@ -177,6 +177,12 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
 		return
 	}
+	// A spent free key's own key reaches no enclave, which would refuse it as
+	// unknown rather than as spent.
+	if cred.Limit.Exhausted() {
+		api.Respond(w, nil, api.QuotaExhausted(cred.Limit))
+		return
+	}
 	lift := api.IdleBody(w, r, UploadIdle)
 	r.Body = http.MaxBytesReader(w, r.Body, int64(max(maxTextBytes, 2*ImageUploads.MaxBytes))+(1<<20))
 	reader, err := r.MultipartReader()

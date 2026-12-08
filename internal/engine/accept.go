@@ -116,13 +116,6 @@ func (eng *Engine) AcceptTurn(ctx context.Context, p *auth.Principal, credential
 	return r, nil
 }
 
-func quotaExhausted(limit api.RateLimit) error {
-	e := api.Err(429, "QUOTA_EXHAUSTED", "The daily quota is exhausted")
-	e.Kind, _ = limit.Kind.(string)
-	e.ResetsAt, e.RateLimit = limit.ResetsAt, &limit
-	return e
-}
-
 // newThread is a chat's first form, filed under a project and preset.
 func newThread(id string, projectID, presetID *string) domain.Thread {
 	return domain.Thread{ID: id, Title: "New Chat", TitleState: "placeholder", CreatedAt: api.Timestamp(), UpdatedAt: api.Timestamp(), Model: "auto", ProjectID: projectID, PresetID: presetID, WebSearchEnabled: true, Messages: []domain.Message{}}
@@ -141,7 +134,7 @@ func askThread(id string, source *domain.Thread) *domain.ThreadRow {
 func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth.Credential, key auth.ContentKey, in *TurnRequest, r *Run) error {
 	defer clear(key[:])
 	if credential.Limit.Exhausted() {
-		return quotaExhausted(credential.Limit)
+		return api.QuotaExhausted(credential.Limit)
 	}
 	id, local := in.ThreadID, in.Local
 	keyless := p.Anonymous || local

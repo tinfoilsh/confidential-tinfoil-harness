@@ -22,6 +22,14 @@ func ExhaustedLimit(kind string) RateLimit {
 	return RateLimit{Kind: kind, MaxRequests: new(0), Remaining: new(0)}
 }
 
+// QuotaExhausted refuses work for a caller whose quota limit leaves nothing.
+func QuotaExhausted(limit RateLimit) error {
+	e := Err(429, "QUOTA_EXHAUSTED", "The daily quota is exhausted")
+	e.Kind, _ = limit.Kind.(string)
+	e.ResetsAt, e.RateLimit = limit.ResetsAt, &limit
+	return e
+}
+
 // Quota is the rate_limit object both credential exchanges answer with. A
 // missing or zero maximum leaves that dimension unlimited.
 type Quota struct {

@@ -110,6 +110,31 @@ func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 	}
 }
 
+// A spent free key's dictation and reading aloud are refused before any
+// model is asked, with its quota, as its turns are. All a refused trade
+// leaves is the app's own key, which the enclaves would refuse as unknown.
+func TestASpentFreeKeyIsRefusedBeforeAnyModelIsAsked(t *testing.T) {
+	var routerCalls atomic.Int32
+	h := routerHarness(t, func(http.ResponseWriter, *http.Request) { routerCalls.Add(1) })
+	stub := h.store.Rows.(*memoryRows).cp
+	stub.Mu.Lock()
+	stub.TradeFreeKey = func(string) (string, *controlplane.Error) {
+		return "", &controlplane.Error{StatusCode: http.StatusTooManyRequests, Code: "insufficient_quota"}
+	}
+	stub.Mu.Unlock()
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"dictation":     uploadRoute(h, "/v1/transcriptions", "memo.mp3", []byte("ID3 audio"), nil, ""),
+		"reading aloud": postRoute(h, "/v1/speech", api.Object{"text": "Hello"}, ""),
+	} {
+		if refused := refusalOf(w); w.Code != http.StatusTooManyRequests || refused.Code != "QUOTA_EXHAUSTED" || refused.Kind != "free_daily" {
+			t.Errorf("%s was answered HTTP %d %s of kind %q", name, w.Code, refused.Code, refused.Kind)
+		}
+	}
+	if routerCalls.Load() != 0 {
+		t.Fatalf("the router was asked %d times", routerCalls.Load())
+	}
+}
+
 // A run whose chat token has expired, as a message that waited in a queue
 // starts with, has the control plane renew it before it asks the model,
 // which never sees the expired one.
