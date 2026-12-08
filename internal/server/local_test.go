@@ -143,12 +143,18 @@ func TestADeviceChatTooLargeToReadIsRefusedOnEveryRoute(t *testing.T) {
 	chat := json.RawMessage(`{"id":"` + id + `","title":"Large","messages":[{"id":"m","role":"user","content":"hi","attachments":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}]}`)
 	turn := localInput(id, nil)
 	turn["thread"] = chat
+	// Chats that each hold two thirds of what one may, an attachment being
+	// two values, are refused together in one batch.
+	smaller := func() json.RawMessage {
+		return json.RawMessage(`{"id":"` + domain.RowID() + `","title":"Smaller","messages":[{"id":"m","role":"user","content":"hi","attachments":[` + strings.Repeat("{},", domain.MaxRecordValues/3) + `{}]}]}`)
+	}
 	for _, tc := range []struct {
 		path string
 		in   api.Object
 		user string
 	}{
 		{"/v1/threads/upgrade", api.Object{"threads": []any{chat}}, ""},
+		{"/v1/threads/upgrade", api.Object{"threads": []any{smaller(), smaller()}}, ""},
 		{"/v1/threads/update", api.Object{"local": true, "thread": chat, "id": id, "title": "Renamed"}, ""},
 		{"/v1/threads/fork", api.Object{"local": true, "thread": chat, "threadId": id, "messageId": "m"}, ""},
 		{"/v1/threads/turn", turn, ""},
