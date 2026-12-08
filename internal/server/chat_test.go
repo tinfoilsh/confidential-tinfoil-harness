@@ -433,6 +433,12 @@ func mintChatToken(user string, edit func(header map[string]any, claims jwt.MapC
 	return signed
 }
 
+// creditsChatToken is a chat token the control plane issued user's client
+// past the hourly cap, paid with API credits.
+func creditsChatToken(user string) string {
+	return mintChatToken(user, func(_ map[string]any, claims jwt.MapClaims) { claims["billing"] = auth.ChatTokenBillingCredits })
+}
+
 // chatCredential is the credential a turn from user's client carries.
 func chatCredential(user string) auth.Credential {
 	return auth.Credential{Key: auth.Secret(chatTokenOf(user)), Expires: api.Now().Add(time.Hour), FirstParty: true}
@@ -2055,18 +2061,20 @@ func TestALargeSearchResultIsClippedNotFlattened(t *testing.T) {
 	}
 }
 
-// Web search within a chat is billed only to an API key, whose holder pays
-// for it as an API request's caller does, once for the run, since the search
-// service bills a run's calls as one session. A subscriber's or free key's is
-// never billed.
-func TestWebSearchIsBilledOnlyToAPIKeys(t *testing.T) {
+// Web search within a chat is billed only to an API key or a chat token paid
+// with API credits, whose holder pays for it as an API request's caller does,
+// once for the run, since the search service bills a run's calls as one
+// session. A subscription's chat token or a free key is never billed.
+func TestWebSearchIsBilledOnlyToAPIKeysAndCredits(t *testing.T) {
 	for name, tc := range map[string]struct {
-		key    string
-		billed bool
+		key      string
+		signedIn bool
+		billed   bool
 	}{
-		"chat token": {chatTokenOf("alice"), false},
-		"free key":   {"free_anonymous-key", false},
-		"api key":    {testAPIKey, true},
+		"chat token":         {chatTokenOf("alice"), true, false},
+		"credits chat token": {creditsChatToken("alice"), true, true},
+		"free key":           {"free_anonymous-key", false, false},
+		"api key":            {testAPIKey, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			enclave := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
@@ -2084,13 +2092,14 @@ func TestWebSearchIsBilledOnlyToAPIKeys(t *testing.T) {
 				turns(w, r)
 			})
 			in := searchInput(key)
-			if tc.key != chatTokenOf("alice") {
+			if !tc.signedIn {
 				in = localInput("", nil)
 				api.Obj(in["options"])["webSearch"] = true
 			}
 			r := httptest.NewRequest(http.MethodPost, "/v1/threads/turn", bytes.NewReader(api.Raw(in)))
-			if tc.key == chatTokenOf("alice") {
+			if tc.signedIn {
 				signIn(r, "alice")
+				r.Header.Set(auth.InferenceKeyHeader, tc.key)
 			} else {
 				r.Header.Set("Authorization", "Bearer "+tc.key)
 			}
