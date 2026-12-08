@@ -1573,6 +1573,49 @@ func TestSignedOutArchivesAreBounded(t *testing.T) {
 	}
 }
 
+// An account runs one import at a time, and only a few accounts import at
+// once; another is told to retry.
+func TestImportsRunOneAnAccountAndAFewAtOnce(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	dir := t.TempDir()
+	h.archives.Scratch = archives.NewScratch(dir, 1<<30)
+	server := httptest.NewServer(h.routes())
+	t.Cleanup(server.Close)
+	options := optionsPart(api.Object{"target": "device"})
+	conversation := formPart{name: "file", filename: "conversations.json", data: api.Raw([]api.Object{{"uuid": "c", "name": "Hi", "chat_messages": []api.Object{{"sender": "human", "text": "hi"}}}})}
+	// stall starts an account's import, and sends its archive but not the
+	// end of the form.
+	stall := func(user string) net.Conn {
+		body, contentType := archiveForm(options, conversation)
+		conn := postRawAs(t, server, user, "/v1/import", contentType, len(body))
+		conn.Write(body[:bytes.LastIndex(body, []byte("\r\n--"))])
+		return conn
+	}
+	first := stall("user-0")
+	waitForSpooled(t, dir, 1)
+	if w := archiveRoute(h, "/v1/import", "user-0", options, conversation); w.Code != http.StatusTooManyRequests || refusalOf(w).Code != "RATE_LIMITED" {
+		t.Fatalf("a second import of the same account: HTTP %d %s", w.Code, w.Body.String())
+	}
+	running := 1
+	for ; ; running++ {
+		if w := archiveRoute(h, "/v1/import", "another", options, conversation); w.Code == http.StatusServiceUnavailable && refusalOf(w).Code == "TEMP_SPACE_BUSY" {
+			break
+		} else if w.Code != 200 || running > 16 {
+			t.Fatalf("with %d imports running: HTTP %d %s", running, w.Code, w.Body.String())
+		}
+		stall("user-" + strconv.Itoa(running))
+		waitForSpooled(t, dir, running+1)
+	}
+	first.Close()
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		if w := archiveRoute(h, "/v1/import", "another", options, conversation); w.Code == 200 {
+			break
+		} else if time.Since(start) > 10*time.Second || running < 2 {
+			t.Fatalf("with %d imports running and one ended: HTTP %d %s", running, w.Code, w.Body.String())
+		}
+	}
+}
+
 // Archives share the scratch space: a request that could never fit is
 // refused, one that fits waits for space, and one that waits too long is
 // told to retry.
@@ -1673,7 +1716,8 @@ func TestStalledArchivesFreeTheirSpace(t *testing.T) {
 	file, _ := writer.CreateFormFile("file", "conversations.json")
 	file.Write(api.Raw([]api.Object{{"uuid": "slow-chat", "name": "Slow", "chat_messages": []api.Object{{"sender": "human", "text": "hi"}}}}))
 	writer.Close()
-	slow := postRaw(t, server, "/v1/import", writer.FormDataContentType(), form.Len())
+	// Another account's, as an account runs one import at a time.
+	slow := postRawAs(t, server, "bob", "/v1/import", writer.FormDataContentType(), form.Len())
 	trickled := make(chan struct{})
 	go func() {
 		defer close(trickled)
@@ -1749,12 +1793,18 @@ func TestArchivesHoldingSpaceDoNotWaitForMore(t *testing.T) {
 // connection it returns.
 func postRaw(t *testing.T, server *httptest.Server, path, contentType string, length int) net.Conn {
 	t.Helper()
+	return postRawAs(t, server, "alice", path, contentType, length)
+}
+
+// postRawAs is postRaw for user.
+func postRawAs(t *testing.T, server *httptest.Server, user, path, contentType string, length int) net.Conn {
+	t.Helper()
 	conn, err := net.Dial("tcp", server.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer clerk-alice\r\n%s: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", path, auth.InferenceKeyHeader, chatTokenOf("alice"), contentType, length)
+	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer clerk-%s\r\n%s: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", path, user, auth.InferenceKeyHeader, chatTokenOf(user), contentType, length)
 	return conn
 }
 

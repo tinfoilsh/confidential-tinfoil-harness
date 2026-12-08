@@ -1480,7 +1480,7 @@ paths:
       operationId: import
       summary: Import an archive
       tags: [archives]
-      description: Imports an archive, either as device chats streamed back to the client or into the cloud through an import job. Only a Tinfoil Chat subscriber imports. The request carries a chat token the control plane minted for the caller, which may have expired, as one does at the hourly cap; without one, or once the subscription has ended, the import is refused with SUBSCRIPTION_REQUIRED.
+      description: Imports an archive, either as device chats streamed back to the client or into the cloud through an import job. Only a Tinfoil Chat subscriber imports. The request carries a chat token the control plane minted for the caller, which may have expired, as one does at the hourly cap; without one, or once the subscription has ended, the import is refused with SUBSCRIPTION_REQUIRED. An account imports one archive at a time, and another is refused with RATE_LIMITED while the first runs, and one sent while many accounts import is told to retry with TEMP_SPACE_BUSY.
       security: [{identity: [], chatAccess: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:
         required: true

@@ -38,8 +38,9 @@ type Service struct {
 	Store        *store.Store
 	// Imports runs each caller's cloud import.
 	Imports *jobs.Runner[ImportReport]
-	// anonymous are the signed-out callers with an archive running.
-	anonymous anonymousArchives
+	// anonymousExports are the signed-out callers with an export running,
+	// and imports the accounts with an import running.
+	anonymousExports, imports runningArchives
 }
 
 func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *ShareRequest) (any, error) {
@@ -261,7 +262,7 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 	limit := int64(maxExportBody)
 	if p.Anonymous {
 		limit = maxAnonymousExportBody
-		end, err := ar.anonymous.start(p)
+		end, err := ar.anonymousExports.start(p, maxAnonymousExports)
 		if err != nil {
 			api.Respond(w, nil, err)
 			return
