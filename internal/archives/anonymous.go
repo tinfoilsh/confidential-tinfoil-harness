@@ -7,14 +7,13 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 )
 
-// A signed-out caller's archives hold only the chats its browser tab keeps,
+// A signed-out caller's exports hold only the chats its browser tab keeps,
 // which last as long as the tab: each is smaller than a signed-in caller's,
 // a caller makes one at a time, and only a few run at once, so together they
 // hold a small share of the scratch space signed-in callers need.
 
 const (
 	maxAnonymousExportBody = 32 << 20
-	maxAnonymousImportBody = 32<<20 + 1<<20
 	maxAnonymousArchives   = 4
 )
 

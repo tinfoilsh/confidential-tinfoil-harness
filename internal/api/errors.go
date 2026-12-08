@@ -74,6 +74,7 @@ var Actions = map[string]string{
 	"SEARCH_INDEX_FAILED":     ActionRetry,
 	"SEAT_REQUIRED":           ActionStop,
 	"SERVICE_BUSY":            ActionRetry,
+	"SUBSCRIPTION_REQUIRED":   ActionStop,
 	"SYNC_OUTCOME_UNKNOWN":    ActionRetry,
 	"TEMP_SPACE_BUSY":         ActionRetry,
 	"THREAD_EXISTS":           ActionStop,

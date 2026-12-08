@@ -1480,7 +1480,8 @@ paths:
       operationId: import
       summary: Import an archive
       tags: [archives]
-      description: Imports an archive, either as device chats streamed back to the client or into the cloud through an import job. A signed-out caller imports device chats only, from an archive of at most 32 MiB, one archive at a time.
+      description: Imports an archive, either as device chats streamed back to the client or into the cloud through an import job. Only a Tinfoil Chat subscriber imports. The request carries a chat token the control plane minted for the caller, which may have expired, as one does at the hourly cap; without one, or once the subscription has ended, the import is refused with SUBSCRIPTION_REQUIRED.
+      security: [{identity: [], chatAccess: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:
         required: true
         content:
@@ -1496,7 +1497,7 @@ paths:
                   contentSchema:
                     type: object
                     properties:
-                      key: {type: string, description: "The account's content key, base64. Absent for device chats and signed-out callers."}
+                      key: {type: string, description: "The account's content key, base64. Absent for device chats."}
                       target: {type: string, enum: [device, cloud]}
       responses:
         "200":
@@ -1887,6 +1888,7 @@ components:
             - SEARCH_INDEX_FAILED
             - SEAT_REQUIRED
             - SERVICE_BUSY
+            - SUBSCRIPTION_REQUIRED
             - SYNC_OUTCOME_UNKNOWN
             - TEMP_SPACE_BUSY
             - THREAD_EXISTS

@@ -66,24 +66,18 @@ type importOptions struct {
 }
 
 func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
-	// An archive calls no model, so any caller may make one, with or
-	// without chat access: a signed-out caller into its tab.
-	p, err := ar.Auth.Caller(r, true)
+	// An import calls no model, but only a subscriber makes one: one at
+	// its hourly cap too.
+	p, err := ar.Auth.Caller(r, false)
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
 	}
-	limit := int64(maxImportBody)
-	if p.Anonymous {
-		limit = maxAnonymousImportBody
-		end, err := ar.anonymous.start(p)
-		if err != nil {
-			api.Respond(w, nil, err)
-			return
-		}
-		defer end()
+	if err := ar.Store.RequireSubscription(r.Context(), ar.Auth, p); err != nil {
+		api.Respond(w, nil, err)
+		return
 	}
-	size, err := requestSize(r, limit)
+	size, err := requestSize(r, maxImportBody)
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
@@ -95,11 +89,8 @@ func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer lease.Release()
 	lift := api.IdleBody(w, r, ar.Scratch.Idle)
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	r.Body = http.MaxBytesReader(w, r.Body, maxImportBody)
 	upload, options, err := readImportForm(r, lease, func(options importOptions) error {
-		if p.Anonymous && (options.Target == "cloud" || len(options.Key) != 0) {
-			return auth.ErrAnonymousCloud
-		}
 		if options.Target != "cloud" {
 			return nil
 		}

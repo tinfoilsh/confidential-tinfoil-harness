@@ -33,6 +33,30 @@ func (s *Store) ChatAccess(authenticator *auth.Authenticator, p *auth.Principal,
 	})
 }
 
+// errSubscriptionRequired refuses what only a Tinfoil Chat subscriber may do.
+var errSubscriptionRequired = api.Err(403, "SUBSCRIPTION_REQUIRED", "This needs a Tinfoil Chat subscription")
+
+// RequireSubscription refuses a caller whose request carries no chat token
+// the control plane minted for them. A token that has expired, as a
+// subscriber's does at their hourly cap, is renewed, which the control plane
+// refuses once the subscription has ended.
+func (s *Store) RequireSubscription(ctx context.Context, authenticator *auth.Authenticator, p *auth.Principal) error {
+	if !authenticator.HoldsChatToken(p) {
+		return errSubscriptionRequired
+	}
+	if _, err := authenticator.ChatCredential(p.ID, p.Org, p.InferenceKey); err == nil {
+		return nil
+	}
+	if _, err := s.Controlplane.RenewChatToken(ctx, p.ID, string(p.InferenceKey)); err != nil {
+		var refused *controlplane.Error
+		if errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired {
+			return errSubscriptionRequired
+		}
+		return accessRefused(err)
+	}
+	return nil
+}
+
 // accessRefused is why chat access was not renewed, which the run or the
 // reading it was for ends saying. Only an account that may no longer chat is
 // told to stop: an answer the control plane could not give is worth another

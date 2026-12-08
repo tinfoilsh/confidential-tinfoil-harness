@@ -28,10 +28,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
@@ -1115,16 +1117,29 @@ func TestAnExportWithoutTheKeyHoldsOnlyItsDeviceChats(t *testing.T) {
 }
 
 // An archive calls no model: a signed-in caller without chat access, a free
-// user or a subscriber at its hourly cap, backs up its chats and restores
-// them.
-func TestArchivesNeedNoChatAccess(t *testing.T) {
+// user or a subscriber at its hourly cap, backs up its chats. Only a
+// subscriber restores them, one at its cap with the chat token it last
+// held, which the control plane renews until the subscription ends.
+func TestArchivesNeedNoChatAccessButImportsASubscription(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-1")] = domain.StoredRow{ID: "chat-1", ETag: "1", Data: api.Raw(api.Object{"title": "Stored", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hi"}}})}
-	for name, credential := range map[string]string{"a free user": "free_anonymous-key", "a subscriber at its cap": ""} {
+	expired := mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
+		claims["iat"], claims["exp"] = time.Now().Add(-2*time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
+	})
+	for name, tc := range map[string]struct {
+		credential string
+		ended      bool
+		refused    string
+	}{
+		"a free user":                       {"free_anonymous-key", false, "SUBSCRIPTION_REQUIRED"},
+		"a caller without chat access":      {"", false, "SUBSCRIPTION_REQUIRED"},
+		"a subscriber at its cap":           {expired, false, ""},
+		"a subscriber whose plan has ended": {expired, true, "SUBSCRIPTION_REQUIRED"},
+	} {
 		signedIn := func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer clerk-alice")
-			if credential != "" {
-				r.Header.Set(auth.InferenceKeyHeader, credential)
+			if tc.credential != "" {
+				r.Header.Set(auth.InferenceKeyHeader, tc.credential)
 			}
 		}
 		export := archiveRequest(h, "/v1/export", signedIn, optionsPart(api.Object{"format": "native", "key": keyBase64(key)}))
@@ -1132,7 +1147,22 @@ func TestArchivesNeedNoChatAccess(t *testing.T) {
 			t.Fatalf("%s exported: HTTP %d %s", name, export.Code, export.Body.String())
 		}
 		restored, restoredRows, _ := cloudImportHarness(t)
-		result := importLines(t, archiveRequest(restored, "/v1/import", signedIn, optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "tinfoil-backup.zip", data: export.Body.Bytes()}))
+		restoredRows.cp.Mu.Lock()
+		restoredRows.cp.RenewChatToken = func(user, held string) (string, *controlplane.Error) {
+			if user != "alice" || held != expired || tc.ended {
+				return "", &controlplane.Error{StatusCode: http.StatusPaymentRequired}
+			}
+			return chatTokenOf("alice"), nil
+		}
+		restoredRows.cp.Mu.Unlock()
+		w := archiveRequest(restored, "/v1/import", signedIn, optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "tinfoil-backup.zip", data: export.Body.Bytes()})
+		if tc.refused != "" {
+			if e := refusalOf(w); w.Code != http.StatusForbidden || e.Code != tc.refused || restoredRows.calls != 0 {
+				t.Fatalf("%s imported: HTTP %d %s after %d store calls", name, w.Code, w.Body.String(), restoredRows.calls)
+			}
+			continue
+		}
+		result := importLines(t, w)
 		importEnded(t, restored, "alice", result.done)
 		chats := storedChats(restoredRows, "alice")
 		if chat := chats["Stored"]; len(chats) != 1 || len(chat.Messages) != 1 || chat.Messages[0].Role != "user" || chat.Messages[0].Content != "hi" {
@@ -1419,22 +1449,22 @@ func TestConversationsExportsReadImagesAgainUnderARenewedGrant(t *testing.T) {
 	}
 }
 
-// A signed-out caller exports the chats its tab sends, and imports archives
-// into its tab, the web app's plain conversations.json among them; the
-// cloud stays out of its reach.
-func TestSignedOutCallersMoveTheirTabsChats(t *testing.T) {
+// A signed-out caller exports the chats its tab sends, which a subscriber
+// imports back, the web app's plain conversations.json among them; the cloud
+// and imports stay out of its reach.
+func TestSignedOutCallersExportTheirTabsChats(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	thread := api.Object{"id": "tab-chat", "title": "Tab chat", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hello"}}}
 	w := archiveRoute(h, "/v1/export", "", optionsPart(api.Object{"format": "conversations"}), threadPart(thread))
 	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
-	result := importOf(t, h, "", w.Body.Bytes(), "tinfoil-chats.zip", api.Object{"target": "device"})
+	result := importOf(t, h, "alice", w.Body.Bytes(), "tinfoil-chats.zip", api.Object{"target": "device"})
 	if len(result.threads) != 1 || result.threads[0].Title != "Tab chat" || result.threads[0].Messages[0].Content != "hello" || result.done.JobID != nil {
 		t.Fatalf("the export imported back: %+v", result)
 	}
 	plain, _ := unzipped(t, fixture(t, "web-conversations-export.zip"))
-	old := importOf(t, h, "", plain["conversations.json"], "conversations.json", api.Object{"target": "device"})
+	old := importOf(t, h, "alice", plain["conversations.json"], "conversations.json", api.Object{"target": "device"})
 	titles := []string{}
 	for _, thread := range old.threads {
 		titles = append(titles, thread.Title)
@@ -1442,22 +1472,24 @@ func TestSignedOutCallersMoveTheirTabsChats(t *testing.T) {
 	if !slices.Contains(titles, "Quarterly chart") || !slices.Contains(titles, "Trip 🌅 plans (fork)") {
 		t.Fatalf("the web app's conversations.json imported %v", titles)
 	}
+	calls := rows.calls
 	file := formPart{name: "file", filename: "conversations.json", data: plain["conversations.json"]}
 	for _, refused := range []struct {
-		path  string
-		parts []formPart
+		path   string
+		parts  []formPart
+		action string
 	}{
-		{"/v1/export", []formPart{optionsPart(api.Object{"format": "native", "key": keyBase64(key)})}},
-		{"/v1/import", []formPart{optionsPart(api.Object{"target": "cloud"}), file}},
-		{"/v1/import", []formPart{optionsPart(api.Object{"target": "device", "key": keyBase64(key)}), file}},
+		{"/v1/export", []formPart{optionsPart(api.Object{"format": "native", "key": keyBase64(key)})}, api.ActionStop},
+		{"/v1/import", []formPart{optionsPart(api.Object{"target": "cloud"}), file}, api.ActionReauthenticate},
+		{"/v1/import", []formPart{optionsPart(api.Object{"target": "device"}), file}, api.ActionReauthenticate},
 	} {
 		w := archiveRoute(h, refused.path, "", refused.parts...)
-		if e := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"]); w.Code != 401 || e["code"] != "UNAUTHENTICATED" || e["action"] != api.ActionStop {
+		if e := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"]); w.Code != 401 || e["code"] != "UNAUTHENTICATED" || e["action"] != refused.action {
 			t.Fatalf("%s %s: HTTP %d %s", refused.path, refused.parts[0].data, w.Code, w.Body.String())
 		}
 	}
-	if rows.calls != 0 {
-		t.Fatalf("signed-out archives made %d store calls", rows.calls)
+	if rows.calls != calls {
+		t.Fatalf("signed-out archives made %d store calls", rows.calls-calls)
 	}
 }
 
@@ -1477,47 +1509,48 @@ func TestSignedOutArchivesAreBounded(t *testing.T) {
 		return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+key) }
 	}
 
-	for _, path := range []string{"/v1/import", "/v1/export"} {
-		for _, tc := range []struct {
-			sign    func(*http.Request)
-			refused bool
-		}{{as("free_large-tab"), true}, {func(r *http.Request) { signIn(r, "alice") }, false}} {
-			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(""))
-			r.ContentLength = 40 << 20
-			tc.sign(r)
-			w := httptest.NewRecorder()
-			h.routes().ServeHTTP(w, r)
-			if refused := w.Code == http.StatusRequestEntityTooLarge; refused != tc.refused {
-				t.Fatalf("a declared 40 MiB to %s: HTTP %d %s", path, w.Code, w.Body.String())
-			}
+	for _, tc := range []struct {
+		sign    func(*http.Request)
+		refused bool
+	}{{as("free_large-tab"), true}, {func(r *http.Request) { signIn(r, "alice") }, false}} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/export", strings.NewReader(""))
+		r.ContentLength = 40 << 20
+		tc.sign(r)
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		if refused := w.Code == http.StatusRequestEntityTooLarge; refused != tc.refused {
+			t.Fatalf("a declared 40 MiB export: HTTP %d %s", w.Code, w.Body.String())
 		}
 	}
 
-	conversation := formPart{name: "file", filename: "conversations.json", data: api.Raw([]api.Object{{"uuid": "c", "name": "Hi", "chat_messages": []api.Object{{"sender": "human", "text": "hi"}}}})}
-	importAs := func(key string) *httptest.ResponseRecorder {
-		return archiveRequest(h, "/v1/import", as(key), optionsPart(api.Object{"target": "device"}), conversation)
+	chat := func(id string) formPart {
+		return threadPart(api.Object{"id": id, "title": "Tab chat", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hi"}}})
 	}
-	// stall starts a caller's import, and sends its archive but not the end
-	// of the form.
+	options := optionsPart(api.Object{"format": "conversations"})
+	exportAs := func(key string) *httptest.ResponseRecorder {
+		return archiveRequest(h, "/v1/export", as(key), options, chat("tab-chat"))
+	}
+	// stall starts a caller's export, and sends one chat whole and only the
+	// start of the next, so the first is spooled and the form never ends.
 	stall := func(key string) net.Conn {
-		body, contentType := archiveForm(optionsPart(api.Object{"target": "device"}), conversation)
+		body, contentType := archiveForm(options, chat("tab-chat"), chat("next-chat"))
 		conn, err := net.Dial("tcp", server.Listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		fmt.Fprintf(conn, "POST /v1/import HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", key, contentType, len(body))
+		fmt.Fprintf(conn, "POST /v1/export HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", key, contentType, len(body))
 		conn.Write(body[:bytes.LastIndex(body, []byte("\r\n--"))])
 		return conn
 	}
 	first := stall("free_tab-1")
 	waitForSpooled(t, dir, 1)
-	if w := importAs("free_tab-1"); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "RATE_LIMITED") {
+	if w := exportAs("free_tab-1"); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "RATE_LIMITED") {
 		t.Fatalf("a second archive of the same caller: HTTP %d %s", w.Code, w.Body.String())
 	}
 	running := 1
 	for ; ; running++ {
-		if w := importAs("free_another-tab"); w.Code == http.StatusServiceUnavailable && strings.Contains(w.Body.String(), "TEMP_SPACE_BUSY") {
+		if w := exportAs("free_another-tab"); w.Code == http.StatusServiceUnavailable && strings.Contains(w.Body.String(), "TEMP_SPACE_BUSY") {
 			break
 		} else if w.Code != 200 || running > 16 {
 			t.Fatalf("with %d signed-out archives running: HTTP %d %s", running, w.Code, w.Body.String())
@@ -1525,12 +1558,12 @@ func TestSignedOutArchivesAreBounded(t *testing.T) {
 		stall(fmt.Sprintf("free_tab-%d", running+1))
 		waitForSpooled(t, dir, running+1)
 	}
-	if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), conversation); w.Code != 200 || running < 2 {
-		t.Fatalf("a signed-in import beside %d signed-out archives: HTTP %d %s", running, w.Code, w.Body.String())
+	if w := archiveRoute(h, "/v1/export", "alice", options, chat("tab-chat")); w.Code != 200 || running < 2 {
+		t.Fatalf("a signed-in export beside %d signed-out archives: HTTP %d %s", running, w.Code, w.Body.String())
 	}
 	first.Close()
 	for start := time.Now(); ; time.Sleep(time.Millisecond) {
-		w := importAs("free_tab-1")
+		w := exportAs("free_tab-1")
 		if w.Code == 200 {
 			break
 		}
