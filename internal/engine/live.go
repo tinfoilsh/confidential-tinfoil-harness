@@ -58,10 +58,11 @@ type liveRuns struct {
 // heldRunTTL is how long the log of a device chat's ended run is kept. Its
 // client stores the chat the run returns, so one that lost its stream, as
 // an app sent to the background does, or a page too slow to keep up with
-// the reply, collects it when it follows the run again. A device chat's run
-// is held until a client reads it to its end, on the stream that started it
-// or following it again, and held logs are bounded by size: per caller, and
-// in all.
+// the reply, collects it when it follows the run again. Every device chat's
+// run is held until a client following it again reads it to its end: the
+// stream that started it tells the harness only that the run's end was
+// written, not that its client kept it. Held logs are bounded by size: per
+// caller, and in all.
 const heldRunTTL = 30 * time.Minute
 
 // Held logs are let go, the oldest first, past heldPerCaller of one
@@ -83,13 +84,7 @@ type heldRun struct {
 }
 
 // hold keeps the log of a device chat's run that is ending; live.mu is held.
-// A run that waited in its chat's queue went on from the chat the run
-// before it returned, so it returns what every held run of the chat does,
-// and they are let go.
 func (l *liveRuns) hold(r *Run) {
-	if r.Queued {
-		l.dropHeld(func(h *heldRun) bool { return h.owner == r.Thread.owner && h.threadID == r.Thread.ID })
-	}
 	if l.held == nil {
 		l.held, l.heldBy = map[string]*heldRun{}, map[string]int{}
 	}

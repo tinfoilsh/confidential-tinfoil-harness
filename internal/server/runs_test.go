@@ -752,10 +752,12 @@ func TestADeviceChatDeletedAsItsReplyRunsIsNotKept(t *testing.T) {
 	}
 }
 
-// Of the replies of a device chat its client did not read to their end, the
-// harness keeps only the latest that went on from the others, which holds
-// them all; a reply its stream sent to the end is not kept.
-func TestADeviceChatKeepsOnlyTheRepliesItsClientMayMiss(t *testing.T) {
+// A device chat's reply stays kept once the stream that started it has been
+// sent to its end, which does not tell the harness that its client kept the
+// reply: an app that could not store it follows the run again. A turn that
+// waited behind a reply leaves that reply kept too, for a client that knows
+// only the run it saw start.
+func TestADeviceChatsReplyIsKeptAfterItsStreamEnds(t *testing.T) {
 	model, release := heldModel()
 	h, _, _ := testChatHarness(t, model)
 	t.Cleanup(release)
@@ -775,17 +777,22 @@ func TestADeviceChatKeepsOnlyTheRepliesItsClientMayMiss(t *testing.T) {
 	release()
 	<-run.Finished
 	<-queued.Finished
-	if _, _, held := h.engine.Live.Stats(); held != 1 {
-		t.Fatalf("%d replies of the chat are kept", held)
+	returned := func(in api.Object, runID string) int {
+		t.Helper()
+		events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": in["threadId"], "runId": runID}, "alice"))
+		var metadata domain.RunMetadata
+		if json.Unmarshal(events[len(events)-1].Metadata, &metadata) != nil || metadata.Thread == nil {
+			t.Fatalf("following %s again ended with %s", runID, events[len(events)-1].Type)
+		}
+		return len(metadata.Thread.Messages)
 	}
-	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": first["threadId"], "runId": queued.Log.ID}, "alice"))
-	var metadata domain.RunMetadata
-	if json.Unmarshal(events[len(events)-1].Metadata, &metadata) != nil || metadata.Thread == nil || len(metadata.Thread.Messages) != 6 {
-		t.Fatalf("the kept reply returned %+v", metadata.Thread)
+	if earlier := returned(first, run.Log.ID); earlier != 4 {
+		t.Fatalf("the reply a turn waited behind returned %d messages", earlier)
 	}
-	eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", priorThread()), "alice"))
-	if _, _, held := h.engine.Live.Stats(); held != 0 {
-		t.Fatalf("%d replies are kept after their streams ended", held)
+	alone := localInput("", priorThread())
+	started := eventOfType(eventsIn(t, postRoute(h, "/v1/threads/turn", alone, "alice")), "RUN_STARTED")
+	if again := returned(alone, started.RunID); again != 4 {
+		t.Fatalf("the reply whose stream ended returned %d messages when followed again", again)
 	}
 }
 
