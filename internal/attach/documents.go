@@ -188,11 +188,17 @@ func UnavailableDocument(a *domain.Attachment) string {
 // far more text and page images than a model's window holds.
 const maxHydratedBytes = 256 << 20
 
+// leftOutDocument stands in for a document that comes past maxHydratedBytes,
+// which is still stored.
+func leftOutDocument(a *domain.Attachment) string {
+	return "[The document " + cmp.Or(a.FileName, "attachment") + " was left out: the chat's later documents fill what one turn reads.]"
+}
+
 // HydrateDocuments reads offloaded documents into a working copy of a
 // thread, the latest messages' first, and each blob once however many
-// attachments name it. A document whose blob is gone, or that comes past
-// maxHydratedBytes, is described as unavailable rather than failing every
-// later turn in its chat.
+// attachments name it. A document whose blob is gone is described as
+// unavailable, and one that comes past maxHydratedBytes as left out, rather
+// than failing every later turn in its chat.
 func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread) error {
 	read, total := map[[2]string]DocumentBlob{}, 0
 	for i := len(t.Messages) - 1; i >= 0; i-- {
@@ -206,8 +212,12 @@ func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *d
 				a.TextContent, a.Pages = content.TextContent, content.Pages
 				continue
 			}
-			if a.StorageKey() == "" || total > maxHydratedBytes {
+			if a.StorageKey() == "" {
 				a.TextContent = UnavailableDocument(a)
+				continue
+			}
+			if total > maxHydratedBytes {
+				a.TextContent = leftOutDocument(a)
 				continue
 			}
 			if err := at.InflateDocument(ctx, p, a); err != nil {
