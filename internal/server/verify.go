@@ -47,7 +47,7 @@ func (h *harness) bootChat(ctx context.Context, usageSecret string) error {
 		}
 	}
 	cp := controlplane.NewClient(h.controlplane, &http.Client{Timeout: controlplaneTimeout}, controlplane.WithServiceSecret(secret))
-	authenticator, err := auth.New(ctx, os.Getenv("CLERK_ISSUER"), h.controlplane, cp.SafeguardFlags, cp.TradeFreeKey)
+	authenticator, err := auth.New(ctx, os.Getenv("CLERK_ISSUER"), h.controlplane, cp.SafeguardFlags, cp.TradeFreeKey, h.store.InferenceToken)
 	if err != nil {
 		return err
 	}

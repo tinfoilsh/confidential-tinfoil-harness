@@ -2524,7 +2524,7 @@ func testAuth(cp *httptest.Server) *auth.Authenticator {
 		}
 		return strings.TrimPrefix(s, "clerk-"), nil
 	}, ChatKeys: func(*jwt.Token) (any, error) { return testChatKeys().Public(), nil }, ChatIssuer: testChatIssuer, Client: cp.Client(), Controlplane: cp.URL,
-		Flags: client.SafeguardFlags, FreeKeys: client.TradeFreeKey})
+		Flags: client.SafeguardFlags, FreeKeys: client.TradeFreeKey, ForInference: (&store.Store{Controlplane: client}).InferenceToken})
 }
 
 // useAuth has the harness and every layer that checks callers use a.
