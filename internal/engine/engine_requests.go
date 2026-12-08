@@ -160,10 +160,19 @@ func (in *TurnRequest) Validate() error {
 	return in.PresetID.Check("presetId")
 }
 
+// MaxTurnText bounds a turn's content and its quote each. Clients send a
+// paste longer than the composer's pasteAsFileChars as a file, so a
+// message's own text stays far below it. A queued turn's text is held in
+// the log of its chat's running reply until the turn starts.
+const MaxTurnText = 1 << 20
+
 // validateContent refuses a turn whose content cannot make its message.
 func (in *TurnRequest) validateContent() error {
 	if err := api.RequireID("threadId", in.ThreadID); err != nil {
 		return err
+	}
+	if len(domain.ValueOr(in.Content, "")) > MaxTurnText || len(domain.ValueOr(in.Quote, "")) > MaxTurnText {
+		return api.Err(413, "CONTEXT_TOO_LARGE", "The message is too long")
 	}
 	if in.Local && in.ProjectID != nil {
 		return api.Err(400, "BAD_REQUEST", "Projects require cloud storage")

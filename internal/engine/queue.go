@@ -6,6 +6,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
 func (eng *Engine) CancelThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *RunRequest) (any, error) {
@@ -50,7 +51,7 @@ func (eng *Engine) SendQueued(ctx context.Context, p *auth.Principal, _ auth.Con
 		return nil, api.Err(409, "RUN_IN_FLIGHT", "The queued turn has started")
 	}
 	s.Queue = append([]*Run{r}, slices.Delete(s.Queue, index, index+1)...)
-	queueChanged(s)
+	queueChanged(s, domain.QueuedFirst(r.Log.ID))
 	// A reply already stopped and finishing still hands the chat on.
 	s.Active.yielded = true
 	if !s.Active.ending {
@@ -90,7 +91,7 @@ func (eng *Engine) removeQueued(r *Run) bool {
 	s.Queue = slices.Delete(s.Queue, index, index+1)
 	r.cancelled = true
 	eng.endQueued(r, nil)
-	queueChanged(s)
+	queueChanged(s, domain.QueueRemoved(r.Log.ID))
 	eng.dropIdle(s)
 	return true
 }

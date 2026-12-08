@@ -2072,8 +2072,8 @@ components:
         profile: {$ref: "#/components/schemas/ProfileInput"}
         projectId: {type: [string, "null"]}
         presetId: {type: [string, "null"]}
-        content: {type: string, description: "A send without content, a quote or an attachment sends only the answers the user changed since their last question, and is refused when there are none."}
-        quote: {type: string}
+        content: {type: string, description: "A send without content, a quote or an attachment sends only the answers the user changed since their last question, and is refused when there are none. At most 1 MiB of UTF-8."}
+        quote: {type: string, description: "At most 1 MiB of UTF-8."}
         messageId: {type: string, description: "The message an edit, regenerate, continue or retry acts on."}
         toolCallId: {type: string, description: "The widget call a retryToolCall regenerates."}
         attachments: {type: array, items: {$ref: "#/components/schemas/SentAttachment"}}
@@ -2327,7 +2327,7 @@ components:
             rateLimit: {$ref: "#/components/schemas/RateLimit"}
 
     StateDeltaEvent:
-      description: Changes to the run's state. One that names a run is about a turn queued behind the running reply.
+      description: Changes to the run's state. One that names a run is about a turn queued behind the running reply. The running reply's queue changes one turn at a time, each named by its queueId; only a turn's add carries its text. A client applies a change to a turn it does not list as nothing.
       type: object
       required: [type, delta]
       properties:
@@ -2340,12 +2340,14 @@ components:
     StatePatch:
       oneOf:
         - type: object
+          description: A turn joins the end of the queue, unless the queue already lists it.
           required: [op, path, value]
           properties:
             op: {const: add}
             path: {const: /queue/-}
             value: {$ref: "#/components/schemas/QueueItem"}
         - type: object
+          description: The whole queue, which earlier harnesses sent for each change.
           required: [op, path, value]
           properties:
             op: {const: replace}
@@ -2363,6 +2365,22 @@ components:
             op: {const: replace}
             path: {const: /thread/titleState}
             value: {$ref: "#/components/schemas/TitleState"}
+        # Some clients' generators take the first variant a patch decodes as,
+        # whatever its op, so a variant comes after any whose patches hold
+        # every member it requires.
+        - type: object
+          description: A turn moves to the front of the queue, to start next.
+          required: [op, from, path]
+          properties:
+            op: {const: move}
+            from: {type: string, pattern: "^/queue/[^/]+$", description: "/queue/ and the turn's queueId."}
+            path: {const: /queue/0}
+        - type: object
+          description: A turn leaves the queue without starting.
+          required: [op, path]
+          properties:
+            op: {const: remove}
+            path: {type: string, pattern: "^/queue/[^/]+$", description: "/queue/ and the turn's queueId."}
 
     QueueItem:
       description: A turn waiting behind its chat's running reply. A run that ends lists the turn starting after it until that turn's run starts.

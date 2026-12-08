@@ -263,8 +263,21 @@ type SharedOriginal struct {
 // StatePatch is one change a run makes to its client's state.
 type StatePatch struct {
 	Op    string `json:"op"`
+	From  string `json:"from,omitempty"`
 	Path  string `json:"path"`
-	Value any    `json:"value"`
+	Value any    `json:"value,omitempty"`
+}
+
+// The changes to a chat's queue, which name a turn by its queueId. Only the
+// one that adds a turn carries the turn's text.
+func QueueAdded(item QueueItem) StatePatch {
+	return StatePatch{Op: "add", Path: "/queue/-", Value: item}
+}
+func QueueRemoved(queueID string) StatePatch {
+	return StatePatch{Op: "remove", Path: "/queue/" + queueID}
+}
+func QueuedFirst(queueID string) StatePatch {
+	return StatePatch{Op: "move", From: "/queue/" + queueID, Path: "/queue/0"}
 }
 
 // RunMetadata is what a run's last event reports.

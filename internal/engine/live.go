@@ -243,11 +243,12 @@ func (eng *Engine) makeActive(s *threadSession, r *Run) {
 	s.Active = r
 }
 
-// queueChanged tells a chat's running reply its queue; live.mu is held. A
-// reply that has not started is told by its first state snapshot.
-func queueChanged(s *threadSession) {
+// queueChanged tells a chat's running reply how its queue changed; live.mu
+// is held. A reply that has not started is told by its first state
+// snapshot.
+func queueChanged(s *threadSession, change domain.StatePatch) {
 	if s.Active != nil && s.Active.running {
-		s.Active.out.emit(domain.StateDelta{Delta: []domain.StatePatch{{Op: "replace", Path: "/queue", Value: queueItems(s)}}})
+		s.Active.out.emit(domain.StateDelta{Delta: []domain.StatePatch{change}})
 	}
 }
 
