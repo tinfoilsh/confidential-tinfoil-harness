@@ -194,6 +194,12 @@ func leftOutDocument(a *domain.Attachment) string {
 	return "[The document " + cmp.Or(a.FileName, "attachment") + " was left out: the chat's later documents fill what one turn reads.]"
 }
 
+// Unread reports whether a document's text only stands in for content a turn
+// did not read back.
+func Unread(a *domain.Attachment) bool {
+	return a.TextContent == UnavailableDocument(a) || a.TextContent == leftOutDocument(a)
+}
+
 // HydrateDocuments reads offloaded documents into a working copy of a
 // thread, the latest messages' first, and each blob once however many
 // attachments name it. A document whose blob is gone is described as
