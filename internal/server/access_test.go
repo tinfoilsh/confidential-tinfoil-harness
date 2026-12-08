@@ -63,6 +63,53 @@ func turnWith(h *harness, in api.Object, token string) *httptest.ResponseRecorde
 	return w
 }
 
+// A signed-out caller's free key is traded at the control plane for the key
+// the enclaves accept, which the model is asked with instead. The app's own
+// key is carried only when the control plane knows no trade for it, as for a
+// key issued before apps had keys of their own, or refuses the route, as one
+// that trades no keys does.
+func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trade   func(key string) (string, *controlplane.Error)
+		carried string
+	}{
+		{"traded", func(key string) (string, *controlplane.Error) {
+			if key != "free_anonymous-key" {
+				return "", &controlplane.Error{StatusCode: http.StatusNotFound}
+			}
+			return "free_enclave-key", nil
+		}, "free_enclave-key"},
+		{"issued before apps had keys of their own", func(string) (string, *controlplane.Error) {
+			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
+		}, "free_anonymous-key"},
+		{"control plane that trades no keys", func(string) (string, *controlplane.Error) {
+			return "", &controlplane.Error{StatusCode: http.StatusUnauthorized}
+		}, "free_anonymous-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var presented []string
+			h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				presented = append(presented, r.Header.Get("Authorization"))
+				mu.Unlock()
+				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+			})
+			rows.cp.Mu.Lock()
+			rows.cp.TradeFreeKey = tc.trade
+			rows.cp.Mu.Unlock()
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), ""))
+			if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
+				t.Fatalf("the run ended with %+v", last)
+			}
+			if !reflect.DeepEqual(presented, []string{"Bearer " + tc.carried}) {
+				t.Fatalf("the model was asked %d times, not once with %s", len(presented), tc.carried)
+			}
+		})
+	}
+}
+
 // A run whose chat token has expired, as a message that waited in a queue
 // starts with, has the control plane renew it before it asks the model,
 // which never sees the expired one.

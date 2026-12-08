@@ -16,7 +16,7 @@ GOWORK=off go build ./...
 
 [protocol/openapi.yaml](protocol/openapi.yaml) describes the API clients use, and the tests hold the harness to it. After a change to what runs send, record the runs in [protocol/fixtures](protocol/fixtures), which clients replay, with `RECORD_FIXTURES=1 GOWORK=off go test ./...`.
 
-Anonymous chat works only from a deployed harness, because Tinfoil validates `free_` keys only for registered Tinfoil hosts.
+Anonymous chat works only from a deployed harness, because Tinfoil trades the `free_` key a chat app holds for the key models accept only with the harness's service secret, and validates other `free_` keys only for registered Tinfoil hosts.
 
 ## Deployment
 

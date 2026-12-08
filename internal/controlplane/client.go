@@ -1782,6 +1782,30 @@ func (c *Client) RenewChatToken(ctx context.Context, clerkUserID, held string) (
 	return renewed.Key, nil
 }
 
+// FreeKeyPath is where the control plane trades the free key a chat app was
+// issued for the key the enclaves accept in its place.
+const FreeKeyPath = "/api/sync/free-key"
+
+// TradeFreeKey asks the control plane for the key the enclaves accept in
+// place of the free key a chat app holds, with the allowance left on it. The
+// answer is returned whole, to be read as a key's validation is read: the
+// control plane refuses a key it knows as the enclaves would, and answers 404
+// for one it does not.
+func (c *Client) TradeFreeKey(ctx context.Context, key string) (*http.Response, error) {
+	body, err := json.Marshal(struct {
+		Key string `json:"key"`
+	}{key})
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+FreeKeyPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	return c.doRequest(httpReq)
+}
+
 // SafeguardFlagsPath lists the chats the safeguards flagged for a user.
 const SafeguardFlagsPath = "/api/sync/safeguard-flags"
 
