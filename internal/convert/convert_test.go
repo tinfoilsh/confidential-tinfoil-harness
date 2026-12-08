@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -114,28 +115,37 @@ func TestConversionsPastTheLimitWait(t *testing.T) {
 }
 
 // Images fetched from the web take no more than their share of the
-// converters, so the images users send still find one; one past the share
-// waits only so long for one of them.
-func TestFetchedImagesTakeTheirShareOfConverters(t *testing.T) {
-	converters := holdConverters(t)
+// converters, so the images users send still find one. One that finds its
+// share taken, or every converter taken by the images users send, waits
+// only so long for one.
+func TestAFetchedImageWaitsOnlySoLongForAConverter(t *testing.T) {
 	saved := remoteWait
 	remoteWait = 300 * time.Millisecond
 	t.Cleanup(func() { remoteWait = saved })
-	fetched := make(chan error, cap(remoteConverters))
-	for range cap(remoteConverters) {
-		go func() {
-			_, err := Remote(context.Background(), []byte("image"))
-			fetched <- err
-		}()
-	}
-	holders := converters.until(cap(remoteConverters))
-	ctx, cancel := context.WithTimeout(context.Background(), startWithin)
-	defer cancel()
-	if _, err := Remote(ctx, []byte("image")); !errors.Is(err, ErrBusy) || len(converters.running()) != len(holders) {
-		t.Fatalf("an image fetched past the share: %v, with %d converters started", err, len(converters.running()))
-	}
-	for _, pid := range holders {
-		converters.release(pid)
-		<-fetched
+	image := []byte("image")
+	for name, taken := range map[string]struct {
+		converters int
+		convert    func()
+	}{
+		"its share":       {cap(remoteConverters), func() { Remote(context.Background(), image) }},
+		"every converter": {maxConverters, func() { Size(context.Background(), image) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			converters := holdConverters(t)
+			var converting sync.WaitGroup
+			for range taken.converters {
+				converting.Go(taken.convert)
+			}
+			holders := converters.until(taken.converters)
+			ctx, cancel := context.WithTimeout(context.Background(), startWithin)
+			defer cancel()
+			if _, err := Remote(ctx, image); !errors.Is(err, ErrBusy) || len(converters.running()) != len(holders) {
+				t.Fatalf("an image fetched with %s taken: %v, with %d converters started", name, err, len(converters.running()))
+			}
+			for _, pid := range holders {
+				converters.release(pid)
+			}
+			converting.Wait()
+		})
 	}
 }

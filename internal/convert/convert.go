@@ -114,12 +114,13 @@ var converters = make(chan struct{}, maxConverters)
 
 // Images fetched from the web, whose host anyone may choose, take at most
 // half the converters, so the images a user uploads or sends always find
-// one. A fetched image waits at most remoteWait for one of them.
+// one. A fetched image waits at most remoteWait for a converter: one of
+// its share, then one of them all.
 var remoteConverters = make(chan struct{}, maxConverters/2)
 
 var remoteWait = 10 * time.Second
 
-// ErrBusy is a fetched image that found no converter in time.
+// ErrBusy refuses a fetched image that found no converter within remoteWait.
 var ErrBusy = errors.New("every converter for fetched images is busy")
 
 // ErrUnconvertible is every way a conversion fails but its caller leaving: an
@@ -237,17 +238,9 @@ func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
 
 // Remote converts a fetched image to an upright PNG.
 func Remote(ctx context.Context, img []byte) ([]byte, error) {
-	wait := time.NewTimer(remoteWait)
-	defer wait.Stop()
-	select {
-	case remoteConverters <- struct{}{}:
-	case <-wait.C:
-		return nil, ErrBusy
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	defer func() { <-remoteConverters }()
-	out, err := run(ctx, ModeRemote, img, MaxRemoteBytes)
+	wait, stop := context.WithTimeout(ctx, remoteWait)
+	defer stop()
+	out, err := runIn(ctx, wait, ModeRemote, img, MaxRemoteBytes, remoteConverters, converters)
 	if err != nil {
 		return nil, err
 	}
@@ -298,12 +291,24 @@ func within(cfg image.Config, side, pixels int) bool {
 // most maxOutput bytes. A converter past its deadline, or writing more, is
 // killed. A caller that leaves is told why, rather than ErrUnconvertible.
 func run(ctx context.Context, mode string, input []byte, maxOutput int) ([]byte, error) {
-	select {
-	case converters <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	return runIn(ctx, ctx, mode, input, maxOutput, converters)
+}
+
+// runIn is run for a conversion that takes a place in each of pools, in
+// their order, and waits for them only until wait ends: one still waiting
+// then, whose caller has not left, is refused with ErrBusy.
+func runIn(ctx, wait context.Context, mode string, input []byte, maxOutput int, pools ...chan struct{}) ([]byte, error) {
+	for _, pool := range pools {
+		select {
+		case pool <- struct{}{}:
+			defer func() { <-pool }()
+		case <-wait.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, ErrBusy
+		}
 	}
-	defer func() { <-converters }()
 	out, err := converted(ctx, mode, input, maxOutput)
 	if err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
