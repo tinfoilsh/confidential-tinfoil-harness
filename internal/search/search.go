@@ -21,6 +21,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
+	"golang.org/x/sync/singleflight"
 )
 
 // Embedder turns text into vectors through the attested inference service.
@@ -47,6 +48,7 @@ type Service struct {
 	// index is read from is rewritten whole, so one caller's reads and
 	// writes take turns on their lock.
 	cache *indexCache
+	reads singleflight.Group
 	locks sync.Map // owner to *sync.RWMutex
 	// The inference service is shared by every caller, so embedding is
 	// rationed per caller and overall.

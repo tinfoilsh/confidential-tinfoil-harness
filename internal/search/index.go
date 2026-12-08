@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -86,25 +87,48 @@ func (s *Service) load(ctx context.Context, owner, objectKey string, indexKey []
 		}
 		s.cache.drop(owner)
 	}
+	// Loads of one object at once read it once, which goes on for the
+	// others should the caller that began it leave.
+	read, err, _ := s.reads.Do(owner+"\x00"+string(key[:]), func() (any, error) {
+		return s.read(context.WithoutCancel(ctx), owner, objectKey, indexKey, key)
+	})
+	if err != nil {
+		return nil, loadUnreadable, err
+	}
+	loaded := read.(readIndex)
+	if loaded.ix == nil {
+		return searchindex.New(model), loaded.state, nil
+	}
+	return loaded.ix, loadOK, nil
+}
+
+// readIndex is an index object as read: decoded, or nil and why not.
+type readIndex struct {
+	ix    *searchindex.Index
+	state loadState
+}
+
+// read reads and decodes an index object, and caches one it decoded.
+func (s *Service) read(ctx context.Context, owner, objectKey string, indexKey []byte, key [sha256.Size]byte) (readIndex, error) {
 	raw, err := s.Buckets.GetLimited(ctx, owner, objectKey, indexKey, maxStoredIndexBytes)
 	switch {
 	case errors.Is(err, buckets.ErrNotFound):
-		return searchindex.New(model), loadMissing, nil
+		return readIndex{state: loadMissing}, nil
 	case errors.Is(err, buckets.ErrForbidden), errors.Is(err, buckets.ErrTooLarge):
-		return searchindex.New(model), loadUnreadable, nil
+		return readIndex{state: loadUnreadable}, nil
 	case err != nil:
-		return nil, loadUnreadable, errIndexUnreadable
+		return readIndex{}, errIndexUnreadable
 	}
 	encoded, err := gunzipIndex(raw)
 	if err != nil {
-		return searchindex.New(model), loadUnreadable, nil
+		return readIndex{state: loadUnreadable}, nil
 	}
 	ix, err := searchindex.Decode(encoded)
-	if err != nil || !ix.Compatible(model) {
-		return searchindex.New(model), loadUnreadable, nil
+	if err != nil || !ix.Compatible(s.Embedder.Model()) {
+		return readIndex{state: loadUnreadable}, nil
 	}
 	s.cache.put(owner, key, ix, len(encoded))
-	return ix, loadOK, nil
+	return readIndex{ix: ix, state: loadOK}, nil
 }
 
 func gunzipIndex(compressed []byte) ([]byte, error) {
