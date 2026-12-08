@@ -313,6 +313,8 @@ func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T)
 	h, _, _ := testChatHarness(t, toolRounds(sent,
 		toolCallChunk(0, "bad-key", domain.BrowserTool, `{"action":"press","tabId":1,"ref":"input","key":"Foo"}`),
 		toolCallChunk(0, "no-ref", domain.BrowserTool, `{"action":"fill","tabId":1,"text":"example"}`),
+		// A member in another case names the same field as it is sent.
+		toolCallChunk(0, "recased", domain.BrowserTool, `{"action":"read","tabId":1,"ACTION":"press","KEY":"F5"}`),
 	))
 	w := postRoute(h, "/v1/threads/turn", browserInput(), "alice")
 	events := eventsIn(t, w)
@@ -320,7 +322,7 @@ func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T)
 		t.Fatalf("dispatched invalid arguments: %s", w.Body)
 	}
 	messages := <-sent
-	for _, call := range []string{"bad-key", "no-ref"} {
+	for _, call := range []string{"bad-key", "no-ref", "recased"} {
 		if !strings.Contains(toolMessage(messages, call), "parameter schema") {
 			t.Fatalf("the model was not told to correct %s: %s", call, api.Raw(messages))
 		}

@@ -77,17 +77,17 @@ var browserSchema = sync.OnceValue(func() *jsonschema.Resolved {
 })
 
 // ParseBrowserAction validates exactly the parameter schema the model receives.
+// The action is checked as it is sent: decoding matches a member to a field
+// whatever the member's case, so the model's own arguments may differ.
 func ParseBrowserAction(arguments string) (BrowserAction, error) {
 	var action BrowserAction
-	var value any
-	if err := json.Unmarshal([]byte(arguments), &value); err != nil {
-		return action, api.Err(400, "BAD_REQUEST", "Invalid browser action")
-	}
-	if err := browserSchema().Validate(value); err != nil {
-		return action, api.Err(400, "BAD_REQUEST", "The browser action does not match its parameter schema")
-	}
 	if err := json.Unmarshal([]byte(arguments), &action); err != nil {
 		return action, api.Err(400, "BAD_REQUEST", "Invalid browser action")
+	}
+	var sent any
+	json.Unmarshal(api.Raw(action), &sent)
+	if err := browserSchema().Validate(sent); err != nil {
+		return action, api.Err(400, "BAD_REQUEST", "The browser action does not match its parameter schema")
 	}
 	return action, nil
 }
