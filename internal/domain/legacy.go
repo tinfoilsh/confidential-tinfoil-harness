@@ -526,18 +526,23 @@ func (m *legacyMessage) attachments(messageID string, images BackupImages) []Att
 // descriptions name, in the order of imageData; before the web app kept
 // descriptions apart from the documents' contents, they are the first
 // files, as the apps read them. Text no file has a section of is the only
-// document's, or else one unnamed document's.
+// document's, or else one unnamed document's. A section is one file's: a
+// name listed again is given none.
 func (m *legacyMessage) flatAttachments(images BackupImages) []Attachment {
+	sections := legacySections(m.DocumentContent, "Document title: ", "\nDocument contents:\n", "\nDocument title: ")
+	descriptions := legacySections(m.MultimodalText, "Image: ", "\nDescription:\n", "\n\nImage: ")
 	claimed := false
 	contents := func(name string) string {
-		claimed = claimed || strings.Contains(m.DocumentContent, documentHeading(name))
-		return legacySection(m.DocumentContent, documentHeading(name), "\nDocument title: ")
+		section, ok := claim(sections, name)
+		claimed = claimed || ok
+		return section
 	}
-	described := slices.ContainsFunc(m.Documents, func(f legacyFileName) bool { return strings.Contains(m.MultimodalText, imageHeading(f.Name)) })
+	isDescribed := func(f legacyFileName) bool { _, ok := descriptions[f.Name]; return ok }
+	described := slices.ContainsFunc(m.Documents, isDescribed)
 	var documents, shown []Attachment
 	var imageNames []string
 	for i, file := range m.Documents {
-		if described && strings.Contains(m.MultimodalText, imageHeading(file.Name)) || !described && i < len(m.ImageData) {
+		if described && isDescribed(file) || !described && i < len(m.ImageData) {
 			imageNames = append(imageNames, file.Name)
 		} else {
 			documents = append(documents, Attachment{Kind: "document", FileName: file.Name, TextContent: contents(file.Name)})
@@ -554,7 +559,8 @@ func (m *legacyMessage) flatAttachments(images BackupImages) []Attachment {
 		if i < len(imageNames) {
 			name := imageNames[i]
 			a.FileName = cmp.Or(name, a.FileName)
-			a.Description = cmp.Or(legacySection(m.MultimodalText, imageHeading(name), "\n\nImage: "), contents(name))
+			description, _ := claim(descriptions, name)
+			a.Description = cmp.Or(description, contents(name))
 		}
 		shown = append(shown, a)
 	}
@@ -575,18 +581,33 @@ func (m *legacyMessage) flatAttachments(images BackupImages) []Attachment {
 	return append(documents, shown...)
 }
 
-func documentHeading(name string) string { return "Document title: " + name + "\nDocument contents:\n" }
-func imageHeading(name string) string    { return "Image: " + name + "\nDescription:\n" }
-
-// legacySection is the text after heading in combined, up to the next
-// section's start, as the apps cut it.
-func legacySection(combined, heading, next string) string {
-	_, rest, found := strings.Cut(combined, heading)
-	if !found {
-		return ""
+// legacySections are the sections of a message's combined text by the file
+// each names, read in one pass, as the apps cut them: each starts with
+// title, the file's name and body, and runs to the next one's start, which
+// next marks and which ends with title. A name with two sections keeps its
+// first.
+func legacySections(combined, title, body, next string) map[string]string {
+	sections := map[string]string{}
+	for i, part := range strings.Split(combined, next) {
+		if i == 0 {
+			var headed bool
+			if part, headed = strings.CutPrefix(part, title); !headed {
+				continue
+			}
+		}
+		name, section, found := strings.Cut(part, body)
+		if _, kept := sections[name]; found && !kept {
+			sections[name] = strings.TrimSpace(section)
+		}
 	}
-	section, _, _ := strings.Cut(rest, next)
-	return strings.TrimSpace(section)
+	return sections
+}
+
+// claim is a file's section, which no other file is then given.
+func claim(sections map[string]string, name string) (string, bool) {
+	section, ok := sections[name]
+	delete(sections, name)
+	return section, ok
 }
 
 // ReadProfile reads a profile row.
