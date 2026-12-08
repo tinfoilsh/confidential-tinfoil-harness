@@ -68,6 +68,9 @@ type Credential struct {
 	// APIKey marks an API key, whose holder pays for web search as an API
 	// request's caller does, and whose conversations are screened.
 	APIKey bool
+	// Credits marks a Tinfoil Chat access token paid with API credits, whose
+	// holder pays for web search as an API key's does.
+	Credits bool
 }
 
 // apiKeyPrefix begins an API key, which a caller signs in with as a
@@ -93,6 +96,10 @@ const (
 	ChatTokenScope    = "inference:api"
 	ChatTokenClient   = "tinfoil-chat"
 	ChatTokenProduct  = "chat"
+	// ChatTokenBillingCredits is the billing claim of a chat token whose usage
+	// the workspace's API credits pay for, which the control plane issues
+	// past the hourly cap. A token without the claim is the subscription's.
+	ChatTokenBillingCredits = "credits"
 )
 
 // A chat token is signed with chatTokenAlgorithm, and its times are read
@@ -108,7 +115,8 @@ type chatTokenClaims struct {
 	Product  string `json:"product"`
 	// Org is the organization whose workspace the token was minted for,
 	// absent for the personal workspace's.
-	Org string `json:"org"`
+	Org     string `json:"org"`
+	Billing string `json:"billing"`
 	jwt.RegisteredClaims
 }
 
@@ -417,7 +425,7 @@ func (a *Authenticator) ChatCredential(userID, org string, token Secret) (Creden
 	if err != nil || !parsed.Valid || !mintedFor(parsed, &claims, userID, org) {
 		return Credential{}, errCredentialRequired
 	}
-	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true}, nil
+	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true, Credits: claims.Billing == ChatTokenBillingCredits}, nil
 }
 
 // Exhausted is the quota a refusal for a spent one leaves: no request left,
