@@ -33,6 +33,17 @@ func (s *Store) ChatAccess(authenticator *auth.Authenticator, p *auth.Principal,
 	})
 }
 
+// InferenceToken trades the chat token userID's client holds, addressed to
+// this service alone, for one addressed to inference, which the control
+// plane refuses as it refuses a renewal.
+func (s *Store) InferenceToken(ctx context.Context, userID, held string) (string, error) {
+	token, err := s.Controlplane.RenewChatToken(ctx, userID, held)
+	if err != nil {
+		return "", accessRefused(err)
+	}
+	return token, nil
+}
+
 // errSubscriptionRequired refuses what only a Tinfoil Chat subscriber may do.
 var errSubscriptionRequired = api.Err(403, "SUBSCRIPTION_REQUIRED", "This needs a Tinfoil Chat subscription")
 

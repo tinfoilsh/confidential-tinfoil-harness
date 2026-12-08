@@ -161,6 +161,53 @@ func TestARunRenewsAnExpiredChatTokenBeforeItAsksTheModel(t *testing.T) {
 	}
 }
 
+// harnessChatToken is a chat token the control plane minted alice's client
+// addressed to the harness alone, which no enclave accepts.
+func harnessChatToken() string {
+	return mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) { claims["aud"] = auth.ChatServiceAudience })
+}
+
+// A client's chat token addressed to the harness is traded at the control
+// plane for one addressed to inference, which the model is asked with; the
+// client's never leaves the harness. A later request reuses the trade.
+func TestAChatTokenForTheHarnessIsTradedForOneTheModelAccepts(t *testing.T) {
+	held, traded := harnessChatToken(), mintChatToken("alice", nil)
+	var mu sync.Mutex
+	var presented []string
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		presented = append(presented, r.Header.Get("Authorization"))
+		mu.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	asked := renewing(rows, func() (string, *controlplane.Error) { return traded, nil })
+	for range 2 {
+		if events := eventsIn(t, turnWith(h, sendInput(key), held)); events[len(events)-1].Type != "RUN_FINISHED" {
+			t.Fatalf("the run ended with %+v", events[len(events)-1])
+		}
+	}
+	if !reflect.DeepEqual(presented, []string{"Bearer " + traded, "Bearer " + traded}) {
+		t.Fatalf("the model was asked %d times, not twice with the traded token", len(presented))
+	}
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
+		t.Fatalf("the control plane was asked for %d trades, not one of the client's token for its user", len(got))
+	}
+}
+
+// A trade the control plane refuses refuses the turn as a refused renewal
+// ends a run, before the model is asked with the client's token instead.
+func TestARefusedTradeRefusesTheTurnBeforeTheModelIsAsked(t *testing.T) {
+	var modelCalls atomic.Int32
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) { modelCalls.Add(1) })
+	renewing(rows, func() (string, *controlplane.Error) {
+		return "", &controlplane.Error{StatusCode: http.StatusPaymentRequired}
+	})
+	w := turnWith(h, sendInput(key), harnessChatToken())
+	if refused := refusalOf(w); w.Code != http.StatusForbidden || refused.Code != "UPSTREAM_REFUSED" || refused.Action != api.ActionStop || modelCalls.Load() != 0 {
+		t.Fatalf("the turn was answered HTTP %d %s, to %s, after %d model calls", w.Code, refused.Code, refused.Action, modelCalls.Load())
+	}
+}
+
 // A model that refuses a run's chat token is asked once more, with the
 // token the control plane renews it into and the same body. A token refused
 // as it was issued ends the run as a failure to try again, not as a caller

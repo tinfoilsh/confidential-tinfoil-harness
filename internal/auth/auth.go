@@ -17,6 +17,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"golang.org/x/sync/singleflight"
 )
 
 type Secret string
@@ -93,9 +94,14 @@ const InferenceKeyHeader = "X-Tinfoil-Inference-Key"
 const (
 	ChatTokenType     = "at+jwt"
 	ChatTokenAudience = "https://inference.tinfoil.sh"
-	ChatTokenScope    = "inference:api"
-	ChatTokenClient   = "tinfoil-chat"
-	ChatTokenProduct  = "chat"
+	// ChatServiceAudience addresses a chat token to this service alone, which
+	// no enclave shim accepts. The control plane mints a client's so, and the
+	// harness trades it for one addressed to inference that no client holds,
+	// so a client reaches models only through the harness.
+	ChatServiceAudience = "https://chat-api.tinfoil.sh"
+	ChatTokenScope      = "inference:api"
+	ChatTokenClient     = "tinfoil-chat"
+	ChatTokenProduct    = "chat"
 	// ChatTokenBillingCredits is the billing claim of a chat token whose usage
 	// the workspace's API credits pay for, which the control plane issues
 	// past the hourly cap. A token without the claim is the subscription's.
@@ -126,6 +132,10 @@ type chatTokenClaims struct {
 const (
 	maxCachedCallers = 10000
 	issuedKeyTTL     = time.Minute
+	// A chat token traded for a client's is reused until renewAhead before it
+	// expires, and forgotten after tradedTokenTTL, longer than the control
+	// plane issues one for.
+	tradedTokenTTL = time.Hour
 )
 
 var errCredentialRequired = api.Err(401, "CREDENTIAL_REQUIRED", "Chat access is missing or expired")
@@ -146,11 +156,14 @@ type Config struct {
 	// FreeKeys trades the free key a chat app holds for the key the enclaves
 	// accept in its place, answering as key validation answers.
 	FreeKeys func(ctx context.Context, key string) (*http.Response, error)
+	// ForInference trades a chat token addressed to this service, which
+	// userID's client holds, for one addressed to inference.
+	ForInference func(ctx context.Context, userID, token string) (string, error)
 }
 
 // Configured is an Authenticator checking callers as c says.
 func Configured(c Config) *Authenticator {
-	return &Authenticator{verify: c.Verify, chatKeys: c.ChatKeys, chatIssuer: c.ChatIssuer, client: c.Client, controlplane: c.Controlplane, readFlags: c.Flags, tradeFreeKey: c.FreeKeys}
+	return &Authenticator{verify: c.Verify, chatKeys: c.ChatKeys, chatIssuer: c.ChatIssuer, client: c.Client, controlplane: c.Controlplane, readFlags: c.Flags, tradeFreeKey: c.FreeKeys, forInference: c.ForInference}
 }
 
 type Authenticator struct {
@@ -165,6 +178,10 @@ type Authenticator struct {
 	flags        *expirable.LRU[string, ChatFlags]
 	readFlags    func(ctx context.Context, userID string) ([]string, error)
 	tradeFreeKey func(ctx context.Context, key string) (*http.Response, error)
+	forInference func(ctx context.Context, userID, token string) (string, error)
+	tradedOnce   sync.Once
+	traded       *expirable.LRU[string, Credential]
+	trading      singleflight.Group
 }
 
 func (a *Authenticator) validKeys() *expirable.LRU[string, struct{}] {
@@ -172,7 +189,12 @@ func (a *Authenticator) validKeys() *expirable.LRU[string, struct{}] {
 	return a.valid
 }
 
-func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, key string) (*http.Response, error)) (*Authenticator, error) {
+func (a *Authenticator) tradedTokens() *expirable.LRU[string, Credential] {
+	a.tradedOnce.Do(func() { a.traded = expirable.NewLRU[string, Credential](maxCachedCallers, nil, tradedTokenTTL) })
+	return a.traded
+}
+
+func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, key string) (*http.Response, error), forInference func(ctx context.Context, userID, token string) (string, error)) (*Authenticator, error) {
 	if !strings.HasPrefix(issuer, "https://") {
 		return nil, errors.New("CLERK_ISSUER must be an HTTPS issuer URL")
 	}
@@ -188,7 +210,7 @@ func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context,
 	c := Config{Client: &http.Client{
 		Timeout:       15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, Controlplane: cp, ChatKeys: chatKeys.Keyfunc, ChatIssuer: cp, Flags: flags, FreeKeys: freeKeys}
+	}, Controlplane: cp, ChatKeys: chatKeys.Keyfunc, ChatIssuer: cp, Flags: flags, FreeKeys: freeKeys, ForInference: forInference}
 	c.Verify = SessionVerifier(issuer, kf.KeyfuncCtx)
 	return Configured(c), nil
 }
@@ -278,7 +300,7 @@ func (a *Authenticator) mintedWorkspace(userID string, token Secret) (string, bo
 	}
 	// Every claim is held to what it was when the token expired, which lets
 	// go of its expiry alone.
-	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
+	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(ChatTokenAudience, ChatServiceAudience), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
 	if asExpired.Validate(claims) != nil || !mintedFor(parsed, &claims, userID, claims.Org) {
 		return "", false
 	}
@@ -294,9 +316,9 @@ func (a *Authenticator) HoldsChatToken(p *Principal) bool {
 }
 
 // chatTokenClaimChecks hold a chat token's registered claims to the control
-// plane's issuing it for inference, with an expiry, and not after now.
-func (a *Authenticator) chatTokenClaimChecks() []jwt.ParserOption {
-	return []jwt.ParserOption{jwt.WithIssuer(a.chatIssuer), jwt.WithAudience(ChatTokenAudience), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(chatTokenLeeway)}
+// plane's issuing it to one of audiences, with an expiry, and not after now.
+func (a *Authenticator) chatTokenClaimChecks(audiences ...string) []jwt.ParserOption {
+	return []jwt.ParserOption{jwt.WithIssuer(a.chatIssuer), jwt.WithAudience(audiences...), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(chatTokenLeeway)}
 }
 
 // mintedFor is whether a chat token's header and claims make it one the
@@ -442,7 +464,8 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 
 // inference is the credential a caller's model calls carry: a signed-out
 // caller's free key or API key, or the chat token or free key a signed-in
-// client minted.
+// client minted, with a chat token addressed to this service traded for one
+// addressed to inference.
 func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential, error) {
 	switch {
 	case p.InferenceKey == "" && p.Anonymous:
@@ -452,21 +475,78 @@ func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential
 	case p.Anonymous || strings.HasPrefix(string(p.InferenceKey), "free_"):
 		return a.issuedKey(ctx, p)
 	}
-	return a.ChatCredential(p.ID, p.Org, p.InferenceKey)
+	claims, err := a.chatClaims(p.ID, p.Org, p.InferenceKey, ChatTokenAudience, ChatServiceAudience)
+	if err != nil {
+		return Credential{}, err
+	}
+	if slices.Contains(claims.Audience, ChatTokenAudience) {
+		return chatCredential(p.InferenceKey, claims), nil
+	}
+	return a.tradedCredential(ctx, p)
 }
 
 // ChatCredential verifies a chat access token as a signed-in user's: the
 // control plane signed it for the Tinfoil Chat client, for this user and
-// the workspace org names ("" for the personal one), and it has not
-// expired.
+// the workspace org names ("" for the personal one), addressed to
+// inference, and it has not expired.
 func (a *Authenticator) ChatCredential(userID, org string, token Secret) (Credential, error) {
+	claims, err := a.chatClaims(userID, org, token, ChatTokenAudience)
+	if err != nil {
+		return Credential{}, err
+	}
+	return chatCredential(token, claims), nil
+}
+
+// chatClaims are the claims of a chat token the control plane signed for the
+// Tinfoil Chat client, for userID in org's workspace, addressed to one of
+// audiences, that has not expired.
+func (a *Authenticator) chatClaims(userID, org string, token Secret, audiences ...string) (*chatTokenClaims, error) {
 	var claims chatTokenClaims
-	parsed, err := jwt.NewParser(append(a.chatTokenClaimChecks(), jwt.WithValidMethods([]string{chatTokenAlgorithm}))...).
+	parsed, err := jwt.NewParser(append(a.chatTokenClaimChecks(audiences...), jwt.WithValidMethods([]string{chatTokenAlgorithm}))...).
 		ParseWithClaims(string(token), &claims, a.chatKeys)
 	if err != nil || !parsed.Valid || !mintedFor(parsed, &claims, userID, org) {
+		return nil, errCredentialRequired
+	}
+	return &claims, nil
+}
+
+func chatCredential(token Secret, claims *chatTokenClaims) Credential {
+	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true, Credits: claims.Billing == ChatTokenBillingCredits}
+}
+
+// tradedCredential is the credential a signed-in caller's chat token
+// addressed to this service is traded for at the control plane. A trade is
+// reused while it lasts beyond renewAhead, and requests that arrive together
+// share one.
+func (a *Authenticator) tradedCredential(ctx context.Context, p *Principal) (Credential, error) {
+	if a.forInference == nil {
 		return Credential{}, errCredentialRequired
 	}
-	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true, Credits: claims.Billing == ChatTokenBillingCredits}, nil
+	held := api.HashHex([]byte(p.InferenceKey))
+	if credential, ok := a.tradedTokens().Get(held); ok && credential.Expires.Sub(api.Now()) > renewAhead {
+		return credential, nil
+	}
+	userID, org, token := p.ID, p.Org, string(p.InferenceKey)
+	trade := a.trading.DoChan(held, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), renewTimeout)
+		defer cancel()
+		traded, err := a.forInference(ctx, userID, token)
+		if err != nil {
+			return Credential{}, err
+		}
+		credential, err := a.ChatCredential(userID, org, Secret(traded))
+		if err != nil {
+			return Credential{}, err
+		}
+		a.tradedTokens().Add(held, credential)
+		return credential, nil
+	})
+	select {
+	case result := <-trade:
+		return result.Val.(Credential), result.Err
+	case <-ctx.Done():
+		return Credential{}, ctx.Err()
+	}
 }
 
 // Exhausted is the quota a refusal for a spent one leaves: no request left,
