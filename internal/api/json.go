@@ -66,5 +66,27 @@ func FirstString(values ...any) string {
 	return ""
 }
 
+// Values bounds how many values JSON text holds, counted without decoding
+// it: each comma, and each opening bracket and brace, outside its strings.
+// In valid JSON that is at least one for each array element and object
+// member, so a reader bounds by it what decoding the text would make,
+// before it does.
+func Values(data []byte) int {
+	count, quoted, escaped := 0, false, false
+	for _, c := range data {
+		switch {
+		case escaped:
+			escaped = false
+		case quoted:
+			escaped, quoted = c == '\\', c != '"'
+		case c == '"':
+			quoted = true
+		case c == ',' || c == '[' || c == '{':
+			count++
+		}
+	}
+	return count
+}
+
 // Parsed is the JSON value b holds, or nil.
 func Parsed(b []byte) any { var value any; json.Unmarshal(b, &value); return value }

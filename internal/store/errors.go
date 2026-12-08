@@ -62,6 +62,11 @@ func CreditsExhausted() *api.Error {
 	return e
 }
 
+// rowTooLarge refuses a row too large to store, or to read back once stored.
+func rowTooLarge() *api.Error {
+	return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
+}
+
 // FromControlplane is the harness's error for what the control plane, or
 // the sealing of a row, refused.
 func FromControlplane(err error) *api.Error {
@@ -70,7 +75,7 @@ func FromControlplane(err error) *api.Error {
 		return known
 	}
 	if errors.Is(err, seal.ErrPlaintextTooLarge) {
-		return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
+		return rowTooLarge()
 	}
 	var unknown *controlplane.PutBlobOutcomeUnknownError
 	if errors.As(err, &unknown) {
@@ -94,7 +99,7 @@ func FromControlplane(err error) *api.Error {
 		e.Missing = cpe.MissingAttachments
 		return e
 	case "PAYLOAD_TOO_LARGE":
-		return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
+		return rowTooLarge()
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
 	case controlplane.StatusChatSeatRequired:

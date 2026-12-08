@@ -94,7 +94,7 @@ func (t *Thread) eachArtifact(visit func(artifact Artifact, arguments string) bo
 	if widget == nil {
 		return
 	}
-	for _, m := range t.Messages[min(len(t.Messages), t.HiddenCount):] {
+	for _, m := range t.shown() {
 		if m.Role != "assistant" {
 			continue
 		}

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -27,8 +28,26 @@ type ThreadSummary struct {
 	Flagged          bool          `json:"flagged,omitempty"`
 }
 
+// MaxTitleLength is the most characters a chat's title holds: about thirty
+// words, longer than any title a client or the title model writes. A title
+// read or summarized is cut to it, so a long one never loses its chat.
+const MaxTitleLength = 256
+
+// clippedTitle is a title cut to MaxTitleLength characters, apart from the
+// text it was cut from.
+func clippedTitle(title string) string {
+	count := 0
+	for i := range title {
+		if count == MaxTitleLength {
+			return strings.Clone(title[:i])
+		}
+		count++
+	}
+	return title
+}
+
 func Summarize(t *Thread) ThreadSummary {
-	s := ThreadSummary{ID: t.ID, Title: t.Title, TitleState: t.TitleState, CreatedAt: Present(t.CreatedAt), UpdatedAt: Present(t.UpdatedAt), ProjectID: t.ProjectID, Model: t.Model,
+	s := ThreadSummary{ID: t.ID, Title: clippedTitle(t.Title), TitleState: t.TitleState, CreatedAt: Present(t.CreatedAt), UpdatedAt: Present(t.UpdatedAt), ProjectID: t.ProjectID, Model: t.Model,
 		WebSearchEnabled: t.WebSearchEnabled, Pinned: t.Pinned, ContextUsage: t.ContextUsage, MessageCount: t.MessageCount(), Flagged: t.Flagged}
 	s.ActivityAt = t.activityAt()
 	// One naming no instance was stored by a process from before runs
@@ -54,7 +73,7 @@ func (s ThreadSummary) Current() ThreadSummary {
 // shown, but is not one of its messages.
 func (t *Thread) MessageCount() int {
 	count := 0
-	for _, m := range t.Messages[min(len(t.Messages), t.HiddenCount):] {
+	for _, m := range t.shown() {
 		if m.Role != CompactionRole {
 			count++
 		}
@@ -101,7 +120,7 @@ const (
 // Window shows the messages before the one named, or the latest.
 func Window(row *ThreadRow, before string, limit int) ThreadWindow {
 	t := &row.Thread
-	all := t.Messages[min(len(t.Messages), t.HiddenCount):]
+	all := t.shown()
 	end := len(all)
 	if before != "" {
 		for i, m := range all {
@@ -244,8 +263,21 @@ type SharedOriginal struct {
 // StatePatch is one change a run makes to its client's state.
 type StatePatch struct {
 	Op    string `json:"op"`
+	From  string `json:"from,omitempty"`
 	Path  string `json:"path"`
-	Value any    `json:"value"`
+	Value any    `json:"value,omitempty"`
+}
+
+// The changes to a chat's queue, which name a turn by its queueId. Only the
+// one that adds a turn carries the turn's text.
+func QueueAdded(item QueueItem) StatePatch {
+	return StatePatch{Op: "add", Path: "/queue/-", Value: item}
+}
+func QueueRemoved(queueID string) StatePatch {
+	return StatePatch{Op: "remove", Path: "/queue/" + queueID}
+}
+func QueuedFirst(queueID string) StatePatch {
+	return StatePatch{Op: "move", From: "/queue/" + queueID, Path: "/queue/0"}
 }
 
 // RunMetadata is what a run's last event reports.

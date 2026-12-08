@@ -45,6 +45,13 @@ const (
 	maxImportChats       = 100_000
 	maxImportMessages    = 2_000_000
 	maxImportAttachments = 100_000
+	// An import writes at most maxChatContent of a chat's attachments, as
+	// base64 or text, counted again for each place the chat shows one, so
+	// it holds no more of them at once; and at most maxImportContent of all
+	// its chats', twice what an archive expands to, as forks show what the
+	// chats they were forked from show.
+	maxChatContent   = 512 << 20
+	maxImportContent = 2 * MaxArchiveExpansion
 	// cloudImportFormat names the rows an import stores, as the rows
 	// earlier imports stored are named.
 	cloudImportFormat = "tinfoil-native-cloud-import"
@@ -60,30 +67,35 @@ var importNamespace = uuid.NewSHA1(uuid.NameSpaceURL, []byte("https://chat.tinfo
 // sniffedImages are the image types an import stores.
 var sniffedImages = []string{"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"}
 
+var (
+	errRecordTooLarge  = api.Err(413, "IMPORT_TOO_LARGE", "A record of the archive holds more than an import reads")
+	errContentTooLarge = api.Err(413, "IMPORT_TOO_LARGE", "The archive's chats hold more attachments than an import writes")
+)
+
 type importOptions struct {
 	api.KeyRequest
 	Target string `json:"target"`
 }
 
 func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
-	// An archive calls no model, so any caller may make one, with or
-	// without chat access: a signed-out caller into its tab.
-	p, err := ar.Auth.Caller(r, true)
+	// An import calls no model, but only a subscriber makes one: one at
+	// its hourly cap too.
+	p, err := ar.Auth.Caller(r, false)
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
 	}
-	limit := int64(maxImportBody)
-	if p.Anonymous {
-		limit = maxAnonymousImportBody
-		end, err := ar.anonymous.start(p)
-		if err != nil {
-			api.Respond(w, nil, err)
-			return
-		}
-		defer end()
+	if err := ar.Store.RequireSubscription(r.Context(), ar.Auth, p); err != nil {
+		api.Respond(w, nil, err)
+		return
 	}
-	size, err := requestSize(r, limit)
+	end, err := ar.imports.start(p, maxImports)
+	if err != nil {
+		api.Respond(w, nil, err)
+		return
+	}
+	defer end()
+	size, err := requestSize(r, maxImportBody)
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
@@ -95,11 +107,8 @@ func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
 	}
 	defer lease.Release()
 	lift := api.IdleBody(w, r, ar.Scratch.Idle)
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	r.Body = http.MaxBytesReader(w, r.Body, maxImportBody)
 	upload, options, err := readImportForm(r, lease, func(options importOptions) error {
-		if p.Anonymous && (options.Target == "cloud" || len(options.Key) != 0) {
-			return auth.ErrAnonymousCloud
-		}
 		if options.Target != "cloud" {
 			return nil
 		}
@@ -250,6 +259,8 @@ type importRun struct {
 	chats, messages, attachments int
 	recognized                   bool
 	warnings                     importWarnings
+	// content is how much of their attachments the chats so far wrote.
+	content int
 }
 
 func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
@@ -309,6 +320,9 @@ func (j *importRun) complete(ctx context.Context) error {
 }
 
 func (j *importRun) record(ctx context.Context, record json.RawMessage, index *importer.Index, read func(string) ([]byte, error)) error {
+	if api.Values(record) > domain.MaxRecordValues {
+		return errRecordTooLarge
+	}
 	format := importer.Classify(record)
 	j.recognized = j.recognized || format != ""
 	if j.source == "" {
@@ -346,7 +360,7 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 		if !safeEntryName(f) || files[f.Name] != nil {
 			continue
 		}
-		if expanded += f.UncompressedSize64; expanded > MaxArchiveExpansion {
+		if expanded += f.UncompressedSize64; f.UncompressedSize64 > MaxArchiveExpansion || expanded > MaxArchiveExpansion {
 			return api.Err(413, "IMPORT_TOO_LARGE", "The archive expands past the size limit")
 		}
 		files[f.Name] = f
@@ -442,7 +456,10 @@ func (j *importRun) conversation(ctx context.Context, c *importer.Conversation, 
 		return nil
 	}
 	j.seen[c.Key] = true
-	t := j.conversationThread(c, read)
+	t, err := conversationThread(c, read)
+	if err != nil {
+		return err
+	}
 	if j.key != nil {
 		return j.toCloud(c.Key, "", &t)
 	}
@@ -451,8 +468,24 @@ func (j *importRun) conversation(ctx context.Context, c *importer.Conversation, 
 
 // conversationThread is an export's conversation in the thread format.
 // Its message ids derive from the conversation, so the cloud and the
-// device get the same thread.
-func (j *importRun) conversationThread(c *importer.Conversation, read func(string) ([]byte, error)) domain.Thread {
+// device get the same thread. An image is read once however many of its
+// attachments name it.
+func conversationThread(c *importer.Conversation, read func(string) ([]byte, error)) (domain.Thread, error) {
+	held, loaded := map[string]domain.HeldImage{}, 0
+	image := func(entry string) (domain.HeldImage, error) {
+		if image, ok := held[entry]; ok {
+			return image, nil
+		}
+		var image domain.HeldImage
+		if data, err := read(entry); err == nil && slices.Contains(sniffedImages, http.DetectContentType(data)) {
+			image = domain.HeldImage{MimeType: http.DetectContentType(data), Size: int64(len(data)), Base64: base64.StdEncoding.EncodeToString(data)}
+		}
+		if loaded += len(image.Base64); loaded > maxChatContent {
+			return image, errContentTooLarge
+		}
+		held[entry] = image
+		return image, nil
+	}
 	var first time.Time
 	if len(c.Messages) > 0 {
 		first = c.Messages[0].CreatedAt
@@ -479,8 +512,12 @@ func (j *importRun) conversationThread(c *importer.Conversation, read func(strin
 			if a.Image {
 				attachment.Kind = "image"
 				if a.Entry != "" {
-					if data, err := read(a.Entry); err == nil && slices.Contains(sniffedImages, http.DetectContentType(data)) {
-						attachment.Base64, attachment.MimeType, attachment.Size = base64.StdEncoding.EncodeToString(data), http.DetectContentType(data), new(int64(len(data)))
+					image, err := image(a.Entry)
+					if err != nil {
+						return domain.Thread{}, err
+					}
+					if image.Base64 != "" {
+						attachment.Base64, attachment.MimeType, attachment.Size = image.Base64, image.MimeType, new(image.Size)
 					}
 				}
 			}
@@ -488,7 +525,7 @@ func (j *importRun) conversationThread(c *importer.Conversation, read func(strin
 		}
 		t.Messages = append(t.Messages, message)
 	}
-	return t
+	return t, nil
 }
 
 func firstTime(times ...time.Time) time.Time {
@@ -537,7 +574,7 @@ func (j *importRun) prepare(t *domain.Thread) error {
 	if _, err := time.Parse(time.RFC3339Nano, t.UpdatedAt); err != nil {
 		t.UpdatedAt = t.CreatedAt
 	}
-	messages := t.Messages[:0]
+	messages, content := t.Messages[:0], 0
 	for _, m := range t.Messages {
 		if !slices.Contains(domain.MessageRoles, m.Role) {
 			continue
@@ -556,6 +593,7 @@ func (j *importRun) prepare(t *domain.Thread) error {
 				j.warnings.documentsLeftOut++
 			default:
 				attachments = append(attachments, a)
+				content += a.ContentSize()
 			}
 		}
 		m.Attachments = attachments
@@ -565,8 +603,12 @@ func (j *importRun) prepare(t *domain.Thread) error {
 	t.Messages = messages
 	j.chats++
 	j.messages += len(messages)
+	j.content += content
 	if j.chats > maxImportChats || j.messages > maxImportMessages || j.attachments > maxImportAttachments {
 		return api.Err(413, "IMPORT_TOO_LARGE", "The archive holds more chats, messages or attachments than an import takes")
+	}
+	if content > maxChatContent || j.content > maxImportContent {
+		return errContentTooLarge
 	}
 	return nil
 }

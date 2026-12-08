@@ -1320,17 +1320,15 @@ func TestStoppingAQueuedTurnRemovesIt(t *testing.T) {
 	if ended := eventsOf(t, queued.Log); ended[len(ended)-1].Type != "RUN_FINISHED" || json.Unmarshal(ended[len(ended)-1].Metadata, &metadata) != nil || !domain.ValueOr(metadata.Cancelled, false) {
 		t.Fatalf("the queued turn ended with %+v", ended[len(ended)-1])
 	}
-	// The running reply's client is told the queue emptied.
-	var queue []any
+	// The running reply's client is told the turn left the queue.
+	removed := false
 	for _, e := range eventsOf(t, run.Log) {
 		for _, patch := range api.Arr(e.Delta) {
-			if api.Obj(patch)["path"] == "/queue" {
-				queue = api.Arr(api.Obj(patch)["value"])
-			}
+			removed = removed || api.Obj(patch)["op"] == "remove" && api.Obj(patch)["path"] == "/queue/"+queued.Log.ID
 		}
 	}
-	if queue == nil || len(queue) != 0 {
-		t.Fatalf("the running reply was last told the queue is %v", queue)
+	if !removed {
+		t.Fatal("the running reply was not told the turn left the queue")
 	}
 	release()
 	<-run.Finished
@@ -1340,6 +1338,61 @@ func TestStoppingAQueuedTurnRemovesIt(t *testing.T) {
 	}
 	if threads, runs, requests := liveCount(h); calls.Load() != 1 || threads+runs+requests != 0 {
 		t.Fatalf("the model was called %d times, and %d chats, %d runs and %d requests are live", calls.Load(), threads, runs, requests)
+	}
+}
+
+// The running reply is told each change to its queue alone, so a queued
+// turn's text is framed once, as it joins the queue, however the queue
+// changes after; and a turn whose text is longer than a message may be is
+// refused, not queued.
+func TestAQueuedTurnsTextIsFramedOnce(t *testing.T) {
+	held, release := heldModel()
+	h, _, key := testChatHarness(t, held)
+	t.Cleanup(release)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](sendInput(key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	text := strings.Repeat("x", 64<<10)
+	queued := []*engine.Run{}
+	for range 3 {
+		in := continueInput(key, run.Thread.ID)
+		in["content"] = text
+		next, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+		if err != nil || !next.Queued {
+			t.Fatalf("turn not queued: %v", err)
+		}
+		queued = append(queued, next)
+	}
+	tooLong := continueInput(key, run.Thread.ID)
+	tooLong["content"] = strings.Repeat("x", engine.MaxTurnText+1)
+	if w := postRoute(h, "/v1/threads/turn", tooLong, "alice"); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a turn with too long a text: HTTP %d %.200s", w.Code, w.Body.String())
+	}
+	change := func(path string, of *engine.Run) {
+		t.Helper()
+		if w := postRoute(h, path, api.Object{"key": keyBase64(key), "threadId": run.Thread.ID, "queueId": of.Log.ID}, "alice"); w.Code != 200 {
+			t.Fatalf("%s: HTTP %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	change("/v1/threads/queue/remove", queued[1])
+	change("/v1/threads/queue/send", queued[2])
+	<-run.Finished
+	framed, changes := 0, []string{}
+	for _, e := range eventsOf(t, run.Log) {
+		if e.Type != "STATE_DELTA" {
+			continue
+		}
+		patch := api.Obj(api.Arr(e.Delta)[0])
+		if strings.Contains(string(api.Raw(e.Delta)), text) {
+			framed++
+		}
+		changes = append(changes, api.Str(patch["op"]))
+	}
+	if want := []string{"add", "add", "add", "remove", "move"}; framed != 3 || !slices.Equal(changes, want) {
+		t.Fatalf("the running reply was told %v, %d of them with a turn's text", changes, framed)
 	}
 }
 

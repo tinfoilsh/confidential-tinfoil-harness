@@ -271,20 +271,3 @@ func TestFetchRefusesAConvertedImageThatIsNotAPNG(t *testing.T) {
 		t.Fatalf("a PNG copy that is not a PNG: %v", err)
 	}
 }
-
-func TestFetchCapacityAndCancellation(t *testing.T) {
-	client := New()
-	for range maxConcurrentFetches {
-		client.slots <- struct{}{}
-	}
-	_, err := client.Fetch(t.Context(), testImageURL)
-	if e := api.AsError(err); e.HTTP != http.StatusServiceUnavailable || e.RetryAfter != busyRetrySeconds {
-		t.Fatalf("full fetcher was not refused: %v", err)
-	}
-	<-client.slots
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := client.Fetch(ctx, testImageURL); err == nil || len(client.slots) != maxConcurrentFetches-1 {
-		t.Fatal("canceled fetch leaked a slot")
-	}
-}

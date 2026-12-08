@@ -196,6 +196,16 @@ func TestPromptEditsApplyToTheStoredProfile(t *testing.T) {
 	if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "savePromptPresets": []any{api.Object{"id": "user:d"}}}, "alice"); w.Code != 400 {
 		t.Fatalf("a prompt without a name: HTTP %d", w.Code)
 	}
+	// Edits naming more prompts than a profile holds are refused before the
+	// profile is read.
+	favorites := make([]any, 1001)
+	for i := range favorites {
+		favorites[i] = "user:" + strconv.Itoa(i)
+	}
+	loaded := rows.loads["profile"]
+	if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "addFavoritePromptPresetIds": favorites}, "alice"); w.Code != 400 || rows.loads["profile"] != loaded {
+		t.Fatalf("1001 favorites: HTTP %d after %d profile reads", w.Code, rows.loads["profile"]-loaded)
+	}
 }
 
 // An update changes only the members it names, so a client that read a

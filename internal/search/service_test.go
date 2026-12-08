@@ -966,6 +966,49 @@ func TestQueryServedFromTheCacheWhileTheBucketIsDown(t *testing.T) {
 	}
 }
 
+// Searches that find the index uncached at once read it from the bucket
+// once.
+func TestSearchesAtOnceReadAnUncachedIndexOnce(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "chat_duck", "Pond", "a duck swam by")
+	h.service.cache.drop(h.p.ID)
+	target, err := url.Parse(h.searchURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var reads atomic.Int32
+	another := make(chan struct{})
+	readAgain := sync.OnceFunc(func() { close(another) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The first read is answered once a second one is asked for, which
+		// only a search that does not share it asks, or after a while.
+		if r.Method == http.MethodGet && reads.Add(1) == 1 {
+			select {
+			case <-another:
+			case <-time.After(time.Second):
+			}
+		} else if r.Method == http.MethodGet {
+			readAgain()
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	h.service.Buckets = buckets.NewClient(server.URL, testSearchBucket, nil)
+	var searches sync.WaitGroup
+	for range 4 {
+		searches.Go(func() {
+			if ids, _, err := h.service.Query(context.Background(), h.p, h.key, "duck", 0); err != nil || !slices.Equal(ids, []string{"chat_duck"}) {
+				t.Errorf("a search found %v: %v", ids, err)
+			}
+		})
+	}
+	searches.Wait()
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("the index was read %d times", n)
+	}
+}
+
 func TestARebuildWithinAnExpiredBudgetIsPartial(t *testing.T) {
 	h := newSearchHarness(t)
 	h.push(t, "chat_duck", "Pond", "a duck swam by")

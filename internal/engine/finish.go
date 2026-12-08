@@ -41,6 +41,19 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.thoughts = nil
 	}
 	r.out.mu.Unlock()
+	// A chat that makes committing the run panic fails the run, which ends
+	// as one that could not start, so the chat goes on.
+	committing := true
+	defer func() {
+		if !committing {
+			return
+		}
+		if err := api.Rescued("run commit", recover()); err != nil {
+			if next := eng.fail(r, err); next != nil {
+				go eng.runQueue(next)
+			}
+		}
+	}()
 	continued := r.turn.Kind == "continue"
 	committed := []domain.CommittedReply{}
 	for i := range messages {
@@ -141,6 +154,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	if s.local && r.input.Kind != "ask" {
 		metadata.Thread = new(domain.DeviceThread(&r.row.Thread))
 	}
+	committing = false
 	eng.Live.mu.Lock()
 	if s.local {
 		s.row = r.row
@@ -169,6 +183,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.emit(domain.RunFinished{ThreadID: s.ID, RunID: r.Log.ID, Metadata: metadata})
 	}
 	r.Log.Frames.close(ErrDone)
+	eng.Live.weigh(r)
 	if next != nil {
 		go eng.runQueue(next)
 	}

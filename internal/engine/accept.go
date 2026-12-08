@@ -100,7 +100,7 @@ func (eng *Engine) AcceptTurn(ctx context.Context, p *auth.Principal, credential
 	// A client that leaves while its turn starts leaves it to start, as a
 	// queued turn does: the turn's chat may already be saved with it.
 	launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), CommitTimeout)
-	err := eng.launch(launchCtx, r)
+	err := eng.start(launchCtx, r)
 	cancel()
 	if err != nil {
 		err = auth.WithQuota(p, r.credential.Limit, err)
@@ -253,8 +253,9 @@ func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth
 	if s.Active != nil {
 		r.Queued = true
 		s.Queue = append(s.Queue, r)
-		r.out.emit(domain.StateDelta{ThreadID: id, RunID: r.Log.ID, Delta: []domain.StatePatch{{Op: "add", Path: "/queue/-", Value: r.queueItem()}}})
-		queueChanged(s)
+		added := domain.QueueAdded(r.queueItem())
+		r.out.emit(domain.StateDelta{ThreadID: id, RunID: r.Log.ID, Delta: []domain.StatePatch{added}})
+		queueChanged(s, added)
 		// A queued turn is accepted as it is registered, so a stop that
 		// ends it cannot come between the two, and a retried request finds
 		// it either queued or ended, never missing.

@@ -91,6 +91,7 @@ func (s *thoughtSummaries) consider() {
 	}
 	epoch := s.epoch
 	s.timer = time.AfterFunc(wait, func() {
+		defer func() { api.Rescued("reasoning summary", recover()) }()
 		s.out.mu.Lock()
 		defer s.out.mu.Unlock()
 		if s.epoch == epoch {

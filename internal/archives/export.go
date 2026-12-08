@@ -38,8 +38,9 @@ type Service struct {
 	Store        *store.Store
 	// Imports runs each caller's cloud import.
 	Imports *jobs.Runner[ImportReport]
-	// anonymous are the signed-out callers with an archive running.
-	anonymous anonymousArchives
+	// anonymousExports are the signed-out callers with an export running,
+	// and imports the accounts with an import running.
+	anonymousExports, imports runningArchives
 }
 
 func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *ShareRequest) (any, error) {
@@ -261,7 +262,7 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 	limit := int64(maxExportBody)
 	if p.Anonymous {
 		limit = maxAnonymousExportBody
-		end, err := ar.anonymous.start(p)
+		end, err := ar.anonymousExports.start(p, maxAnonymousExports)
 		if err != nil {
 			api.Respond(w, nil, err)
 			return
@@ -375,18 +376,17 @@ func readExportForm(r *http.Request, lease *Lease, authorize func(exportOptions)
 			if !api.IsObject(data) {
 				return nil, api.Err(400, "BAD_REQUEST", "Each thread must be an object")
 			}
-			var named api.IDRequest
-			json.Unmarshal(data, &named)
-			if err := named.Validate(); err != nil {
+			id, err := domain.ThreadIDOf(data)
+			if err != nil {
 				return nil, err
 			}
 			if err := domain.ValidateLocalThread(data); err != nil {
 				return nil, err
 			}
-			if ids[named.ID] {
+			if ids[id] {
 				return nil, api.Err(400, "BAD_REQUEST", "Each thread is sent once")
 			}
-			ids[named.ID] = true
+			ids[id] = true
 			spooled, err := form.spoolPart(bytes.NewReader(data))
 			if err != nil {
 				return nil, err
@@ -441,9 +441,11 @@ func (f *exportForm) thread(i int) (domain.Thread, error) {
 	if err != nil {
 		return domain.Thread{}, err
 	}
-	var named api.IDRequest
-	json.Unmarshal(data, &named)
-	return domain.ReadDeviceThread(named.ID, data)
+	id, err := domain.ThreadIDOf(data)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	return domain.ReadDeviceThread(id, data)
 }
 
 // deviceImage is a device chat image's bytes: the original its client
@@ -821,6 +823,7 @@ type conversationsExport struct {
 	conversations io.Writer
 	deflate       *flate.Writer
 	used          map[string]bool
+	suffixes      map[string]int // the number each image path is next tried with
 	manifest      ConversationsManifest
 	// images are those the chats written so far show, in the order they
 	// are written.
@@ -855,7 +858,7 @@ type heldImage struct {
 const imagesPerGrant = 100
 
 func (ar *Service) writeConversations(ctx context.Context, p *auth.Principal, key *auth.ContentKey, form *exportForm, out *archiveResponse, started time.Time) (err error) {
-	e := &conversationsExport{zip: zip.NewWriter(out), out: out, used: map[string]bool{}, manifest: ConversationsManifest{Version: 1, Attachments: []exportedFile{}, Warnings: []string{}}}
+	e := &conversationsExport{zip: zip.NewWriter(out), out: out, used: map[string]bool{}, suffixes: map[string]int{}, manifest: ConversationsManifest{Version: 1, Attachments: []exportedFile{}, Warnings: []string{}}}
 	e.zip.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) {
 		fw, err := flate.NewWriter(w, flate.DefaultCompression)
 		e.deflate = fw
@@ -1106,10 +1109,11 @@ func (e *conversationsExport) uniquePath(safeID, safeName string) string {
 	if dot := strings.LastIndex(safeName, "."); dot > 0 {
 		root, extension = safeName[:dot], safeName[dot:]
 	}
-	for suffix := 2; ; suffix++ {
+	for suffix := max(2, e.suffixes[base]); ; suffix++ {
 		candidate := fmt.Sprintf("attachments/%s/%s-%d%s", safeID, root, suffix, extension)
 		if !e.used[candidate] {
 			e.used[candidate] = true
+			e.suffixes[base] = suffix + 1
 			return candidate
 		}
 	}

@@ -117,6 +117,10 @@ func TestOldFlatFilesReadAsOneAttachmentEach(t *testing.T) {
 		{"documents without titles", api.Object{"documents": files("a.txt", "b.txt"), "documentContent": "Buy milk.\nSell eggs."}, []any{
 			document(0, "a.txt", ""), document(1, "b.txt", ""), document(2, "Attached document", "Buy milk.\nSell eggs."),
 		}},
+		// A section is one file's, however many times its name is listed.
+		{"a name listed twice", api.Object{"documents": files("notes.txt", "notes.txt"), "documentContent": "Document title: notes.txt\nDocument contents:\nBuy milk."}, []any{
+			document(0, "notes.txt", "Buy milk."), document(1, "notes.txt", ""),
+		}},
 	} {
 		tc.question["role"], tc.question["content"], tc.question["timestamp"] = "user", "Read these", "2026-03-01T10:00:01.000Z"
 		if got := upgradedMessage(t, []any{tc.question}, 0)["attachments"]; !reflect.DeepEqual(got, api.Parsed(api.Raw(tc.want))) {

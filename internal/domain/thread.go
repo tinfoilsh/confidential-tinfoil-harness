@@ -352,6 +352,12 @@ func clonedSlice[T any](s []T) []T {
 	return append(make([]T, 0, len(s)), s...)
 }
 
+// shown are the messages after the hidden ones. A row's count is held to
+// the messages it has, as another client may have written any number.
+func (t *Thread) shown() []Message {
+	return t.Messages[max(0, min(len(t.Messages), t.HiddenCount)):]
+}
+
 func (t *Thread) MessageIndex(id string) int {
 	return slices.IndexFunc(t.Messages, func(m Message) bool { return m.ID == id })
 }
@@ -400,6 +406,16 @@ func (a *Attachment) StorageKey() string {
 }
 
 func (a *Attachment) HasContent() bool { return a.TextContent != "" || len(a.Pages) > 0 }
+
+// ContentSize is how many bytes of content an attachment holds inline: its
+// image's, base64, and its document's text and pages.
+func (a *Attachment) ContentSize() int {
+	size := len(a.Base64) + len(a.TextContent)
+	for _, page := range a.Pages {
+		size += len(page.Text) + len(page.Image)
+	}
+	return size
+}
 
 // ValueOr is what p points at, or fallback when p is nil.
 func ValueOr[T any](p *T, fallback T) T {

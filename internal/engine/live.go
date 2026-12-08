@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"container/list"
 	"context"
 	"sync"
 	"time"
@@ -43,8 +44,12 @@ type liveRuns struct {
 	runs     map[string]*Run
 	requests map[string]*Run
 	// held is the logs of device chats' runs that ended, by run, kept for
-	// clients that lost their stream.
-	held map[string]*heldRun
+	// clients that lost their stream; heldOrder is them oldest first, and
+	// heldBytes and heldBy their size in all and by caller, once weighed.
+	held      map[string]*heldRun
+	heldOrder list.List
+	heldBytes int
+	heldBy    map[string]int
 	// working counts the runs that have started until their last write, and
 	// the notices of runs' ends until each is sent.
 	working sync.WaitGroup
@@ -54,28 +59,61 @@ type liveRuns struct {
 // client stores the chat the run returns, so one that lost its stream, as
 // an app sent to the background does, or a page too slow to keep up with
 // the reply, collects it when it follows the run again. Every device chat's
-// run is held until a client following it again reads it to its end, and a
-// held log is no more than its running reply's was, mostly the chat it
-// showed and returned, so the enclave holds half an hour of device chats'
-// replies. The memory new turns leave free counts them, so a busy enclave
-// refuses new turns before held replies run it short.
+// run is held until a client following it again reads it to its end: the
+// stream that started it tells the harness only that the run's end was
+// written, not that its client kept it. Held logs are bounded by size: per
+// caller, and in all.
 const heldRunTTL = 30 * time.Minute
 
+// Held logs are let go, the oldest first, past heldPerCaller of one
+// caller's, room for several of the largest device chats, or past
+// heldInAll, a sixteenth of the enclave's 64 GiB, so held logs alone never
+// bring free memory to the eighth new turns leave. Tests lower them.
+var (
+	heldPerCaller = 1 << 30
+	heldInAll     = 4 << 30
+)
+
 type heldRun struct {
+	key             string
 	log             *Log
 	owner, threadID string
+	size            int
+	place           *list.Element
 	expiry          *time.Timer
 }
 
 // hold keeps the log of a device chat's run that is ending; live.mu is held.
 func (l *liveRuns) hold(r *Run) {
-	key := r.Thread.owner + "/" + r.Log.ID
 	if l.held == nil {
-		l.held = map[string]*heldRun{}
+		l.held, l.heldBy = map[string]*heldRun{}, map[string]int{}
 	}
-	log := r.Log
+	key, log := r.Thread.owner+"/"+r.Log.ID, r.Log
 	log.Frames.hold()
-	l.held[key] = &heldRun{log: log, owner: r.Thread.owner, threadID: r.Thread.ID, expiry: time.AfterFunc(heldRunTTL, func() { l.release(key, log) })}
+	h := &heldRun{key: key, log: log, owner: r.Thread.owner, threadID: r.Thread.ID, expiry: time.AfterFunc(heldRunTTL, func() { l.release(key, log) })}
+	h.place = l.heldOrder.PushBack(h)
+	l.held[key] = h
+}
+
+// weigh counts the size of a run's held log once the run has framed its
+// end, and lets go of the oldest held logs past their bounds.
+func (l *liveRuns) weigh(r *Run) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h := l.held[r.Thread.owner+"/"+r.Log.ID]
+	if h == nil || h.log != r.Log {
+		return
+	}
+	h.size = h.log.Frames.size()
+	l.heldBytes += h.size
+	l.heldBy[h.owner] += h.size
+	for e := l.heldOrder.Front(); e != nil && (l.heldBy[h.owner] > heldPerCaller || l.heldBytes > heldInAll); {
+		old := e.Value.(*heldRun)
+		e = e.Next()
+		if old.owner == h.owner || l.heldBytes > heldInAll {
+			l.drop(old)
+		}
+	}
 }
 
 // release stops keeping a held log, which is wiped once nothing drains it.
@@ -83,22 +121,27 @@ func (l *liveRuns) release(key string, log *Log) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if h := l.held[key]; h != nil && h.log == log {
-		l.drop(key, h)
+		l.drop(h)
 	}
 }
 
 // dropHeld stops keeping the held logs that match; live.mu is held.
 func (l *liveRuns) dropHeld(match func(*heldRun) bool) {
-	for key, h := range l.held {
+	for _, h := range l.held {
 		if match(h) {
-			l.drop(key, h)
+			l.drop(h)
 		}
 	}
 }
 
 // drop stops keeping one held log; live.mu is held.
-func (l *liveRuns) drop(key string, h *heldRun) {
-	delete(l.held, key)
+func (l *liveRuns) drop(h *heldRun) {
+	delete(l.held, h.key)
+	l.heldOrder.Remove(h.place)
+	l.heldBytes -= h.size
+	if l.heldBy[h.owner] -= h.size; l.heldBy[h.owner] == 0 {
+		delete(l.heldBy, h.owner)
+	}
 	h.expiry.Stop()
 	h.log.Frames.release()
 }
@@ -243,11 +286,12 @@ func (eng *Engine) makeActive(s *threadSession, r *Run) {
 	s.Active = r
 }
 
-// queueChanged tells a chat's running reply its queue; live.mu is held. A
-// reply that has not started is told by its first state snapshot.
-func queueChanged(s *threadSession) {
+// queueChanged tells a chat's running reply how its queue changed; live.mu
+// is held. A reply that has not started is told by its first state
+// snapshot.
+func queueChanged(s *threadSession, change domain.StatePatch) {
 	if s.Active != nil && s.Active.running {
-		s.Active.out.emit(domain.StateDelta{Delta: []domain.StatePatch{{Op: "replace", Path: "/queue", Value: queueItems(s)}}})
+		s.Active.out.emit(domain.StateDelta{Delta: []domain.StatePatch{change}})
 	}
 }
 

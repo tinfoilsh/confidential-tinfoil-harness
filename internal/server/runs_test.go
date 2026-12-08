@@ -752,18 +752,71 @@ func TestADeviceChatDeletedAsItsReplyRunsIsNotKept(t *testing.T) {
 	}
 }
 
+// A device chat's reply stays kept once the stream that started it has been
+// sent to its end, which does not tell the harness that its client kept the
+// reply: an app that could not store it follows the run again. A turn that
+// waited behind a reply is kept as well, and leaves that reply kept, for a
+// client that knows only the run it saw start.
+func TestADeviceChatsReplyIsKeptAfterItsStreamEnds(t *testing.T) {
+	model, release := heldModel()
+	h, _, _ := testChatHarness(t, model)
+	t.Cleanup(release)
+	alice := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	first := localInput("", priorThread())
+	run, err := h.engine.AcceptTurn(context.Background(), alice, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](first))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	queued, err := h.engine.AcceptTurn(context.Background(), alice, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](localInput(api.Str(first["threadId"]), nil)))
+	if err != nil || !queued.Queued {
+		t.Fatalf("turn not queued: %v", err)
+	}
+	run.Log.Frames.Detach()
+	queued.Log.Frames.Detach()
+	release()
+	<-run.Finished
+	<-queued.Finished
+	returned := func(in api.Object, runID string) int {
+		t.Helper()
+		events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": in["threadId"], "runId": runID}, "alice"))
+		var metadata domain.RunMetadata
+		if json.Unmarshal(events[len(events)-1].Metadata, &metadata) != nil || metadata.Thread == nil {
+			t.Fatalf("following %s again ended with %s", runID, events[len(events)-1].Type)
+		}
+		return len(metadata.Thread.Messages)
+	}
+	if earlier, later := returned(first, run.Log.ID), returned(first, queued.Log.ID); earlier != 4 || later != 6 {
+		t.Fatalf("the reply a turn waited behind returned %d messages, and that turn's %d", earlier, later)
+	}
+	alone := localInput("", priorThread())
+	started := eventOfType(eventsIn(t, postRoute(h, "/v1/threads/turn", alone, "alice")), "RUN_STARTED")
+	if again := returned(alone, started.RunID); again != 4 {
+		t.Fatalf("the reply whose stream ended returned %d messages when followed again", again)
+	}
+}
+
+// endedUnread runs a turn of a new device chat of alice's whose client left
+// before its end, so its reply is kept for her, and names the run.
+func endedUnread(t *testing.T, h *harness) api.Object {
+	t.Helper()
+	in := localInput("", api.Object{"messages": []any{}})
+	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.Log.Frames.Detach()
+	<-run.Finished
+	return api.Object{"threadId": in["threadId"], "runId": run.Log.ID}
+}
+
 // A device chat its client deletes after its reply ended is dropped from
 // what the harness keeps, as every device chat is when the client deletes
 // them all. Neither touches storage, and another account's delete drops
 // nothing.
 func TestDeletingADeviceChatDropsTheReplyKeptOfIt(t *testing.T) {
 	h, rows, _ := testChatHarness(t, nil)
-	ended := func() api.Object {
-		t.Helper()
-		in := localInput("", api.Object{"messages": []any{}})
-		events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
-		return api.Object{"threadId": in["threadId"], "runId": events[0].RunID}
-	}
+	ended := func() api.Object { return endedUnread(t, h) }
 	followed := func(run api.Object) int {
 		t.Helper()
 		return postRoute(h, "/v1/threads/follow", run, "alice").Code
@@ -802,13 +855,7 @@ func TestDeletingADeviceChatDropsTheReplyKeptOfIt(t *testing.T) {
 // by name, and only stored chats by the account's favorites.
 func TestDeletingDeviceChatsKeepsTheRepliesOfThoseKept(t *testing.T) {
 	h, _, key := testChatHarness(t, nil)
-	ended := func() api.Object {
-		t.Helper()
-		in := localInput("", api.Object{"messages": []any{}})
-		events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
-		return api.Object{"threadId": in["threadId"], "runId": events[0].RunID}
-	}
-	kept, dropped := ended(), ended()
+	kept, dropped := endedUnread(t, h), endedUnread(t, h)
 	for _, refused := range []api.Object{
 		{"local": true, "keepPinned": true},
 		{"key": keyBase64(key), "keep": []any{kept["threadId"]}},

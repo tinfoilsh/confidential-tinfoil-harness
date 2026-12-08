@@ -55,13 +55,33 @@ type messageInput struct {
 	Timeline    []json.RawMessage `json:"timeline"`
 }
 
+// ThreadIDOf is the id a chat's JSON names it by, refused unless a row
+// could have it.
+func ThreadIDOf(data []byte) (string, error) {
+	var named api.IDRequest
+	json.Unmarshal(data, &named)
+	return named.ID, named.Validate()
+}
+
 // maxLocalMessages bounds the messages a client's thread may hold.
 const maxLocalMessages = 10000
 
 // MessageRoles are the roles a client's message may have.
 var MessageRoles = []string{"user", "assistant", CompactionRole}
 
+// CheckLocalSize refuses a client's chats, before anything is read of them,
+// when they hold more values together than one chat is read with.
+func CheckLocalSize(data []byte) error {
+	if api.Values(data) > MaxRecordValues {
+		return api.Err(413, "CONTEXT_TOO_LARGE", "The thread holds more than the harness reads")
+	}
+	return nil
+}
+
 func ValidateLocalThread(data []byte) error {
+	if err := CheckLocalSize(data); err != nil {
+		return err
+	}
 	var thread threadInput
 	if err := api.DecodeRequest(data, &thread); err != nil {
 		return err

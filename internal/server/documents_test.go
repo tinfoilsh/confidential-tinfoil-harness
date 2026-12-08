@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -129,6 +130,22 @@ func (s *shareStore) uploaded(id string) ([]byte, int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.shares[id], len(s.shares)
+}
+
+// A share holding more values than a record is read with, as its sharer
+// could upload, is refused when opened before it is read.
+func TestAShareTooLargeToReadIsRefusedWhenOpened(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	shares := fakeShares(t, h)
+	payload := []byte(`{"v":1,"title":"Large","messages":[{"role":"user","content":"hi","attachments":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}]}`)
+	ciphertext, key, err := seal.SealShare(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shares.shares["chat-1"] = ciphertext
+	if w := postRoute(h, "/v1/shares/open", api.Object{"shareId": "chat-1", "fragment": "v2:" + key}, ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RECORD_UNSUPPORTED") {
+		t.Fatalf("open: HTTP %d %.200s", w.Code, w.Body.String())
+	}
 }
 
 func TestPublicAttachmentPropagatesMissingBlob(t *testing.T) {
@@ -333,6 +350,29 @@ func continueInput(key auth.ContentKey, thread string) api.Object {
 	in := sendInput(key)
 	in["threadId"] = thread
 	return in
+}
+
+// A document the chat names, and a turn names twice again, is read back
+// from storage once for the turn, and shown wherever it is named.
+func TestADocumentNamedAgainIsReadBackOnce(t *testing.T) {
+	var prompt string
+	h, rows, key := testChatHarness(t, capturePrompt(&prompt))
+	id, blobKey := seedAttachment(rows, "alice", "chat-1", []byte(`{"textContent":"the quarterly numbers"}`))
+	storedThread(rows, "alice", "chat-1", api.Object{"id": id, "type": "document", "fileName": "report.pdf", "encryptionKey": blobKey})
+	var reads atomic.Int32
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path == "/api/sync/attachment-owner/"+id {
+			reads.Add(1)
+		}
+	}
+	rows.cp.Mu.Unlock()
+	in := continueInput(key, "chat-1")
+	in["attachments"] = []any{api.Object{"id": id}, api.Object{"id": id}}
+	eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+	if n := reads.Load(); n != 1 || strings.Count(prompt, "the quarterly numbers") != 3 {
+		t.Fatalf("the document was read %d times for a prompt of %q", n, prompt)
+	}
 }
 
 func TestOffloadedDocumentIsReadBackForEachTurn(t *testing.T) {

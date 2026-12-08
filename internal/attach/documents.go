@@ -184,26 +184,59 @@ func UnavailableDocument(a *domain.Attachment) string {
 	return "[The document " + cmp.Or(a.FileName, "attachment") + " is no longer available.]"
 }
 
-// HydrateDocuments reads offloaded documents into a working copy of a thread.
-// A document whose blob is gone is described as unavailable rather than
-// failing every later turn in its chat.
+// maxHydratedBytes bounds the documents a turn reads back for its prompt:
+// far more text and page images than a model's window holds.
+const maxHydratedBytes = 256 << 20
+
+// leftOutDocument stands in for a document that comes past maxHydratedBytes,
+// which is still stored.
+func leftOutDocument(a *domain.Attachment) string {
+	return "[The document " + cmp.Or(a.FileName, "attachment") + " was left out: the chat's later documents fill what one turn reads.]"
+}
+
+// Unread reports whether a document's text only stands in for content a turn
+// did not read back.
+func Unread(a *domain.Attachment) bool {
+	return a.TextContent == UnavailableDocument(a) || a.TextContent == leftOutDocument(a)
+}
+
+// HydrateDocuments reads offloaded documents into a working copy of a
+// thread, the latest messages' first, and each blob once however many
+// attachments name it. A document whose blob is gone is described as
+// unavailable, and one that comes past maxHydratedBytes as left out, rather
+// than failing every later turn in its chat.
 func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread) error {
-	return t.EachAttachment(func(a *domain.Attachment) error {
-		if a.IsImage() || a.HasContent() {
-			return nil
-		}
-		if a.StorageKey() == "" {
-			a.TextContent = UnavailableDocument(a)
-			return nil
-		}
-		if err := at.InflateDocument(ctx, p, a); err != nil {
-			if !Unreachable(err) {
-				return err
+	read, total := map[[2]string]DocumentBlob{}, 0
+	for i := len(t.Messages) - 1; i >= 0; i-- {
+		for j := range t.Messages[i].Attachments {
+			a := &t.Messages[i].Attachments[j]
+			if a.IsImage() || a.HasContent() {
+				continue
 			}
-			a.TextContent = UnavailableDocument(a)
+			blob := [2]string{a.ID, a.StorageKey()}
+			if content, ok := read[blob]; ok {
+				a.TextContent, a.Pages = content.TextContent, content.Pages
+				continue
+			}
+			if a.StorageKey() == "" {
+				a.TextContent = UnavailableDocument(a)
+				continue
+			}
+			if total > maxHydratedBytes {
+				a.TextContent = leftOutDocument(a)
+				continue
+			}
+			if err := at.InflateDocument(ctx, p, a); err != nil {
+				if !Unreachable(err) {
+					return err
+				}
+				a.TextContent = UnavailableDocument(a)
+			}
+			read[blob] = Content(a)
+			total += a.ContentSize()
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // InflateDocument reads a document's content from its blob into it.

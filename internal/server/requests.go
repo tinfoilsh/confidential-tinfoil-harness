@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
@@ -57,6 +58,9 @@ type updateThreadRequest struct {
 func (in *updateThreadRequest) Validate() error {
 	if in.Local && (in.Pinned != nil || in.ProjectID.Set) {
 		return api.Err(400, "BAD_REQUEST", "Pins and projects require cloud storage")
+	}
+	if in.Title != nil && utf8.RuneCountInString(*in.Title) > domain.MaxTitleLength {
+		return api.Err(400, "BAD_REQUEST", "The title is too long")
 	}
 	return cmp.Or(in.ProjectID.Check("projectId"), in.PresetID.Check("presetId"), api.RequireID("id", in.ID), in.ThreadSource.Validate())
 }

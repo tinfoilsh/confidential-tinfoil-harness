@@ -281,6 +281,14 @@ func (a *Authenticator) mintedWorkspace(userID string, token Secret) (string, bo
 	return claims.Org, true
 }
 
+// HoldsChatToken reports whether a signed-in caller's request carries a chat
+// token the control plane minted for them, in the workspace they act in,
+// expired or not: one a subscriber's client holds, at their hourly cap too.
+func (a *Authenticator) HoldsChatToken(p *Principal) bool {
+	org, ok := a.mintedWorkspace(p.ID, p.InferenceKey)
+	return ok && !p.Anonymous && org == p.Org
+}
+
 // chatTokenClaimChecks hold a chat token's registered claims to the control
 // plane's issuing it for inference, with an expiry, and not after now.
 func (a *Authenticator) chatTokenClaimChecks() []jwt.ParserOption {

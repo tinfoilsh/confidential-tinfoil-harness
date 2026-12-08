@@ -133,6 +133,44 @@ func TestLocalTurnFieldsAreRefusedOutsideLocalThreads(t *testing.T) {
 	}
 }
 
+// A device chat holding more values than a record is read with is refused
+// before it is read, on every route that takes one: here a message whose
+// attachments are that many empty objects, each of which the reader would
+// make a whole attachment of.
+func TestADeviceChatTooLargeToReadIsRefusedOnEveryRoute(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	id := domain.RowID()
+	chat := json.RawMessage(`{"id":"` + id + `","title":"Large","messages":[{"id":"m","role":"user","content":"hi","attachments":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}]}`)
+	turn := localInput(id, nil)
+	turn["thread"] = chat
+	// Chats that each hold two thirds of what one may, an attachment being
+	// two values, are refused together in one batch.
+	smaller := func() json.RawMessage {
+		return json.RawMessage(`{"id":"` + domain.RowID() + `","title":"Smaller","messages":[{"id":"m","role":"user","content":"hi","attachments":[` + strings.Repeat("{},", domain.MaxRecordValues/3) + `{}]}]}`)
+	}
+	for _, tc := range []struct {
+		path string
+		in   api.Object
+		user string
+	}{
+		{"/v1/threads/upgrade", api.Object{"threads": []any{chat}}, ""},
+		{"/v1/threads/upgrade", api.Object{"threads": []any{smaller(), smaller()}}, ""},
+		{"/v1/threads/update", api.Object{"local": true, "thread": chat, "id": id, "title": "Renamed"}, ""},
+		{"/v1/threads/fork", api.Object{"local": true, "thread": chat, "threadId": id, "messageId": "m"}, ""},
+		{"/v1/threads/turn", turn, ""},
+		{"/v1/speech", api.Object{"local": true, "thread": chat, "threadId": id, "messageId": "m"}, ""},
+		{"/v1/threads/share", api.Object{"local": true, "thread": chat, "threadId": id}, "alice"},
+		{"/v1/threads/import", api.Object{"key": keyBase64(key), "threadId": id, "thread": chat}, "alice"},
+	} {
+		if w := postRoute(h, tc.path, tc.in, tc.user); w.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w.Body.String(), "CONTEXT_TOO_LARGE") {
+			t.Errorf("%s: HTTP %d %.200s", tc.path, w.Code, w.Body.String())
+		}
+	}
+	if w := archiveRoute(h, "/v1/export", "", optionsPart(api.Object{"format": "conversations"}), formPart{name: "thread", data: chat}); w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("/v1/export: HTTP %d %.200s", w.Code, w.Body.String())
+	}
+}
+
 func TestLocalTitleIsGeneratedWithoutStorage(t *testing.T) {
 	h, rows, _ := testChatHarness(t, nil)
 	h.summarizeWith(func(string, string) (string, error) { return "\"Local title\"", nil })

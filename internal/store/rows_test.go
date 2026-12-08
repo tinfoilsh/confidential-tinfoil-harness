@@ -735,6 +735,15 @@ func TestPushMapsWhatTheControlPlaneRefuses(t *testing.T) {
 	if _, err := h.rows.Push(ctx, h.p, h.key, "chat", &domain.StoredRow{ID: "huge", Data: append([]byte(`{"pad":"`), make([]byte, seal.MaxPlaintextBytes)...)}, "huge"); codeOf(err) != "THREAD_TOO_LARGE" {
 		t.Fatalf("an oversized push: %v, want THREAD_TOO_LARGE", err)
 	}
+	// A chat the harness could not read back is kept as it was stored.
+	h.push(t, "chat", "grown", `{"id":"grown","messages":[]}`)
+	grown := []byte(`{"id":"grown","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`)
+	if _, err := h.rows.Push(ctx, h.p, h.key, "chat", &domain.StoredRow{ID: "grown", ETag: "1", Data: grown}, "grown"); codeOf(err) != "THREAD_TOO_LARGE" {
+		t.Fatalf("a push of more values than a record is read with: %v, want THREAD_TOO_LARGE", err)
+	}
+	if rows, _, err := h.rows.Pull(ctx, h.p, h.key, "chat", []string{"grown"}); err != nil || len(rows) != 1 || rows[0].ETag != "1" {
+		t.Fatalf("the chat that could not grow: rows=%+v err=%v, want it as first stored", rows, err)
+	}
 	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
