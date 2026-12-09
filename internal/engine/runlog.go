@@ -1,9 +1,13 @@
 package engine
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"time"
+
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 )
 
 const (
@@ -36,6 +40,25 @@ func runBudget(research bool) time.Duration {
 		return researchTimeout
 	}
 	return RunTimeout
+}
+
+// errRunTimeout ends a run whose time ran out before its turn was done. Its
+// client carries a longer task on with a new turn.
+var errRunTimeout = api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", "The reply ran out of time")
+
+// runContext is what a run carries out its turn under: done once the run is
+// stopped, or once its time runs out.
+func runContext(stopped context.Context, research bool) (context.Context, context.CancelFunc) {
+	return context.WithTimeoutCause(stopped, runBudget(research), errRunTimeout)
+}
+
+// endedWith is what a run ends with: errRunTimeout for one its time ran out
+// on, whatever its turn was cut short with.
+func endedWith(ctx context.Context, err error) error {
+	if err != nil && errors.Is(context.Cause(ctx), errRunTimeout) {
+		return errRunTimeout
+	}
+	return err
 }
 
 var ErrDone = errors.New("run finished")

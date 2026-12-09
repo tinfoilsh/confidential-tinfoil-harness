@@ -298,7 +298,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	titlePrincipal := *r.Principal
 	eng.Live.working.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := context.WithTimeout(r.stopped, runBudget(request.research))
+	runCtx, cancel := runContext(r.stopped, request.research)
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
@@ -335,6 +335,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		} else {
 			runErr = eng.loop(runCtx, r.out, request, model)
 		}
+		runErr = endedWith(runCtx, runErr)
 	}()
 	return nil
 }
