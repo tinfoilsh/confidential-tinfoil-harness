@@ -55,7 +55,7 @@ func TestAFlaggedChatTakesNoTurns(t *testing.T) {
 		modelCalls.Add(1)
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
 	})
-	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cp := httptest.NewServer(trading(func(w http.ResponseWriter, r *http.Request) {
 		// The flags are asked for as the harness, for the user it verified:
 		// a queued turn's Clerk session has expired by the time it starts.
 		if r.URL.Path != controlplane.SafeguardFlagsPath || r.Header.Get(controlplane.HeaderServiceSecret) != testStorageSecret || r.Header.Get(controlplane.HeaderClerkUserID) != "alice" || r.Header.Get("Authorization") != "" {

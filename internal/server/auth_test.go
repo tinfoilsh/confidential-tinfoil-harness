@@ -457,7 +457,7 @@ func TestOnlyChatTokenAndAPIKeyChatsAreScreened(t *testing.T) {
 		local    bool
 		screened string // the credential the sidecar is sent, if any
 	}{
-		"subscriber": {func(r *http.Request) { signIn(r, "alice") }, false, chatTokenOf("alice")},
+		"subscriber": {func(r *http.Request) { signIn(r, "alice") }, false, tradedTokenOf(chatTokenOf("alice"))},
 		"signed-in free key": {func(r *http.Request) {
 			signIn(r, "alice")
 			r.Header.Set(auth.InferenceKeyHeader, "free_anonymous-key")
@@ -499,7 +499,7 @@ func TestChatTokensAreVerified(t *testing.T) {
 		return func(_ map[string]any, claims jwt.MapClaims) { claims[name] = value }
 	}
 	_, forger, _ := ed25519.GenerateKey(rand.Reader)
-	forged, _ := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{"iss": testChatIssuer, "sub": "alice", "aud": auth.ChatTokenAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope,
+	forged, _ := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{"iss": testChatIssuer, "sub": "alice", "aud": auth.ChatServiceAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope,
 		"product": auth.ChatTokenProduct, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": "forged"}).SignedString(forger)
 	turn := func(credential string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/v1/threads/turn", bytes.NewReader(api.Raw(sendInput(key))))
@@ -516,6 +516,7 @@ func TestChatTokensAreVerified(t *testing.T) {
 		"another client's":            mintChatToken("alice", claim("client_id", "third-party-app")),
 		"another product's":           mintChatToken("alice", claim("product", "api")),
 		"another audience's":          mintChatToken("alice", claim("aud", "https://example.com")),
+		"one addressed to inference":  issuedChatToken("alice", nil),
 		"another issuer's":            mintChatToken("alice", claim("iss", "https://evil.example")),
 		"expired":                     mintChatToken("alice", claim("exp", time.Now().Add(-time.Hour).Unix())),
 		"without the inference scope": mintChatToken("alice", claim("scope", "openid")),

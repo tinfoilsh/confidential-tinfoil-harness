@@ -48,15 +48,12 @@ func (s *Store) InferenceToken(ctx context.Context, userID, held string) (string
 var errSubscriptionRequired = api.Err(403, "SUBSCRIPTION_REQUIRED", "This needs a Tinfoil Chat subscription")
 
 // RequireSubscription refuses a caller whose request carries no chat token
-// the control plane minted for them. A token that has expired, as a
-// subscriber's does at their hourly cap, is renewed, which the control plane
-// refuses once the subscription has ended.
+// the control plane minted for them. The token is renewed, expired or not,
+// as a subscriber's is at their hourly cap, which the control plane refuses
+// once the subscription has ended.
 func (s *Store) RequireSubscription(ctx context.Context, authenticator *auth.Authenticator, p *auth.Principal) error {
 	if !authenticator.HoldsChatToken(p) {
 		return errSubscriptionRequired
-	}
-	if _, err := authenticator.ChatCredential(p.ID, p.Org, p.InferenceKey); err == nil {
-		return nil
 	}
 	_, err := s.Controlplane.RenewChatToken(ctx, p.ID, string(p.InferenceKey))
 	var refused *controlplane.Error

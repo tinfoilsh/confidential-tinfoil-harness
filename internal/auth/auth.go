@@ -300,7 +300,7 @@ func (a *Authenticator) mintedWorkspace(userID string, token Secret) (string, bo
 	}
 	// Every claim is held to what it was when the token expired, which lets
 	// go of its expiry alone.
-	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(ChatTokenAudience, ChatServiceAudience), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
+	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(ChatServiceAudience), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
 	if asExpired.Validate(claims) != nil || !mintedFor(parsed, &claims, userID, claims.Org) {
 		return "", false
 	}
@@ -460,9 +460,9 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 }
 
 // inference is the credential a caller's model calls carry: a signed-out
-// caller's free key or API key, or the chat token or free key a signed-in
-// client minted, with a chat token addressed to this service traded for one
-// addressed to inference.
+// caller's free key or API key, the free key a signed-in client minted, or
+// the one addressed to inference that its chat token, addressed to this
+// service, is traded for.
 func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential, error) {
 	switch {
 	case p.InferenceKey == "" && p.Anonymous:
@@ -472,12 +472,8 @@ func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential
 	case p.Anonymous || strings.HasPrefix(string(p.InferenceKey), "free_"):
 		return a.issuedKey(ctx, p)
 	}
-	claims, err := a.chatClaims(p.ID, p.Org, p.InferenceKey, ChatTokenAudience, ChatServiceAudience)
-	if err != nil {
+	if _, err := a.chatClaims(p.ID, p.Org, p.InferenceKey, ChatServiceAudience); err != nil {
 		return Credential{}, err
-	}
-	if slices.Contains(claims.Audience, ChatTokenAudience) {
-		return chatCredential(p.InferenceKey, claims), nil
 	}
 	return a.tradedCredential(ctx, p)
 }

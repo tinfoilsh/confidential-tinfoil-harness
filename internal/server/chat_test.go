@@ -338,6 +338,7 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 		}
 		return key, nil
 	}
+	storage.RenewChatToken = renewChatToken
 	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/sync/") || strings.HasPrefix(r.URL.Path, "/api/storage/") {
 			storage.ServeHTTP(w, r)
@@ -422,10 +423,43 @@ func chatTokenOf(user string) string {
 	return token.(string)
 }
 
-// mintChatToken signs a chat token for user, with edit changing its header
-// or claims.
+var testTradedTokens sync.Map
+
+// tradedTokenOf is the chat token addressed to inference that the tests'
+// control plane trades or renews held for, with held's user, workspace and
+// billing.
+func tradedTokenOf(held string) string {
+	if token, ok := testTradedTokens.Load(held); ok {
+		return token.(string)
+	}
+	claims := jwt.MapClaims{}
+	jwt.NewParser().ParseUnverified(held, claims)
+	token, _ := testTradedTokens.LoadOrStore(held, issuedChatToken(api.Str(claims["sub"]), func(_ map[string]any, traded jwt.MapClaims) {
+		for _, claim := range []string{"org", "billing"} {
+			if value, ok := claims[claim]; ok {
+				traded[claim] = value
+			}
+		}
+	}))
+	return token.(string)
+}
+
+// issuedChatToken signs a chat token for user addressed to inference, as the
+// control plane issues the harness one in trade for or renewal of a
+// client's, with edit changing its header or claims.
+func issuedChatToken(user string, edit func(header map[string]any, claims jwt.MapClaims)) string {
+	return mintChatToken(user, func(header map[string]any, claims jwt.MapClaims) {
+		claims["aud"] = auth.ChatTokenAudience
+		if edit != nil {
+			edit(header, claims)
+		}
+	})
+}
+
+// mintChatToken signs a chat token for user, addressed to the harness as a
+// client's is, with edit changing its header or claims.
 func mintChatToken(user string, edit func(header map[string]any, claims jwt.MapClaims)) string {
-	claims := jwt.MapClaims{"iss": testChatIssuer, "sub": user, "aud": auth.ChatTokenAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope, "product": auth.ChatTokenProduct,
+	claims := jwt.MapClaims{"iss": testChatIssuer, "sub": user, "aud": auth.ChatServiceAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope, "product": auth.ChatTokenProduct,
 		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": uuid.NewString()}
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 	token.Header["typ"] = auth.ChatTokenType
@@ -447,7 +481,7 @@ func creditsChatToken(user string) string {
 
 // chatCredential is the credential a turn from user's client carries.
 func chatCredential(user string) auth.Credential {
-	return auth.Credential{Key: auth.Secret(chatTokenOf(user)), Expires: api.Now().Add(time.Hour), FirstParty: true}
+	return auth.Credential{Key: auth.Secret(tradedTokenOf(chatTokenOf(user))), Expires: api.Now().Add(time.Hour), FirstParty: true}
 }
 
 // signIn sends a request as user, with the chat token its client minted, or
@@ -462,6 +496,38 @@ func signIn(r *http.Request, user string) {
 	}
 	r.Header.Set("Authorization", "Bearer clerk-"+user)
 	r.Header.Set(auth.InferenceKeyHeader, chatTokenOf(user))
+}
+
+// renewChatToken answers a trade or renewal of the chat token held for user
+// as the tests' control plane does: with tradedTokenOf(held), or refused as
+// not issued to user.
+func renewChatToken(user, held string) (string, *controlplane.Error) {
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(held, claims); err != nil || api.Str(claims["sub"]) != user {
+		return "", &controlplane.Error{StatusCode: http.StatusBadRequest}
+	}
+	return tradedTokenOf(held), nil
+}
+
+// trading is a control plane that trades and renews chat tokens as the
+// tests' control plane does and answers everything else with handler.
+func trading(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != controlplane.ChatTokenPath {
+			handler(w, r)
+			return
+		}
+		var in struct {
+			Token string `json:"token"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		token, refused := renewChatToken(r.Header.Get(controlplane.HeaderClerkUserID), in.Token)
+		if refused != nil {
+			w.WriteHeader(refused.StatusCode)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"key": token})
+	}
 }
 
 // unflagged is a control plane that lists no safeguard flags and answers
@@ -625,7 +691,7 @@ func eventsIn(t *testing.T, w *httptest.ResponseRecorder) []event {
 
 func TestManagedTurnStoresV2AndKeepsKeyOutOfEvents(t *testing.T) {
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+chatTokenOf("alice") {
+		if r.Header.Get("Authorization") != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
 			t.Error("did not forward inference credential")
 		}
 		var payload api.Object
@@ -2120,6 +2186,10 @@ func TestWebSearchIsBilledOnlyToAPIKeysAndCredits(t *testing.T) {
 				t.Fatalf("the enclave saw %d calls", len(calls))
 			}
 			run := <-modelContexts
+			carried := tc.key
+			if tc.signedIn {
+				carried = tradedTokenOf(tc.key)
+			}
 			for _, call := range calls {
 				usage, ok, err := usagereporting.FromHeaders(call.header, "test-usage-secret", time.Now(), time.Minute)
 				if err != nil || !ok {
@@ -2128,7 +2198,7 @@ func TestWebSearchIsBilledOnlyToAPIKeysAndCredits(t *testing.T) {
 				if usage.BillCustomerRequest != tc.billed {
 					t.Fatalf("search was billed %v: %+v", usage.BillCustomerRequest, usage)
 				}
-				if usage.ContextID != run || usage.RootRequestID != run || usage.ParentService != "harness" || usage.Depth != 1 || usage.APIKeyHash != usagereporting.HashAPIKey(tc.key) {
+				if usage.ContextID != run || usage.RootRequestID != run || usage.ParentService != "harness" || usage.Depth != 1 || usage.APIKeyHash != usagereporting.HashAPIKey(carried) {
 					t.Fatalf("search lost the run's identity: %+v", usage)
 				}
 				// Usage headers leave the enclave; the run id admits followers.
@@ -2365,7 +2435,7 @@ func TestACompletedFirstPartyChatIsScreenedOnce(t *testing.T) {
 					t.Fatalf("an ask stored %d rows", len(rows.rows))
 				}
 			}
-			if len(got) != 1 || got[0].Credential != chatTokenOf("alice") || got[0].ConversationID != conversation {
+			if len(got) != 1 || got[0].Credential != tradedTokenOf(chatTokenOf("alice")) || got[0].ConversationID != conversation {
 				t.Fatalf("the sidecar received %+v", got)
 			}
 			messages := got[0].Messages

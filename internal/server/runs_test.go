@@ -153,7 +153,7 @@ func TestAChatDeletedAsItsTurnStartsStaysDeleted(t *testing.T) {
 		// The turn's flag lookup is held while the chat is deleted.
 		asked, answer := make(chan struct{}), make(chan struct{})
 		var once sync.Once
-		cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cp := httptest.NewServer(trading(func(w http.ResponseWriter, r *http.Request) {
 			once.Do(func() {
 				close(asked)
 				<-answer
@@ -494,9 +494,13 @@ func TestARetriedRequestFollowsItsRunOrIsAlreadyApplied(t *testing.T) {
 	model, release := heldModel()
 	h, rows, key := testChatHarness(t, model)
 	t.Cleanup(release)
-	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice", InferenceKey: auth.Secret(chatTokenOf("alice"))}
 	in := sendInput(key)
-	run, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+	credential, err := h.auth.Inference(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := h.engine.AcceptTurn(context.Background(), p, credential, key, requestOf[engine.TurnRequest](in))
 	if err != nil {
 		t.Fatal(err)
 	}

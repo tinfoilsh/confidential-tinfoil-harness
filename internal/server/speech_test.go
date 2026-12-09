@@ -46,7 +46,7 @@ func TestSpeechStreamsTheRoutersAudio(t *testing.T) {
 		in         api.Object
 	}{
 		{"", "Bearer free_anonymous-key", api.Object{"text": "  Hello there.  "}},
-		{"alice", "Bearer " + chatTokenOf("alice"), api.Object{"text": "Hello there."}},
+		{"alice", "Bearer " + tradedTokenOf(chatTokenOf("alice")), api.Object{"text": "Hello there."}},
 	} {
 		response := postRoute(h, "/v1/speech", tc.in, tc.user)
 		if response.Code != 200 || response.Header().Get("Content-Type") != "audio/pcm" || response.Header().Get("Cache-Control") != "no-store" || !bytes.Equal(response.Body.Bytes(), pcm) {
@@ -449,7 +449,7 @@ func TestSpeechThatFailsPartwayEndsIncomplete(t *testing.T) {
 // reply is read, and a piece it refuses is asked for again with the token
 // the control plane renews it into, so the reply is read to its end.
 func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
-	held, renewed := chatTokenOf("alice"), mintChatToken("alice", nil)
+	held, renewed := chatTokenOf("alice"), issuedChatToken("alice", nil)
 	var mu sync.Mutex
 	var spoken []string
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
