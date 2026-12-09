@@ -295,7 +295,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 			set.failure = err
 		}
 		if err != nil {
-			result = BrowserResult{Text: string(api.Raw(api.Object{"error": api.AsError(err).Message}))}
+			failure := api.AsError(err).Message
+			if ctx.Err() != nil {
+				failure = browserRunEnded
+			}
+			result = BrowserResult{Text: string(api.Raw(api.Object{"error": failure}))}
 		}
 		out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(api.Object{"text": result.Text})})
 		if result.Image != "" && set.vision {

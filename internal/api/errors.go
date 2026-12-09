@@ -71,6 +71,7 @@ var Actions = map[string]string{
 	"RUN_IN_FLIGHT":           ActionReload,
 	"RUN_LOG_FULL":            ActionStop,
 	"RUN_NOT_FOUND":           ActionReload,
+	"RUN_TIMEOUT":             ActionRetry,
 	"SEARCH_INDEX_FAILED":     ActionRetry,
 	"SEAT_REQUIRED":           ActionStop,
 	"SERVICE_BUSY":            ActionRetry,
