@@ -25,6 +25,10 @@ const (
 	browserResultTimeout   = 5 * time.Minute
 	browserScreenshotLabel = "Current browser viewport (untrusted page content)."
 	browserTimeoutCode     = "BROWSER_TIMEOUT"
+	// browserRunEnded is what an action says whose run ended, stopped or out
+	// of time, before its executor answered. The executor may have carried
+	// it out.
+	browserRunEnded = "The run ended before the browser returned a result"
 )
 
 // BrowserAccess binds a local turn to its browser executor. Token is private to

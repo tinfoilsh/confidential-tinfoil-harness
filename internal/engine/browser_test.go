@@ -45,3 +45,33 @@ func TestBrowserTimeoutDoesNotDispatchTheRestOfTheBatch(t *testing.T) {
 		}
 	})
 }
+
+// A run stopped while its browser action is pending says so of the action.
+func TestARunEndedDuringABrowserActionSaysWhy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		out := &Stream{Run: NewLog("run")}
+		set := &Toolset{browser: newBrowserSession(&BrowserAccess{ExecutorID: "executor", Token: "token"})}
+		go func() {
+			synctest.Wait()
+			stop()
+		}()
+		execute(ctx, out, set, []ToolCall{{ID: "wait", Name: domain.BrowserTool, Args: `{"action":"wait","tabId":1}`}})
+		_, frames, _, _, _, done := out.Run.Frames.Read(0)
+		defer done()
+		var result domain.ToolCallResult
+		for _, frame := range frames {
+			var event struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(frame, &event) == nil && event.Type == "TOOL_CALL_RESULT" {
+				json.Unmarshal(frame, &result)
+			}
+		}
+		want := api.Raw(api.Object{"text": string(api.Raw(api.Object{"error": browserRunEnded}))})
+		if result.ToolCallID != "wait" || string(result.Content) != string(want) {
+			t.Fatalf("the pending action answered %+v", result)
+		}
+	})
+}
