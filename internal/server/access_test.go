@@ -64,45 +64,40 @@ func turnWith(h *harness, in api.Object, token string) *httptest.ResponseRecorde
 }
 
 // A signed-out caller's free key is traded at the control plane for the key
-// the enclaves accept, which the model is asked with instead. The app's own
-// key is carried only when the control plane knows no trade for it, as for a
-// key issued before apps had keys of their own.
+// the enclaves accept, which the model is asked with instead. A key the
+// control plane knows no trade for, as one expired at the end of its day, is
+// refused as its client's cue to fetch another, before any model is asked.
 func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		trade   func(key string) (string, *controlplane.Error)
-		carried string
-	}{
-		{"traded", func(key string) (string, *controlplane.Error) {
-			if key != "free_anonymous-key" {
+	var mu sync.Mutex
+	var presented []string
+	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		presented = append(presented, r.Header.Get("Authorization"))
+		mu.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	trade := func(known bool) {
+		rows.cp.Mu.Lock()
+		defer rows.cp.Mu.Unlock()
+		rows.cp.TradeFreeKey = func(key string) (string, *controlplane.Error) {
+			if !known || key != "free_anonymous-key" {
 				return "", &controlplane.Error{StatusCode: http.StatusNotFound}
 			}
 			return "free_enclave-key", nil
-		}, "free_enclave-key"},
-		{"issued before apps had keys of their own", func(string) (string, *controlplane.Error) {
-			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
-		}, "free_anonymous-key"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var presented []string
-			h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				presented = append(presented, r.Header.Get("Authorization"))
-				mu.Unlock()
-				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
-			})
-			rows.cp.Mu.Lock()
-			rows.cp.TradeFreeKey = tc.trade
-			rows.cp.Mu.Unlock()
-			events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), ""))
-			if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
-				t.Fatalf("the run ended with %+v", last)
-			}
-			if !reflect.DeepEqual(presented, []string{"Bearer " + tc.carried}) {
-				t.Fatalf("the model was asked %d times, not once with %s", len(presented), tc.carried)
-			}
-		})
+		}
+	}
+	trade(true)
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), ""))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
+		t.Fatalf("the run ended with %+v", last)
+	}
+	if !reflect.DeepEqual(presented, []string{"Bearer free_enclave-key"}) {
+		t.Fatalf("the model was asked %d times, not once with the traded key", len(presented))
+	}
+	trade(false)
+	w := postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), "")
+	if refused := refusalOf(w); w.Code != http.StatusUnauthorized || refused.Code != "UNAUTHENTICATED" || len(presented) != 1 {
+		t.Fatalf("a key with no trade was answered HTTP %d %s after %d model calls", w.Code, refused.Code, len(presented))
 	}
 }
 
@@ -135,7 +130,10 @@ func TestASpentFreeKeyIsRefusedBeforeAnyModelIsAsked(t *testing.T) {
 // starts with, has the control plane renew it before it asks the model,
 // which never sees the expired one.
 func TestARunRenewsAnExpiredChatTokenBeforeItAsksTheModel(t *testing.T) {
-	expired, renewed := chatTokenExpiring(-10*time.Second), mintChatToken("alice", nil)
+	expired, renewed := chatTokenExpiring(-10*time.Second), issuedChatToken("alice", nil)
+	// The client's token is traded for one that has expired too, as a queued
+	// turn's has when it starts.
+	traded := issuedChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) { claims["exp"] = time.Now().Add(-10 * time.Second).Unix() })
 	var mu sync.Mutex
 	var presented []string
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -144,7 +142,13 @@ func TestARunRenewsAnExpiredChatTokenBeforeItAsksTheModel(t *testing.T) {
 		mu.Unlock()
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 	})
-	asked := renewing(rows, func() (string, *controlplane.Error) { return renewed, nil })
+	var calls atomic.Int32
+	asked := renewing(rows, func() (string, *controlplane.Error) {
+		if calls.Add(1) == 1 {
+			return traded, nil
+		}
+		return renewed, nil
+	})
 	events := eventsIn(t, turnWith(h, sendInput(key), expired))
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
 		t.Fatalf("the run ended with %+v", last)
@@ -152,8 +156,8 @@ func TestARunRenewsAnExpiredChatTokenBeforeItAsksTheModel(t *testing.T) {
 	if !reflect.DeepEqual(presented, []string{"Bearer " + renewed}) {
 		t.Fatalf("the model was asked %d times, not once with the renewed token", len(presented))
 	}
-	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", expired}}) {
-		t.Fatalf("the control plane was asked for %d renewals, not one of the run's own token for its user", len(got))
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", expired}, {"alice", traded}}) {
+		t.Fatalf("the control plane was asked for %d renewals, not a trade of the client's token and a renewal of the run's", len(got))
 	}
 }
 
@@ -167,7 +171,7 @@ func harnessChatToken() string {
 // plane for one addressed to inference, which the model is asked with; the
 // client's never leaves the harness. A later request reuses the trade.
 func TestAChatTokenForTheHarnessIsTradedForOneTheModelAccepts(t *testing.T) {
-	held, traded := harnessChatToken(), mintChatToken("alice", nil)
+	held, traded := harnessChatToken(), issuedChatToken("alice", nil)
 	var mu sync.Mutex
 	var presented []string
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -211,7 +215,7 @@ func TestARefusedTradeRefusesTheTurnBeforeTheModelIsAsked(t *testing.T) {
 func TestARefusedChatTokenIsRenewedAndTheTurnAskedAgain(t *testing.T) {
 	for _, rejectAgain := range []bool{false, true} {
 		t.Run(strconv.FormatBool(rejectAgain), func(t *testing.T) {
-			held, renewed := chatTokenExpiring(10*time.Minute), mintChatToken("alice", nil)
+			held, traded, renewed := chatTokenExpiring(10*time.Minute), issuedChatToken("alice", nil), issuedChatToken("alice", nil)
 			var modelCalls atomic.Int32
 			var original []byte
 			h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -228,12 +232,18 @@ func TestARefusedChatTokenIsRenewedAndTheTurnAskedAgain(t *testing.T) {
 				}
 				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 			})
-			asked := renewing(rows, func() (string, *controlplane.Error) { return renewed, nil })
+			var calls atomic.Int32
+			asked := renewing(rows, func() (string, *controlplane.Error) {
+				if calls.Add(1) == 1 {
+					return traded, nil
+				}
+				return renewed, nil
+			})
 			events := eventsIn(t, turnWith(h, sendInput(key), held))
 			if modelCalls.Load() != 2 {
 				t.Fatalf("the model was asked %d times", modelCalls.Load())
 			}
-			if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
+			if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}, {"alice", traded}}) {
 				t.Fatalf("the control plane was asked for %d renewals", len(got))
 			}
 			last := events[len(events)-1]
@@ -267,7 +277,14 @@ func TestARunWhoseChatAccessIsNotRenewedSaysWhy(t *testing.T) {
 				modelCalls.Add(1)
 				w.WriteHeader(http.StatusUnauthorized)
 			})
-			renewing(rows, func() (string, *controlplane.Error) { return "", &controlplane.Error{StatusCode: tc.refused} })
+			// The client's token is traded, and the traded one's renewal refused.
+			var calls atomic.Int32
+			renewing(rows, func() (string, *controlplane.Error) {
+				if calls.Add(1) == 1 {
+					return issuedChatToken("alice", nil), nil
+				}
+				return "", &controlplane.Error{StatusCode: tc.refused}
+			})
 			events := eventsIn(t, turnWith(h, sendInput(key), chatTokenExpiring(10*time.Minute)))
 			if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != "UPSTREAM_REFUSED" || last.Message != tc.message || last.Action != tc.action {
 				t.Fatalf("the run ended with %s %s %q, to %s", last.Type, last.Code, last.Message, last.Action)
@@ -287,16 +304,21 @@ func TestARunWhoseCreditsCanNoLongerPayEndsWithTheirQuota(t *testing.T) {
 		modelCalls.Add(1)
 		w.WriteHeader(http.StatusUnauthorized)
 	})
+	held := creditsChatToken("alice")
+	traded := tradedTokenOf(held)
+	var calls atomic.Int32
 	asked := renewing(rows, func() (string, *controlplane.Error) {
+		if calls.Add(1) == 1 {
+			return traded, nil
+		}
 		return "", &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatCreditsUnavailable}
 	})
-	held := creditsChatToken("alice")
 	events := eventsIn(t, turnWith(h, sendInput(key), held))
 	if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != "QUOTA_EXHAUSTED" || last.Kind != "credits" || last.Action != api.ActionStop {
 		t.Fatalf("the run ended with %s %s of kind %q, to %s", last.Type, last.Code, last.Kind, last.Action)
 	}
-	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
-		t.Fatalf("the control plane was asked for %d renewals, not one of the run's own token", len(got))
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}, {"alice", traded}}) {
+		t.Fatalf("the control plane was asked for %d renewals, not a trade of the client's token and a renewal of the run's", len(got))
 	}
 	if modelCalls.Load() != 1 {
 		t.Fatalf("the model was asked %d times", modelCalls.Load())
@@ -307,11 +329,11 @@ func TestARunWhoseCreditsCanNoLongerPayEndsWithTheirQuota(t *testing.T) {
 // writing its turn is sent again with the renewed one, so the model reads
 // its results and the run's search session goes on.
 func TestASearchRefusedForAnExpiredTokenIsSentAgainWithTheNextOne(t *testing.T) {
-	held, renewed := chatTokenExpiring(10*time.Minute), mintChatToken("alice", nil)
+	held, traded, renewed := chatTokenExpiring(10*time.Minute), issuedChatToken("alice", nil), issuedChatToken("alice", nil)
 	var expired atomic.Bool
 	enclave := serveWebsearchBehind(t, func(enclave http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if expired.Load() && r.Header.Get("Authorization") == "Bearer "+held {
+			if expired.Load() && r.Header.Get("Authorization") == "Bearer "+traded {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -326,7 +348,13 @@ func TestASearchRefusedForAnExpiredTokenIsSentAgainWithTheNextOne(t *testing.T) 
 		answer(w, r)
 		expired.Store(true)
 	})
-	asked := renewing(rows, func() (string, *controlplane.Error) { return renewed, nil })
+	var calls atomic.Int32
+	asked := renewing(rows, func() (string, *controlplane.Error) {
+		if calls.Add(1) == 1 {
+			return traded, nil
+		}
+		return renewed, nil
+	})
 	events := eventsIn(t, turnWith(h, searchInput(key), held))
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
 		t.Fatalf("the run ended with %+v", last)
@@ -334,11 +362,11 @@ func TestASearchRefusedForAnExpiredTokenIsSentAgainWithTheNextOne(t *testing.T) 
 	if read := toolMessage(<-sent, "search-call"); !strings.Contains(read, "High tide is at noon.") {
 		t.Fatalf("the model read %q of its search", read)
 	}
-	calls := enclave.list()
-	if len(calls) != 1 || calls[0].header.Get("Authorization") != "Bearer "+renewed {
-		t.Fatalf("the enclave ran %d searches, not one under the renewed token", len(calls))
+	searches := enclave.list()
+	if len(searches) != 1 || searches[0].header.Get("Authorization") != "Bearer "+renewed {
+		t.Fatalf("the enclave ran %d searches, not one under the renewed token", len(searches))
 	}
-	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}, {"alice", traded}}) {
 		t.Fatalf("the control plane was asked for %d renewals", len(got))
 	}
 }

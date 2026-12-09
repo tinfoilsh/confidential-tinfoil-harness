@@ -46,7 +46,7 @@ func TestSpeechStreamsTheRoutersAudio(t *testing.T) {
 		in         api.Object
 	}{
 		{"", "Bearer free_anonymous-key", api.Object{"text": "  Hello there.  "}},
-		{"alice", "Bearer " + chatTokenOf("alice"), api.Object{"text": "Hello there."}},
+		{"alice", "Bearer " + tradedTokenOf(chatTokenOf("alice")), api.Object{"text": "Hello there."}},
 	} {
 		response := postRoute(h, "/v1/speech", tc.in, tc.user)
 		if response.Code != 200 || response.Header().Get("Content-Type") != "audio/pcm" || response.Header().Get("Cache-Control") != "no-store" || !bytes.Equal(response.Body.Bytes(), pcm) {
@@ -449,7 +449,7 @@ func TestSpeechThatFailsPartwayEndsIncomplete(t *testing.T) {
 // reply is read, and a piece it refuses is asked for again with the token
 // the control plane renews it into, so the reply is read to its end.
 func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
-	held, renewed := chatTokenOf("alice"), mintChatToken("alice", nil)
+	held, traded, renewed := chatTokenOf("alice"), issuedChatToken("alice", nil), issuedChatToken("alice", nil)
 	var mu sync.Mutex
 	var spoken []string
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -458,7 +458,7 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		presented := r.Header.Get("Authorization")
-		if presented != "Bearer "+renewed && (presented != "Bearer "+held || !strings.HasPrefix(body.Input, "Sentence 1 ")) {
+		if presented != "Bearer "+renewed && (presented != "Bearer "+traded || !strings.HasPrefix(body.Input, "Sentence 1 ")) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -468,7 +468,13 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 		w.Header().Set("Content-Type", "audio/pcm")
 		io.WriteString(w, "<"+body.Input+">")
 	})
-	asked := renewing(h.store.Rows.(*memoryRows), func() (string, *controlplane.Error) { return renewed, nil })
+	var calls atomic.Int32
+	asked := renewing(h.store.Rows.(*memoryRows), func() (string, *controlplane.Error) {
+		if calls.Add(1) == 1 {
+			return traded, nil
+		}
+		return renewed, nil
+	})
 	server := httptest.NewServer(h.routes())
 	t.Cleanup(server.Close)
 	var long strings.Builder
@@ -493,8 +499,8 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 || len(spoken) < 2 || strings.Join(spoken, " ") != strings.TrimSpace(long.String()) || string(audio) != inOrder {
 		t.Fatalf("HTTP %d read %d pieces as %q and ended with %v", resp.StatusCode, len(spoken), audio, err)
 	}
-	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
-		t.Fatalf("the control plane was asked for %d renewals, not one of the reading's own token for its user", len(got))
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}, {"alice", traded}}) {
+		t.Fatalf("the control plane was asked for %d renewals, not a trade of the client's token and a renewal of the reading's", len(got))
 	}
 }
 

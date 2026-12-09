@@ -157,8 +157,7 @@ type Store struct {
 	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
 	// TradeFreeKey answers the trade of the free key a chat app holds with
 	// the key the enclaves accept in its place, or with the status and code
-	// the control plane refuses it by. Unset, every free key is unknown, as
-	// it is to a control plane that hands apps no keys of their own.
+	// the control plane refuses it by. Unset, every free key is unknown.
 	TradeFreeKey func(key string) (inner string, refused *controlplane.Error)
 	// answered are the changes made under an idempotency key, by the
 	// caller and the key. The control plane keeps them for a day, the

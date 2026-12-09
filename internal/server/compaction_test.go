@@ -567,7 +567,7 @@ func TestACompactionIsBilledToItsCaller(t *testing.T) {
 		t.Fatalf("the run ended with %+v after %d model turns", last, len(runs))
 	}
 	run := <-runs
-	if len(summaries) != 1 || summaries[0].key != chatTokenOf("alice") {
+	if len(summaries) != 1 || summaries[0].key != tradedTokenOf(chatTokenOf("alice")) {
 		t.Fatalf("the compaction was billed to %d keys", len(summaries))
 	}
 	if u := summaries[0].usage; u.ContextID == "" || u.ContextID != run || u.ParentService != "harness" || u.Depth != 1 || u.BillCustomerRequest {

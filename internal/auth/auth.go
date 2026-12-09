@@ -300,7 +300,7 @@ func (a *Authenticator) mintedWorkspace(userID string, token Secret) (string, bo
 	}
 	// Every claim is held to what it was when the token expired, which lets
 	// go of its expiry alone.
-	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(ChatTokenAudience, ChatServiceAudience), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
+	asExpired := jwt.NewValidator(append(a.chatTokenClaimChecks(ChatServiceAudience), jwt.WithTimeFunc(func() time.Time { return claims.ExpiresAt.Time }))...)
 	if asExpired.Validate(claims) != nil || !mintedFor(parsed, &claims, userID, claims.Org) {
 		return "", false
 	}
@@ -346,11 +346,9 @@ func (a *Authenticator) Recognize(ctx context.Context, p *Principal) error {
 	return err
 }
 
-// keyValidation asks the control plane whether a free key or API key is
-// valid, and for the quota it has left.
+// keyValidation asks the control plane whether an API key is valid.
 type keyValidation struct {
-	APIKey           Secret `json:"api_key"`
-	IncludeRateLimit bool   `json:"include_rate_limit"`
+	APIKey Secret `json:"api_key"`
 }
 
 // validatedKey is a valid key's validation, with a free chat key's quota.
@@ -379,27 +377,32 @@ func (a *Authenticator) issuedKey(ctx context.Context, p *Principal) (Credential
 	return credential, err
 }
 
+// errFreeKeyUnknown refuses a free key no live row holds: one expired at
+// the end of its day, which its client replaces by fetching another.
+var errFreeKeyUnknown = api.Err(401, "UNAUTHENTICATED", "The chat key is unknown or expired")
+
 // validateIssuedKey validates a key the control plane issued. A free key a
 // chat app holds is traded for the key the enclaves accept in its place,
 // which the caller's model calls carry instead; the app's own reaches no
 // enclave.
 func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Credential, error) {
-	if isKey(string(p.InferenceKey), "free_") && a.tradeFreeKey != nil {
+	if isKey(string(p.InferenceKey), "free_") {
+		if a.tradeFreeKey == nil {
+			return Credential{}, errFreeKeyUnknown
+		}
 		resp, err := a.tradeFreeKey(ctx, string(p.InferenceKey))
 		if err != nil {
 			return Credential{}, err
 		}
-		// The control plane answers 404 for a free key it did not hand an
-		// app, which is one the enclaves accept themselves.
-		if resp.StatusCode != http.StatusNotFound {
-			return readKeyValidation(resp, p, true)
+		if resp.StatusCode == http.StatusNotFound {
+			resp.Body.Close()
+			return Credential{}, errFreeKeyUnknown
 		}
-		resp.Body.Close()
+		return readKeyValidation(resp, p, true)
 	}
-	// Reuse the validation endpoint already used by shims on Tinfoil hosts,
-	// asking it for the key's quota. No key issuance, client IP, or expiry
-	// metadata comes from this call.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.controlplane+"/api/shim/validate-key", bytes.NewReader(api.Raw(keyValidation{APIKey: p.InferenceKey, IncludeRateLimit: true})))
+	// Reuse the validation endpoint already used by shims on Tinfoil hosts.
+	// No key issuance, client IP, or expiry metadata comes from this call.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.controlplane+"/api/shim/validate-key", bytes.NewReader(api.Raw(keyValidation{APIKey: p.InferenceKey})))
 	if err != nil {
 		return Credential{}, err
 	}
@@ -457,9 +460,9 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 }
 
 // inference is the credential a caller's model calls carry: a signed-out
-// caller's free key or API key, or the chat token or free key a signed-in
-// client minted, with a chat token addressed to this service traded for one
-// addressed to inference.
+// caller's free key or API key, the free key a signed-in client minted, or
+// the one addressed to inference that its chat token, addressed to this
+// service, is traded for.
 func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential, error) {
 	switch {
 	case p.InferenceKey == "" && p.Anonymous:
@@ -469,12 +472,8 @@ func (a *Authenticator) Inference(ctx context.Context, p *Principal) (Credential
 	case p.Anonymous || strings.HasPrefix(string(p.InferenceKey), "free_"):
 		return a.issuedKey(ctx, p)
 	}
-	claims, err := a.chatClaims(p.ID, p.Org, p.InferenceKey, ChatTokenAudience, ChatServiceAudience)
-	if err != nil {
+	if _, err := a.chatClaims(p.ID, p.Org, p.InferenceKey, ChatServiceAudience); err != nil {
 		return Credential{}, err
-	}
-	if slices.Contains(claims.Audience, ChatTokenAudience) {
-		return chatCredential(p.InferenceKey, claims), nil
 	}
 	return a.tradedCredential(ctx, p)
 }

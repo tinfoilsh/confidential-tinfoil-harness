@@ -214,8 +214,8 @@ func TestAWorkspaceRunRenewsItsTokenForItsWorkspace(t *testing.T) {
 		refused      *controlplane.Error
 		code, action string
 	}{
-		"renewed for the workspace":          {renewed: workspaceTokenOf("alice", "org_b")},
-		"renewed for the personal workspace": {renewed: mintChatToken("alice", nil), code: "UPSTREAM_REFUSED", action: api.ActionRetry},
+		"renewed for the workspace":          {renewed: tradedTokenOf(workspaceTokenOf("alice", "org_b"))},
+		"renewed for the personal workspace": {renewed: issuedChatToken("alice", nil), code: "UPSTREAM_REFUSED", action: api.ActionRetry},
 		"refused for the seat":               {refused: &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatSeatRequired}, code: "SEAT_REQUIRED", action: api.ActionStop},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -227,9 +227,20 @@ func TestAWorkspaceRunRenewsItsTokenForItsWorkspace(t *testing.T) {
 				mu.Unlock()
 				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 			})
-			asked := renewing(rows, func() (string, *controlplane.Error) { return tc.renewed, tc.refused })
 			expired := mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
 				claims["org"], claims["exp"] = "org_b", time.Now().Add(-10*time.Second).Unix()
+			})
+			// The client's token is traded for one that has expired too, as
+			// a queued turn's has when it starts, which the run renews.
+			traded := issuedChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
+				claims["org"], claims["exp"] = "org_b", time.Now().Add(-10*time.Second).Unix()
+			})
+			var calls atomic.Int32
+			asked := renewing(rows, func() (string, *controlplane.Error) {
+				if calls.Add(1) == 1 {
+					return traded, nil
+				}
+				return tc.renewed, tc.refused
 			})
 			r := httptest.NewRequest(http.MethodPost, "/v1/threads/turn", bytes.NewReader(api.Raw(sendInput(key))))
 			inWorkspace(r, "alice", "org_b")
@@ -237,7 +248,7 @@ func TestAWorkspaceRunRenewsItsTokenForItsWorkspace(t *testing.T) {
 			w := httptest.NewRecorder()
 			h.routes().ServeHTTP(w, r)
 			events := eventsIn(t, w)
-			if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", expired}}) {
+			if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", expired}, {"alice", traded}}) {
 				t.Fatalf("the control plane was asked for %+v", got)
 			}
 			last := events[len(events)-1]
@@ -687,7 +698,7 @@ func TestEveryWorkspaceRequestCarriesTheWorkspacesChatToken(t *testing.T) {
 	rows.cp.CaptureHeaders = func(*http.Request) { calls.Add(1) }
 	rows.cp.Mu.Unlock()
 	_, forger, _ := ed25519.GenerateKey(rand.Reader)
-	forgery := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{"iss": testChatIssuer, "sub": "alice", "org": "org_b", "aud": auth.ChatTokenAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope,
+	forgery := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{"iss": testChatIssuer, "sub": "alice", "org": "org_b", "aud": auth.ChatServiceAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope,
 		"product": auth.ChatTokenProduct, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": "forged"})
 	forgery.Header["typ"] = auth.ChatTokenType
 	forged, _ := forgery.SignedString(forger)
@@ -696,6 +707,9 @@ func TestEveryWorkspaceRequestCarriesTheWorkspacesChatToken(t *testing.T) {
 		"the personal token":         chatTokenOf("alice"),
 		"another workspace's token":  workspaceTokenOf("alice", "org_c"),
 		"a token another key signed": forged,
+		"a token addressed to inference": issuedChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
+			claims["org"] = "org_b"
+		}),
 		"a token another issuer minted": mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
 			claims["org"], claims["iss"] = "org_b", "https://evil.example"
 		}),
