@@ -560,6 +560,49 @@ func TestATurnFromAClientThatDoesNotAskForConnectorsCallsNone(t *testing.T) {
 	}
 }
 
+// A connector is its workspace's alone: an organization workspace neither
+// lists the personal workspace's connector nor offers its tools, which would
+// call them with the tokens the user signed in with there.
+func TestAConnectorIsItsWorkspacesAlone(t *testing.T) {
+	f := serveConnector(t, &fakeConnector{signIn: true})
+	offered, sent := make(chan []string, 1), make(chan []any, 1)
+	h, rows, key := connectorHarness(t, connectorTurn("fake__lookup", `{"query":"cats"}`, offered, sent), f)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	id := connect(t, h, key, f)
+	listed := func(org string) []string {
+		t.Helper()
+		w := workspaceRoute(h, "/v1/connectors/list", api.Object{"key": keyBase64(key)}, "alice", org)
+		var got struct {
+			Connectors []domain.ConnectorView `json:"connectors"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+			t.Fatalf("list in %q: HTTP %d %s", org, w.Code, w.Body.String())
+		}
+		ids := []string{}
+		for _, c := range got.Connectors {
+			ids = append(ids, c.ID)
+		}
+		return ids
+	}
+	if got := listed(""); !slices.Equal(got, []string{id}) {
+		t.Fatalf("the personal workspace lists %v, want its connector %s", got, id)
+	}
+	if got := listed("org_b"); len(got) != 0 {
+		t.Fatalf("the organization workspace lists the personal workspace's connectors: %v", got)
+	}
+	events := eventsIn(t, workspaceRoute(h, "/v1/threads/turn", connectorInput(key), "alice", "org_b"))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
+		t.Fatalf("run failed: %+v", last)
+	}
+	if names := <-offered; len(names) != 0 {
+		t.Fatalf("the organization workspace's reply was offered %v", names)
+	}
+	if calls := f.called(); len(calls) != 0 {
+		t.Fatalf("the server was called with %+v", calls)
+	}
+}
+
 // awaitApproval waits for a run to ask the user to approve a call, and
 // returns the id they answer it under.
 func awaitApproval(t *testing.T, log *engine.Log) string {
