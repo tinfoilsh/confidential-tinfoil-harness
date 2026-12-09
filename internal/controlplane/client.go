@@ -68,9 +68,7 @@ func NewClient(baseURL string, httpClient *http.Client, opts ...Option) *Client 
 //
 // HeaderContentType / HeaderServiceSecret / HeaderAuth are enclave-only
 // (not part of the public /api/sync/* contract) and live here for
-// convenience; the same applies to StatusLegacyBlobNotMigrated, which
-// the enclave returns to its own clients but the controlplane does not
-// emit.
+// convenience.
 const (
 	HeaderAuth                = "Authorization"
 	HeaderKeyID               = "X-Key-Id"
@@ -81,11 +79,18 @@ const (
 	HeaderProjectID           = "X-Project-Id"
 	HeaderProjectIDSet        = "X-Project-Id-Set"
 	HeaderAttachmentRefs      = "X-Attachment-Refs"
+	HeaderDocumentFile        = "X-Document-File"
 	HeaderActivityAt          = "X-Activity-At"
+	HeaderChatCreatedAt       = "X-Chat-Created-At"
 	HeaderUpdatedAt           = "X-Updated-At"
 	HeaderETag                = "ETag"
 	HeaderRequestID           = "X-Request-ID"
 	HeaderSearchIndexFenced   = "X-Search-Index-Fenced"
+	HeaderArtifactRefs        = "X-Artifact-Refs"
+	HeaderChatCard            = "X-Chat-Card"
+	HeaderArtifactCard        = "X-Artifact-Card"
+	HeaderArtifactDigest      = "X-Artifact-Digest"
+	HeaderDrawnAt             = "X-Drawn-At"
 	HeaderContentType         = "Content-Type"
 	HeaderServiceSecret       = "X-Sync-Enclave-Secret"
 	// HeaderClerkUserID carries the user id the enclave already
@@ -94,12 +99,16 @@ const (
 	// controlplane, so long migrations do not break when the proxied
 	// JWT expires mid-loop.
 	HeaderClerkUserID = "X-Clerk-User-Id"
+	// HeaderClerkOrgID names the organization whose Tinfoil Chat
+	// workspace a call acts in, beside the user in HeaderClerkUserID.
+	// The controlplane checks the user's seat there and serves the
+	// workspace's chat account instead of the user's own.
+	HeaderClerkOrgID = "X-Clerk-Org-Id"
 )
 
 const (
 	IfMatchCreateOnly     = "0"
 	IfMatchAnyKey         = "*"
-	SyncProtocolV3        = 3
 	ProfileSyncProtocolV2 = 2
 )
 
@@ -113,8 +122,18 @@ const (
 	StatusIdempotencyConflict        = "IDEMPOTENCY_CONFLICT"
 	StatusSearchIndexConflict        = "SEARCH_INDEX_CONFLICT"
 	StatusProfileSyncUpgradeRequired = "PROFILE_SYNC_UPGRADE_REQUIRED"
-	StatusLegacyBlobNotMigrated      = "LEGACY_BLOB_NOT_MIGRATED"
 	StatusDeepResearchLimitReached   = "DEEP_RESEARCH_LIMIT_REACHED"
+	// StatusStaleArtifact refuses an artifact's write once its chat no
+	// longer shows it, or shows it changed since.
+	StatusStaleArtifact = "STALE_ARTIFACT"
+	// StatusChatSeatRequired refuses a request for an organization's
+	// workspace, or the renewal of a chat token minted for one, whose user
+	// holds no active Tinfoil Chat seat there.
+	StatusChatSeatRequired = "CHAT_SEAT_REQUIRED"
+	// StatusChatCreditsUnavailable refuses the renewal of a chat token paid
+	// with API credits once the account its workspace bills can no longer
+	// pay.
+	StatusChatCreditsUnavailable = "CHAT_CREDITS_UNAVAILABLE"
 )
 
 // maxLegacyAttachmentBytes caps the body read for legacy attachment
@@ -175,6 +194,9 @@ type BlobMeta struct {
 	UpdatedAt time.Time `json:"updated_at"`
 	// ActivityAt is a chat row's list-ordering time: its last
 	// conversation activity, or UpdatedAt when none was recorded.
+	// A project row's is the later of its UpdatedAt and the latest
+	// activity of the chats filed under it; an older control plane
+	// sends none for a project.
 	ActivityAt *time.Time `json:"activity_at,omitempty"`
 	Cursor     string     `json:"cursor,omitempty"`
 }
@@ -202,15 +224,32 @@ type RevisionSummaryResponse struct {
 	OldestReplayableRevision string `json:"oldest_replayable_revision"`
 }
 
-type PutBlobRequest struct {
-	Scope string
-	ID    string
-	JWT   string
-	// ClerkUserID is the verified subject from the user JWT at the
+// Caller is who a call made for a user's request acts for.
+type Caller struct {
+	// JWT is the user's Clerk session, forwarded verbatim; empty for a
+	// call that asserts the user through UserID alone.
+	JWT string
+	// UserID is the verified subject from the user JWT at the
 	// enclave's auth boundary. Forwarded as X-Clerk-User-Id so the
 	// controlplane can accept the call via service auth and skip
 	// re-verifying the proxied JWT, which may expire mid-migration.
-	ClerkUserID         string
+	UserID string
+	// OrgID is the organization whose workspace the call acts in, sent
+	// as X-Clerk-Org-Id; empty for the user's personal workspace.
+	OrgID string
+}
+
+// withoutSession is the caller as a call that forwards no session names
+// them.
+func (c Caller) withoutSession() Caller {
+	c.JWT = ""
+	return c
+}
+
+type PutBlobRequest struct {
+	Scope               string
+	ID                  string
+	Caller              Caller
 	KeyIDHex            string
 	IfMatch             string
 	IdempotencyKey      string
@@ -231,16 +270,36 @@ type PutBlobRequest struct {
 	// index rows are live and purge the rest. Nil means "do not send
 	// the header", which is only correct for non-chat scopes.
 	AttachmentRefs []string
+	// DocumentFile names, on a project document's write, the file the
+	// document's plaintext keeps, or is empty when it keeps none. Sent as
+	// X-Document-File, it tells the controlplane which registered file to
+	// keep under the document; the others are reclaimed. Nil means "do
+	// not send the header", which is only correct for other scopes.
+	DocumentFile *string
 	// ActivityAt is the chat's last conversation activity derived from
 	// the plaintext, sent as X-Activity-At. Nil omits the header, which
 	// makes the controlplane order the row by its write time.
 	ActivityAt *time.Time
+	// ChatCreatedAt is when the chat was created, derived from the
+	// plaintext and sent as X-Chat-Created-At. Nil omits the header, which
+	// leaves the controlplane the value it holds.
+	ChatCreatedAt *time.Time
+	// ArtifactRefs are the artifacts the chat shows, each "id:digest",
+	// sent as X-Artifact-Refs with the chat's sealed card in X-Chat-Card;
+	// the controlplane drops the chat's other artifacts and names those
+	// it does not hold at their digest. Nil sends neither header, which
+	// leaves the chat's artifacts to be indexed again.
+	ArtifactRefs []string
+	ChatCard     []byte
 }
 
 type PutBlobResponse struct {
 	ETag           string `json:"etag"`
 	KeyID          string `json:"key_id"`
 	SourceRevision int64  `json:"source_revision,omitempty"`
+	// PendingArtifacts are the ids of the artifacts the write named that
+	// the controlplane does not hold at their digest, to be written next.
+	PendingArtifacts []string `json:"pending_artifacts,omitempty"`
 }
 
 type PutBlobAmbiguity string
@@ -287,6 +346,9 @@ type GetBlobResponse struct {
 	// ActivityAt is the chat row's recorded activity time. Nil means the
 	// row predates activity tracking and sorts by its write time.
 	ActivityAt *time.Time
+	// ChatCreatedAt is the chat row's recorded creation time. Nil means
+	// none was reported, and the row lists by when it was first written.
+	ChatCreatedAt *time.Time
 	// UpdatedAt is when the row was last written; zero when the control
 	// plane did not say.
 	UpdatedAt time.Time
@@ -311,12 +373,15 @@ func (c *Client) doRequest(req *http.Request) (*http.Response, error) {
 // `sess.Claims.Subject` from the caller — never extracted from the
 // JWT payload here, so a malformed or attacker-supplied token cannot
 // influence the asserted identity.
-func (c *Client) addAuth(req *http.Request, rawJWT, clerkUserID string) {
-	if rawJWT != "" {
-		req.Header.Set(HeaderAuth, "Bearer "+rawJWT)
+func (c *Client) addAuth(req *http.Request, caller Caller) {
+	if caller.JWT != "" {
+		req.Header.Set(HeaderAuth, "Bearer "+caller.JWT)
 	}
-	if clerkUserID != "" {
-		req.Header.Set(HeaderClerkUserID, clerkUserID)
+	if caller.UserID != "" {
+		req.Header.Set(HeaderClerkUserID, caller.UserID)
+	}
+	if caller.OrgID != "" {
+		req.Header.Set(HeaderClerkOrgID, caller.OrgID)
 	}
 }
 
@@ -401,7 +466,7 @@ func (c *Client) putBlobOnce(ctx context.Context, req PutBlobRequest) (*PutBlobR
 	// Disable net/http's transparent body replay so the bounded loop above is
 	// the only layer that can issue a second controlplane write.
 	httpReq.GetBody = nil
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	httpReq.Header.Set(HeaderContentType, "application/octet-stream")
 	httpReq.Header.Set(HeaderKeyID, req.KeyIDHex)
 	if req.IfMatch != "" {
@@ -428,8 +493,17 @@ func (c *Client) putBlobOnce(ctx context.Context, req PutBlobRequest) (*PutBlobR
 	if req.AttachmentRefs != nil {
 		httpReq.Header.Set(HeaderAttachmentRefs, strings.Join(req.AttachmentRefs, ","))
 	}
+	if req.DocumentFile != nil {
+		httpReq.Header.Set(HeaderDocumentFile, *req.DocumentFile)
+	}
 	if req.ActivityAt != nil {
 		httpReq.Header.Set(HeaderActivityAt, req.ActivityAt.UTC().Format(time.RFC3339Nano))
+	}
+	if req.ChatCreatedAt != nil {
+		httpReq.Header.Set(HeaderChatCreatedAt, req.ChatCreatedAt.UTC().Format(time.RFC3339Nano))
+	}
+	if req.ArtifactRefs != nil {
+		setArtifactRefs(httpReq, req.ArtifactRefs, req.ChatCard)
 	}
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -515,7 +589,7 @@ func (c *Client) rewrapBlob(ctx context.Context, req PutBlobRequest) (*PutBlobRe
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	if req.IdempotencyKey != "" {
 		httpReq.Header.Set(HeaderIdempotency, req.IdempotencyKey)
@@ -549,7 +623,7 @@ func (c *Client) rewrapBlob(ctx context.Context, req PutBlobRequest) (*PutBlobRe
 	return &PutBlobResponse{ETag: out.ETag, KeyID: out.KeyID}, nil
 }
 
-func (c *Client) GetBlob(ctx context.Context, scope, id, jwt, clerkUserID string) (*GetBlobResponse, error) {
+func (c *Client) GetBlob(ctx context.Context, scope, id string, caller Caller) (*GetBlobResponse, error) {
 	endpoint, err := c.urlFor(scope, id)
 	if err != nil {
 		return nil, err
@@ -558,7 +632,7 @@ func (c *Client) GetBlob(ctx context.Context, scope, id, jwt, clerkUserID string
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -586,6 +660,9 @@ func (c *Client) GetBlob(ctx context.Context, scope, id, jwt, clerkUserID string
 		if activityAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderActivityAt)); err == nil {
 			out.ActivityAt = &activityAt
 		}
+		if createdAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderChatCreatedAt)); err == nil {
+			out.ChatCreatedAt = &createdAt
+		}
 	}
 	if updatedAt, err := time.Parse(time.RFC3339Nano, resp.Header.Get(HeaderUpdatedAt)); err == nil {
 		out.UpdatedAt = updatedAt
@@ -593,7 +670,7 @@ func (c *Client) GetBlob(ctx context.Context, scope, id, jwt, clerkUserID string
 	return out, nil
 }
 
-func (c *Client) HeadBlob(ctx context.Context, scope, id, jwt, clerkUserID string) (*BlobMeta, error) {
+func (c *Client) HeadBlob(ctx context.Context, scope, id string, caller Caller) (*BlobMeta, error) {
 	endpoint, err := c.urlFor(scope, id)
 	if err != nil {
 		return nil, err
@@ -602,7 +679,7 @@ func (c *Client) HeadBlob(ctx context.Context, scope, id, jwt, clerkUserID strin
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -622,8 +699,7 @@ func (c *Client) HeadBlob(ctx context.Context, scope, id, jwt, clerkUserID strin
 type DeleteBlobRequest struct {
 	Scope          string
 	ID             string
-	JWT            string
-	ClerkUserID    string
+	Caller         Caller
 	IfMatch        string
 	IdempotencyKey string
 	OperationHash  string
@@ -648,7 +724,7 @@ func (c *Client) DeleteBlob(ctx context.Context, req DeleteBlobRequest) (*Delete
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	if req.IfMatch != "" {
 		httpReq.Header.Set(HeaderIfMatch, req.IfMatch)
 	}
@@ -668,20 +744,14 @@ func (c *Client) DeleteBlob(ctx context.Context, req DeleteBlobRequest) (*Delete
 		return nil, parseError(resp.StatusCode, body)
 	}
 	out := &DeleteBlobResponse{}
-	if len(body) > 0 {
-		// The controlplane may return an empty body on older
-		// deploys; treat that as a successful no-attachments delete
-		// rather than an error.
-		if err := json.Unmarshal(body, out); err != nil {
-			return nil, fmt.Errorf("controlplane: decode delete response: %w", err)
-		}
+	if err := json.Unmarshal(body, out); err != nil {
+		return nil, fmt.Errorf("controlplane: decode delete response: %w", err)
 	}
 	return out, nil
 }
 
 type DeleteAllProjectsRequest struct {
-	JWT            string
-	ClerkUserID    string
+	Caller         Caller
 	KeyIDHex       string
 	IdempotencyKey string
 	OperationHash  string
@@ -697,7 +767,7 @@ func (c *Client) DeleteAllProjects(ctx context.Context, req DeleteAllProjectsReq
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	httpReq.Header.Set(HeaderKeyID, req.KeyIDHex)
 	httpReq.Header.Set(HeaderIdempotency, req.IdempotencyKey)
 	httpReq.Header.Set(HeaderOperationHash, req.OperationHash)
@@ -724,10 +794,28 @@ func (c *Client) DeleteAllProjects(ctx context.Context, req DeleteAllProjectsReq
 // and a cursor that pages past live rows only.
 const listStatusOmitDeletes = "omit"
 
+// ListSort is the order list-status lists rows in, which a cursor it
+// issues continues and no other.
+type ListSort string
+
+const (
+	// ListByActivity is the last active first, the order of a request
+	// that names none.
+	ListByActivity ListSort = "activity"
+	// ListByCreation is the last created first, which list-status offers
+	// for chats alone, listed newest first without their deletes.
+	ListByCreation ListSort = "created"
+)
+
+// Valid is whether s names an order list-status lists in, or none.
+func (s ListSort) Valid() bool {
+	return s == "" || s == ListByActivity || s == ListByCreation
+}
+
 // ListStatus is one page of a scope's rows and deletes. omitDeletes leaves
-// the deletes out, so a listing of what exists is not paged by them; a
-// control plane without the option still sends them.
-func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, jwt, clerkUserID, projectID, direction string, omitDeletes bool) (*ListStatusResponse, error) {
+// the deletes out, so a listing of what exists is not paged by them. sort is
+// sent only to ask for another order than ListByActivity.
+func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int, caller Caller, projectID, direction string, sort ListSort, omitDeletes bool) (*ListStatusResponse, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -744,6 +832,9 @@ func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int
 	if direction != "" {
 		q.Set("direction", direction)
 	}
+	if sort != "" && sort != ListByActivity {
+		q.Set("sort", string(sort))
+	}
 	if omitDeletes {
 		q.Set("deletes", listStatusOmitDeletes)
 	}
@@ -751,7 +842,7 @@ func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -771,15 +862,15 @@ func (c *Client) ListStatus(ctx context.Context, scope, cursor string, limit int
 	return &out, nil
 }
 
-func (c *Client) RevisionSummary(ctx context.Context, jwt, clerkUserID string) (*RevisionSummaryResponse, error) {
+func (c *Client) RevisionSummary(ctx context.Context, caller Caller) (*RevisionSummaryResponse, error) {
 	var out RevisionSummaryResponse
-	if err := c.getSyncJSON(ctx, RevisionSummaryPath, nil, jwt, clerkUserID, &out); err != nil {
+	if err := c.getSyncJSON(ctx, RevisionSummaryPath, nil, caller, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *Client) getSyncJSON(ctx context.Context, path string, query url.Values, jwt, clerkUserID string, out any) error {
+func (c *Client) getSyncJSON(ctx context.Context, path string, query url.Values, caller Caller, out any) error {
 	endpoint := c.baseURL + path
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
@@ -788,7 +879,7 @@ func (c *Client) getSyncJSON(ctx context.Context, path string, query url.Values,
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return err
@@ -825,8 +916,7 @@ type SearchIndexState struct {
 }
 
 type PublishSearchIndexRequest struct {
-	JWT                   string
-	ClerkUserID           string
+	Caller                Caller
 	ExpectedGeneration    int64
 	ExpectedFence         int64
 	CoveredSourceRevision int64
@@ -844,12 +934,12 @@ func (e *SearchIndexConflictError) Error() string {
 	return "controlplane: search index publication conflict"
 }
 
-func (c *Client) GetSearchIndexState(ctx context.Context, jwt, clerkUserID string) (*SearchIndexState, error) {
+func (c *Client) GetSearchIndexState(ctx context.Context, caller Caller) (*SearchIndexState, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+SearchIndexStatePath, nil)
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -886,7 +976,7 @@ func (c *Client) PublishSearchIndex(ctx context.Context, req PublishSearchIndexR
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -922,7 +1012,7 @@ type ListNeedsMigrationResponse struct {
 	BlockedUnmigrated  int      `json:"blocked_unmigrated"`
 }
 
-func (c *Client) ListNeedsMigration(ctx context.Context, scope string, limit int, jwt, clerkUserID string) (*ListNeedsMigrationResponse, error) {
+func (c *Client) ListNeedsMigration(ctx context.Context, scope string, limit int, caller Caller) (*ListNeedsMigrationResponse, error) {
 	endpoint := c.baseURL + "/api/sync/needs-migration"
 	q := url.Values{}
 	q.Set("scope", scope)
@@ -931,7 +1021,7 @@ func (c *Client) ListNeedsMigration(ctx context.Context, scope string, limit int
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -956,14 +1046,14 @@ func (c *Client) ListNeedsMigration(ctx context.Context, scope string, limit int
 // decrypt the legacy blob. The controlplane stamps the row with the current
 // timestamp so it is excluded from the next batch until the 24h cooldown
 // elapses.
-func (c *Client) RecordMigrationFailure(ctx context.Context, scope, id, jwt, clerkUserID string) error {
+func (c *Client) RecordMigrationFailure(ctx context.Context, scope, id string, caller Caller) error {
 	endpoint := c.baseURL + "/api/sync/migration-failure"
 	body, _ := json.Marshal(map[string]string{"scope": scope, "id": id})
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -985,7 +1075,7 @@ const ChatActivityPath = "/api/sync/chat-activity"
 // whose row has none. The controlplane applies it only while the row is
 // still at etag and has no activity time, so losing that race is not an
 // error.
-func (c *Client) BackfillChatActivity(ctx context.Context, jwt, clerkUserID, id, etag string, activityAt time.Time) error {
+func (c *Client) BackfillChatActivity(ctx context.Context, caller Caller, id, etag string, activityAt time.Time) error {
 	body, err := json.Marshal(map[string]string{
 		"id":          id,
 		"etag":        etag,
@@ -998,7 +1088,42 @@ func (c *Client) BackfillChatActivity(ctx context.Context, jwt, clerkUserID, id,
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	resp, err := c.doRequest(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return parseError(resp.StatusCode, respBody)
+	}
+	return nil
+}
+
+// ChatCreatedAtPath is the controlplane endpoint that fills in the
+// creation time of a chat row written before it was tracked.
+const ChatCreatedAtPath = "/api/sync/chat-created-at"
+
+// BackfillChatCreatedAt records the creation time derived from a chat
+// whose row has none. The controlplane applies it only while the row is
+// still at etag and has no creation time, so losing that race is not an
+// error.
+func (c *Client) BackfillChatCreatedAt(ctx context.Context, caller Caller, id, etag string, createdAt time.Time) error {
+	body, err := json.Marshal(map[string]string{
+		"id":              id,
+		"etag":            etag,
+		"chat_created_at": createdAt.UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+ChatCreatedAtPath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	c.addAuth(httpReq, caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -1035,13 +1160,13 @@ type CurrentKeyBundle struct {
 	RegisteredAt  string `json:"registered_at"`
 }
 
-func (c *Client) GetCurrentKey(ctx context.Context, jwt, clerkUserID string) (*CurrentKeyResponse, error) {
+func (c *Client) GetCurrentKey(ctx context.Context, caller Caller) (*CurrentKeyResponse, error) {
 	endpoint := c.baseURL + "/api/sync/keys/current"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -1062,8 +1187,7 @@ func (c *Client) GetCurrentKey(ctx context.Context, jwt, clerkUserID string) (*C
 }
 
 type RegisterKeyRequest struct {
-	JWT            string
-	ClerkUserID    string
+	Caller         Caller
 	KeyIDHex       string
 	IfMatch        string
 	CreatedVia     string
@@ -1117,7 +1241,7 @@ func (c *Client) RegisterKey(ctx context.Context, req RegisterKeyRequest) (*Regi
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	if req.IfMatch != "" {
 		httpReq.Header.Set(HeaderIfMatch, req.IfMatch)
@@ -1148,8 +1272,7 @@ func (c *Client) RegisterKey(ctx context.Context, req RegisterKeyRequest) (*Regi
 }
 
 type AddBundleRequest struct {
-	JWT            string
-	ClerkUserID    string
+	Caller         Caller
 	KeyIDHex       string
 	CredentialID   string
 	KEKIV          string
@@ -1186,7 +1309,7 @@ func (c *Client) AddBundle(ctx context.Context, req AddBundleRequest) error {
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	if req.IdempotencyKey != "" {
 		httpReq.Header.Set(HeaderIdempotency, req.IdempotencyKey)
@@ -1207,8 +1330,7 @@ func (c *Client) AddBundle(ctx context.Context, req AddBundleRequest) error {
 }
 
 type RemoveBundleRequest struct {
-	JWT            string
-	ClerkUserID    string
+	Caller         Caller
 	KeyIDHex       string
 	CredentialID   string
 	IdempotencyKey string
@@ -1227,7 +1349,7 @@ func (c *Client) RemoveBundle(ctx context.Context, req RemoveBundleRequest) erro
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, req.JWT, req.ClerkUserID)
+	c.addAuth(httpReq, req.Caller)
 	if req.IdempotencyKey != "" {
 		httpReq.Header.Set(HeaderIdempotency, req.IdempotencyKey)
 	}
@@ -1297,18 +1419,23 @@ type legacyAttachmentClaim struct {
 
 // GetLegacyAttachment reads an attachment as older clients stored it, in
 // the control plane's own database rather than buckets, and checks the
-// control plane's claim that it is clerkUserID's: an HMAC under the
-// service secret over the user, the id and the bytes' digest.
-func (c *Client) GetLegacyAttachment(ctx context.Context, jwt, clerkUserID, attachmentID string) ([]byte, error) {
+// control plane's claim that it is the caller's: an HMAC under the
+// service secret over the user, the id and the bytes' digest. Only a
+// personal workspace holds them: the route serves the user's own whatever
+// workspace a call names.
+func (c *Client) GetLegacyAttachment(ctx context.Context, caller Caller, attachmentID string) ([]byte, error) {
 	if attachmentID == "" {
 		return nil, fmt.Errorf("controlplane: attachment id is required")
+	}
+	if caller.OrgID != "" {
+		return nil, ErrLegacyAttachmentNotFound
 	}
 	endpoint := c.baseURL + "/api/storage/attachment/" + url.PathEscape(attachmentID)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return nil, err
@@ -1331,7 +1458,7 @@ func (c *Client) GetLegacyAttachment(ctx context.Context, jwt, clerkUserID, atta
 	if len(body) > maxLegacyAttachmentBytes {
 		return nil, fmt.Errorf("controlplane: legacy attachment exceeds %d bytes", maxLegacyAttachmentBytes)
 	}
-	if !c.legacyClaimValid(resp.Header.Get(HeaderLegacyClaim), clerkUserID, attachmentID, body) {
+	if !c.legacyClaimValid(resp.Header.Get(HeaderLegacyClaim), caller.UserID, attachmentID, body) {
 		return nil, ErrLegacyClaimInvalid
 	}
 	return body, nil
@@ -1359,16 +1486,54 @@ func (c *Client) legacyClaimValid(claim, clerkUserID, attachmentID string, ciphe
 // owned by this user, in v2 format." JWT is forwarded so the
 // controlplane resolves the user from claims, exactly like every
 // other storage route.
-func (c *Client) RegisterAttachmentIndex(ctx context.Context, jwt, clerkUserID, attachmentID, chatID string) error {
+func (c *Client) RegisterAttachmentIndex(ctx context.Context, caller Caller, attachmentID, chatID string) error {
 	return c.postAttachmentChatID(
 		ctx,
-		jwt,
-		clerkUserID,
+		caller,
 		attachmentID,
 		chatID,
 		"/api/sync/attachment-index/",
 		"attachment index",
 	)
+}
+
+// DocumentFilesPath is where the controlplane registers a project
+// document's file, by the file's id.
+const DocumentFilesPath = "/api/sync/project-document-files/"
+
+// RegisterDocumentFile tells the controlplane a file is about to be
+// written to buckets for a project document, before its bytes are. It
+// keeps the file while the document's latest write names it, through
+// X-Document-File, and reclaims it otherwise, so a file whose document is
+// never written, or no longer names it, leaves buckets.
+func (c *Client) RegisterDocumentFile(ctx context.Context, caller Caller, fileID, projectID, documentID string) error {
+	if fileID == "" || projectID == "" || documentID == "" {
+		return fmt.Errorf("controlplane: a file, project and document id are required")
+	}
+	body, err := json.Marshal(struct {
+		ProjectID  string `json:"project_id"`
+		DocumentID string `json:"document_id"`
+	}{projectID, documentID})
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+DocumentFilesPath+url.PathEscape(fileID), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	c.addAuth(httpReq, caller)
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	resp, err := c.doRequest(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return parseError(resp.StatusCode, raw)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
 }
 
 // ImportOutcomeStatus tells the controlplane whether an import job
@@ -1394,6 +1559,10 @@ type ImportOutcome struct {
 	FailureReason string
 	FailureDetail string
 }
+
+// NotifyImportOutcomePath is where the controlplane emails a user how an
+// import ended.
+const NotifyImportOutcomePath = "/api/sync/notify-import-complete"
 
 // NotifyImportOutcome asks the controlplane to email the user that an
 // off-device chat import finished or failed. The enclave has no JWT to
@@ -1422,13 +1591,73 @@ func (c *Client) NotifyImportOutcome(ctx context.Context, outcome ImportOutcome)
 		return err
 	}
 	clerkUserID := outcome.ClerkUserID
-	endpoint := c.baseURL + "/api/sync/notify-import-complete"
+	endpoint := c.baseURL + NotifyImportOutcomePath
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	c.addAuth(httpReq, "", clerkUserID)
+	c.addAuth(httpReq, Caller{UserID: clerkUserID})
+	resp, err := c.doRequest(httpReq)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return parseError(resp.StatusCode, raw)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// ReplyOutcomeStatus tells the controlplane whether a reply its user
+// asked to be notified of was written or failed.
+type ReplyOutcomeStatus string
+
+const (
+	ReplyOutcomeCompleted ReplyOutcomeStatus = "completed"
+	ReplyOutcomeFailed    ReplyOutcomeStatus = "failed"
+)
+
+// ReplyOutcome is the payload for the reply notification callback. Tag is
+// the opaque value the user's client chose for the run, and all the
+// controlplane is told of it: never the run, its chat or what it said.
+// Device is the push token of the device that asked, which alone is
+// notified, or empty for every device the user registered.
+type ReplyOutcome struct {
+	ClerkUserID string
+	Status      ReplyOutcomeStatus
+	Tag         string
+	Device      string
+}
+
+// NotifyReplyOutcomePath is where the controlplane pushes a notification
+// to a user's browsers that a reply ended.
+const NotifyReplyOutcomePath = "/api/sync/notify-reply-ready"
+
+// NotifyReplyOutcome asks the controlplane to notify the user that a reply
+// ended. The run may outlast the JWT it started with, so like
+// NotifyImportOutcome this is a service-secret call that asserts the user
+// only via X-Clerk-User-Id.
+func (c *Client) NotifyReplyOutcome(ctx context.Context, outcome ReplyOutcome) error {
+	if outcome.ClerkUserID == "" {
+		return fmt.Errorf("controlplane: clerk user id is required")
+	}
+	body, err := json.Marshal(struct {
+		Status ReplyOutcomeStatus `json:"status"`
+		Tag    string             `json:"tag"`
+		Device string             `json:"device,omitempty"`
+	}{outcome.Status, outcome.Tag, outcome.Device})
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+NotifyReplyOutcomePath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	c.addAuth(httpReq, Caller{UserID: outcome.ClerkUserID})
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return err
@@ -1458,12 +1687,12 @@ type ResearchAllowance struct {
 // without starting one. Like every call that asserts the user only through
 // X-Clerk-User-Id, it forwards no JWT, which may expire before a queued
 // turn starts.
-func (c *Client) ResearchAllowance(ctx context.Context, clerkUserID string) (*ResearchAllowance, error) {
-	if clerkUserID == "" {
+func (c *Client) ResearchAllowance(ctx context.Context, caller Caller) (*ResearchAllowance, error) {
+	if caller.UserID == "" {
 		return nil, fmt.Errorf("controlplane: clerk user id is required")
 	}
 	var out ResearchAllowance
-	if err := c.getSyncJSON(ctx, ResearchPath, nil, "", clerkUserID, &out); err != nil {
+	if err := c.getSyncJSON(ctx, ResearchPath, nil, caller.withoutSession(), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1472,15 +1701,15 @@ func (c *Client) ResearchAllowance(ctx context.Context, clerkUserID string) (*Re
 // StartResearch counts a deep research as the user's for the hour. The
 // control plane refuses it with StatusDeepResearchLimitReached, and when the
 // limit lifts, while the user's last one started less than an hour ago.
-func (c *Client) StartResearch(ctx context.Context, clerkUserID string) error {
-	if clerkUserID == "" {
+func (c *Client) StartResearch(ctx context.Context, caller Caller) error {
+	if caller.UserID == "" {
 		return fmt.Errorf("controlplane: clerk user id is required")
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+ResearchPath, nil)
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, "", clerkUserID)
+	c.addAuth(httpReq, caller.withoutSession())
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return err
@@ -1506,7 +1735,8 @@ const maxChatTokenResponseBytes = 32 << 10
 // whether or not the user's client is there to mint another. The control
 // plane refuses it once the user's subscription ends or their account is
 // suspended, and not for their hourly cap, which a reply already started
-// may finish past.
+// may finish past. A token paid with API credits is also refused once they
+// can no longer pay.
 func (c *Client) RenewChatToken(ctx context.Context, clerkUserID, held string) (string, error) {
 	if clerkUserID == "" {
 		return "", fmt.Errorf("controlplane: clerk user id is required")
@@ -1522,7 +1752,7 @@ func (c *Client) RenewChatToken(ctx context.Context, clerkUserID, held string) (
 		return "", err
 	}
 	httpReq.Header.Set(HeaderContentType, "application/json")
-	c.addAuth(httpReq, "", clerkUserID)
+	c.addAuth(httpReq, Caller{UserID: clerkUserID})
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return "", err
@@ -1544,6 +1774,30 @@ func (c *Client) RenewChatToken(ctx context.Context, clerkUserID, held string) (
 	return renewed.Key, nil
 }
 
+// FreeKeyPath is where the control plane trades the free key a chat app was
+// issued for the key the enclaves accept in its place.
+const FreeKeyPath = "/api/sync/free-key"
+
+// TradeFreeKey asks the control plane for the key the enclaves accept in
+// place of the free key a chat app holds, with the allowance left on it. The
+// answer is returned whole, to be read as a key's validation is read: the
+// control plane refuses a key it knows as the enclaves would, and answers 404
+// for one it does not.
+func (c *Client) TradeFreeKey(ctx context.Context, key string) (*http.Response, error) {
+	body, err := json.Marshal(struct {
+		Key string `json:"key"`
+	}{key})
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+FreeKeyPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set(HeaderContentType, "application/json")
+	return c.doRequest(httpReq)
+}
+
 // SafeguardFlagsPath lists the chats the safeguards flagged for a user.
 const SafeguardFlagsPath = "/api/sync/safeguard-flags"
 
@@ -1559,7 +1813,7 @@ func (c *Client) SafeguardFlags(ctx context.Context, clerkUserID string) ([]stri
 			ConversationID string `json:"conversation_id"`
 		} `json:"flags"`
 	}
-	if err := c.getSyncJSON(ctx, SafeguardFlagsPath, nil, "", clerkUserID, &listed); err != nil {
+	if err := c.getSyncJSON(ctx, SafeguardFlagsPath, nil, Caller{UserID: clerkUserID}, &listed); err != nil {
 		return nil, err
 	}
 	chats := make([]string, 0, len(listed.Flags))
@@ -1569,7 +1823,7 @@ func (c *Client) SafeguardFlags(ctx context.Context, clerkUserID string) ([]stri
 	return chats, nil
 }
 
-func (c *Client) DeleteAttachmentIndex(ctx context.Context, jwt, clerkUserID, attachmentID string) error {
+func (c *Client) DeleteAttachmentIndex(ctx context.Context, caller Caller, attachmentID string) error {
 	if attachmentID == "" {
 		return fmt.Errorf("controlplane: attachment id is required")
 	}
@@ -1578,7 +1832,7 @@ func (c *Client) DeleteAttachmentIndex(ctx context.Context, jwt, clerkUserID, at
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
 		return err
@@ -1599,11 +1853,10 @@ func (c *Client) DeleteAttachmentIndex(ctx context.Context, jwt, clerkUserID, at
 // upload don't proliferate guard rows. The companion call
 // RegisterAttachmentIndex clears the row inside the same DB
 // transaction; the sweeper drains anything that times out.
-func (c *Client) ReservePendingAttachmentWrite(ctx context.Context, jwt, clerkUserID, attachmentID, chatID string) error {
+func (c *Client) ReservePendingAttachmentWrite(ctx context.Context, caller Caller, attachmentID, chatID string) error {
 	return c.postAttachmentChatID(
 		ctx,
-		jwt,
-		clerkUserID,
+		caller,
 		attachmentID,
 		chatID,
 		"/api/sync/pending-attachments/",
@@ -1618,7 +1871,8 @@ func (c *Client) ReservePendingAttachmentWrite(ctx context.Context, jwt, clerkUs
 // can't drift in headers, auth, or success-body handling.
 func (c *Client) postAttachmentChatID(
 	ctx context.Context,
-	jwt, clerkUserID, attachmentID, chatID, pathPrefix, opLabel string,
+	caller Caller,
+	attachmentID, chatID, pathPrefix, opLabel string,
 ) error {
 	if attachmentID == "" {
 		return fmt.Errorf("controlplane: attachment id is required")
@@ -1637,7 +1891,7 @@ func (c *Client) postAttachmentChatID(
 	if err != nil {
 		return err
 	}
-	c.addAuth(httpReq, jwt, clerkUserID)
+	c.addAuth(httpReq, caller)
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	resp, err := c.doRequest(httpReq)
 	if err != nil {
@@ -1789,6 +2043,8 @@ func (c *Client) AckSearchIndexDeletions(ctx context.Context, claimToken string,
 	return nil
 }
 
+// AttachmentPurge is a buckets object to delete: a chat's attachment, or a
+// project document's file, which names no chat.
 type AttachmentPurge struct {
 	AttachmentID string `json:"attachment_id"`
 	ClerkUserID  string `json:"clerk_user_id"`

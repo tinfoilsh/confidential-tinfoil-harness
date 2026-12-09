@@ -86,8 +86,44 @@ func Unreachable(err error) bool {
 // inline in the given copy, which is the one a prompt is built from.
 func (at *Service) PlaceAttachments(ctx context.Context, p *auth.Principal, key auth.ContentKey, threadID string, t *domain.Thread) error {
 	defer clear(key[:])
-	return t.EachAttachment(func(a *domain.Attachment) error { return at.placeAttachment(ctx, p, key, threadID, a) })
+	return t.EachAttachment(func(a *domain.Attachment) error {
+		if err := at.placeAttachment(ctx, p, key, threadID, a); err != nil {
+			return err
+		}
+		return at.placeOriginal(ctx, p, key, threadID, a)
+	})
 }
+
+// placeOriginal copies an attachment's uploaded file under the thread when
+// it is kept elsewhere: where its upload filed it, or under the chat a fork
+// was made from.
+func (at *Service) placeOriginal(ctx context.Context, p *auth.Principal, key auth.ContentKey, threadID string, a *domain.Attachment) error {
+	defer clear(key[:])
+	o := a.Original
+	if o == nil || domain.EnclaveAttachmentID.MatchString(o.ID) && o.StorageThreadID == threadID {
+		return nil
+	}
+	data, err := at.Store.GetAttachment(ctx, p, o.ID, o.EncryptionKey)
+	if err != nil {
+		if Unreachable(err) {
+			return errOriginalMissing
+		}
+		return err
+	}
+	defer clear(data)
+	id, fileKey, err := at.Store.PutAttachment(ctx, p, key, threadID, "original/"+a.ID, data)
+	if err != nil {
+		return err
+	}
+	// Copies of the thread share the original, so it is replaced, never
+	// changed in place.
+	copied := *o
+	copied.ID, copied.EncryptionKey, copied.StorageThreadID = id, fileKey, threadID
+	a.Original = &copied
+	return nil
+}
+
+var errOriginalMissing = api.Err(409, "ATTACHMENTS_UNAVAILABLE", "The original upload is no longer available. Attach the file again.").WithAction(api.ActionRevise)
 
 func (at *Service) placeAttachment(ctx context.Context, p *auth.Principal, key auth.ContentKey, threadID string, a *domain.Attachment) error {
 	defer clear(key[:])
@@ -148,26 +184,59 @@ func UnavailableDocument(a *domain.Attachment) string {
 	return "[The document " + cmp.Or(a.FileName, "attachment") + " is no longer available.]"
 }
 
-// HydrateDocuments reads offloaded documents into a working copy of a thread.
-// A document whose blob is gone is described as unavailable rather than
-// failing every later turn in its chat.
+// maxHydratedBytes bounds the documents a turn reads back for its prompt:
+// far more text and page images than a model's window holds.
+const maxHydratedBytes = 256 << 20
+
+// leftOutDocument stands in for a document that comes past maxHydratedBytes,
+// which is still stored.
+func leftOutDocument(a *domain.Attachment) string {
+	return "[The document " + cmp.Or(a.FileName, "attachment") + " was left out: the chat's later documents fill what one turn reads.]"
+}
+
+// Unread reports whether a document's text only stands in for content a turn
+// did not read back.
+func Unread(a *domain.Attachment) bool {
+	return a.TextContent == UnavailableDocument(a) || a.TextContent == leftOutDocument(a)
+}
+
+// HydrateDocuments reads offloaded documents into a working copy of a
+// thread, the latest messages' first, and each blob once however many
+// attachments name it. A document whose blob is gone is described as
+// unavailable, and one that comes past maxHydratedBytes as left out, rather
+// than failing every later turn in its chat.
 func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread) error {
-	return t.EachAttachment(func(a *domain.Attachment) error {
-		if a.IsImage() || a.HasContent() {
-			return nil
-		}
-		if a.StorageKey() == "" {
-			a.TextContent = UnavailableDocument(a)
-			return nil
-		}
-		if err := at.InflateDocument(ctx, p, a); err != nil {
-			if !Unreachable(err) {
-				return err
+	read, total := map[[2]string]DocumentBlob{}, 0
+	for i := len(t.Messages) - 1; i >= 0; i-- {
+		for j := range t.Messages[i].Attachments {
+			a := &t.Messages[i].Attachments[j]
+			if a.IsImage() || a.HasContent() {
+				continue
 			}
-			a.TextContent = UnavailableDocument(a)
+			blob := [2]string{a.ID, a.StorageKey()}
+			if content, ok := read[blob]; ok {
+				a.TextContent, a.Pages = content.TextContent, content.Pages
+				continue
+			}
+			if a.StorageKey() == "" {
+				a.TextContent = UnavailableDocument(a)
+				continue
+			}
+			if total > maxHydratedBytes {
+				a.TextContent = leftOutDocument(a)
+				continue
+			}
+			if err := at.InflateDocument(ctx, p, a); err != nil {
+				if !Unreachable(err) {
+					return err
+				}
+				a.TextContent = UnavailableDocument(a)
+			}
+			read[blob] = Content(a)
+			total += a.ContentSize()
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // InflateDocument reads a document's content from its blob into it.
@@ -192,6 +261,18 @@ func (at *Service) InflateDocument(ctx context.Context, p *auth.Principal, a *do
 func (at *Service) RepairAttachments(ctx context.Context, p *auth.Principal, key auth.ContentKey, t *domain.Thread, missing []string) error {
 	defer clear(key[:])
 	return t.EachAttachment(func(a *domain.Attachment) error {
+		if o := a.Original; o != nil && slices.Contains(missing, o.ID) {
+			other := *o
+			other.StorageThreadID = "elsewhere"
+			a.Original = &other
+			if err := at.placeOriginal(ctx, p, key, t.ID, a); err == errOriginalMissing {
+				// This chat was already saved; a missing historical file
+				// must not prevent the user from continuing the chat.
+				a.Original = nil
+			} else if err != nil {
+				return err
+			}
+		}
 		if !slices.Contains(missing, a.ID) {
 			return nil
 		}
@@ -217,7 +298,7 @@ func retireAttachment(a *domain.Attachment) {
 // blob.
 func StripInlineAttachments(t *domain.Thread) {
 	t.EachAttachment(func(a *domain.Attachment) error {
-		a.InferenceMimeType = ""
+		a.InferenceMimeType, a.Tiles = "", nil
 		if a.StorageKey() == "" {
 			return nil
 		}

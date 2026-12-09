@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -66,6 +67,8 @@ type memoryRows struct {
 	// and in cp their index, the legacy attachments and the change ledger.
 	cp *cpstub.Store
 	bk *bucketstub.Store
+	// sbk holds the search indexes.
+	sbk *bucketstub.Store
 }
 
 const (
@@ -101,8 +104,8 @@ func (s *memoryRows) AuthorizeRun(_ context.Context, _ *auth.Principal, _ auth.C
 	return &auth.StorageGrant{ChatID: id, ProjectID: domain.ValueOr(project, ""), ExpiresAt: api.Now().Add(lifetime)}, nil
 }
 
-func (s *memoryRows) AuthorizeStorage(_ context.Context, p *auth.Principal, _ auth.ContentKey, operation, project string) (*auth.StorageGrant, error) {
-	return &auth.StorageGrant{Operation: operation, ProjectID: project, ExpiresAt: api.Now().Add(time.Hour)}, nil
+func (s *memoryRows) AuthorizeStorage(_ context.Context, p *auth.Principal, _ auth.ContentKey, operation, project, document string) (*auth.StorageGrant, error) {
+	return &auth.StorageGrant{Operation: operation, ProjectID: project, DocumentID: document, ExpiresAt: api.Now().Add(time.Hour)}, nil
 }
 
 func randomKey() auth.ContentKey { var k auth.ContentKey; rand.Read(k[:]); return k }
@@ -199,6 +202,10 @@ func (s *memoryRows) List(_ context.Context, p *auth.Principal, key auth.Content
 		if !strings.HasPrefix(name, p.Scope()+"/"+scope+"/") || project != "" && rowProject(row) != project {
 			continue
 		}
+		if row.ID == s.unfetched {
+			page.Unreadable[row.ID] = store.ErrRowNotFetched
+			continue
+		}
 		if !s.opens(name, key) {
 			page.Unreadable[row.ID] = api.Err(409, "KEY_MISMATCH", "sealed to another key")
 			continue
@@ -207,7 +214,7 @@ func (s *memoryRows) List(_ context.Context, p *auth.Principal, key auth.Content
 	}
 	return page, nil
 }
-func (s *memoryRows) Revisions(_ context.Context, p *auth.Principal, scope, _, project string, _ int) ([]store.Revision, string, error) {
+func (s *memoryRows) Revisions(_ context.Context, p *auth.Principal, scope, _, project string, _ controlplane.ListSort, _ int) ([]store.Revision, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
@@ -328,6 +335,15 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 	t.Cleanup(server.Close)
 	storage := cpstub.New()
 	storage.Secret = testStorageSecret
+	// The anonymous caller's key is traded for itself, so the model is asked
+	// with the key the caller holds.
+	storage.TradeFreeKey = func(key string) (string, *controlplane.Error) {
+		if key != "free_anonymous-key" {
+			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
+		}
+		return key, nil
+	}
+	storage.RenewChatToken = renewChatToken
 	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/sync/") || strings.HasPrefix(r.URL.Path, "/api/storage/") {
 			storage.ServeHTTP(w, r)
@@ -340,8 +356,6 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 		var in api.Object
 		json.NewDecoder(r.Body).Decode(&in)
 		switch api.Str(in["api_key"]) {
-		case "free_anonymous-key":
-			io.WriteString(w, "OK")
 		case testAPIKey:
 			// The control plane reports no quota for an API key.
 			io.WriteString(w, `{"ok":true}`)
@@ -355,11 +369,12 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 	objects.HandleFunc("/"+testBucket+"/{key}", bk.Handle)
 	bkServer := httptest.NewServer(objects)
 	t.Cleanup(bkServer.Close)
+	sbk := bucketstub.NewStore()
 	searchObjects := http.NewServeMux()
-	searchObjects.HandleFunc("/"+testSearchBucket+"/{key}", bucketstub.NewStore().Handle)
+	searchObjects.HandleFunc("/"+testSearchBucket+"/{key}", sbk.Handle)
 	searchServer := httptest.NewServer(searchObjects)
 	t.Cleanup(searchServer.Close)
-	rows := &memoryRows{rows: map[string]domain.StoredRow{}, sealed: map[string]auth.ContentKey{}, loads: map[string]int{}, cp: storage, bk: bk}
+	rows := &memoryRows{rows: map[string]domain.StoredRow{}, sealed: map[string]auth.ContentKey{}, loads: map[string]int{}, cp: storage, bk: bk, sbk: sbk}
 	cpClient := controlplane.NewClient(cp.URL, nil, controlplane.WithServiceSecret(testStorageSecret))
 	h := &harness{models: &inference.Models{Controlplane: cp.URL, Services: map[string]*inference.Service{}}, controlplane: cp.URL,
 		store: &store.Store{Rows: rows, Controlplane: cpClient, Buckets: buckets.NewClient(bkServer.URL, testBucket, nil), Reseals: jobs.New[store.ResealReport](store.ResealBudget, store.ResealRetention)}}
@@ -413,10 +428,43 @@ func chatTokenOf(user string) string {
 	return token.(string)
 }
 
-// mintChatToken signs a chat token for user, with edit changing its header
-// or claims.
+var testTradedTokens sync.Map
+
+// tradedTokenOf is the chat token addressed to inference that the tests'
+// control plane trades or renews held for, with held's user, workspace and
+// billing.
+func tradedTokenOf(held string) string {
+	if token, ok := testTradedTokens.Load(held); ok {
+		return token.(string)
+	}
+	claims := jwt.MapClaims{}
+	jwt.NewParser().ParseUnverified(held, claims)
+	token, _ := testTradedTokens.LoadOrStore(held, issuedChatToken(api.Str(claims["sub"]), func(_ map[string]any, traded jwt.MapClaims) {
+		for _, claim := range []string{"org", "billing"} {
+			if value, ok := claims[claim]; ok {
+				traded[claim] = value
+			}
+		}
+	}))
+	return token.(string)
+}
+
+// issuedChatToken signs a chat token for user addressed to inference, as the
+// control plane issues the harness one in trade for or renewal of a
+// client's, with edit changing its header or claims.
+func issuedChatToken(user string, edit func(header map[string]any, claims jwt.MapClaims)) string {
+	return mintChatToken(user, func(header map[string]any, claims jwt.MapClaims) {
+		claims["aud"] = auth.ChatTokenAudience
+		if edit != nil {
+			edit(header, claims)
+		}
+	})
+}
+
+// mintChatToken signs a chat token for user, addressed to the harness as a
+// client's is, with edit changing its header or claims.
 func mintChatToken(user string, edit func(header map[string]any, claims jwt.MapClaims)) string {
-	claims := jwt.MapClaims{"iss": testChatIssuer, "sub": user, "aud": auth.ChatTokenAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope, "product": auth.ChatTokenProduct,
+	claims := jwt.MapClaims{"iss": testChatIssuer, "sub": user, "aud": auth.ChatServiceAudience, "client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope, "product": auth.ChatTokenProduct,
 		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": uuid.NewString()}
 	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 	token.Header["typ"] = auth.ChatTokenType
@@ -430,9 +478,15 @@ func mintChatToken(user string, edit func(header map[string]any, claims jwt.MapC
 	return signed
 }
 
+// creditsChatToken is a chat token the control plane issued user's client
+// past the hourly cap, paid with API credits.
+func creditsChatToken(user string) string {
+	return mintChatToken(user, func(_ map[string]any, claims jwt.MapClaims) { claims["billing"] = auth.ChatTokenBillingCredits })
+}
+
 // chatCredential is the credential a turn from user's client carries.
 func chatCredential(user string) auth.Credential {
-	return auth.Credential{Key: auth.Secret(chatTokenOf(user)), Expires: api.Now().Add(time.Hour), FirstParty: true}
+	return auth.Credential{Key: auth.Secret(tradedTokenOf(chatTokenOf(user))), Expires: api.Now().Add(time.Hour), FirstParty: true}
 }
 
 // signIn sends a request as user, with the chat token its client minted, or
@@ -447,6 +501,38 @@ func signIn(r *http.Request, user string) {
 	}
 	r.Header.Set("Authorization", "Bearer clerk-"+user)
 	r.Header.Set(auth.InferenceKeyHeader, chatTokenOf(user))
+}
+
+// renewChatToken answers a trade or renewal of the chat token held for user
+// as the tests' control plane does: with tradedTokenOf(held), or refused as
+// not issued to user.
+func renewChatToken(user, held string) (string, *controlplane.Error) {
+	claims := jwt.MapClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(held, claims); err != nil || api.Str(claims["sub"]) != user {
+		return "", &controlplane.Error{StatusCode: http.StatusBadRequest}
+	}
+	return tradedTokenOf(held), nil
+}
+
+// trading is a control plane that trades and renews chat tokens as the
+// tests' control plane does and answers everything else with handler.
+func trading(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != controlplane.ChatTokenPath {
+			handler(w, r)
+			return
+		}
+		var in struct {
+			Token string `json:"token"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		token, refused := renewChatToken(r.Header.Get(controlplane.HeaderClerkUserID), in.Token)
+		if refused != nil {
+			w.WriteHeader(refused.StatusCode)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]string{"key": token})
+	}
 }
 
 // unflagged is a control plane that lists no safeguard flags and answers
@@ -610,7 +696,7 @@ func eventsIn(t *testing.T, w *httptest.ResponseRecorder) []event {
 
 func TestManagedTurnStoresV2AndKeepsKeyOutOfEvents(t *testing.T) {
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+chatTokenOf("alice") {
+		if r.Header.Get("Authorization") != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
 			t.Error("did not forward inference credential")
 		}
 		var payload api.Object
@@ -1311,17 +1397,15 @@ func TestStoppingAQueuedTurnRemovesIt(t *testing.T) {
 	if ended := eventsOf(t, queued.Log); ended[len(ended)-1].Type != "RUN_FINISHED" || json.Unmarshal(ended[len(ended)-1].Metadata, &metadata) != nil || !domain.ValueOr(metadata.Cancelled, false) {
 		t.Fatalf("the queued turn ended with %+v", ended[len(ended)-1])
 	}
-	// The running reply's client is told the queue emptied.
-	var queue []any
+	// The running reply's client is told the turn left the queue.
+	removed := false
 	for _, e := range eventsOf(t, run.Log) {
 		for _, patch := range api.Arr(e.Delta) {
-			if api.Obj(patch)["path"] == "/queue" {
-				queue = api.Arr(api.Obj(patch)["value"])
-			}
+			removed = removed || api.Obj(patch)["op"] == "remove" && api.Obj(patch)["path"] == "/queue/"+queued.Log.ID
 		}
 	}
-	if queue == nil || len(queue) != 0 {
-		t.Fatalf("the running reply was last told the queue is %v", queue)
+	if !removed {
+		t.Fatal("the running reply was not told the turn left the queue")
 	}
 	release()
 	<-run.Finished
@@ -1331,6 +1415,61 @@ func TestStoppingAQueuedTurnRemovesIt(t *testing.T) {
 	}
 	if threads, runs, requests := liveCount(h); calls.Load() != 1 || threads+runs+requests != 0 {
 		t.Fatalf("the model was called %d times, and %d chats, %d runs and %d requests are live", calls.Load(), threads, runs, requests)
+	}
+}
+
+// The running reply is told each change to its queue alone, so a queued
+// turn's text is framed once, as it joins the queue, however the queue
+// changes after; and a turn whose text is longer than a message may be is
+// refused, not queued.
+func TestAQueuedTurnsTextIsFramedOnce(t *testing.T) {
+	held, release := heldModel()
+	h, _, key := testChatHarness(t, held)
+	t.Cleanup(release)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](sendInput(key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	text := strings.Repeat("x", 64<<10)
+	queued := []*engine.Run{}
+	for range 3 {
+		in := continueInput(key, run.Thread.ID)
+		in["content"] = text
+		next, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+		if err != nil || !next.Queued {
+			t.Fatalf("turn not queued: %v", err)
+		}
+		queued = append(queued, next)
+	}
+	tooLong := continueInput(key, run.Thread.ID)
+	tooLong["content"] = strings.Repeat("x", engine.MaxTurnText+1)
+	if w := postRoute(h, "/v1/threads/turn", tooLong, "alice"); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("a turn with too long a text: HTTP %d %.200s", w.Code, w.Body.String())
+	}
+	change := func(path string, of *engine.Run) {
+		t.Helper()
+		if w := postRoute(h, path, api.Object{"key": keyBase64(key), "threadId": run.Thread.ID, "queueId": of.Log.ID}, "alice"); w.Code != 200 {
+			t.Fatalf("%s: HTTP %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	change("/v1/threads/queue/remove", queued[1])
+	change("/v1/threads/queue/send", queued[2])
+	<-run.Finished
+	framed, changes := 0, []string{}
+	for _, e := range eventsOf(t, run.Log) {
+		if e.Type != "STATE_DELTA" {
+			continue
+		}
+		patch := api.Obj(api.Arr(e.Delta)[0])
+		if strings.Contains(string(api.Raw(e.Delta)), text) {
+			framed++
+		}
+		changes = append(changes, api.Str(patch["op"]))
+	}
+	if want := []string{"add", "add", "add", "remove", "move"}; framed != 3 || !slices.Equal(changes, want) {
+		t.Fatalf("the running reply was told %v, %d of them with a turn's text", changes, framed)
 	}
 }
 
@@ -1552,7 +1691,7 @@ func TestPromptEscapingReasoningAndBudget(t *testing.T) {
 		t.Fatal("oversized final message accepted")
 	}
 	message := &domain.Message{Role: "assistant", Timeline: []domain.Block{{Type: "thinking", Content: "reason"}, {Type: "tool_call", ToolCallID: "c", Name: "render_chart", Arguments: "{}"}}}
-	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC)
+	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC, nil)
 	if len(group) != 2 || !strings.Contains(string(group[0]), "reasoning_content") {
 		t.Fatal("tool reasoning policy lost")
 	}
@@ -1779,7 +1918,7 @@ func TestStringifiedWidgetArgumentsAreUnwrappedBeforeValidation(t *testing.T) {
 		t.Fatalf("the caller was sent %q", got)
 	}
 	for _, e := range events {
-		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "w" && string(e.Content) != `"[rendered for the user]"` {
+		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "w" && api.Obj(api.Parsed(e.Content))["status"] == "error" {
 			t.Fatalf("unwrapped arguments failed validation: %s", e.Content)
 		}
 	}
@@ -1826,10 +1965,16 @@ func TestArgumentsBeforeTheNameAreSentWhenTheCallOpens(t *testing.T) {
 // toolTurns answers the first model turn with chunks and every later one with
 // a plain answer, sending each later turn's messages to sent.
 func toolTurns(chunks string, sent chan<- []any) http.HandlerFunc {
+	return toolRounds(sent, chunks)
+}
+
+// toolRounds answers each of the first model turns with the calls of one
+// round, in order, and every later one as toolTurns does.
+func toolRounds(sent chan<- []any, rounds ...string) http.HandlerFunc {
 	var turns atomic.Int32
 	return func(w http.ResponseWriter, r *http.Request) {
-		if turns.Add(1) == 1 {
-			io.WriteString(w, chunks+"data: [DONE]\n\n")
+		if turn := int(turns.Add(1)); turn <= len(rounds) {
+			io.WriteString(w, rounds[turn-1]+"data: [DONE]\n\n")
 			return
 		}
 		if messages := lastRequest(r); sent != nil {
@@ -1993,18 +2138,20 @@ func TestALargeSearchResultIsClippedNotFlattened(t *testing.T) {
 	}
 }
 
-// Web search within a chat is billed only to an API key, whose holder pays
-// for it as an API request's caller does, once for the run, since the search
-// service bills a run's calls as one session. A subscriber's or free key's is
-// never billed.
-func TestWebSearchIsBilledOnlyToAPIKeys(t *testing.T) {
+// Web search within a chat is billed only to an API key or a chat token paid
+// with API credits, whose holder pays for it as an API request's caller does,
+// once for the run, since the search service bills a run's calls as one
+// session. A subscription's chat token or a free key is never billed.
+func TestWebSearchIsBilledOnlyToAPIKeysAndCredits(t *testing.T) {
 	for name, tc := range map[string]struct {
-		key    string
-		billed bool
+		key      string
+		signedIn bool
+		billed   bool
 	}{
-		"chat token": {chatTokenOf("alice"), false},
-		"free key":   {"free_anonymous-key", false},
-		"api key":    {testAPIKey, true},
+		"chat token":         {chatTokenOf("alice"), true, false},
+		"credits chat token": {creditsChatToken("alice"), true, true},
+		"free key":           {"free_anonymous-key", false, false},
+		"api key":            {testAPIKey, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			enclave := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
@@ -2022,13 +2169,14 @@ func TestWebSearchIsBilledOnlyToAPIKeys(t *testing.T) {
 				turns(w, r)
 			})
 			in := searchInput(key)
-			if tc.key != chatTokenOf("alice") {
+			if !tc.signedIn {
 				in = localInput("", nil)
 				api.Obj(in["options"])["webSearch"] = true
 			}
 			r := httptest.NewRequest(http.MethodPost, "/v1/threads/turn", bytes.NewReader(api.Raw(in)))
-			if tc.key == chatTokenOf("alice") {
+			if tc.signedIn {
 				signIn(r, "alice")
+				r.Header.Set(auth.InferenceKeyHeader, tc.key)
 			} else {
 				r.Header.Set("Authorization", "Bearer "+tc.key)
 			}
@@ -2043,6 +2191,10 @@ func TestWebSearchIsBilledOnlyToAPIKeys(t *testing.T) {
 				t.Fatalf("the enclave saw %d calls", len(calls))
 			}
 			run := <-modelContexts
+			carried := tc.key
+			if tc.signedIn {
+				carried = tradedTokenOf(tc.key)
+			}
 			for _, call := range calls {
 				usage, ok, err := usagereporting.FromHeaders(call.header, "test-usage-secret", time.Now(), time.Minute)
 				if err != nil || !ok {
@@ -2051,7 +2203,7 @@ func TestWebSearchIsBilledOnlyToAPIKeys(t *testing.T) {
 				if usage.BillCustomerRequest != tc.billed {
 					t.Fatalf("search was billed %v: %+v", usage.BillCustomerRequest, usage)
 				}
-				if usage.ContextID != run || usage.RootRequestID != run || usage.ParentService != "harness" || usage.Depth != 1 || usage.APIKeyHash != usagereporting.HashAPIKey(tc.key) {
+				if usage.ContextID != run || usage.RootRequestID != run || usage.ParentService != "harness" || usage.Depth != 1 || usage.APIKeyHash != usagereporting.HashAPIKey(carried) {
 					t.Fatalf("search lost the run's identity: %+v", usage)
 				}
 				// Usage headers leave the enclave; the run id admits followers.
@@ -2167,6 +2319,30 @@ func TestToolCapEndsWithOneTurnWithoutTools(t *testing.T) {
 	}
 }
 
+func TestCallsPastAResponsesCapAreDropped(t *testing.T) {
+	var flood strings.Builder
+	for index := range engine.MaxToolCalls + 1 {
+		flood.WriteString(toolCallChunk(index, "clock-"+strconv.Itoa(index), "render_clock", `{}`))
+	}
+	sent := make(chan []any, 1)
+	h, _, key := testChatHarness(t, toolTurns(flood.String(), sent))
+	h.models.Catalog.Get().EnabledWidgets = []string{"render_clock"}
+	in := sendInput(key)
+	in["widgets"] = []any{"render_clock"}
+	started := 0
+	for _, e := range finishedRun(t, h, "/v1/threads/turn", in) {
+		if e.Type == "TOOL_CALL_START" {
+			started++
+		}
+	}
+	messages := <-sent
+	last := "clock-" + strconv.Itoa(engine.MaxToolCalls-1)
+	past := "clock-" + strconv.Itoa(engine.MaxToolCalls)
+	if started != engine.MaxToolCalls || toolMessage(messages, last) == "" || toolMessage(messages, past) != "" {
+		t.Fatalf("%d calls were shown, and the model read %q of the last and %q past the cap", started, toolMessage(messages, last), toolMessage(messages, past))
+	}
+}
+
 func TestToolFailuresReachTheCallerOpaquely(t *testing.T) {
 	serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "upstream secret detail"}}}, nil
@@ -2264,7 +2440,7 @@ func TestACompletedFirstPartyChatIsScreenedOnce(t *testing.T) {
 					t.Fatalf("an ask stored %d rows", len(rows.rows))
 				}
 			}
-			if len(got) != 1 || got[0].Credential != chatTokenOf("alice") || got[0].ConversationID != conversation {
+			if len(got) != 1 || got[0].Credential != tradedTokenOf(chatTokenOf("alice")) || got[0].ConversationID != conversation {
 				t.Fatalf("the sidecar received %+v", got)
 			}
 			messages := got[0].Messages
@@ -2351,30 +2527,73 @@ func TestCutModelStreamDoesNotCompleteItsToolCall(t *testing.T) {
 	}
 }
 
-func TestBusySlotTellsTheClientWhenToRetry(t *testing.T) {
-	slots := make(chan struct{}, 1)
-	slots <- struct{}{}
-	w := httptest.NewRecorder()
-	boundedHandler(slots, func(http.ResponseWriter, *http.Request) { t.Error("ran without a free slot") })(w, httptest.NewRequest("POST", "/v1/attachments/upload", nil))
-	var body struct {
-		Error api.Error `json:"error"`
-	}
-	json.Unmarshal(w.Body.Bytes(), &body)
-	if w.Code != 503 || w.Header().Get("Retry-After") != "5" || body.Error.RetryAfter != 5 {
-		t.Fatalf("HTTP %d Retry-After %q: %s", w.Code, w.Header().Get("Retry-After"), w.Body.String())
-	}
+// An upload that finds every slot taken waits for one: it runs once a slot
+// frees within the wait, is told when to retry once the wait runs out, and
+// is not answered, nor takes a slot later, when its client leaves first.
+func TestAnUploadWaitsForABusySlotBeforeItIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slots := make(chan struct{}, 1)
+		slots <- struct{}{}
+		ran := make(chan struct{}, 3)
+		handler := boundedHandler(slots, uploadSlotWait, func(http.ResponseWriter, *http.Request) { ran <- struct{}{} })
+		// serve sends an upload and returns once it waits or has ended.
+		serve := func(ctx context.Context) (*httptest.ResponseRecorder, chan struct{}) {
+			w, done := httptest.NewRecorder(), make(chan struct{})
+			go func() {
+				defer close(done)
+				handler(w, httptest.NewRequestWithContext(ctx, "POST", "/v1/attachments/upload", nil))
+			}()
+			synctest.Wait()
+			return w, done
+		}
+
+		_, done := serve(t.Context())
+		select {
+		case <-done:
+			t.Fatal("an upload ended without waiting for a busy slot")
+		default:
+		}
+		<-slots
+		<-done
+		if len(ran) != 1 || len(slots) != 0 {
+			t.Fatalf("an upload whose slot freed while it waited ran %d times and left %d slots held", len(ran), len(slots))
+		}
+
+		slots <- struct{}{}
+		start := time.Now()
+		w, done := serve(t.Context())
+		<-done
+		var body struct {
+			Error api.Error `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &body)
+		if len(ran) != 1 || time.Since(start) != uploadSlotWait || w.Code != 503 || w.Header().Get("Retry-After") != "5" || body.Error.RetryAfter != 5 {
+			t.Fatalf("an upload refused after %v, having run %d times: HTTP %d Retry-After %q: %s", time.Since(start), len(ran), w.Code, w.Header().Get("Retry-After"), w.Body.String())
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		w, done = serve(ctx)
+		cancel()
+		<-done
+		<-slots
+		synctest.Wait()
+		if len(ran) != 1 || w.Body.Len() != 0 || len(slots) != 0 {
+			t.Fatalf("an upload whose client left ran %d times, answered %q and left %d slots held", len(ran), w.Body.String(), len(slots))
+		}
+	})
 }
 
 // testAuth checks callers as the test harness does, against the control
 // plane cp stands in for: a Clerk session is "clerk-" and the user's name.
 func testAuth(cp *httptest.Server) *auth.Authenticator {
+	client := controlplane.NewClient(cp.URL, cp.Client(), controlplane.WithServiceSecret(testStorageSecret))
 	return auth.Configured(auth.Config{Verify: func(_ context.Context, s string) (string, error) {
 		if !strings.HasPrefix(s, "clerk-") {
 			return "", errors.New("bad session")
 		}
 		return strings.TrimPrefix(s, "clerk-"), nil
 	}, ChatKeys: func(*jwt.Token) (any, error) { return testChatKeys().Public(), nil }, ChatIssuer: testChatIssuer, Client: cp.Client(), Controlplane: cp.URL,
-		Flags: controlplane.NewClient(cp.URL, cp.Client(), controlplane.WithServiceSecret(testStorageSecret)).SafeguardFlags})
+		Flags: client.SafeguardFlags, FreeKeys: client.TradeFreeKey, ForInference: (&store.Store{Controlplane: client}).InferenceToken})
 }
 
 // useAuth has the harness and every layer that checks callers use a.

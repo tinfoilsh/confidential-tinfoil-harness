@@ -29,13 +29,21 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"HeaderProjectID":           {HeaderProjectID, "X-Project-Id"},
 			"HeaderProjectIDSet":        {HeaderProjectIDSet, "X-Project-Id-Set"},
 			"HeaderAttachmentRefs":      {HeaderAttachmentRefs, "X-Attachment-Refs"},
+			"HeaderDocumentFile":        {HeaderDocumentFile, "X-Document-File"},
 			"HeaderActivityAt":          {HeaderActivityAt, "X-Activity-At"},
+			"HeaderChatCreatedAt":       {HeaderChatCreatedAt, "X-Chat-Created-At"},
 			"HeaderUpdatedAt":           {HeaderUpdatedAt, "X-Updated-At"},
 			"HeaderETag":                {HeaderETag, "ETag"},
 			"HeaderRequestID":           {HeaderRequestID, "X-Request-ID"},
 			"HeaderSearchIndexFenced":   {HeaderSearchIndexFenced, "X-Search-Index-Fenced"},
+			"HeaderArtifactRefs":        {HeaderArtifactRefs, "X-Artifact-Refs"},
+			"HeaderChatCard":            {HeaderChatCard, "X-Chat-Card"},
+			"HeaderArtifactCard":        {HeaderArtifactCard, "X-Artifact-Card"},
+			"HeaderArtifactDigest":      {HeaderArtifactDigest, "X-Artifact-Digest"},
+			"HeaderDrawnAt":             {HeaderDrawnAt, "X-Drawn-At"},
 			"HeaderLegacyClaim":         {HeaderLegacyClaim, "X-Legacy-Claim"},
 			"HeaderClerkUserID":         {HeaderClerkUserID, "X-Clerk-User-Id"},
+			"HeaderClerkOrgID":          {HeaderClerkOrgID, "X-Clerk-Org-Id"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {
@@ -51,9 +59,6 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 		}
 		if IfMatchAnyKey != "*" {
 			t.Errorf("IfMatchAnyKey = %q, want %q", IfMatchAnyKey, "*")
-		}
-		if SyncProtocolV3 != 3 {
-			t.Errorf("SyncProtocolV3 = %d, want 3", SyncProtocolV3)
 		}
 		if ProfileSyncProtocolV2 != 2 {
 			t.Errorf("ProfileSyncProtocolV2 = %d, want 2", ProfileSyncProtocolV2)
@@ -73,6 +78,9 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"StatusMissingAttachment":          {StatusMissingAttachment, "MISSING_ATTACHMENT"},
 			"StatusAttachmentPurgeInProgress":  {StatusAttachmentPurgeInProgress, "ATTACHMENT_PURGE_IN_PROGRESS"},
 			"StatusDeepResearchLimitReached":   {StatusDeepResearchLimitReached, "DEEP_RESEARCH_LIMIT_REACHED"},
+			"StatusStaleArtifact":              {StatusStaleArtifact, "STALE_ARTIFACT"},
+			"StatusChatSeatRequired":           {StatusChatSeatRequired, "CHAT_SEAT_REQUIRED"},
+			"StatusChatCreditsUnavailable":     {StatusChatCreditsUnavailable, "CHAT_CREDITS_UNAVAILABLE"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {

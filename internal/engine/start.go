@@ -113,9 +113,16 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		t.WebSearchEnabled = domain.ValueOr(profile.WebSearchEnabled, t.WebSearchEnabled)
 		c.ApplyPreset(t, &profile, preset)
 	}
-	attachments, err := attach.OfTurn(turn.Attachments, t)
+	attachments, err := attach.OfTurn(ctx, turn.Attachments, t)
 	if err != nil {
 		return nil, err
+	}
+	// A device chat keeps no server keys, so no upload's file kept in the
+	// cloud.
+	if s.local {
+		for i := range attachments {
+			attachments[i].Original = nil
+		}
 	}
 	if err := applyTurn(t, turn, r.messageID, attachments); err != nil {
 		return nil, err
@@ -145,6 +152,12 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID)
 	if err != nil {
 		return nil, err
+	}
+	// The artifacts a stored chat draws live apart from it, under its
+	// caller's key.
+	if !s.keyless && !s.local && turn.Kind != "ask" {
+		request.artifacts = eng.Store.RunArtifacts(p, r.key, s.ID)
+		request.noteArtifacts(ctx, &working)
 	}
 	if turn.Kind == "compact" {
 		if !compactable(request.messages, turn.CompactLatest) {
@@ -179,6 +192,13 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		attach.StripInlineAttachments(t)
 	}
 	return plan, nil
+}
+
+// start launches the chat's active turn. A chat that makes the launch panic
+// fails the turn, which ends as one that could not start, so the chat goes
+// on.
+func (eng *Engine) start(ctx context.Context, r *Run) error {
+	return api.Recovered("turn start", func() error { return eng.launch(ctx, r) })
 }
 
 // launch starts the chat's active turn. It commits the turn and the active
@@ -245,7 +265,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	r.screening, r.retryTarget, r.turn = eng.screening(request), plan.retryTarget, plan.turn
 	request.cacheScope = cacheScope(p, s.ID, r.input.Options.CacheSecret)
 	request.browser = r.browser
-	request.searchBilled = r.credential.APIKey
+	request.searchBilled = r.credential.APIKey || r.credential.Credits
 	if eng.offersApps(r, request) {
 		request.apps = eng.apps(ctx, r, p)
 	}
@@ -284,7 +304,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	titlePrincipal := *r.Principal
 	eng.Live.working.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := context.WithTimeout(r.stopped, runBudget(request.research))
+	runCtx, cancel := runContext(r.stopped, request.research)
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
@@ -321,6 +341,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		} else {
 			runErr = eng.loop(runCtx, r.out, request, model)
 		}
+		runErr = endedWith(runCtx, runErr)
 	}()
 	return nil
 }
@@ -361,7 +382,7 @@ func usageForRun(r *Run) usagereporting.Context {
 func (eng *Engine) runQueue(next *Run) {
 	for next != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), CommitTimeout)
-		err := eng.launch(ctx, next)
+		err := eng.start(ctx, next)
 		cancel()
 		if err == nil {
 			return
@@ -373,15 +394,23 @@ func (eng *Engine) runQueue(next *Run) {
 // endUnstarted ends a turn that failed to start and returns the queued turn
 // to start after it.
 func (eng *Engine) endUnstarted(r *Run, err error) *Run {
+	next := eng.fail(r, err)
+	close(r.Finished)
+	return next
+}
+
+// fail ends a run with err, and returns the queued turn to start after it.
+func (eng *Engine) fail(r *Run, err error) *Run {
 	eng.Metrics.FinishRun(r.admittedAt, false, true)
 	eng.Live.mu.Lock()
 	next := eng.advance(r, true)
+	told := eng.takeNotice(r)
 	eng.Live.mu.Unlock()
 	e := api.AsError(auth.WithQuota(r.Principal, r.credential.Limit, err))
 	limit := domain.ValueOr(e.RateLimit, r.credential.Limit)
 	r.out.emit(domain.FailedRun(r.Thread.ID, r.Log.ID, e, &domain.RunMetadata{RateLimit: &limit}))
 	r.Log.Frames.close(ErrDone)
+	eng.sendNotice(told, true)
 	r.release()
-	close(r.Finished)
 	return next
 }

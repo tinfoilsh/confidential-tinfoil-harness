@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -31,7 +32,7 @@ func (h *rowsHarness) countChatReads() *atomic.Int32 {
 // each by its title and project.
 func (h *rowsHarness) listed(t *testing.T, p *auth.Principal, key auth.ContentKey) []string {
 	t.Helper()
-	summaries, _, err := h.store.ThreadSummaries(context.Background(), p, key, "", "", 10)
+	summaries, _, err := h.store.ThreadSummaries(context.Background(), p, key, "", "", controlplane.ListByActivity, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +112,7 @@ func TestAKeptSummarysRunHintLapsesWithTheRun(t *testing.T) {
 	}
 	reads := h.countChatReads()
 	time.Sleep(time.Until(expires))
-	summaries, _, err := h.store.ThreadSummaries(ctx, h.p, h.key, "", "", 10)
+	summaries, _, err := h.store.ThreadSummaries(ctx, h.p, h.key, "", "", controlplane.ListByActivity, 10)
 	if err != nil || len(summaries) != 1 || summaries[0].ActiveRun != nil || reads.Load() != 0 {
 		t.Fatalf("listing after the run's deadline = %+v (%v) after %d reads, want the kept summary without its hint", summaries, err, reads.Load())
 	}

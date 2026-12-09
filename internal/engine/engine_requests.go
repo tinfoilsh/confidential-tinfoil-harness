@@ -20,6 +20,40 @@ type RunRequest struct {
 	QueueID  string `json:"queueId"`
 }
 
+// NotifyRequest names a run, or a turn queued behind one, whose end its
+// caller asks to be notified of, the tag the notification carries, and the
+// device that asked, which alone is notified when it is named.
+type NotifyRequest struct {
+	api.KeyRequest
+	ThreadID string `json:"threadId"`
+	RunID    string `json:"runId"`
+	Tag      string `json:"tag"`
+	Device   string `json:"device"`
+}
+
+// notifyTagPattern is what a notification's tag is held to: the tag leaves
+// the enclave, so it is short and holds nothing but what a random value
+// needs.
+var notifyTagPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
+
+// notifyDevicePattern and maxNotifyDevice are what the device a notification
+// goes to is held to: the push token the control plane registered for it,
+// which leaves the enclave, so it is printable and no longer than the
+// control plane keeps.
+var notifyDevicePattern = regexp.MustCompile(`^[!-~]+$`)
+
+const maxNotifyDevice = 2048
+
+func (in *NotifyRequest) Validate() error {
+	if !notifyTagPattern.MatchString(in.Tag) {
+		return api.Err(400, "BAD_REQUEST", "tag must be 16 to 64 letters, digits, hyphens or underscores")
+	}
+	if in.Device != "" && (len(in.Device) > maxNotifyDevice || !notifyDevicePattern.MatchString(in.Device)) {
+		return api.Err(400, "BAD_REQUEST", "device must be a push token of at most 2048 printable characters")
+	}
+	return nil
+}
+
 // ThreadImportRequest stores a device chat in the cloud under its id.
 type ThreadImportRequest struct {
 	api.KeyRequest
@@ -129,10 +163,19 @@ func (in *TurnRequest) Validate() error {
 	return in.PresetID.Check("presetId")
 }
 
+// MaxTurnText bounds a turn's content and its quote each. Clients send a
+// paste longer than the composer's pasteAsFileChars as a file, so a
+// message's own text stays far below it. A queued turn's text is held in
+// the log of its chat's running reply until the turn starts.
+const MaxTurnText = 1 << 20
+
 // validateContent refuses a turn whose content cannot make its message.
 func (in *TurnRequest) validateContent() error {
 	if err := api.RequireID("threadId", in.ThreadID); err != nil {
 		return err
+	}
+	if len(domain.ValueOr(in.Content, "")) > MaxTurnText || len(domain.ValueOr(in.Quote, "")) > MaxTurnText {
+		return api.Err(413, "CONTEXT_TOO_LARGE", "The message is too long")
 	}
 	if in.Local && in.ProjectID != nil {
 		return api.Err(400, "BAD_REQUEST", "Projects require cloud storage")
@@ -159,15 +202,10 @@ func (in *TurnRequest) validateContent() error {
 		// An ask about a device chat reads the conversation its client sends.
 		return api.Err(400, "BAD_REQUEST", "A local thread requires its transcript")
 	}
-	pixels := int64(0)
 	for i := range in.Attachments {
 		if err := in.Attachments[i].Validate(); err != nil {
 			return err
 		}
-		pixels += in.Attachments[i].ResizePixels()
-	}
-	if pixels > attach.MaxTurnResizePixels {
-		return api.Err(413, "ATTACHMENT_TOO_LARGE", "The turn's images hold more pixels than one turn can resize")
 	}
 	return nil
 }

@@ -231,10 +231,28 @@ type Attachment struct {
 	// Key is the control plane key of an image stored before buckets existed.
 	Key             string `json:"key,omitempty"`
 	StorageThreadID string `json:"storageThreadId,omitempty"`
+	// Original is the file as it was uploaded, kept beside the copy models
+	// read: the PDF a document's text came from, an image at full size, or
+	// the recording a transcript came from.
+	Original *OriginalFile `json:"original,omitempty"`
 
 	// inferenceMimeType is the type of the copy a model reads, set while a
 	// turn's prompt is built.
 	InferenceMimeType string `json:"-"`
+	// Tiles are the images a model reads of an image, base64, set while a
+	// turn's prompt is built: its copy, or the parts of a strip's.
+	Tiles []string `json:"-"`
+}
+
+// OriginalFile is an attachment's uploaded file as buckets keeps it under a
+// chat: its id, the key that opens it, base64, and the chat it is stored
+// under.
+type OriginalFile struct {
+	ID              string `json:"id"`
+	EncryptionKey   string `json:"encryptionKey"`
+	StorageThreadID string `json:"storageThreadId"`
+	FileName        string `json:"fileName,omitempty"`
+	MimeType        string `json:"mimeType,omitempty"`
 }
 
 // DocumentPage is a converted document page. Its fields are in the order
@@ -336,6 +354,12 @@ func clonedSlice[T any](s []T) []T {
 	return append(make([]T, 0, len(s)), s...)
 }
 
+// shown are the messages after the hidden ones. A row's count is held to
+// the messages it has, as another client may have written any number.
+func (t *Thread) shown() []Message {
+	return t.Messages[max(0, min(len(t.Messages), t.HiddenCount)):]
+}
+
 func (t *Thread) MessageIndex(id string) int {
 	return slices.IndexFunc(t.Messages, func(m Message) bool { return m.ID == id })
 }
@@ -384,6 +408,16 @@ func (a *Attachment) StorageKey() string {
 }
 
 func (a *Attachment) HasContent() bool { return a.TextContent != "" || len(a.Pages) > 0 }
+
+// ContentSize is how many bytes of content an attachment holds inline: its
+// image's, base64, and its document's text and pages.
+func (a *Attachment) ContentSize() int {
+	size := len(a.Base64) + len(a.TextContent)
+	for _, page := range a.Pages {
+		size += len(page.Text) + len(page.Image)
+	}
+	return size
+}
 
 // ValueOr is what p points at, or fallback when p is nil.
 func ValueOr[T any](p *T, fallback T) T {

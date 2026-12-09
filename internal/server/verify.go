@@ -47,7 +47,7 @@ func (h *harness) bootChat(ctx context.Context, usageSecret string) error {
 		}
 	}
 	cp := controlplane.NewClient(h.controlplane, &http.Client{Timeout: controlplaneTimeout}, controlplane.WithServiceSecret(secret))
-	authenticator, err := auth.New(ctx, os.Getenv("CLERK_ISSUER"), h.controlplane, cp.SafeguardFlags)
+	authenticator, err := auth.New(ctx, os.Getenv("CLERK_ISSUER"), h.controlplane, cp.SafeguardFlags, cp.TradeFreeKey, h.store.InferenceToken)
 	if err != nil {
 		return err
 	}
@@ -60,11 +60,15 @@ func (h *harness) bootChat(ctx context.Context, usageSecret string) error {
 	if !sbk.Configured() {
 		return fmt.Errorf("SEARCH_INDEXES_BUCKET %q is not a valid bucket name", searchBucket)
 	}
-	embedder, err := inference.NewEmbedder(apiKey, model)
+	attested, err := inference.NewRouter(ctx)
 	if err != nil {
 		return err
 	}
-	account, err := inference.NewAccount(apiKey, h.models.Services["router"])
+	embedder, err := inference.NewEmbedder(attested, apiKey, model)
+	if err != nil {
+		return err
+	}
+	account, err := inference.NewAccount(attested, apiKey, h.models.Services["router"])
 	if err != nil {
 		return err
 	}

@@ -14,11 +14,21 @@ const (
 	docPrefix   = "search_document: "
 	queryPrefix = "search_query: "
 
+	qwenEmbeddingModel = "qwen-embed-text"
+	qwenQueryPrefix    = "Instruct: Given a search query, retrieve relevant passages from past conversations.\nQuery: "
+
 	// chunkChars is the size a chunk of chat text is cut to, on message
 	// boundaries where possible: about 500 tokens, small enough that one
 	// topic dominates the chunk's vector.
 	chunkChars = 2000
 )
+
+func retrievalPrefixes(model string) (document, query string) {
+	if model == qwenEmbeddingModel {
+		return "", qwenQueryPrefix
+	}
+	return docPrefix, queryPrefix
+}
 
 // chatText is what of a stored chat is indexed: its title and the text of
 // its messages. Other members are left alone, so a client may add to the

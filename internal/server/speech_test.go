@@ -24,6 +24,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
@@ -45,7 +46,7 @@ func TestSpeechStreamsTheRoutersAudio(t *testing.T) {
 		in         api.Object
 	}{
 		{"", "Bearer free_anonymous-key", api.Object{"text": "  Hello there.  "}},
-		{"alice", "Bearer " + chatTokenOf("alice"), api.Object{"text": "Hello there."}},
+		{"alice", "Bearer " + tradedTokenOf(chatTokenOf("alice")), api.Object{"text": "Hello there."}},
 	} {
 		response := postRoute(h, "/v1/speech", tc.in, tc.user)
 		if response.Code != 200 || response.Header().Get("Content-Type") != "audio/pcm" || response.Header().Get("Cache-Control") != "no-store" || !bytes.Equal(response.Body.Bytes(), pcm) {
@@ -85,6 +86,8 @@ func TestSpeechRefusesWhatTheClientWouldNotSend(t *testing.T) {
 		{api.Object{"threadId": "chat-1", "messageId": "m1", "key": keyBase64(randomKey())}, 401, "UNAUTHENTICATED"},
 		{api.Object{"threadId": "chat-1", "messageId": "m1", "local": true}, 400, "BAD_REQUEST"},
 		{api.Object{"threadId": "chat-1", "messageId": "m9", "local": true, "thread": priorThread()}, 404, "THREAD_NOT_FOUND"},
+		// A device chat named by the id it holds is named by one a row could have.
+		{api.Object{"messageId": "m1", "local": true, "thread": api.Object{"id": strings.Repeat("a", 129), "messages": []any{api.Object{"id": "m1", "role": "user", "content": "Hello"}}}}, 400, "BAD_REQUEST"},
 		// A reply of only code has nothing to read, which its client tells apart from a request it got wrong.
 		{api.Object{"threadId": "chat-1", "messageId": "m2", "local": true, "thread": api.Object{"messages": []any{api.Object{"id": "m2", "role": "assistant", "content": "```\ncode\n```"}}}}, 400, "NOTHING_TO_READ"},
 	} {
@@ -174,7 +177,7 @@ func TestAMessageIsReadAloudInOrderWithoutItsCode(t *testing.T) {
 	for i := 1; i <= 12; i++ {
 		fmt.Fprintf(&long, "Sentence %d walks through the plan in enough detail to fill a piece. ", i)
 	}
-	thread := api.Object{"title": "Trip", "messages": []any{api.Object{"id": "q", "role": "user", "content": "Plan it"}, api.Object{"id": "short", "role": "assistant", "content": reply}, api.Object{"id": "long", "role": "assistant", "content": long.String()}}}
+	thread := api.Object{"id": "chat-1", "title": "Trip", "messages": []any{api.Object{"id": "q", "role": "user", "content": "Plan it"}, api.Object{"id": "short", "role": "assistant", "content": reply}, api.Object{"id": "long", "role": "assistant", "content": long.String()}}}
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-1")] = domain.StoredRow{ID: "chat-1", ETag: "1", Data: api.Raw(thread)}
 	read := func(in api.Object, user string) (string, []string) {
 		t.Helper()
@@ -198,6 +201,11 @@ func TestAMessageIsReadAloudInOrderWithoutItsCode(t *testing.T) {
 		if want := "Trip plan\nPack light, see the guide and . More at . Use rsync and compute x^2 steps."; len(pieces) != 1 || pieces[0] != want || audio != "<"+want+">" {
 			t.Fatalf("%v was read as %q", tc.in, pieces)
 		}
+	}
+	// A dollar sign no later one closes in its paragraph leaves math in the
+	// next paragraph as math.
+	if _, pieces := read(api.Object{"text": "It costs $5.\n\nCompute $x^2$ now."}, ""); !slices.Equal(pieces, []string{"It costs $5. Compute x^2 now."}) {
+		t.Fatalf("math after an open dollar sign was read as %q", pieces)
 	}
 	for _, in := range []api.Object{{"key": keyBase64(key), "threadId": "chat-1", "messageId": "long"}, {"text": long.String()}} {
 		audio, pieces := read(in, "alice")
@@ -441,7 +449,7 @@ func TestSpeechThatFailsPartwayEndsIncomplete(t *testing.T) {
 // reply is read, and a piece it refuses is asked for again with the token
 // the control plane renews it into, so the reply is read to its end.
 func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
-	held, renewed := chatTokenOf("alice"), mintChatToken("alice", nil)
+	held, traded, renewed := chatTokenOf("alice"), issuedChatToken("alice", nil), issuedChatToken("alice", nil)
 	var mu sync.Mutex
 	var spoken []string
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -450,7 +458,7 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		presented := r.Header.Get("Authorization")
-		if presented != "Bearer "+renewed && (presented != "Bearer "+held || !strings.HasPrefix(body.Input, "Sentence 1 ")) {
+		if presented != "Bearer "+renewed && (presented != "Bearer "+traded || !strings.HasPrefix(body.Input, "Sentence 1 ")) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -460,7 +468,13 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 		w.Header().Set("Content-Type", "audio/pcm")
 		io.WriteString(w, "<"+body.Input+">")
 	})
-	asked := renewing(h.store.Rows.(*memoryRows), func() (string, int) { return renewed, 0 })
+	var calls atomic.Int32
+	asked := renewing(h.store.Rows.(*memoryRows), func() (string, *controlplane.Error) {
+		if calls.Add(1) == 1 {
+			return traded, nil
+		}
+		return renewed, nil
+	})
 	server := httptest.NewServer(h.routes())
 	t.Cleanup(server.Close)
 	var long strings.Builder
@@ -485,8 +499,8 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 || len(spoken) < 2 || strings.Join(spoken, " ") != strings.TrimSpace(long.String()) || string(audio) != inOrder {
 		t.Fatalf("HTTP %d read %d pieces as %q and ended with %v", resp.StatusCode, len(spoken), audio, err)
 	}
-	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}}) {
-		t.Fatalf("the control plane was asked for %d renewals, not one of the reading's own token for its user", len(got))
+	if got := asked(); !reflect.DeepEqual(got, []renewal{{"alice", held}, {"alice", traded}}) {
+		t.Fatalf("the control plane was asked for %d renewals, not a trade of the client's token and a renewal of the reading's", len(got))
 	}
 }
 

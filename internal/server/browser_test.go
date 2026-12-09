@@ -8,7 +8,11 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,8 +73,10 @@ func browserReply(run *engine.Run, request domain.BrowserToolRequest, text strin
 
 func TestBrowserToolsRoundTripAndReplay(t *testing.T) {
 	sent := make(chan []any, 1)
-	chunks := toolCallChunk(0, "read", domain.BrowserTool, `{"action":"read","tabId":1}`) + toolCallChunk(1, "click", domain.BrowserTool, `{"action":"click","tabId":1,"ref":"page-1:3"}`)
-	h, rows, _ := testChatHarness(t, toolTurns(chunks, sent))
+	h, rows, _ := testChatHarness(t, toolRounds(sent,
+		toolCallChunk(0, "read", domain.BrowserTool, `{"action":"read","tabId":1}`),
+		toolCallChunk(0, "click", domain.BrowserTool, `{"action":"click","tabId":1,"ref":"page-1:3"}`),
+	))
 	in := browserInput()
 	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
 	run, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](in))
@@ -131,7 +137,7 @@ func TestBrowserToolsRoundTripAndReplay(t *testing.T) {
 	if rows.calls != 0 {
 		t.Fatalf("browser run persisted a local chat: %d writes", rows.calls)
 	}
-	conformance(t, "browser", "A device chat executes two browser tools in order, returning each observation before continuing the model turn.", framesOf(t, w.Body.Bytes()), metadata.Thread)
+	conformance(t, "browser", "A device chat executes two browser tools, one per model turn, returning each observation before the model's next turn.", framesOf(t, w.Body.Bytes()), metadata.Thread)
 }
 
 func TestBrowserCancellationRejectsLateResults(t *testing.T) {
@@ -214,47 +220,111 @@ func TestBrowserScreenshotReachesVisionWithoutEnteringHistory(t *testing.T) {
 	}
 }
 
-func TestBrowserActionBudgetStopsAtForty(t *testing.T) {
-	const limit = 40
-	var chunks strings.Builder
-	for index := range limit + 1 {
-		chunks.WriteString(toolCallChunk(index, fmt.Sprintf("read-%d", index), domain.BrowserTool, `{"action":"read","tabId":1}`))
-	}
+func TestBrowserTurnTakesAsManyActionsAsItsTaskNeeds(t *testing.T) {
+	// One action a model turn, for more turns than any other turn may take.
+	const actions = 3 * engine.MaxTurns
+	var turns atomic.Int32
+	var toolless atomic.Bool
 	sent := make(chan []any, 1)
-	h, _, _ := testChatHarness(t, toolTurns(chunks.String(), sent))
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		if body["tools"] == nil {
+			toolless.Store(true)
+		}
+		if turn := turns.Add(1); turn <= actions {
+			io.WriteString(w, toolCallChunk(0, fmt.Sprintf("read-%d", turn), domain.BrowserTool, `{"action":"read","tabId":1}`)+"data: [DONE]\n\n")
+			return
+		}
+		sent <- api.Arr(body["messages"])
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n")
+	})
 	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer run.Log.Frames.Detach()
-	for index := range limit {
-		request := awaitBrowser(t, run.Log, index+1)
+	for index := 1; index <= actions; index++ {
+		request := awaitBrowser(t, run.Log, index)
 		if request.ToolCallID != fmt.Sprintf("read-%d", index) {
 			t.Fatalf("wrong action at %d: %+v", index, request)
 		}
-		if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, "Page observed"), "alice"); w.Code != 200 {
+		if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, fmt.Sprintf("Page %d observed", index)), "alice"); w.Code != 200 {
 			t.Fatalf("action %d refused: %s", index, w.Body)
 		}
 	}
 	awaitFrame(t, run.Log, "RUN_FINISHED")
 	<-run.Finished
 	messages := <-sent
-	if toolMessage(messages, "read-39") != "Page observed" || !strings.Contains(toolMessage(messages, "read-40"), "budget is exhausted") {
-		t.Fatalf("wrong action boundary: %s", api.Raw(messages))
+	if toolless.Load() {
+		t.Fatal("a model turn was asked to answer without its tools")
+	}
+	if last := toolMessage(messages, fmt.Sprintf("read-%d", actions)); last != fmt.Sprintf("Page %d observed", actions) {
+		t.Fatalf("the last action was answered with %q", last)
+	}
+}
+
+func TestOnlyAResponsesFirstBrowserActionRunsOrIsShown(t *testing.T) {
+	// A response that opens more calls than one may.
+	var flood strings.Builder
+	for index := range 200 {
+		flood.WriteString(toolCallChunk(index, fmt.Sprintf("read-%d", index), domain.BrowserTool, `{"action":"read","tabId":1}`))
+	}
+	sent := make(chan []any, 1)
+	h, _, _ := testChatHarness(t, toolRounds(sent, flood.String()))
+	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Log.Frames.Detach()
+	request := awaitBrowser(t, run.Log, 1)
+	if request.ToolCallID != "read-0" {
+		t.Fatalf("the response's first action did not run first: %+v", request)
+	}
+	if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, "Page observed"), "alice"); w.Code != 200 {
+		t.Fatalf("result refused: %s", w.Body)
+	}
+	awaitFrame(t, run.Log, "RUN_FINISHED")
+	<-run.Finished
+	messages := <-sent
+	var called []string
+	for _, m := range messages {
+		for _, call := range api.Arr(api.Obj(m)["tool_calls"]) {
+			called = append(called, api.Str(api.Obj(call)["id"]))
+		}
+	}
+	if !slices.Equal(called, []string{"read-0"}) || toolMessage(messages, "read-0") != "Page observed" {
+		t.Fatalf("the model's next turn read its calls as %v: %s", called, api.Raw(messages))
+	}
+	w := postRoute(h, "/v1/threads/follow", api.Object{"threadId": run.Thread.ID, "runId": run.Log.ID}, "alice")
+	var shown []string
+	for _, e := range eventsIn(t, w) {
+		if e.Type == "TOOL_CALL_START" {
+			shown = append(shown, e.ToolCallID)
+		}
+	}
+	if !slices.Equal(shown, []string{"read-0"}) {
+		t.Fatalf("the caller was shown %v", shown)
 	}
 }
 
 func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T) {
 	sent := make(chan []any, 1)
-	chunks := toolCallChunk(0, "bad-key", domain.BrowserTool, `{"action":"press","tabId":1,"ref":"input","key":"Foo"}`) + toolCallChunk(1, "no-ref", domain.BrowserTool, `{"action":"fill","tabId":1,"text":"example"}`)
-	h, _, _ := testChatHarness(t, toolTurns(chunks, sent))
+	h, _, _ := testChatHarness(t, toolRounds(sent,
+		toolCallChunk(0, "bad-key", domain.BrowserTool, `{"action":"press","tabId":1,"ref":"input","key":"Foo"}`),
+		toolCallChunk(0, "no-ref", domain.BrowserTool, `{"action":"fill","tabId":1,"text":"example"}`),
+		// A member in another case names the same field as it is sent.
+		toolCallChunk(0, "recased", domain.BrowserTool, `{"action":"read","tabId":1,"ACTION":"press","KEY":"F5"}`),
+		// A tab the schema refuses is not left out, which would name the current tab.
+		toolCallChunk(0, "no-tab", domain.BrowserTool, `{"action":"read","tabId":0}`),
+	))
 	w := postRoute(h, "/v1/threads/turn", browserInput(), "alice")
 	events := eventsIn(t, w)
 	if eventOfType(events, "BROWSER_TOOL_REQUEST") != nil {
 		t.Fatalf("dispatched invalid arguments: %s", w.Body)
 	}
 	messages := <-sent
-	for _, call := range []string{"bad-key", "no-ref"} {
+	for _, call := range []string{"bad-key", "no-ref", "recased", "no-tab"} {
 		if !strings.Contains(toolMessage(messages, call), "parameter schema") {
 			t.Fatalf("the model was not told to correct %s: %s", call, api.Raw(messages))
 		}

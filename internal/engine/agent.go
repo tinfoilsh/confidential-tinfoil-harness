@@ -26,8 +26,8 @@ const (
 	// A tool result is bounded twice: what the model reads back, what the caller sees.
 	MaxToolOutput = 30000
 	maxSSEEvent   = 1 << 22
-	// maxToolCalls bounds the calls one model turn may open.
-	maxToolCalls = 128
+	// MaxToolCalls bounds the calls one model turn may open.
+	MaxToolCalls = 128
 
 	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
 	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
@@ -55,6 +55,8 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	set.Local = eng.widgetResult
 	set.browser, set.vision = req.browser, req.vision
+	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
+	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
 
 	defs, err := offer(set, req.rendered)
 	if err != nil {
@@ -82,14 +84,13 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
-	maxTurns := MaxTurns
-	if req.browser != nil {
-		maxTurns = maxBrowserActions
-	}
 	for turn := 1; ; turn++ {
 		// Past the cap the model answers from what it has, with no tools to call.
+		// A browser turn has no cap: it works until its task is done, the user
+		// stops it, or the run's time runs out.
+		capped := req.browser == nil && turn > MaxTurns
 		tools := defs
-		if turn > maxTurns {
+		if capped {
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
 		}
@@ -98,7 +99,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		// run has not yet.
 		if !fits(req, conversation, tools) && (!clearAnswered(conversation[history:]) || !fits(req, conversation, tools)) {
 			exchange := slices.Clone(conversation[history:])
-			if err := compactHistory(ctx, req, fixedCost(req, searching, tools)+tokensOf(exchange)); err != nil {
+			if err := compactHistory(ctx, req, fixedCost(req, searching, tools)+req.tokensOf(exchange)); err != nil {
 				return err
 			}
 			conversation = append(promptOf(req, searching), exchange...)
@@ -118,8 +119,8 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		if len(calls) == 0 {
 			return nil
 		}
-		if turn > maxTurns {
-			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", maxTurns))
+		if capped {
+			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
 		}
 		if req.browser != nil {
 			conversation = append(conversation[:history], clearBrowserImages(conversation[history:])...)
@@ -206,10 +207,10 @@ func compactHistory(ctx context.Context, req *Request, reserved int) error {
 }
 
 // tokensOf is what messages fill of a prompt.
-func tokensOf(messages []json.RawMessage) int {
+func (req *Request) tokensOf(messages []json.RawMessage) int {
 	tokens := 0
 	for _, message := range messages {
-		tokens += messageTokens(message)
+		tokens += req.messageTokens(message)
 	}
 	return tokens
 }
@@ -266,6 +267,9 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 	}
 	defs = append(defs, set.appDefs...)
 	defs = append(defs, rendered...)
+	if set.artifactTools {
+		defs = append(defs, findArtifactsDeclaration, readArtifactDeclaration)
+	}
 	if len(defs) == 0 {
 		return nil, nil
 	}
@@ -308,7 +312,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 			set.failure = err
 		}
 		if err != nil {
-			result = BrowserResult{Text: string(api.Raw(api.Object{"error": api.AsError(err).Message}))}
+			failure := api.AsError(err).Message
+			if ctx.Err() != nil {
+				failure = browserRunEnded
+			}
+			result = BrowserResult{Text: string(api.Raw(api.Object{"error": failure}))}
 		}
 		out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(api.Object{"text": result.Text})})
 		if result.Image != "" && set.vision {
@@ -318,6 +326,9 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 	}
 	if tool := set.apps[call.Name]; tool != nil {
 		return callApp(ctx, out, set, tool, call)
+	}
+	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
+		return callArtifactTool(ctx, out, set.artifacts, call)
 	}
 	// A widget is drawn by the caller from TOOL_CALL_ARGS; the model just needs a result.
 	if !set.searches(call.Name) {
@@ -332,6 +343,19 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 				return answered(call.ID, `{"status":"executed"}`)
 			}
 			return answered(call.ID, string(failure))
+		}
+		if call.Name == domain.ArtifactWidget {
+			shown, read, refused := drawArtifact(ctx, set.artifacts, out.replyID, call)
+			if refused != nil {
+				set.refuse(call.ID)
+				out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: refused})
+				if !set.retry(call.Name) {
+					return answered(call.ID, `{"status":"executed"}`)
+				}
+				return answered(call.ID, string(refused))
+			}
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown)})
+			return answered(call.ID, read)
 		}
 		content, err := set.Local(ctx, call)
 		if err != nil {
@@ -482,8 +506,12 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 			out.text(message, delta.Content)
 		}
 		for _, called := range delta.ToolCalls {
-			if called.Index < 0 || called.Index >= maxToolCalls {
-				return nil, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model exceeded the tool call limit")
+			if called.Index < 0 {
+				return nil, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model stream contains an invalid tool call")
+			}
+			// Calls past the cap are dropped, as if the model never made them.
+			if called.Index >= MaxToolCalls {
+				continue
 			}
 			calls = announce(out, message, calls, called, widgets)
 		}
@@ -505,6 +533,9 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 	}
 	for i := range calls {
 		c := &calls[i]
+		if c.skipped {
+			continue
+		}
 		shown := c.open && !c.held
 		if !c.open {
 			out.callStart(c.ID, c.Name, parent(message, &answer))
@@ -520,13 +551,14 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 		}
 		out.callEnd(c.ID)
 	}
-	return calls, answer.String(), nil
+	return slices.DeleteFunc(calls, func(c ToolCall) bool { return c.skipped }), answer.String(), nil
 }
 
 type ToolCall struct {
 	ID, Name, Args string
 	open           bool
 	held           bool // a widget: its arguments reach the caller whole, once repaired
+	skipped        bool // a browser action after its response's first: it never runs, and neither the caller nor the model's next turn sees it
 }
 
 type toolCallDelta struct {
@@ -560,14 +592,30 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 	if !call.open && call.Name != "" {
 		_, call.held = widgets[call.Name]
 		call.open = true
-		out.callStart(call.ID, call.Name, message)
-		if !call.held && call.Args != "" {
-			out.callArgs(call.ID, call.Args)
+		// A response runs only its first browser action, and the caller sees
+		// only what runs.
+		call.skipped = call.Name == domain.BrowserTool && browsing(calls, delta.Index)
+		if !call.skipped {
+			out.callStart(call.ID, call.Name, message)
+			if !call.held && call.Args != "" {
+				out.callArgs(call.ID, call.Args)
+			}
 		}
-	} else if call.open && !call.held && delta.Function.Arguments != "" {
+	} else if call.open && !call.held && !call.skipped && delta.Function.Arguments != "" {
 		out.callArgs(call.ID, delta.Function.Arguments)
 	}
 	return calls
+}
+
+// browsing reports whether a response opened a browser action that runs,
+// other than its call at index.
+func browsing(calls []ToolCall, index int) bool {
+	for i, call := range calls {
+		if i != index && call.open && !call.skipped && call.Name == domain.BrowserTool {
+			return true
+		}
+	}
+	return false
 }
 
 func requested(answer string, calls []ToolCall) json.RawMessage {

@@ -23,6 +23,13 @@ var (
 	errRowUnreadable = api.Err(502, "UPSTREAM_REFUSED", "The stored row cannot be opened")
 )
 
+// Unopenable is whether a row failed to open in a way that reading it again
+// under the same key repeats: it is sealed under another key, or held in no
+// format this harness opens.
+func Unopenable(err error) bool {
+	return errors.Is(err, errRowUnreadable) || api.AsError(err).Code == "KEY_MISMATCH"
+}
+
 // refusedByControlplane is whether the control plane answered the request
 // with a refusal of its own, which proves it wrote nothing for it.
 func refusedByControlplane(err error) bool {
@@ -38,6 +45,28 @@ func ResearchLimit(resetsAt string, retryAfter int64) *api.Error {
 	return e
 }
 
+// SeatRequired refuses an organization's workspace whose user no longer
+// holds an active Tinfoil Chat seat there, which its client leaves.
+func SeatRequired() *api.Error {
+	return api.Err(403, "SEAT_REQUIRED", "This organization's Tinfoil Chat seat is not active")
+}
+
+// creditsQuota is the kind of quota a chat paid with API credits exhausts.
+const creditsQuota = "credits"
+
+// CreditsExhausted ends a run paid with API credits once the account its
+// workspace bills can no longer pay. No reset lifts it.
+func CreditsExhausted() *api.Error {
+	e := api.Err(402, "QUOTA_EXHAUSTED", "API credits can no longer pay for this chat").WithAction(api.ActionStop)
+	e.Kind = creditsQuota
+	return e
+}
+
+// rowTooLarge refuses a row too large to store, or to read back once stored.
+func rowTooLarge() *api.Error {
+	return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
+}
+
 // FromControlplane is the harness's error for what the control plane, or
 // the sealing of a row, refused.
 func FromControlplane(err error) *api.Error {
@@ -46,7 +75,7 @@ func FromControlplane(err error) *api.Error {
 		return known
 	}
 	if errors.Is(err, seal.ErrPlaintextTooLarge) {
-		return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
+		return rowTooLarge()
 	}
 	var unknown *controlplane.PutBlobOutcomeUnknownError
 	if errors.As(err, &unknown) {
@@ -70,9 +99,11 @@ func FromControlplane(err error) *api.Error {
 		e.Missing = cpe.MissingAttachments
 		return e
 	case "PAYLOAD_TOO_LARGE":
-		return api.Err(413, "THREAD_TOO_LARGE", "The chat is too large to store")
+		return rowTooLarge()
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
+	case controlplane.StatusChatSeatRequired:
+		return SeatRequired()
 	}
 	switch cpe.StatusCode {
 	case http.StatusUnauthorized:

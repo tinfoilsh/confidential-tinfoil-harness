@@ -43,7 +43,7 @@ containers:
       # routes on the bucket named in the path, so one sidecar serves both.
       - SEARCH_BUCKETS_URL: "http://buckets:9000"
       - SEARCH_INDEXES_BUCKET: "sync-search-indexes"
-      - EMBEDDING_MODEL: "nomic-embed-text"
+      - EMBEDDING_MODEL: "qwen-embed-text"
       - SUMMARY_MODEL: "llama3-3-70b"
       # Summarizes a chat's older messages when its prompt outgrows the chat
       # model's window, reading them in parts that fit its own.

@@ -28,10 +28,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
@@ -440,15 +442,22 @@ func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
-	archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): api.Raw(api.Object{"id": "another-chat", "title": "On my device"})})
-
-	restored, restoredRows, _ := cloudImportHarness(t)
-	r := archiveRoute(restored, "/v1/import", "alice", optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "backup.zip", data: archive})
-	if r.Code != 400 || !strings.Contains(r.Body.String(), "a chat is filed under another id") {
-		t.Fatalf("restore: HTTP %d %s", r.Code, r.Body.String())
-	}
-	if stored := storedChats(restoredRows, "alice"); len(stored) != 0 || restored.archives.Imports.Get("alice") != nil {
-		t.Fatalf("a failed restore stored the cloud's chats: %v", stored)
+	for refusal, tc := range map[string]struct {
+		status int
+		chat   []byte
+	}{
+		"a chat is filed under another id": {http.StatusBadRequest, api.Raw(api.Object{"id": "another-chat", "title": "On my device"})},
+		"IMPORT_TOO_LARGE":                 {http.StatusRequestEntityTooLarge, []byte(`{"id":"local-chat","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`)},
+	} {
+		archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): tc.chat})
+		restored, restoredRows, _ := cloudImportHarness(t)
+		r := archiveRoute(restored, "/v1/import", "alice", optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "backup.zip", data: archive})
+		if r.Code != tc.status || !strings.Contains(r.Body.String(), refusal) {
+			t.Fatalf("restore: HTTP %d %.300s, want %d %s", r.Code, r.Body.String(), tc.status, refusal)
+		}
+		if stored := storedChats(restoredRows, "alice"); len(stored) != 0 || restored.archives.Imports.Get("alice") != nil {
+			t.Fatalf("a restore refused for %q stored the cloud's chats: %v", refusal, stored)
+		}
 	}
 }
 
@@ -712,8 +721,8 @@ func TestCloudImportedImagesAreShownByThumbnails(t *testing.T) {
 	}
 }
 
-// A ChatGPT reply keeps the reasoning recorded nearest to it in its own
-// turn, and a reply without any keeps none of an earlier turn's.
+// A ChatGPT turn's first reply keeps the reasoning recorded nearest to it in
+// its turn, and a reply without any keeps none of an earlier turn's.
 func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	node := func(parent, role, kind string, content api.Object) api.Object {
@@ -727,14 +736,16 @@ func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 		"older":  node("u1", "assistant", "thoughts", thoughts("Older thought")),
 		"nearer": node("older", "assistant", "thoughts", thoughts("Nearer thought")),
 		"a1":     node("nearer", "assistant", "text", text("First answer")),
-		"u2":     node("a1", "user", "text", text("Second question")),
+		"more":   node("a1", "assistant", "text", text("More of the first answer")),
+		"u2":     node("more", "user", "text", text("Second question")),
 		"a2":     node("u2", "assistant", "text", text("Second answer")),
 	}}
 	result := importOf(t, h, "alice", api.Raw([]api.Object{conversation}), "conversations.json", api.Object{"target": "device"})
-	if len(result.threads) != 1 || len(result.threads[0].Messages) != 4 {
+	if len(result.threads) != 1 || len(result.threads[0].Messages) != 5 {
 		t.Fatalf("threads: %s", api.Raw(result.threads))
 	}
-	if messages := result.threads[0].Messages; archives.TimelineText(messages[1].Timeline, "thinking") != "Nearer thought" || archives.TimelineText(messages[3].Timeline, "thinking") != "" {
+	// Only the turn's first reply carries its reasoning.
+	if messages := result.threads[0].Messages; archives.TimelineText(messages[1].Timeline, "thinking") != "Nearer thought" || archives.TimelineText(messages[2].Timeline, "thinking") != "" || archives.TimelineText(messages[4].Timeline, "thinking") != "" {
 		t.Fatalf("reasoning: %s", api.Raw(messages))
 	}
 }
@@ -758,6 +769,103 @@ func TestClaudeImagesAreFoundByTheirID(t *testing.T) {
 	}
 	if image := result.threads[0].Messages[0].Attachments[0]; !bytes.Equal(result.originals[image.ID], ours) {
 		t.Fatalf("the chat holds another image of %d bytes", len(result.originals[image.ID]))
+	}
+}
+
+// zipOf is a ZIP archive of the files given.
+func zipOf(files map[string][]byte) []byte {
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	for name, data := range files {
+		w, _ := zw.Create(name)
+		w.Write(data)
+	}
+	zw.Close()
+	return archive.Bytes()
+}
+
+// largestImage is the largest image an archive holds, a bitmap of nothing
+// that compresses to a few kilobytes.
+func largestImage() []byte {
+	return append([]byte("BM"), make([]byte, attach.MaxUploadBytes-2)...)
+}
+
+// An export's chat whose attachments name one image again and again is
+// read once, and refused once the chat would write more of it than an
+// import does; one that names an image twice imports with it on both.
+func TestAnImageAnExportNamesAgainIsReadOnceAndBounded(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	export := func(image []byte, times int) []byte {
+		attachments := []api.Object{}
+		for i := range times {
+			attachments = append(attachments, api.Object{"id": "photo-" + strconv.Itoa(i), "type": "image", "fileName": "photo", "exportPath": "attachments/photo"})
+		}
+		conversation := api.Object{"uuid": "photos", "name": "Photos", "chat_messages": []api.Object{{"sender": "human", "text": "Look", "attachments": attachments}}}
+		return zipOf(map[string][]byte{"conversations.json": api.Raw([]api.Object{conversation}), "attachments/photo": image})
+	}
+	photo := pngFixture(t, 3, 3, 90)
+	result := importOf(t, h, "alice", export(photo, 2), "tinfoil-export.zip", api.Object{"target": "device"})
+	if attachments := result.threads[0].Messages[0].Attachments; len(attachments) != 2 || !bytes.Equal(result.originals[attachments[0].ID], photo) || !bytes.Equal(result.originals[attachments[1].ID], photo) {
+		t.Fatalf("the twice named image imported as %+v", attachments)
+	}
+	if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: "tinfoil-export.zip", data: export(largestImage(), 12)}); w.Code != http.StatusRequestEntityTooLarge || refusalOf(w).Code != "IMPORT_TOO_LARGE" {
+		t.Fatalf("an image named past what a chat writes: HTTP %d %.300s", w.Code, w.Body.String())
+	}
+}
+
+// A backup's document whose pages name one image again and again is
+// refused once the chat would write more of it than an import does; one
+// whose two attachments name an image restores with it on both.
+func TestAnImageABackupNamesAgainIsBounded(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	photo := base64.StdEncoding.EncodeToString(pngFixture(t, 3, 3, 90))
+	device := api.Object{"id": "local-chat", "title": "Scans", "messages": []any{api.Object{"id": "m", "role": "user", "content": "Look", "attachments": []any{
+		api.Object{"id": "att_photo", "kind": "image", "fileName": "photo.png", "base64": photo},
+		api.Object{"id": "att_scan", "kind": "document", "fileName": "scan.pdf", "textContent": "Scanned", "pages": []any{api.Object{"page": 1, "text": "One", "image": photo}}},
+	}}}}
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native"}), threadPart(device))
+	files, _ := unzipped(t, w.Body.Bytes())
+	chatPath := archives.BackupEntityPath("local_chats", "local-chat")
+	var chat api.Object
+	json.Unmarshal(files[chatPath], &chat)
+	attachments := api.Arr(api.Obj(api.Arr(chat["messages"])[0])["attachments"])
+	photoID, page := api.Str(api.Obj(attachments[0])["imageId"]), api.Obj(api.Arr(api.Obj(attachments[1])["pages"])[0])
+	// The scan's page and a second attachment show the photo.
+	second := api.Obj(api.Parsed(api.Raw(attachments[0])))
+	second["id"] = "att_again"
+	page["imageId"] = photoID
+	api.Obj(api.Arr(chat["messages"])[0])["attachments"] = append(attachments, second)
+	twice := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{chatPath: api.Raw(chat)})
+	result := importOf(t, h, "alice", twice, "backup.zip", api.Object{"target": "device"})
+	restored := result.threads[0].Messages[0].Attachments
+	if len(restored) != 3 || result.originals[restored[0].ID] == nil || !bytes.Equal(result.originals[restored[2].ID], result.originals[restored[0].ID]) || restored[1].Pages[0].Image == "" {
+		t.Fatalf("the image shown twice restored as %+v", restored)
+	}
+	pages := []any{}
+	for i := range 12 {
+		pages = append(pages, api.Object{"page": i + 1, "text": "Page", "imageId": photoID})
+	}
+	api.Obj(attachments[1])["pages"] = pages
+	api.Obj(api.Arr(chat["messages"])[0])["attachments"] = attachments
+	again := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{chatPath: api.Raw(chat), archives.BackupImagePath(photoID, ".bin"): largestImage()})
+	if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: "backup.zip", data: again}); w.Code != http.StatusRequestEntityTooLarge || refusalOf(w).Code != "IMPORT_TOO_LARGE" {
+		t.Fatalf("an image shown past what a chat writes: HTTP %d %.300s", w.Code, w.Body.String())
+	}
+}
+
+// A conversation or a backup's chat holding more values than a chat is read
+// with is refused before it is read: here as many empty messages, each of
+// which would be read into a whole message.
+func TestAnArchivesChatTooLargeToReadIsRefused(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	empty := strings.Repeat("{},", domain.MaxRecordValues) + "{}"
+	for name, archive := range map[string][]byte{
+		"conversations.json": []byte(`[{"uuid":"c","name":"Large","chat_messages":[` + empty + `]}]`),
+		"backup.zip":         withBackupEntries(t, fixture(t, "web-backup-v1.zip"), map[string][]byte{archives.BackupEntityPath("cloud_chats", "chat-1"): []byte(`{"id":"chat-1","messages":[` + empty + `]}`)}),
+	} {
+		if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: name, data: archive}); w.Code != http.StatusRequestEntityTooLarge || refusalOf(w).Code != "IMPORT_TOO_LARGE" {
+			t.Errorf("%s: HTTP %d %.300s", name, w.Code, w.Body.String())
+		}
 	}
 }
 
@@ -1068,6 +1176,24 @@ func TestConversationsExportMatchesTheWebApp(t *testing.T) {
 			t.Fatalf("%s differs from the web app's:\n%s\nwant\n%s", name, gotEntry, wantEntry)
 		}
 	}
+	// Images of one id and name are numbered on, past a name one of them
+	// already has.
+	photo := base64.StdEncoding.EncodeToString(pngFixture(t, 2, 2, 1))
+	attachments := []any{}
+	for _, name := range []string{"photo.png", "photo-2.png", "photo.png", "photo.png"} {
+		attachments = append(attachments, api.Object{"id": "att", "kind": "image", "fileName": name, "base64": photo})
+	}
+	w = archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "conversations"}), threadPart(api.Object{"id": "photos", "title": "Photos", "messages": []any{api.Object{"id": "m", "role": "user", "content": "Look", "attachments": attachments}}}))
+	files, _ := unzipped(t, w.Body.Bytes())
+	var manifest archives.ConversationsManifest
+	json.Unmarshal(files[archives.ManifestPath], &manifest)
+	paths := []string{}
+	for _, file := range manifest.Attachments {
+		paths = append(paths, strings.TrimPrefix(file.ExportPath, "attachments/att/"))
+	}
+	if !slices.Equal(paths, []string{"photo.png", "photo-2.png", "photo-3.png", "photo-4.png"}) {
+		t.Fatalf("the images were written to %v", paths)
+	}
 }
 
 // decodedOr is base64 text decoded, or fallback when there is none.
@@ -1097,16 +1223,34 @@ func TestAnExportWithoutTheKeyHoldsOnlyItsDeviceChats(t *testing.T) {
 }
 
 // An archive calls no model: a signed-in caller without chat access, a free
-// user or a subscriber at its hourly cap, backs up its chats and restores
-// them.
-func TestArchivesNeedNoChatAccess(t *testing.T) {
+// user or a subscriber at its hourly cap, backs up its chats. Only a
+// subscriber restores them, one at its cap with the chat token it last
+// held, which the control plane renews until the subscription ends.
+func TestArchivesNeedNoChatAccessButImportsASubscription(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-1")] = domain.StoredRow{ID: "chat-1", ETag: "1", Data: api.Raw(api.Object{"title": "Stored", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hi"}}})}
-	for name, credential := range map[string]string{"a free user": "free_anonymous-key", "a subscriber at its cap": ""} {
+	expired := mintChatToken("alice", func(_ map[string]any, claims jwt.MapClaims) {
+		claims["iat"], claims["exp"] = time.Now().Add(-2*time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
+	})
+	ended := &controlplane.Error{StatusCode: http.StatusPaymentRequired}
+	unseated := &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatSeatRequired}
+	outOfCredits := &controlplane.Error{StatusCode: http.StatusPaymentRequired, Code: controlplane.StatusChatCreditsUnavailable}
+	for name, tc := range map[string]struct {
+		credential string
+		renewal    *controlplane.Error
+		refused    string
+	}{
+		"a free user":                       {"free_anonymous-key", nil, "SUBSCRIPTION_REQUIRED"},
+		"a caller without chat access":      {"", nil, "SUBSCRIPTION_REQUIRED"},
+		"a subscriber at its cap":           {expired, nil, ""},
+		"a subscriber out of API credits":   {expired, outOfCredits, ""},
+		"a subscriber whose plan has ended": {expired, ended, "SUBSCRIPTION_REQUIRED"},
+		"a member whose seat has ended":     {expired, unseated, "SEAT_REQUIRED"},
+	} {
 		signedIn := func(r *http.Request) {
 			r.Header.Set("Authorization", "Bearer clerk-alice")
-			if credential != "" {
-				r.Header.Set(auth.InferenceKeyHeader, credential)
+			if tc.credential != "" {
+				r.Header.Set(auth.InferenceKeyHeader, tc.credential)
 			}
 		}
 		export := archiveRequest(h, "/v1/export", signedIn, optionsPart(api.Object{"format": "native", "key": keyBase64(key)}))
@@ -1114,7 +1258,22 @@ func TestArchivesNeedNoChatAccess(t *testing.T) {
 			t.Fatalf("%s exported: HTTP %d %s", name, export.Code, export.Body.String())
 		}
 		restored, restoredRows, _ := cloudImportHarness(t)
-		result := importLines(t, archiveRequest(restored, "/v1/import", signedIn, optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "tinfoil-backup.zip", data: export.Body.Bytes()}))
+		restoredRows.cp.Mu.Lock()
+		restoredRows.cp.RenewChatToken = func(user, held string) (string, *controlplane.Error) {
+			if user != "alice" || held != expired {
+				return "", ended
+			}
+			return chatTokenOf("alice"), tc.renewal
+		}
+		restoredRows.cp.Mu.Unlock()
+		w := archiveRequest(restored, "/v1/import", signedIn, optionsPart(api.Object{"target": "cloud", "key": keyBase64(key)}), formPart{name: "file", filename: "tinfoil-backup.zip", data: export.Body.Bytes()})
+		if tc.refused != "" {
+			if e := refusalOf(w); w.Code != http.StatusForbidden || e.Code != tc.refused || restoredRows.calls != 0 {
+				t.Fatalf("%s imported: HTTP %d %s after %d store calls", name, w.Code, w.Body.String(), restoredRows.calls)
+			}
+			continue
+		}
+		result := importLines(t, w)
 		importEnded(t, restored, "alice", result.done)
 		chats := storedChats(restoredRows, "alice")
 		if chat := chats["Stored"]; len(chats) != 1 || len(chat.Messages) != 1 || chat.Messages[0].Role != "user" || chat.Messages[0].Content != "hi" {
@@ -1188,8 +1347,8 @@ type pagedRows struct {
 	later           func()
 }
 
-func (s *pagedRows) AuthorizeStorage(_ context.Context, _ *auth.Principal, _ auth.ContentKey, operation, project string) (*auth.StorageGrant, error) {
-	return &auth.StorageGrant{Operation: operation, ProjectID: project, ExpiresAt: api.Now().Add(s.lifetime)}, nil
+func (s *pagedRows) AuthorizeStorage(_ context.Context, _ *auth.Principal, _ auth.ContentKey, operation, project, document string) (*auth.StorageGrant, error) {
+	return &auth.StorageGrant{Operation: operation, ProjectID: project, DocumentID: document, ExpiresAt: api.Now().Add(s.lifetime)}, nil
 }
 
 func (s *pagedRows) List(ctx context.Context, p *auth.Principal, key auth.ContentKey, scope, cursor, project string, limit int) (store.Page, error) {
@@ -1401,22 +1560,22 @@ func TestConversationsExportsReadImagesAgainUnderARenewedGrant(t *testing.T) {
 	}
 }
 
-// A signed-out caller exports the chats its tab sends, and imports archives
-// into its tab, the web app's plain conversations.json among them; the
-// cloud stays out of its reach.
-func TestSignedOutCallersMoveTheirTabsChats(t *testing.T) {
+// A signed-out caller exports the chats its tab sends, which a subscriber
+// imports back, the web app's plain conversations.json among them; the cloud
+// and imports stay out of its reach.
+func TestSignedOutCallersExportTheirTabsChats(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	thread := api.Object{"id": "tab-chat", "title": "Tab chat", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hello"}}}
 	w := archiveRoute(h, "/v1/export", "", optionsPart(api.Object{"format": "conversations"}), threadPart(thread))
 	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
-	result := importOf(t, h, "", w.Body.Bytes(), "tinfoil-chats.zip", api.Object{"target": "device"})
+	result := importOf(t, h, "alice", w.Body.Bytes(), "tinfoil-chats.zip", api.Object{"target": "device"})
 	if len(result.threads) != 1 || result.threads[0].Title != "Tab chat" || result.threads[0].Messages[0].Content != "hello" || result.done.JobID != nil {
 		t.Fatalf("the export imported back: %+v", result)
 	}
 	plain, _ := unzipped(t, fixture(t, "web-conversations-export.zip"))
-	old := importOf(t, h, "", plain["conversations.json"], "conversations.json", api.Object{"target": "device"})
+	old := importOf(t, h, "alice", plain["conversations.json"], "conversations.json", api.Object{"target": "device"})
 	titles := []string{}
 	for _, thread := range old.threads {
 		titles = append(titles, thread.Title)
@@ -1424,22 +1583,24 @@ func TestSignedOutCallersMoveTheirTabsChats(t *testing.T) {
 	if !slices.Contains(titles, "Quarterly chart") || !slices.Contains(titles, "Trip 🌅 plans (fork)") {
 		t.Fatalf("the web app's conversations.json imported %v", titles)
 	}
+	calls := rows.calls
 	file := formPart{name: "file", filename: "conversations.json", data: plain["conversations.json"]}
 	for _, refused := range []struct {
-		path  string
-		parts []formPart
+		path   string
+		parts  []formPart
+		action string
 	}{
-		{"/v1/export", []formPart{optionsPart(api.Object{"format": "native", "key": keyBase64(key)})}},
-		{"/v1/import", []formPart{optionsPart(api.Object{"target": "cloud"}), file}},
-		{"/v1/import", []formPart{optionsPart(api.Object{"target": "device", "key": keyBase64(key)}), file}},
+		{"/v1/export", []formPart{optionsPart(api.Object{"format": "native", "key": keyBase64(key)})}, api.ActionStop},
+		{"/v1/import", []formPart{optionsPart(api.Object{"target": "cloud"}), file}, api.ActionReauthenticate},
+		{"/v1/import", []formPart{optionsPart(api.Object{"target": "device"}), file}, api.ActionReauthenticate},
 	} {
 		w := archiveRoute(h, refused.path, "", refused.parts...)
-		if e := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"]); w.Code != 401 || e["code"] != "UNAUTHENTICATED" || e["action"] != api.ActionStop {
+		if e := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"]); w.Code != 401 || e["code"] != "UNAUTHENTICATED" || e["action"] != refused.action {
 			t.Fatalf("%s %s: HTTP %d %s", refused.path, refused.parts[0].data, w.Code, w.Body.String())
 		}
 	}
-	if rows.calls != 0 {
-		t.Fatalf("signed-out archives made %d store calls", rows.calls)
+	if rows.calls != calls {
+		t.Fatalf("signed-out archives made %d store calls", rows.calls-calls)
 	}
 }
 
@@ -1448,7 +1609,9 @@ func TestSignedOutCallersMoveTheirTabsChats(t *testing.T) {
 // callers' archives still do.
 func TestSignedOutArchivesAreBounded(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
-	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "OK") }))
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"ok":true,"key":"free_enclave-key"}`)
+	}))
 	t.Cleanup(cp.Close)
 	h.useAuth(testAuth(cp))
 	dir := t.TempDir()
@@ -1459,47 +1622,48 @@ func TestSignedOutArchivesAreBounded(t *testing.T) {
 		return func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+key) }
 	}
 
-	for _, path := range []string{"/v1/import", "/v1/export"} {
-		for _, tc := range []struct {
-			sign    func(*http.Request)
-			refused bool
-		}{{as("free_large-tab"), true}, {func(r *http.Request) { signIn(r, "alice") }, false}} {
-			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(""))
-			r.ContentLength = 40 << 20
-			tc.sign(r)
-			w := httptest.NewRecorder()
-			h.routes().ServeHTTP(w, r)
-			if refused := w.Code == http.StatusRequestEntityTooLarge; refused != tc.refused {
-				t.Fatalf("a declared 40 MiB to %s: HTTP %d %s", path, w.Code, w.Body.String())
-			}
+	for _, tc := range []struct {
+		sign    func(*http.Request)
+		refused bool
+	}{{as("free_large-tab"), true}, {func(r *http.Request) { signIn(r, "alice") }, false}} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/export", strings.NewReader(""))
+		r.ContentLength = 40 << 20
+		tc.sign(r)
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		if refused := w.Code == http.StatusRequestEntityTooLarge; refused != tc.refused {
+			t.Fatalf("a declared 40 MiB export: HTTP %d %s", w.Code, w.Body.String())
 		}
 	}
 
-	conversation := formPart{name: "file", filename: "conversations.json", data: api.Raw([]api.Object{{"uuid": "c", "name": "Hi", "chat_messages": []api.Object{{"sender": "human", "text": "hi"}}}})}
-	importAs := func(key string) *httptest.ResponseRecorder {
-		return archiveRequest(h, "/v1/import", as(key), optionsPart(api.Object{"target": "device"}), conversation)
+	chat := func(id string) formPart {
+		return threadPart(api.Object{"id": id, "title": "Tab chat", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hi"}}})
 	}
-	// stall starts a caller's import, and sends its archive but not the end
-	// of the form.
+	options := optionsPart(api.Object{"format": "conversations"})
+	exportAs := func(key string) *httptest.ResponseRecorder {
+		return archiveRequest(h, "/v1/export", as(key), options, chat("tab-chat"))
+	}
+	// stall starts a caller's export, and sends one chat whole and only the
+	// start of the next, so the first is spooled and the form never ends.
 	stall := func(key string) net.Conn {
-		body, contentType := archiveForm(optionsPart(api.Object{"target": "device"}), conversation)
+		body, contentType := archiveForm(options, chat("tab-chat"), chat("next-chat"))
 		conn, err := net.Dial("tcp", server.Listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		fmt.Fprintf(conn, "POST /v1/import HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", key, contentType, len(body))
+		fmt.Fprintf(conn, "POST /v1/export HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", key, contentType, len(body))
 		conn.Write(body[:bytes.LastIndex(body, []byte("\r\n--"))])
 		return conn
 	}
 	first := stall("free_tab-1")
 	waitForSpooled(t, dir, 1)
-	if w := importAs("free_tab-1"); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "RATE_LIMITED") {
+	if w := exportAs("free_tab-1"); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "RATE_LIMITED") {
 		t.Fatalf("a second archive of the same caller: HTTP %d %s", w.Code, w.Body.String())
 	}
 	running := 1
 	for ; ; running++ {
-		if w := importAs("free_another-tab"); w.Code == http.StatusServiceUnavailable && strings.Contains(w.Body.String(), "TEMP_SPACE_BUSY") {
+		if w := exportAs("free_another-tab"); w.Code == http.StatusServiceUnavailable && strings.Contains(w.Body.String(), "TEMP_SPACE_BUSY") {
 			break
 		} else if w.Code != 200 || running > 16 {
 			t.Fatalf("with %d signed-out archives running: HTTP %d %s", running, w.Code, w.Body.String())
@@ -1507,17 +1671,60 @@ func TestSignedOutArchivesAreBounded(t *testing.T) {
 		stall(fmt.Sprintf("free_tab-%d", running+1))
 		waitForSpooled(t, dir, running+1)
 	}
-	if w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), conversation); w.Code != 200 || running < 2 {
-		t.Fatalf("a signed-in import beside %d signed-out archives: HTTP %d %s", running, w.Code, w.Body.String())
+	if w := archiveRoute(h, "/v1/export", "alice", options, chat("tab-chat")); w.Code != 200 || running < 2 {
+		t.Fatalf("a signed-in export beside %d signed-out archives: HTTP %d %s", running, w.Code, w.Body.String())
 	}
 	first.Close()
 	for start := time.Now(); ; time.Sleep(time.Millisecond) {
-		w := importAs("free_tab-1")
+		w := exportAs("free_tab-1")
 		if w.Code == 200 {
 			break
 		}
 		if time.Since(start) > 10*time.Second {
 			t.Fatalf("the caller's ended archive still holds its place: HTTP %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+// An account runs one import at a time, and only a few accounts import at
+// once; another is told to retry.
+func TestImportsRunOneAnAccountAndAFewAtOnce(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	dir := t.TempDir()
+	h.archives.Scratch = archives.NewScratch(dir, 1<<30)
+	server := httptest.NewServer(h.routes())
+	t.Cleanup(server.Close)
+	options := optionsPart(api.Object{"target": "device"})
+	conversation := formPart{name: "file", filename: "conversations.json", data: api.Raw([]api.Object{{"uuid": "c", "name": "Hi", "chat_messages": []api.Object{{"sender": "human", "text": "hi"}}}})}
+	// stall starts an account's import, and sends its archive but not the
+	// end of the form.
+	stall := func(user string) net.Conn {
+		body, contentType := archiveForm(options, conversation)
+		conn := postRawAs(t, server, user, "/v1/import", contentType, len(body))
+		conn.Write(body[:bytes.LastIndex(body, []byte("\r\n--"))])
+		return conn
+	}
+	first := stall("user-0")
+	waitForSpooled(t, dir, 1)
+	if w := archiveRoute(h, "/v1/import", "user-0", options, conversation); w.Code != http.StatusTooManyRequests || refusalOf(w).Code != "RATE_LIMITED" {
+		t.Fatalf("a second import of the same account: HTTP %d %s", w.Code, w.Body.String())
+	}
+	running := 1
+	for ; ; running++ {
+		if w := archiveRoute(h, "/v1/import", "another", options, conversation); w.Code == http.StatusServiceUnavailable && refusalOf(w).Code == "TEMP_SPACE_BUSY" {
+			break
+		} else if w.Code != 200 || running > 16 {
+			t.Fatalf("with %d imports running: HTTP %d %s", running, w.Code, w.Body.String())
+		}
+		stall("user-" + strconv.Itoa(running))
+		waitForSpooled(t, dir, running+1)
+	}
+	first.Close()
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		if w := archiveRoute(h, "/v1/import", "another", options, conversation); w.Code == 200 {
+			break
+		} else if time.Since(start) > 10*time.Second || running < 2 {
+			t.Fatalf("with %d imports running and one ended: HTTP %d %s", running, w.Code, w.Body.String())
 		}
 	}
 }
@@ -1622,7 +1829,8 @@ func TestStalledArchivesFreeTheirSpace(t *testing.T) {
 	file, _ := writer.CreateFormFile("file", "conversations.json")
 	file.Write(api.Raw([]api.Object{{"uuid": "slow-chat", "name": "Slow", "chat_messages": []api.Object{{"sender": "human", "text": "hi"}}}}))
 	writer.Close()
-	slow := postRaw(t, server, "/v1/import", writer.FormDataContentType(), form.Len())
+	// Another account's, as an account runs one import at a time.
+	slow := postRawAs(t, server, "bob", "/v1/import", writer.FormDataContentType(), form.Len())
 	trickled := make(chan struct{})
 	go func() {
 		defer close(trickled)
@@ -1698,12 +1906,18 @@ func TestArchivesHoldingSpaceDoNotWaitForMore(t *testing.T) {
 // connection it returns.
 func postRaw(t *testing.T, server *httptest.Server, path, contentType string, length int) net.Conn {
 	t.Helper()
+	return postRawAs(t, server, "alice", path, contentType, length)
+}
+
+// postRawAs is postRaw for user.
+func postRawAs(t *testing.T, server *httptest.Server, user, path, contentType string, length int) net.Conn {
+	t.Helper()
 	conn, err := net.Dial("tcp", server.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer clerk-alice\r\n%s: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", path, auth.InferenceKeyHeader, chatTokenOf("alice"), contentType, length)
+	fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer clerk-%s\r\n%s: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", path, user, auth.InferenceKeyHeader, chatTokenOf(user), contentType, length)
 	return conn
 }
 

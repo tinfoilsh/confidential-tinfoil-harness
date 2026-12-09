@@ -100,7 +100,7 @@ func TestPutBlobSuccess(t *testing.T) {
 	resp, err := c.PutBlob(context.Background(), PutBlobRequest{
 		Scope:          "chat",
 		ID:             "chat_1",
-		JWT:            "test-jwt",
+		Caller:         Caller{JWT: "test-jwt"},
 		KeyIDHex:       strings.Repeat("a", 32),
 		IfMatch:        "5",
 		IdempotencyKey: "idem-1",
@@ -189,7 +189,7 @@ func TestPutBlobStaleBlob(t *testing.T) {
 		})
 	})
 	c := NewClient(st.server.URL, nil)
-	_, err := c.PutBlob(context.Background(), PutBlobRequest{Scope: "chat", ID: "chat_1", JWT: "j"})
+	_, err := c.PutBlob(context.Background(), PutBlobRequest{Scope: "chat", ID: "chat_1", Caller: Caller{JWT: "j"}})
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -233,8 +233,7 @@ func TestPutBlobReplaysExactRequestAfterDroppedCommittedResponse(t *testing.T) {
 	resp, err := c.PutBlob(context.Background(), PutBlobRequest{
 		Scope:          "chat",
 		ID:             "chat-1",
-		JWT:            "jwt",
-		ClerkUserID:    "user-1",
+		Caller:         Caller{JWT: "jwt", UserID: "user-1"},
 		KeyIDHex:       strings.Repeat("a", 32),
 		IfMatch:        "7",
 		IdempotencyKey: "idem-1",
@@ -459,7 +458,7 @@ func TestRegisterKeyExistingDataConflict(t *testing.T) {
 	})
 	c := NewClient(st.server.URL, nil)
 	_, err := c.RegisterKey(context.Background(), RegisterKeyRequest{
-		JWT:        "j",
+		Caller:     Caller{JWT: "j"},
 		KeyIDHex:   strings.Repeat("a", 32),
 		CreatedVia: "passkey",
 		IfMatch:    "*",
@@ -487,7 +486,7 @@ func TestRegisterKeyReportsSearchIndexFenceHeader(t *testing.T) {
 	})
 	c := NewClient(st.server.URL, nil)
 	resp, err := c.RegisterKey(context.Background(), RegisterKeyRequest{
-		JWT:        "j",
+		Caller:     Caller{JWT: "j"},
 		KeyIDHex:   strings.Repeat("a", 32),
 		CreatedVia: "start_fresh",
 		IfMatch:    "*",
@@ -508,7 +507,7 @@ func TestGetBlobReturnsCiphertextAndHeaders(t *testing.T) {
 		w.Write([]byte("opaque-bytes"))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetBlob(context.Background(), "chat", "chat_1", "j", "user_x")
+	resp, err := c.GetBlob(context.Background(), "chat", "chat_1", Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,7 +530,7 @@ func TestGetChatBlobReturnsAuthoritativeProjectMetadata(t *testing.T) {
 		_, _ = w.Write([]byte("opaque-bytes"))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetBlob(context.Background(), "chat", "chat_1", "j", "user_x")
+	resp, err := c.GetBlob(context.Background(), "chat", "chat_1", Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +546,7 @@ func TestGetChatBlobReturnsAuthoritativeRootProjectMetadata(t *testing.T) {
 		_, _ = w.Write([]byte("opaque-bytes"))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetBlob(context.Background(), "chat", "chat_1", "j", "user_x")
+	resp, err := c.GetBlob(context.Background(), "chat", "chat_1", Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +562,7 @@ func TestHeadBlobReturnsMetadataOnly(t *testing.T) {
 		w.Header().Set("X-Key-Id", strings.Repeat("c", 32))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.HeadBlob(context.Background(), "chat", "chat_1", "j", "user_x")
+	resp, err := c.HeadBlob(context.Background(), "chat", "chat_1", Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -593,13 +592,16 @@ func TestListStatusEncodesQuery(t *testing.T) {
 		if _, ok := r.URL.Query()["deletes"]; ok {
 			t.Errorf("deletes should be omitted unless left out: %q", r.URL.Query().Get("deletes"))
 		}
+		if _, ok := r.URL.Query()["sort"]; ok {
+			t.Errorf("sort should be omitted for the order listed unasked: %q", r.URL.Query().Get("sort"))
+		}
 		json.NewEncoder(w).Encode(ListStatusResponse{
 			Updates:    []BlobMeta{{ID: "a", ETag: "1", KeyID: strings.Repeat("a", 32)}},
 			NextCursor: "c2",
 		})
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.ListStatus(context.Background(), "chat", "c1", 50, "j", "user_x", "proj_1", "", false)
+	resp, err := c.ListStatus(context.Background(), "chat", "c1", 50, Caller{JWT: "j", UserID: "user_x"}, "proj_1", "", ListByActivity, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,7 +622,7 @@ func TestListStatusEncodesDirection(t *testing.T) {
 		json.NewEncoder(w).Encode(ListStatusResponse{})
 	})
 	c := NewClient(st.server.URL, nil)
-	if _, err := c.ListStatus(context.Background(), "project", "", 50, "j", "user_x", "", "desc", true); err != nil {
+	if _, err := c.ListStatus(context.Background(), "project", "", 50, Caller{JWT: "j", UserID: "user_x"}, "", "desc", ListByActivity, true); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -639,7 +641,7 @@ func TestRevisionSummaryForwardsVerifiedIdentity(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, `{"current_revision":"42","oldest_replayable_revision":"7"}`)
 	})
-	response, err := NewClient(st.server.URL, nil, WithServiceSecret("service-secret")).RevisionSummary(context.Background(), "jwt", "user-1")
+	response, err := NewClient(st.server.URL, nil, WithServiceSecret("service-secret")).RevisionSummary(context.Background(), Caller{JWT: "jwt", UserID: "user-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,7 +659,7 @@ func TestRevisionResponseTooLarge(t *testing.T) {
 	st.handle1(http.MethodGet, RevisionSummaryPath, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, strings.Repeat("x", maxSyncJSONResponseBytes+1))
 	})
-	_, err := NewClient(st.server.URL, nil).RevisionSummary(context.Background(), "jwt", "user-1")
+	_, err := NewClient(st.server.URL, nil).RevisionSummary(context.Background(), Caller{JWT: "jwt", UserID: "user-1"})
 	if err == nil || err.Error() != "controlplane: response for /api/sync/revision-summary exceeds 64 bytes" {
 		t.Fatalf("error = %v", err)
 	}
@@ -671,7 +673,7 @@ func TestProjectDocumentRouting(t *testing.T) {
 		w.Write([]byte("doc-blob"))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetBlob(context.Background(), "project_document", "proj_1/doc_2", "j", "user_x")
+	resp, err := c.GetBlob(context.Background(), "project_document", "proj_1/doc_2", Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -691,13 +693,13 @@ func TestDeleteBlobSendsHeaders(t *testing.T) {
 		if r.Header.Get("X-Idempotency-Key") != "del-1" {
 			t.Errorf("idem: %q", r.Header.Get("X-Idempotency-Key"))
 		}
-		w.WriteHeader(http.StatusNoContent)
+		io.WriteString(w, `{"ok":true}`)
 	})
 	c := NewClient(st.server.URL, nil)
 	if _, err := c.DeleteBlob(context.Background(), DeleteBlobRequest{
 		Scope:          "project",
 		ID:             "proj_1",
-		JWT:            "j",
+		Caller:         Caller{JWT: "j"},
 		IfMatch:        "3",
 		IdempotencyKey: "del-1",
 	}); err != nil {
@@ -730,8 +732,7 @@ func TestDeleteAllProjectsWireContract(t *testing.T) {
 	})
 	c := NewClient(st.server.URL, nil, WithServiceSecret("secret-1"))
 	resp, err := c.DeleteAllProjects(context.Background(), DeleteAllProjectsRequest{
-		JWT:            "jwt-1",
-		ClerkUserID:    "user-1",
+		Caller:         Caller{JWT: "jwt-1", UserID: "user-1"},
 		KeyIDHex:       "key-1",
 		IdempotencyKey: "idem-1",
 		OperationHash:  "hash-1",
@@ -790,7 +791,7 @@ func TestGetCurrentKeyNotFound(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetCurrentKey(context.Background(), "j", "user_x")
+	resp, err := c.GetCurrentKey(context.Background(), Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -810,7 +811,7 @@ func TestGetCurrentKeyDecodesEmptyCreatedAt(t *testing.T) {
 		_, _ = w.Write([]byte(`{"key_id":"","etag":"","bundles":{},"created_via":"","created_at":"","has_data":true}`))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetCurrentKey(context.Background(), "j", "user_x")
+	resp, err := c.GetCurrentKey(context.Background(), Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatalf("decode no-key response: %v", err)
 	}
@@ -837,7 +838,7 @@ func TestGetCurrentKeyDecodesKeyedResponse(t *testing.T) {
 		_, _ = w.Write([]byte(`{"key_id":"abc","etag":"3","created_via":"recovery","created_at":"2026-06-05T02:17:16.755Z","has_data":true,"bundles":{"cred-1":{"credential_id":"cred-1","kek_iv":"iv","encrypted_keys":"ct","registered_at":"2026-06-05T02:17:16.755Z"}}}`))
 	})
 	c := NewClient(st.server.URL, nil)
-	resp, err := c.GetCurrentKey(context.Background(), "j", "user_x")
+	resp, err := c.GetCurrentKey(context.Background(), Caller{JWT: "j", UserID: "user_x"})
 	if err != nil {
 		t.Fatalf("decode keyed response: %v", err)
 	}
@@ -865,7 +866,7 @@ func TestAddBundleForwardsCredentials(t *testing.T) {
 	})
 	c := NewClient(st.server.URL, nil)
 	if err := c.AddBundle(context.Background(), AddBundleRequest{
-		JWT: "j", KeyIDHex: strings.Repeat("a", 32),
+		Caller: Caller{JWT: "j"}, KeyIDHex: strings.Repeat("a", 32),
 		CredentialID: "cred-1", KEKIV: "iv", EncryptedKeys: "ct",
 	}); err != nil {
 		t.Fatal(err)
@@ -886,7 +887,7 @@ func TestGetLegacyAttachmentRejectsOversizedBody(t *testing.T) {
 		_, _ = io.Copy(w, io.LimitReader(repeatingReader('x'), int64(maxLegacyAttachmentBytes+1)))
 	})
 	c := NewClient(st.server.URL, nil)
-	_, err := c.GetLegacyAttachment(context.Background(), "j", "user_x", "att_1")
+	_, err := c.GetLegacyAttachment(context.Background(), Caller{JWT: "j", UserID: "user_x"}, "att_1")
 	if err == nil || !strings.Contains(err.Error(), "legacy attachment exceeds") {
 		t.Fatalf("expected oversized attachment error, got %v", err)
 	}
@@ -898,7 +899,7 @@ func TestGetLegacyAttachmentMapsNotFound(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	c := NewClient(st.server.URL, nil)
-	_, err := c.GetLegacyAttachment(context.Background(), "j", "user_x", "missing")
+	_, err := c.GetLegacyAttachment(context.Background(), Caller{JWT: "j", UserID: "user_x"}, "missing")
 	if !errors.Is(err, ErrLegacyAttachmentNotFound) {
 		t.Fatalf("expected ErrLegacyAttachmentNotFound, got %v", err)
 	}
@@ -913,7 +914,7 @@ func TestGetLegacyAttachmentMapsGone(t *testing.T) {
 		w.WriteHeader(http.StatusGone)
 	})
 	c := NewClient(st.server.URL, nil)
-	_, err := c.GetLegacyAttachment(context.Background(), "j", "user_x", "already_v2")
+	_, err := c.GetLegacyAttachment(context.Background(), Caller{JWT: "j", UserID: "user_x"}, "already_v2")
 	if !errors.Is(err, ErrLegacyAttachmentGone) {
 		t.Fatalf("expected ErrLegacyAttachmentGone, got %v", err)
 	}
@@ -944,7 +945,7 @@ func TestGetLegacyAttachmentRequiresTheControlPlanesClaim(t *testing.T) {
 			}
 			_, _ = w.Write(ciphertext)
 		})
-		got, err := NewClient(st.server.URL, nil, WithServiceSecret(secret)).GetLegacyAttachment(context.Background(), "j", "user_x", "att_1")
+		got, err := NewClient(st.server.URL, nil, WithServiceSecret(secret)).GetLegacyAttachment(context.Background(), Caller{JWT: "j", UserID: "user_x"}, "att_1")
 		if name == "a claim that is ok" {
 			if err != nil || string(got) != string(ciphertext) {
 				t.Fatalf("%s: got %q, %v; want the bytes", name, got, err)
@@ -969,7 +970,7 @@ func TestDeleteAttachmentIndex(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	c := NewClient(st.server.URL, nil, WithServiceSecret("sync-secret"))
-	if err := c.DeleteAttachmentIndex(context.Background(), "test-jwt", "user_x", "att_1"); err != nil {
+	if err := c.DeleteAttachmentIndex(context.Background(), Caller{JWT: "test-jwt", UserID: "user_x"}, "att_1"); err != nil {
 		t.Fatalf("delete attachment index: %v", err)
 	}
 }
@@ -1009,7 +1010,7 @@ func TestAddAuthStampsClerkUserIDFromCaller(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	c := NewClient(st.server.URL, nil, WithServiceSecret("sync-secret"))
-	if err := c.DeleteAttachmentIndex(context.Background(), "arbitrary-jwt", "user_abc123", "att_1"); err != nil {
+	if err := c.DeleteAttachmentIndex(context.Background(), Caller{JWT: "arbitrary-jwt", UserID: "user_abc123"}, "att_1"); err != nil {
 		t.Fatalf("delete attachment index: %v", err)
 	}
 }
@@ -1068,6 +1069,37 @@ func TestNotifyImportOutcomeSendsFailureReason(t *testing.T) {
 	}
 }
 
+// A reply's notification tells the controlplane who to notify, the tag and
+// how the reply ended, and nothing else: any other body member or header
+// would be a part of the run leaving the enclave.
+func TestNotifyReplyOutcomeSendsOnlyTheUserStatusAndTag(t *testing.T) {
+	st := newStub(t)
+	st.handle1("POST", "/api/sync/notify-reply-ready", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	c := NewClient(st.server.URL, nil, WithServiceSecret("sync-secret"))
+	err := c.NotifyReplyOutcome(context.Background(), ReplyOutcome{ClerkUserID: "user_real", Status: ReplyOutcomeFailed, Tag: "tag_0123456789abcdef"})
+	if err != nil || len(st.requests) != 1 {
+		t.Fatalf("notify reply outcome: %v after %d requests", err, len(st.requests))
+	}
+	sent := st.requests[0]
+	var body map[string]any
+	if err := json.Unmarshal(sent.body, &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if want := map[string]any{"status": "failed", "tag": "tag_0123456789abcdef"}; !reflect.DeepEqual(body, want) {
+		t.Fatalf("the controlplane was sent %v, want %v", body, want)
+	}
+	// The transport's own headers say nothing of the run.
+	delete(sent.header, "Accept-Encoding")
+	delete(sent.header, "Content-Length")
+	delete(sent.header, "User-Agent")
+	want := http.Header{HeaderContentType: {"application/json"}, HeaderClerkUserID: {"user_real"}, HeaderServiceSecret: {"sync-secret"}}
+	if !reflect.DeepEqual(sent.header, want) {
+		t.Fatalf("the controlplane was sent the headers %v, want %v", sent.header, want)
+	}
+}
+
 func TestAddAuthOmitsClerkUserIDWhenCallerOmitsIt(t *testing.T) {
 	st := newStub(t)
 	st.handle1("DELETE", "/api/sync/attachment-index/att_1", func(w http.ResponseWriter, r *http.Request) {
@@ -1077,7 +1109,7 @@ func TestAddAuthOmitsClerkUserIDWhenCallerOmitsIt(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	c := NewClient(st.server.URL, nil, WithServiceSecret("sync-secret"))
-	if err := c.DeleteAttachmentIndex(context.Background(), "arbitrary-jwt", "", "att_1"); err != nil {
+	if err := c.DeleteAttachmentIndex(context.Background(), Caller{JWT: "arbitrary-jwt", UserID: ""}, "att_1"); err != nil {
 		t.Fatalf("delete attachment index: %v", err)
 	}
 }
@@ -1094,7 +1126,7 @@ func TestAddAuthIgnoresJWTPayloadForUserID(t *testing.T) {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
 	body := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"user_spoofed"}`))
 	maliciousJWT := header + "." + body + ".sig"
-	if err := c.DeleteAttachmentIndex(context.Background(), maliciousJWT, "user_real", "att_1"); err != nil {
+	if err := c.DeleteAttachmentIndex(context.Background(), Caller{JWT: maliciousJWT, UserID: "user_real"}, "att_1"); err != nil {
 		t.Fatalf("delete attachment index: %v", err)
 	}
 }

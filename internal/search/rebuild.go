@@ -14,6 +14,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/searchindex"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
 // A rebuild reads every stored chat of a caller, a page at a time, and
@@ -326,7 +327,15 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 	if err != nil {
 		return nil, err
 	}
-	failed := len(listed.Unreadable)
+	// A chat this key can never open stays out of the index instead of
+	// failing every rebuild: no search under this key can match it, and the
+	// write that makes it readable advances the revision a rebuild follows.
+	failed := 0
+	for _, err := range listed.Unreadable {
+		if !store.Unopenable(err) {
+			failed++
+		}
+	}
 	page := make([]pendingChat, 0, len(listed.Rows))
 	var texts []string
 	for i := range listed.Rows {
@@ -340,7 +349,7 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 	var vectors [][]float32
 	embeddingFailed := len(texts) > 0 && !embed
 	if len(texts) > 0 && embed {
-		vectors, err = s.embedChunks(ctx, owner, docPrefix, texts, true)
+		vectors, err = s.embedChunks(ctx, owner, texts, true)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -557,7 +566,7 @@ func (s *Service) repairEmbeddings(ctx context.Context, c caller, report func(Re
 
 		var vectors [][]float32
 		if len(texts) > 0 {
-			vectors, err = s.embedChunks(ctx, owner, docPrefix, texts, true)
+			vectors, err = s.embedChunks(ctx, owner, texts, true)
 			if err != nil {
 				if ctx.Err() != nil {
 					out.Partial = true

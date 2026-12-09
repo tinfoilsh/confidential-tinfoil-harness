@@ -212,6 +212,52 @@ func TestValidWidgetArgumentsAreAcknowledged(t *testing.T) {
 	}
 }
 
+// The measured prompt enables the weather card, and a turn offers it, with
+// its hint, only when its client draws it.
+func TestTheWeatherCardIsOfferedOnlyWhenTheClientDrawsIt(t *testing.T) {
+	model := scripted(contentChunk("It is sunny."))
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().EnabledWidgets = domain.BuiltInPrompt().GenUI.EnabledWidgets
+	drawn := sendInput(key)
+	drawn["widgets"] = []any{"render_weather"}
+	finishedRun(t, h, "/v1/threads/turn", drawn)
+	finishedRun(t, h, "/v1/threads/turn", sendInput(key))
+	sent := model.sent()
+	if len(sent) != 2 || !reflect.DeepEqual(offered(sent[0]), []string{"render_weather"}) || len(offered(sent[1])) != 0 {
+		t.Fatalf("the turns were offered %v", sent)
+	}
+	hint := catalogWidgets("render_weather")["render_weather"].Hint
+	if system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"]); hint == "" || !strings.Contains(system, "\n- render_weather: "+hint) {
+		t.Fatalf("the system prompt gives no weather card hint: %s", system)
+	}
+}
+
+// A weather card's arguments that the card cannot draw are sent back to the
+// model, naming what is wrong.
+func TestWeatherArgumentsTheDeclarationRefusesAreSentBackToTheModel(t *testing.T) {
+	valid := `{"location":"San Francisco, CA","unit":"fahrenheit","current":{"temperature":64,"condition":"Partly cloudy","icon":"partly_cloudy","isDay":false,"feelsLike":62.5,"humidity":72,"windSpeed":12,"windUnit":"mph","precipitationChance":10},` +
+		`"high":68,"low":55,"hourly":[{"time":"3 PM","temperature":65,"icon":"cloudy","precipitationChance":20}],"daily":[{"day":"Mon","high":68,"low":55,"icon":"rain","precipitationChance":60}],"asOf":"Updated 2:15 PM","source":"weather.gov"}`
+	draw := func(args string) string {
+		set := &engine.Toolset{Widgets: catalogWidgets("render_weather"), Local: func(context.Context, engine.ToolCall) (any, error) { return "[rendered for the user]", nil }}
+		model, _ := invokeWidget(t, set, engine.ToolCall{ID: "w", Name: "render_weather", Args: args})
+		return model
+	}
+	if model := draw(valid); model != "[rendered for the user]" {
+		t.Fatalf("a weather card the search filled read as %s", model)
+	}
+	for _, tc := range []struct{ problem, args, field string }{
+		{"an icon outside the set", strings.Replace(valid, `"icon":"rain"`, `"icon":"sunny"`, 1), "icon"},
+		{"humidity over 100 percent", strings.Replace(valid, `"humidity":72`, `"humidity":140`, 1), "humidity"},
+		{"no unit", strings.Replace(valid, `"unit":"fahrenheit",`, "", 1), "unit"},
+		{"thirteen hours", strings.Replace(valid, `"hourly":[`, `"hourly":[`+strings.Repeat(`{"time":"4 PM","temperature":66,"icon":"clear"},`, 12), 1), "hourly"},
+	} {
+		message := api.Str(api.Obj(api.Parsed([]byte(draw(tc.args))))["error"])
+		if !strings.HasPrefix(message, "The arguments for render_weather did not match") || !strings.Contains(message, tc.field) {
+			t.Errorf("a weather card with %s read as %q", tc.problem, message)
+		}
+	}
+}
+
 // A retried link preview reads the page its new arguments name, as a first
 // call does, and keeps what it read in place of the refusal.
 func TestARetriedLinkPreviewReadsItsPage(t *testing.T) {

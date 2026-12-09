@@ -5,12 +5,17 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/remoteimage"
 )
 
@@ -20,48 +25,138 @@ func (fetch imageFetch) Fetch(ctx context.Context, url string) (*remoteimage.Ima
 	return fetch(ctx, url)
 }
 
-type heldImageResponse struct {
-	*httptest.ResponseRecorder
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
+// A caller's images hold their slots until each answer is written, but no
+// more than the caller's share of them, so another caller's image is served
+// while the first caller's wait on a slow host.
+func TestOneCallersImagesLeaveRoomForAnothers(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	const slow = "https://slow.example/photo.png"
+	var fetching atomic.Int32
+	release := make(chan struct{})
+	h.attachments.Images = imageFetch(func(ctx context.Context, url string) (*remoteimage.Image, error) {
+		if url == slow {
+			fetching.Add(1)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		}
+		return &remoteimage.Image{Bytes: []byte{1, 2, 3}, ContentType: "image/png"}, nil
+	})
+	var alice sync.WaitGroup
+	for range 32 {
+		alice.Go(func() { postRoute(h, "/v1/metadata/image", api.Object{"url": slow}, "alice") })
+	}
+	t.Cleanup(func() { close(release); alice.Wait() })
+	for start := time.Now(); fetching.Load() < 16; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("alice's images took %d slots", fetching.Load())
+		}
+	}
+	var payload remoteimage.Image
+	if w := postRoute(h, "/v1/metadata/image", api.Object{"url": "https://fast.example/photo.png"}, ""); w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &payload) != nil || !bytes.Equal(payload.Bytes, []byte{1, 2, 3}) {
+		t.Fatalf("another caller's image beside alice's: HTTP %d %s", w.Code, w.Body.String())
+	}
 }
 
-func (w *heldImageResponse) Write(body []byte) (int, error) {
-	w.once.Do(func() { close(w.started) })
-	<-w.release
-	return w.ResponseRecorder.Write(body)
+// stalledBody is a request body that stops arriving once its handler starts
+// reading it, and says so on reading.
+type stalledBody struct {
+	reading chan<- struct{}
+	release <-chan struct{}
 }
 
-func TestAnImageResponseKeepsItsBudgetUntilItIsWritten(t *testing.T) {
+func (b stalledBody) Read([]byte) (int, error) {
+	b.reading <- struct{}{}
+	<-b.release
+	return 0, io.ErrUnexpectedEOF
+}
+
+// An image's request takes no slot while it arrives, so a caller whose
+// requests stop arriving keeps its share for those that do.
+func TestImageRequestsTakeNoSlotWhileTheyArrive(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	h.attachments.Images = imageFetch(func(context.Context, string) (*remoteimage.Image, error) {
 		return &remoteimage.Image{Bytes: []byte{1, 2, 3}, ContentType: "image/png"}, nil
 	})
-	req := httptest.NewRequest(http.MethodPost, remoteImagePath, bytes.NewReader(api.Raw(api.Object{"url": "https://images.example/photo.png"})))
-	signIn(req, "alice")
-	req.Header.Set("Content-Type", "application/json")
-	w := &heldImageResponse{ResponseRecorder: httptest.NewRecorder(), started: make(chan struct{}), release: make(chan struct{})}
-	done := make(chan struct{})
-	release := sync.OnceFunc(func() { close(w.release) })
-	t.Cleanup(func() { release(); <-done })
-	go func() { defer close(done); h.routes().ServeHTTP(w, req) }()
-	select {
-	case <-w.started:
-	case <-done:
-		t.Fatal("the image response ended without writing its body")
+	const stalled = 32
+	reading, release := make(chan struct{}, stalled), make(chan struct{})
+	var alice sync.WaitGroup
+	for range stalled {
+		alice.Go(func() {
+			r := httptest.NewRequest(http.MethodPost, "/v1/metadata/image", stalledBody{reading, release})
+			signIn(r, "alice")
+			h.routes().ServeHTTP(httptest.NewRecorder(), r)
+		})
 	}
-	if len(imageResponseSlots) != 1 {
-		t.Fatal("an unwritten image response released its memory budget")
+	t.Cleanup(func() { close(release); alice.Wait() })
+	for i := range stalled {
+		select {
+		case <-reading:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d of alice's %d requests reached their body", i, stalled)
+		}
 	}
-	release()
-	<-done
-	if len(imageResponseSlots) != 0 {
-		t.Fatal("a completed image response kept its memory budget")
+	if w := postRoute(h, "/v1/metadata/image", api.Object{"url": "https://images.example/photo.png"}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("an image beside alice's stalled requests: HTTP %d %s", w.Code, w.Body.String())
 	}
-	var payload remoteimage.Image
-	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil || w.Code != http.StatusOK || !bytes.Equal(payload.Bytes, []byte{1, 2, 3}) || payload.ContentType != "image/png" {
-		t.Fatalf("held image response did not finish: status=%d error=%v", w.Code, err)
+}
+
+// An image's request whose body stops arriving is ended at the read
+// deadline, which does not cut short the fetch of one that arrived; an
+// answer its client does not read is ended at the write deadline, so it
+// gives back its slot.
+func TestImageRequestsAndAnswersHaveDeadlines(t *testing.T) {
+	read, write := attach.ImageRequestRead, attach.ImageResponseWrite
+	attach.ImageRequestRead, attach.ImageResponseWrite = 200*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { attach.ImageRequestRead, attach.ImageResponseWrite = read, write })
+	h, _, _ := testChatHarness(t, nil)
+	const slow, large = "https://slow.example/photo.png", "https://large.example/photo.png"
+	// Far more than the connection buffers, so its answer's writes block.
+	const largeBytes = 16 << 20
+	h.attachments.Images = imageFetch(func(ctx context.Context, url string) (*remoteimage.Image, error) {
+		switch url {
+		case slow:
+			select {
+			case <-time.After(2 * attach.ImageRequestRead):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case large:
+			return &remoteimage.Image{Bytes: make([]byte, largeBytes), ContentType: "image/png"}, nil
+		}
+		return &remoteimage.Image{Bytes: []byte{1, 2, 3}, ContentType: "image/png"}, nil
+	})
+	routes := h.routes()
+	var finished atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		routes.ServeHTTP(w, r)
+		finished.Add(1)
+	}))
+	t.Cleanup(server.Close)
+	request := func(url string) net.Conn {
+		body := api.Raw(api.Object{"url": url})
+		conn := postRawAs(t, server, "alice", "/v1/metadata/image", "application/json", len(body))
+		conn.Write(body)
+		return conn
+	}
+
+	stalled := postRawAs(t, server, "alice", "/v1/metadata/image", "application/json", 64)
+	if r, body := rawResponse(t, stalled); r.StatusCode != http.StatusRequestTimeout {
+		t.Fatalf("a request whose body stopped: HTTP %d %s", r.StatusCode, body)
+	}
+	if r, body := rawResponse(t, request(slow)); r.StatusCode != http.StatusOK {
+		t.Fatalf("an image fetched for longer than its request may take to arrive: HTTP %d %s", r.StatusCode, body)
+	}
+	unread := request(large)
+	for start := time.Now(); finished.Load() < 3; time.Sleep(time.Millisecond) {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("an answer its client does not read is still being written")
+		}
+	}
+	unread.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if written, _ := io.ReadAll(unread); len(written) >= largeBytes {
+		t.Fatalf("an answer its client did not read was written whole: %d bytes", len(written))
 	}
 }
 

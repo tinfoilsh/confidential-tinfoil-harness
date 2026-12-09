@@ -12,8 +12,9 @@ import (
 )
 
 // finishRun commits what the run produced and frames its end, then hands the
-// chat to the next queued turn. Its slower work, the safeguards submission,
-// follows the terminal frame and holds no lock.
+// chat to the next queued turn. Its slower work, the notification its caller
+// asked for and the safeguards submission, follows the terminal frame and
+// holds no lock.
 func (eng *Engine) finishRun(r *Run, runErr error) {
 	defer eng.Live.working.Done()
 	defer close(r.Finished)
@@ -41,6 +42,19 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.thoughts = nil
 	}
 	r.out.mu.Unlock()
+	// A chat that makes committing the run panic fails the run, which ends
+	// as one that could not start, so the chat goes on.
+	committing := true
+	defer func() {
+		if !committing {
+			return
+		}
+		if err := api.Rescued("run commit", recover()); err != nil {
+			if next := eng.fail(r, err); next != nil {
+				go eng.runQueue(next)
+			}
+		}
+	}()
 	continued := r.turn.Kind == "continue"
 	committed := []domain.CommittedReply{}
 	for i := range messages {
@@ -145,6 +159,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	if s.local && r.input.Kind != "ask" {
 		metadata.Thread = new(domain.DeviceThread(&r.row.Thread))
 	}
+	committing = false
 	eng.Live.mu.Lock()
 	if s.local {
 		s.row = r.row
@@ -161,6 +176,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		queue = append([]domain.QueueItem{next.queueItem()}, queue...)
 	}
 	deleted = s.deleted
+	told := eng.takeNotice(r)
 	eng.Live.mu.Unlock()
 	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queue, RateLimit: limit}})
 	metadata.RateLimit = &limit
@@ -172,9 +188,11 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.emit(domain.RunFinished{ThreadID: s.ID, RunID: r.Log.ID, Metadata: metadata})
 	}
 	r.Log.Frames.close(ErrDone)
+	eng.Live.weigh(r)
 	if next != nil {
 		go eng.runQueue(next)
 	}
+	eng.sendNotice(told, runErr != nil)
 	eng.screen(r, messages, runErr)
 	r.release()
 }

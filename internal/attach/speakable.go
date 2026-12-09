@@ -226,42 +226,76 @@ type mathParser struct{}
 
 func (mathParser) Trigger() []byte { return []byte{'$'} }
 
-func (mathParser) Parse(_ ast.Node, block text.Reader, _ parser.Context) ast.Node {
+// unclosedMathKey holds, by the length of a run, where the block ends whose
+// search for a run of that length closing math found none. A later run of
+// that length in the block finds none either: the runs after it are among
+// those the search read.
+var unclosedMathKey = parser.NewContextKey()
+
+func (mathParser) Parse(_ ast.Node, block text.Reader, pc parser.Context) ast.Node {
 	line, start := block.PeekLine()
 	opener := 0
 	for opener < len(line) && line[opener] == '$' {
 		opener++
 	}
 	block.Advance(opener)
-	l, pos := block.Position()
+	opened := ast.NewTextSegment(start.WithStop(start.Start + opener))
+	unclosed, _ := pc.Get(unclosedMathKey).(map[int]int)
+	if unclosed == nil {
+		unclosed = map[int]int{}
+		pc.Set(unclosedMathKey, unclosed)
+	}
+	if start.Start < unclosed[opener] {
+		return opened
+	}
+	lines, at, end := mathCloser(block, opener)
+	if at < 0 {
+		unclosed[opener] = end
+		return opened
+	}
 	node := &mathNode{}
-	for {
+	for range lines {
+		_, segment := block.PeekLine()
+		node.AppendChild(node, ast.NewRawTextSegment(segment))
+		block.AdvanceLine()
+	}
+	_, segment := block.PeekLine()
+	if inner := segment.WithStop(segment.Start + at); !inner.IsEmpty() {
+		node.AppendChild(node, ast.NewRawTextSegment(inner))
+	}
+	if node.ChildCount() == 0 {
+		return opened
+	}
+	block.Advance(at + opener)
+	return node
+}
+
+// mathCloser finds the run of exactly n dollar signs that closes math in
+// the rest of block, which it leaves where it was: how many lines past the
+// current one the run is, and where in its line it starts. When no run
+// closes it, at is -1 and end is where the block ends.
+func mathCloser(block text.Reader, n int) (lines, at, end int) {
+	l, pos := block.Position()
+	defer block.SetPosition(l, pos)
+	for ; ; lines++ {
 		line, segment := block.PeekLine()
 		if line == nil {
-			block.SetPosition(l, pos)
-			return ast.NewTextSegment(start.WithStop(start.Start + opener))
+			return 0, -1, end
 		}
-		for i := 0; i < len(line); i++ {
+		end = segment.Stop
+		for i := 0; i < len(line); {
 			if line[i] != '$' {
+				i++
 				continue
 			}
 			run := i
 			for i < len(line) && line[i] == '$' {
 				i++
 			}
-			if i-run == opener {
-				if inner := segment.WithStop(segment.Start + run); !inner.IsEmpty() {
-					node.AppendChild(node, ast.NewRawTextSegment(inner))
-				}
-				block.Advance(i)
-				if node.ChildCount() == 0 {
-					block.SetPosition(l, pos)
-					return ast.NewTextSegment(start.WithStop(start.Start + opener))
-				}
-				return node
+			if i-run == n {
+				return lines, run, 0
 			}
 		}
-		node.AppendChild(node, ast.NewRawTextSegment(segment))
 		block.AdvanceLine()
 	}
 }

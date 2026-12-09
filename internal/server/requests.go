@@ -5,8 +5,10 @@ import (
 	"cmp"
 	"encoding/json"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -18,6 +20,20 @@ type listRequest struct {
 	Cursor    string `json:"cursor"`
 	ProjectID string `json:"projectId"`
 	Limit     int    `json:"limit"`
+}
+
+// threadListRequest asks for a page of chats in the order sort names, or
+// by their latest activity when it names none.
+type threadListRequest struct {
+	listRequest
+	Sort controlplane.ListSort `json:"sort"`
+}
+
+func (in *threadListRequest) Validate() error {
+	if !in.Sort.Valid() {
+		return api.Err(400, "BAD_REQUEST", "sort must be activity or created")
+	}
+	return nil
 }
 
 type windowRequest struct {
@@ -42,6 +58,9 @@ type updateThreadRequest struct {
 func (in *updateThreadRequest) Validate() error {
 	if in.Local && (in.Pinned != nil || in.ProjectID.Set) {
 		return api.Err(400, "BAD_REQUEST", "Pins and projects require cloud storage")
+	}
+	if in.Title != nil && utf8.RuneCountInString(*in.Title) > domain.MaxTitleLength {
+		return api.Err(400, "BAD_REQUEST", "The title is too long")
 	}
 	return cmp.Or(in.ProjectID.Check("projectId"), in.PresetID.Check("presetId"), api.RequireID("id", in.ID), in.ThreadSource.Validate())
 }
@@ -105,8 +124,10 @@ type searchRequest struct {
 }
 
 type deleteAllRequest struct {
-	ProjectID *string `json:"projectId"`
-	Local     bool    `json:"local"`
+	ProjectID  *string  `json:"projectId"`
+	Local      bool     `json:"local"`
+	KeepPinned bool     `json:"keepPinned"`
+	Keep       []string `json:"keep"`
 }
 
 type profileUpdateRequest struct {
@@ -182,6 +203,41 @@ func (in *projectDocumentRequest) Validate() error {
 	}
 	return api.RequireID("documentId", in.DocumentID)
 }
+
+// artifactRequest names an artifact by its id, or a version of one by the
+// chat it is in and the reply and call that drew it.
+type artifactRequest struct {
+	ArtifactID string `json:"artifactId"`
+	ThreadID   string `json:"threadId"`
+	MessageID  string `json:"messageId"`
+	ToolCallID string `json:"toolCallId"`
+}
+
+func (in *artifactRequest) Validate() error {
+	if in.ArtifactID != "" {
+		if in.ThreadID != "" || in.MessageID != "" || in.ToolCallID != "" || !domain.IsArtifactID(in.ArtifactID) {
+			return api.Err(400, "BAD_REQUEST", "artifactId must be an artifact's id, named alone")
+		}
+		return nil
+	}
+	if err := api.RequireID("threadId", in.ThreadID); err != nil {
+		return err
+	}
+	if err := api.RequireID("messageId", in.MessageID); err != nil {
+		return err
+	}
+	if in.ToolCallID == "" {
+		return api.Err(400, "BAD_REQUEST", "toolCallId is required")
+	}
+	return nil
+}
+
+// chatArtifactsRequest names the stored chat whose artifacts are read.
+type chatArtifactsRequest struct {
+	ThreadID string `json:"threadId"`
+}
+
+func (in *chatArtifactsRequest) Validate() error { return api.RequireID("threadId", in.ThreadID) }
 
 type upgradeRequest struct {
 	Threads *[]json.RawMessage `json:"threads"`

@@ -13,12 +13,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 	"golang.org/x/text/language"
 	"golang.org/x/text/language/display"
@@ -32,17 +34,22 @@ type Request struct {
 	window                     int
 	Groups                     [][]json.RawMessage
 	costs                      []int // each group's tokens, counted once a turn
-	reminder                   json.RawMessage
-	threadID                   string
-	conversation               string // the chat the run is classified under: an ask's source thread
-	usageID                    string // the run's id in usage reports
-	model                      string
-	cacheScope                 string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
-	widgets                    []domain.Widget   // what the caller draws: advertised, never dialled
-	rendered                   []json.RawMessage // their declarations
-	webSearch, piiCheck        bool
-	searchBilled               bool // the caller pays for the run's web search, as an API request's caller does
-	research                   bool // the turn researches its question on the web before it answers
+	// The tokens of each text and model message the turn has counted, by its
+	// exact bytes, so that budgeting the same history again counts nothing
+	// twice. They are kept only as long as the turn's request.
+	countMu                     sync.Mutex
+	countedText, countedMessage map[string]int
+	reminder                    json.RawMessage
+	threadID                    string
+	conversation                string // the chat the run is classified under: an ask's source thread
+	usageID                     string // the run's id in usage reports
+	model                       string
+	cacheScope                  string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
+	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
+	rendered                    []json.RawMessage // their declarations
+	webSearch, piiCheck         bool
+	searchBilled                bool // the caller pays for the run's web search, as an API request's caller does
+	research                    bool // the turn researches its question on the web before it answers
 	// apps are the user's connectors the run offers the tools of, and
 	// appsHint what the system prompt says of those it opened.
 	apps     *runApps
@@ -64,6 +71,12 @@ type Request struct {
 	clock, instruction string
 	compacts           bool
 	usage              *domain.ContextUsage // what the prompt fills, as the reminder and the chat state it
+
+	// artifacts are the caller's artifacts, which a run of a stored chat
+	// draws, finds and reads; nil for any other run. drawn is what the model
+	// reads as the result of each artifact the chat's replies drew.
+	artifacts *store.RunArtifacts
+	drawn     map[drawing]string
 }
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
@@ -83,6 +96,9 @@ func cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 
 // imageTokens is what one image costs; sizing its base64 as text fits nothing.
 const imageTokens = 1500
+
+// imagePartsNote introduces the parts a long image is read in, which follow it.
+const imagePartsNote = "[%s: one image in %d parts, in order, each overlapping the next]"
 
 // promptLanguage is the language a prompt names for a user who chose none.
 const promptLanguage = "English"
@@ -345,7 +361,7 @@ func (req *Request) render() {
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		group := RenderMessage(m, req.vision, req.policy, req.loc)
+		group := RenderMessage(m, req.vision, req.policy, req.loc, req.drawn)
 		req.history = append(req.history, group)
 		if i > latest {
 			req.Groups = append(req.Groups, group)
@@ -381,7 +397,7 @@ func withSummary(groups [][]json.RawMessage, summary string) [][]json.RawMessage
 	return append([][]json.RawMessage{first}, groups[1:]...)
 }
 
-func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location) []json.RawMessage {
+func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string) []json.RawMessage {
 	if message.Role == "user" {
 		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, vision, loc)})}
 	}
@@ -406,7 +422,9 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 			id := block.CallID()
 			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))}})
 			result := "executed"
-			if block.Result != nil && !strings.HasPrefix(block.Name, "render_") {
+			if note, ok := drawn[drawing{message.ID, id}]; ok {
+				result = note
+			} else if block.Result != nil && !strings.HasPrefix(block.Name, "render_") {
 				// Results are replayed as the harness has always written them.
 				value := api.Parsed(block.Result)
 				if text, ok := value.(string); ok {
@@ -452,8 +470,13 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 	for i := range message.Attachments {
 		a := &message.Attachments[i]
 		if a.IsImage() {
-			if vision && a.Base64 != "" {
-				images = append(images, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:" + cmp.Or(a.InferenceMimeType, a.MimeType) + ";base64," + a.Base64}})
+			if vision && len(a.Tiles) > 0 {
+				if len(a.Tiles) > 1 {
+					images = append(images, api.Object{"type": "text", "text": fmt.Sprintf(imagePartsNote, a.FileName, len(a.Tiles))})
+				}
+				for _, tile := range a.Tiles {
+					images = append(images, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:" + cmp.Or(a.InferenceMimeType, a.MimeType) + ";base64," + tile}})
+				}
 			} else if a.Description != "" {
 				descriptions = append(descriptions, "Image: "+a.FileName+"\nDescription:\n"+a.Description)
 			}
@@ -515,13 +538,43 @@ func messageTokens(message json.RawMessage) int {
 	return count
 }
 
+// textTokens is inference.Tokens of s, counted once a turn.
+func (req *Request) textTokens(s string) int {
+	return req.counted(&req.countedText, s, inference.Tokens)
+}
+
+// messageTokens is messageTokens of message, counted once a turn.
+func (req *Request) messageTokens(message json.RawMessage) int {
+	return req.counted(&req.countedMessage, string(message), func(s string) int { return messageTokens(json.RawMessage(s)) })
+}
+
+// counted is count of s, read from seen when the turn has counted s before.
+// Tool calls run side by side, so seen is shared under a lock; counting
+// itself runs outside it.
+func (req *Request) counted(seen *map[string]int, s string, count func(string) int) int {
+	req.countMu.Lock()
+	tokens, ok := (*seen)[s]
+	req.countMu.Unlock()
+	if ok {
+		return tokens
+	}
+	tokens = count(s)
+	req.countMu.Lock()
+	if *seen == nil {
+		*seen = map[string]int{}
+	}
+	(*seen)[s] = tokens
+	req.countMu.Unlock()
+	return tokens
+}
+
 // groupCosts counts each history group's tokens the first time a turn asks.
 func (req *Request) groupCosts() []int {
 	if req.costs == nil {
 		req.costs = make([]int, len(req.Groups))
 		for i, group := range req.Groups {
 			for _, message := range group {
-				req.costs[i] += messageTokens(message)
+				req.costs[i] += req.messageTokens(message)
 			}
 		}
 	}
@@ -562,16 +615,13 @@ func (req *Request) system(searching bool) string {
 // fixedCost is what a turn's prompt fills before its history: the system
 // prompt, the tools and the reminder.
 func fixedCost(req *Request, searching bool, definitions json.RawMessage) int {
-	return inference.Tokens(req.system(searching)) + inference.Tokens(string(definitions)) + messageTokens(req.reminder) + 8
+	return req.textTokens(req.system(searching)) + req.textTokens(string(definitions)) + req.messageTokens(req.reminder) + 8
 }
 
 // fits reports whether a prompt and the tools it offers fill no more of the
 // window than a prompt may.
 func fits(req *Request, messages []json.RawMessage, definitions json.RawMessage) bool {
-	cost := inference.Tokens(string(definitions))
-	for _, message := range messages {
-		cost += messageTokens(message)
-	}
+	cost := req.textTokens(string(definitions)) + req.tokensOf(messages)
 	return cost <= req.limit()
 }
 
@@ -691,7 +741,7 @@ func requestContextUsage(req *Request) *domain.ContextUsage {
 	if req.appsHint != "" {
 		system += "\n\n" + req.appsHint
 	}
-	used := inference.Tokens(system) + inference.Tokens(string(api.Raw(req.rendered))) + req.appTokens + messageTokens(req.reminder) + 8
+	used := req.textTokens(system) + req.textTokens(string(api.Raw(req.rendered))) + req.appTokens + req.messageTokens(req.reminder) + 8
 	for _, cost := range req.groupCosts() {
 		used += cost
 	}

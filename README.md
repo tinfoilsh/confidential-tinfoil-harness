@@ -1,24 +1,24 @@
 # Confidential Tinfoil Harness
 
-Tinfoil's chat harness is the enclave that runs conversations for [Tinfoil Chat](https://docs.tinfoil.sh/chat/overview). It builds prompts and runs tool calls and model turns. Cloud chats are sealed under the account's content key and stored through the control plane and the buckets sidecar beside the harness; a chat kept on a device is sent with each turn and returned when the run ends. The harness never logs or persists a client's key, and it keeps no chat state once a run ends, apart from what the chat list shows of each chat (its title, counts and times), which it holds in memory for up to an hour so a listing reopens only the chats that changed, a stored chat's text and the key to its owner's search index, which it holds for up to a minute after the write until the index takes the chat, and the events of a device chat's run, which it holds for up to thirty minutes after the run ends, until the client collects them or deletes the chat, so a client that lost its stream can collect the chat the run returns.
+Tinfoil's chat harness is the enclave that runs conversations for [Tinfoil Chat](https://docs.tinfoil.sh/chat/overview). It builds prompts and runs tool calls and model turns. Cloud chats are sealed under the account's content key and stored through the control plane and the buckets sidecar beside the harness, with each artifact the replies draw sealed and kept apart from the chat, as versions any of the account's chats can add, so the artifact list opens no chat once it has indexed the chats stored before artifacts were kept apart; a chat kept on a device is sent with each turn and returned when the run ends. The harness never logs or persists a client's key, and it keeps no chat state once a run ends, apart from what the chat list shows of each chat (its title, counts and times), which it holds in memory for up to an hour so a listing reopens only the chats that changed, a stored chat's text and the key to its owner's search index, which it holds for up to a minute after the write until the index takes the chat, and the events of a device chat's run, which it holds for up to thirty minutes after the run ends, until the client collects them or deletes the chat, so a client that lost its stream can collect the chat the run returns.
 
 The harness fetches remote chat images so image hosts see its network address instead of the user's. It returns bounded PNG copies and does not cache the images.
+
+The harness decodes no image's pixels itself: a converter beside it, [cmd/image-convert](cmd/image-convert), decodes each image uploaded, sent with a turn or fetched, in a process of its own under its own memory and CPU limits. The harness reads only image headers, with Go's standard library: those of the JPEGs and PNGs the converter writes, and of a browser screenshot's JPEG.
 
 Users can connect remote MCP servers, whose tools their stored chats' replies call. The harness signs in to them on the user's behalf and seals their tokens under the account's content key, so they never leave the enclave unsealed. It reaches these servers only at public HTTPS addresses, and asks the user before a reply calls a tool they did not allow outright.
 
 ## Development
 
-Go 1.27.2 or later is required.
-
 ```sh
-GOWORK=off go test -race -timeout 60s ./...
+GOWORK=off go test -race -count=1 -shuffle=on ./...
 GOWORK=off go vet ./...
 GOWORK=off go build ./...
 ```
 
 [protocol/openapi.yaml](protocol/openapi.yaml) describes the API clients use, and the tests hold the harness to it. After a change to what runs send, record the runs in [protocol/fixtures](protocol/fixtures), which clients replay, with `RECORD_FIXTURES=1 GOWORK=off go test ./...`.
 
-Anonymous chat works only from a deployed harness, because Tinfoil validates `free_` keys only for registered Tinfoil hosts.
+Anonymous chat works only from a deployed harness, because Tinfoil trades the `free_` key a chat app holds for the key models accept only with the harness's service secret, and validates other `free_` keys only for registered Tinfoil hosts.
 
 ## Deployment
 

@@ -91,14 +91,28 @@ func (w Widget) Declaration() json.RawMessage {
 type Catalog struct {
 	Models                      []api.Object
 	Deprecated                  []api.Object
-	Listed                      []string // every chat model the control plane lists, offered or not
+	Listed                      []string     // every chat model the control plane lists, offered or not
+	Unlisted                    []api.Object // the chat models kept off the chat list, which the harness's own tasks still run on
 	Prompt, Rules, WidgetHeader string
 	EnabledWidgets              []string
 	Presets                     []Preset
 }
 
 func (c *Catalog) Definition(name string) api.Object {
-	for _, m := range c.Models {
+	return named(c.Models, name)
+}
+
+// TaskDefinition is how the catalog describes a model the harness's own
+// tasks run on, offered to chats or not.
+func (c *Catalog) TaskDefinition(name string) api.Object {
+	if definition := c.Definition(name); definition != nil {
+		return definition
+	}
+	return named(c.Unlisted, name)
+}
+
+func named(models []api.Object, name string) api.Object {
+	for _, m := range models {
 		if api.Str(m["modelName"]) == name {
 			return m
 		}
@@ -228,6 +242,7 @@ type modelConfig struct {
 	Name            string  `json:"name"`
 	NameShort       string  `json:"nameShort"`
 	Image           string  `json:"image"`
+	Multimodal      bool    `json:"multimodal"`
 	Experimental    bool    `json:"experimental"`
 	Deprecated      bool    `json:"deprecated"`
 	DeprecationDate *string `json:"deprecationDate"`
@@ -252,6 +267,7 @@ type SessionModel struct {
 	Badges      []lifecycleBadge `json:"badges"`
 	Reasoning   *reasoningView   `json:"reasoning"`
 	Deprecated  bool             `json:"deprecated"`
+	Multimodal  bool             `json:"multimodal"`
 	Auto        bool             `json:"auto,omitempty"`
 }
 
@@ -276,7 +292,7 @@ const (
 
 // DisplayModels are the models a client offers, Auto first.
 func (c *Catalog) DisplayModels() []SessionModel {
-	models := []SessionModel{{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Auto: true}}
+	models := []SessionModel{{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true}}
 	for _, m := range append(slices.Clone(c.Models), c.Deprecated...) {
 		if autoOnly(m) {
 			continue
@@ -284,7 +300,7 @@ func (c *Catalog) DisplayModels() []SessionModel {
 		var config modelConfig
 		readLenient(api.Raw(m), &config)
 		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
-			Deprecated: config.Deprecated, Badges: []lifecycleBadge{}}
+			Deprecated: config.Deprecated, Multimodal: config.Multimodal, Badges: []lifecycleBadge{}}
 		if reason := config.ChatConfig.ReasoningConfig; reason != nil {
 			display.Reasoning = &reasoningView{Toggle: reason.SupportsToggle, Effort: reason.SupportsEffort, DefaultEnabled: ValueOr(reason.DefaultEnabled, true)}
 		}

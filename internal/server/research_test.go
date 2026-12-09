@@ -192,27 +192,34 @@ func TestAResearchWritesItsReportInAnArtifactAndRepliesWithWhatItFound(t *testin
 	}
 }
 
-// A report the artifact widget refuses is asked for in it once more, then
-// written as the reply.
+// A report the artifact widget refuses, for arguments it cannot draw or
+// for revising an artifact the user does not hold, is asked for in it once
+// more, then written as the reply.
 func TestAResearchWhoseArtifactIsRefusedWritesItsReportAsTheReply(t *testing.T) {
-	lighthouses(t, "Maine has 65 lighthouses.")
-	refused := `{"title":"Maine lighthouses"}`
-	model := scripted(
-		toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`),
-		contentChunk("Covered."),
-		contentChunk("Covered."),
-		toolCallChunk(0, "a1", domain.ArtifactWidget, refused),
-		toolCallChunk(0, "a2", domain.ArtifactWidget, refused),
-		contentChunk("Maine has 65 lighthouses."),
-	)
-	h, rows, key := testChatHarness(t, model.ServeHTTP)
-	events := finishedRun(t, h, "/v1/threads/turn", artifactResearch(h, key))
-	sent := model.sent()
-	if len(sent) != 6 || !reflect.DeepEqual(offered(sent[4]), []string{domain.ArtifactWidget}) || sent[5]["tools"] != nil || !strings.Contains(lastMessage(sent[5]), "Write the report now, without calling any tools") {
-		t.Fatalf("the research took %d turns, the last told %q", len(sent), lastMessage(sent[len(sent)-1]))
-	}
-	if reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]; reply.Content != "Maine has 65 lighthouses." || reply.Research == nil {
-		t.Fatalf("the reply holds %q and records research %+v", reply.Content, reply.Research)
+	for name, refused := range map[string]string{
+		"undrawable":       `{"title":"Maine lighthouses"}`,
+		"unknown artifact": `{"title":"Maine lighthouses","source":{"type":"markdown","markdown":"# Maine"},"artifactId":"ffffffffffffffff"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			lighthouses(t, "Maine has 65 lighthouses.")
+			model := scripted(
+				toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`),
+				contentChunk("Covered."),
+				contentChunk("Covered."),
+				toolCallChunk(0, "a1", domain.ArtifactWidget, refused),
+				toolCallChunk(0, "a2", domain.ArtifactWidget, refused),
+				contentChunk("Maine has 65 lighthouses."),
+			)
+			h, rows, key := testChatHarness(t, model.ServeHTTP)
+			events := finishedRun(t, h, "/v1/threads/turn", artifactResearch(h, key))
+			sent := model.sent()
+			if len(sent) != 6 || !reflect.DeepEqual(offered(sent[4]), []string{domain.ArtifactWidget}) || sent[5]["tools"] != nil || !strings.Contains(lastMessage(sent[5]), "Write the report now, without calling any tools") {
+				t.Fatalf("the research took %d turns, the last told %q", len(sent), lastMessage(sent[len(sent)-1]))
+			}
+			if reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]; reply.Content != "Maine has 65 lighthouses." || reply.Research == nil {
+				t.Fatalf("the reply holds %q and records research %+v", reply.Content, reply.Research)
+			}
+		})
 	}
 }
 

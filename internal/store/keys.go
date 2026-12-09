@@ -59,7 +59,7 @@ var errKeyNotItsID = api.Err(400, "BAD_REQUEST", "The key does not match its id"
 // no-key state: no id, no bundles, and whether rows exist that predate
 // the registry.
 func (s *Store) CurrentKey(ctx context.Context, p *auth.Principal) (*KeyState, error) {
-	current, err := s.Controlplane.GetCurrentKey(ctx, string(p.JWT), p.ID)
+	current, err := s.Controlplane.GetCurrentKey(ctx, CallerOf(p))
 	if err != nil {
 		return nil, FromControlplane(err)
 	}
@@ -84,7 +84,7 @@ func (s *Store) CurrentKey(ctx context.Context, p *auth.Principal) (*KeyState, e
 // refused row by row.
 func (s *Store) CheckRegisteredKey(ctx context.Context, p *auth.Principal, key auth.ContentKey) error {
 	defer clear(key[:])
-	current, err := s.Controlplane.GetCurrentKey(ctx, string(p.JWT), p.ID)
+	current, err := s.Controlplane.GetCurrentKey(ctx, CallerOf(p))
 	if err != nil {
 		return FromControlplane(err)
 	}
@@ -103,7 +103,7 @@ func (s *Store) CheckRegisteredKey(ctx context.Context, p *auth.Principal, key a
 // its client registers the key it holds.
 func (s *Store) CheckKeyNotReplaced(ctx context.Context, p *auth.Principal, key auth.ContentKey) error {
 	defer clear(key[:])
-	current, err := s.Controlplane.GetCurrentKey(ctx, string(p.JWT), p.ID)
+	current, err := s.Controlplane.GetCurrentKey(ctx, CallerOf(p))
 	if err != nil {
 		return FromControlplane(err)
 	}
@@ -145,8 +145,7 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 	}
 	kidHex := keyID(key)
 	req := controlplane.RegisterKeyRequest{
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		KeyIDHex:       kidHex,
 		IfMatch:        ifMatch,
 		CreatedVia:     createdVia,
@@ -163,7 +162,7 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 	// known before the fence clears the name.
 	fencedObject := ""
 	if s.Search != nil {
-		if state, err := s.Controlplane.GetSearchIndexState(ctx, string(p.JWT), p.ID); err == nil {
+		if state, err := s.Controlplane.GetSearchIndexState(ctx, CallerOf(p)); err == nil {
 			fencedObject = state.ObjectKey
 		}
 	}
@@ -171,9 +170,9 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 	if err != nil {
 		return "", FromControlplane(err)
 	}
-	deleteBucketAttachments(ctx, s.Buckets, p.ID, resp.WipedV2Attachments)
+	deleteBucketAttachments(ctx, s.Buckets, p.Account(), resp.WipedV2Attachments)
 	if resp.SearchIndexFenced && s.Search != nil {
-		s.Search.Forget(ctx, p.ID, fencedObject)
+		s.Search.Forget(ctx, p.Account(), fencedObject)
 	}
 	return kidHex, nil
 }
@@ -198,8 +197,7 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 		return errKeyNotItsID
 	}
 	req := controlplane.AddBundleRequest{
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		KeyIDHex:       kid,
 		CredentialID:   bundle.CredentialID,
 		KEKIV:          bundle.KEKIV,
@@ -234,8 +232,7 @@ func (s *Store) RemoveKeyBundle(ctx context.Context, p *auth.Principal, key auth
 		return errKeyNotItsID
 	}
 	req := controlplane.RemoveBundleRequest{
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		KeyIDHex:       kid,
 		CredentialID:   credentialID,
 		IdempotencyKey: nonce,

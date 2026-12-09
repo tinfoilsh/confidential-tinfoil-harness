@@ -6,6 +6,7 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -71,8 +72,8 @@ func (s *Store) ThreadSummaryBatch(ctx context.Context, p *auth.Principal, key a
 // newest first, or of a project's. It opens only the chats whose summary
 // under this key is not kept at their listed revision. A chat this
 // harness cannot read is left out, as one the key cannot open is.
-func (s *Store) ThreadSummaries(ctx context.Context, p *auth.Principal, key auth.ContentKey, cursor, project string, limit int) ([]domain.ThreadSummary, string, error) {
-	listed, next, err := s.Rows.Revisions(ctx, p, "chat", cursor, project, limit)
+func (s *Store) ThreadSummaries(ctx context.Context, p *auth.Principal, key auth.ContentKey, cursor, project string, sort controlplane.ListSort, limit int) ([]domain.ThreadSummary, string, error) {
+	listed, next, err := s.Rows.Revisions(ctx, p, "chat", cursor, project, sort, limit)
 	if err != nil {
 		return nil, "", err
 	}

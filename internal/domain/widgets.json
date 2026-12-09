@@ -307,6 +307,11 @@
         "footer": {
           "type": "string",
           "description": "Optional small footnote text"
+        },
+        "artifactId": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$",
+          "description": "Omit to create a new artifact. To revise an existing artifact, from this chat or another, pass its id (each artifact's result names it, and find_artifacts lists the user's artifacts) and the complete new content: the artifact then shows this version wherever it appears."
         }
       },
       "required": [
@@ -315,7 +320,7 @@
       "additionalProperties": false
     },
     "name": "render_artifact_preview",
-    "description": "Display a visual artifact in a side panel: a hosted URL, a self-contained HTML snippet, or Markdown. Use for content worth inspecting at full size — interactive demos, long-form documents, or rich HTML mockups. For SVG illustrations and Mermaid diagrams, emit a fenced `svg` or `mermaid` code block in the regular assistant message instead. The chat shows a compact summary card; clicking it opens the full artifact in the right sidebar.",
+    "description": "Display a visual artifact in a side panel: a hosted URL, a self-contained HTML snippet, or Markdown. Use for content worth inspecting at full size — interactive demos, long-form documents, or rich HTML mockups. For SVG illustrations and Mermaid diagrams, emit a fenced `svg` or `mermaid` code block in the regular assistant message instead. The chat shows a compact summary card; clicking it opens the full artifact in the right sidebar. To change an artifact, revise it with its artifactId rather than creating a near-copy.",
     "promptHint": "large artifacts (markdown/html/url) opened in a side panel",
     "surface": "inline"
   },
@@ -674,6 +679,209 @@
     "name": "render_sports_data",
     "description": "Display a sports fixture (game scoreline) or a league standings table. Use when the user asks about a game score, match result, or league table.",
     "promptHint": "a sports fixture scoreline or a league standings table",
+    "surface": "inline"
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The place, e.g. \"San Francisco, CA\""
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "celsius",
+            "fahrenheit"
+          ],
+          "description": "The unit of every temperature: the one the user asked for or used, otherwise the one customary where they are"
+        },
+        "current": {
+          "type": "object",
+          "properties": {
+            "temperature": {
+              "type": "number"
+            },
+            "condition": {
+              "type": "string",
+              "minLength": 1,
+              "description": "e.g. \"Partly cloudy\""
+            },
+            "icon": {
+              "type": "string",
+              "enum": [
+                "clear",
+                "partly_cloudy",
+                "cloudy",
+                "rain",
+                "drizzle",
+                "thunderstorm",
+                "snow",
+                "sleet",
+                "fog",
+                "wind"
+              ]
+            },
+            "isDay": {
+              "type": "boolean",
+              "description": "false at night, for a moon instead of a sun. Defaults to true."
+            },
+            "feelsLike": {
+              "type": "number"
+            },
+            "humidity": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Relative humidity in percent"
+            },
+            "windSpeed": {
+              "type": "number",
+              "minimum": 0
+            },
+            "windUnit": {
+              "type": "string",
+              "description": "e.g. \"mph\", \"km/h\""
+            },
+            "precipitationChance": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Chance of rain or snow in percent"
+            }
+          },
+          "required": [
+            "temperature",
+            "condition",
+            "icon"
+          ],
+          "additionalProperties": false
+        },
+        "high": {
+          "type": "number",
+          "description": "Today's high"
+        },
+        "low": {
+          "type": "number",
+          "description": "Today's low"
+        },
+        "hourly": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "time": {
+                "type": "string",
+                "minLength": 1,
+                "description": "e.g. \"3 PM\""
+              },
+              "temperature": {
+                "type": "number"
+              },
+              "icon": {
+                "type": "string",
+                "enum": [
+                  "clear",
+                  "partly_cloudy",
+                  "cloudy",
+                  "rain",
+                  "drizzle",
+                  "thunderstorm",
+                  "snow",
+                  "sleet",
+                  "fog",
+                  "wind"
+                ]
+              },
+              "isDay": {
+                "type": "boolean",
+                "description": "false at night. Defaults to true."
+              },
+              "precipitationChance": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              }
+            },
+            "required": [
+              "time",
+              "temperature",
+              "icon"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 12,
+          "description": "The next hours, in order, at most 12"
+        },
+        "daily": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "day": {
+                "type": "string",
+                "minLength": 1,
+                "description": "e.g. \"Mon\""
+              },
+              "high": {
+                "type": "number"
+              },
+              "low": {
+                "type": "number"
+              },
+              "icon": {
+                "type": "string",
+                "enum": [
+                  "clear",
+                  "partly_cloudy",
+                  "cloudy",
+                  "rain",
+                  "drizzle",
+                  "thunderstorm",
+                  "snow",
+                  "sleet",
+                  "fog",
+                  "wind"
+                ]
+              },
+              "precipitationChance": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              }
+            },
+            "required": [
+              "day",
+              "high",
+              "low",
+              "icon"
+            ],
+            "additionalProperties": false
+          },
+          "maxItems": 7,
+          "description": "The coming days, in order, at most 7"
+        },
+        "asOf": {
+          "type": "string",
+          "description": "When the source last updated the data, as it states it, e.g. \"Updated 2:15 PM\""
+        },
+        "source": {
+          "type": "string",
+          "description": "The site the data came from, e.g. \"weather.gov\""
+        }
+      },
+      "required": [
+        "location",
+        "unit",
+        "current"
+      ],
+      "additionalProperties": false
+    },
+    "name": "render_weather",
+    "description": "Display current weather conditions and a short forecast for a place. Use after looking up the weather when the user asks about it. Fill it only with values your search results state, never estimated or invented ones, and leave out any field they do not give. Give every temperature in the unit the user expects, converting the values you found when the source uses the other unit. If you could not look up the weather, do not call it.",
+    "promptHint": "current weather and a short forecast for a place; use it whenever you answer a question about the weather, after looking it up, with only the values you found",
     "surface": "inline"
   },
   {

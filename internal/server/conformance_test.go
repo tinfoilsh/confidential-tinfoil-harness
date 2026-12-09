@@ -287,6 +287,10 @@ func stableFrame(frame fixtureFrame) fixtureFrame {
 	return fixtureFrame{ID: frame.ID, Event: event}
 }
 
+// artifactIDs are the artifacts a run's drawings name, MACs under the test's
+// content key.
+var artifactIDs = regexp.MustCompile(`("artifactId":\s*")([0-9a-f]{16})"`)
+
 // stableValues replaces the ids a run draws afresh with ones that keep the
 // order they first appear in, so a fixture is the same however often it is
 // recorded.
@@ -307,5 +311,14 @@ func stableValues(data []byte) []byte {
 		ids[string(id)] = stable
 		return []byte(stable)
 	})
-	return data
+	artifacts := map[string]string{}
+	return artifactIDs.ReplaceAllFunc(data, func(match []byte) []byte {
+		parts := artifactIDs.FindSubmatch(match)
+		stable, ok := artifacts[string(parts[2])]
+		if !ok {
+			stable = fmt.Sprintf("%016x", len(artifacts)+1)
+			artifacts[string(parts[2])] = stable
+		}
+		return []byte(string(parts[1]) + stable + `"`)
+	})
 }

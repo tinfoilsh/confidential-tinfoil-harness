@@ -95,7 +95,7 @@ func (s *Service) Ready(task *Task) bool {
 // definition is how the catalog describes the model task runs on, or nil.
 func (s *Service) definition(task *Task) api.Object {
 	if c := s.catalog.Get(); c != nil {
-		return c.Definition(s.models[task.Role])
+		return c.TaskDefinition(s.models[task.Role])
 	}
 	return nil
 }

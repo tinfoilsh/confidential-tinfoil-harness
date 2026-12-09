@@ -235,6 +235,7 @@ func (s *Stream) frame(e domain.Event, at string) {
 		p := &pendingDelta{first: d, key: key, at: at}
 		p.text.WriteString(d.Text())
 		p.timer = time.AfterFunc(wait, func() {
+			defer func() { api.Rescued("held deltas", recover()) }()
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if s.pending == p {

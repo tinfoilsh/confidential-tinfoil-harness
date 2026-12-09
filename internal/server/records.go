@@ -31,6 +31,8 @@ func (h *harness) apiRoutes() []routeSpec {
 		{"/v1/projects/list", false, true, decoded(h.listProjects)}, {"/v1/projects/get", false, true, decoded(h.getProject)},
 		{"/v1/projects/create", false, true, decoded(h.createProject)}, {"/v1/projects/update", false, true, decoded(h.updateProject)},
 		{"/v1/projects/delete", false, true, decoded(h.deleteProject)}, {"/v1/projects/documents/delete", false, true, decoded(h.deleteDocument)},
+		{"/v1/artifacts/list", false, true, decoded(h.listArtifacts)}, {"/v1/artifacts/get", false, true, decoded(h.getArtifact)},
+		{"/v1/artifacts/thread", false, true, decoded(h.chatArtifacts)},
 		{"/v1/shares/open", true, false, decoded(h.archives.OpenShare)},
 		{"/v1/import/status", false, false, decoded(h.archives.ImportStatus)},
 		{"/v1/projects/delete-all", false, true, h.deleteAllProjects},
@@ -55,6 +57,7 @@ func (h *harness) threadOperations() map[string]jsonEndpoint {
 // runOperations act on a live run or a turn queued behind one.
 func (h *harness) runOperations() map[string]jsonEndpoint {
 	return map[string]jsonEndpoint{"/v1/threads/cancel": decoded(h.engine.CancelThread),
+		"/v1/threads/notify":         decoded(h.engine.NotifyThread),
 		"/v1/threads/browser/result": decoded(h.engine.SubmitBrowserResult),
 		"/v1/threads/approve":        decoded(h.engine.SubmitApproval),
 		"/v1/threads/queue/send":     decoded(h.engine.SendQueued), "/v1/threads/queue/remove": decoded(h.engine.RemoveQueued)}
@@ -78,7 +81,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	}
 	return sessionView{
 		Protocol:        protocolView{Version: protocolVersion, Minimum: minimumProtocolVersion},
-		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous},
+		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous, Org: p.Org},
 		RateLimit:       credential.Limit,
 		Models:          c.DisplayModels(),
 		Auto:            autoView{Default: domain.DefaultIntelligence, Levels: domain.AutoLevels()},
@@ -87,11 +90,17 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		ProfileDefaults: domain.DefaultProfile(),
 		Composer:        attach.Composer(),
 		Presets:         presets,
-		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty},
+		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty},
 	}, nil
 }
 
-func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *listRequest) (any, error) {
+// load runs one of a request's reads beside the others. A row that makes
+// the read panic fails the request, not the process.
+func load(loads *sync.WaitGroup, err *error, read func() error) {
+	loads.Go(func() { *err = api.Recovered("chat read", read) })
+}
+
+func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *threadListRequest) (any, error) {
 	var (
 		list             []domain.ThreadSummary
 		next             string
@@ -100,8 +109,14 @@ func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.C
 		listErr, pinsErr error
 		loads            sync.WaitGroup
 	)
-	loads.Go(func() { list, next, listErr = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Limit) })
-	loads.Go(func() { pins, pinsErr = h.store.PinnedIDs(ctx, p, key) })
+	load(&loads, &listErr, func() (err error) {
+		list, next, err = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Sort, in.Limit)
+		return err
+	})
+	load(&loads, &pinsErr, func() (err error) {
+		pins, err = h.store.PinnedIDs(ctx, p, key)
+		return err
+	})
 	loads.Go(func() { flags = h.auth.FlaggedChats(ctx, p) })
 	loads.Wait()
 	if listErr != nil {
@@ -135,8 +150,14 @@ func (h *harness) getThread(ctx context.Context, p *auth.Principal, key auth.Con
 		rowErr, pinsErr error
 		loads           sync.WaitGroup
 	)
-	loads.Go(func() { row, rowErr = h.store.LoadThread(ctx, p, key, in.ID) })
-	loads.Go(func() { pins, pinsErr = h.store.PinnedIDs(ctx, p, key) })
+	load(&loads, &rowErr, func() (err error) {
+		row, err = h.store.LoadThread(ctx, p, key, in.ID)
+		return err
+	})
+	load(&loads, &pinsErr, func() (err error) {
+		pins, err = h.store.PinnedIDs(ctx, p, key)
+		return err
+	})
 	loads.Go(func() { flags = h.auth.FlaggedChats(ctx, p) })
 	loads.Wait()
 	if rowErr != nil {
@@ -424,7 +445,23 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 		if in.ProjectID != nil {
 			return nil, api.Err(400, "BAD_REQUEST", "Device chats are in no project")
 		}
-		return deletedCount{h.engine.StopDeviceThreads(p)}, nil
+		// A device keeps which of its own chats are favorites.
+		if in.KeepPinned {
+			return nil, api.Err(400, "BAD_REQUEST", "Device chats name the favorites they keep")
+		}
+		return deletedCount{h.engine.StopDeviceThreads(p, in.Keep)}, nil
+	}
+	if len(in.Keep) > 0 {
+		return nil, api.Err(400, "BAD_REQUEST", "keep names device chats")
+	}
+	// The favorites are read before any chat is deleted, so favorites that
+	// cannot be read stop the deletion rather than go with it.
+	var pins []string
+	if in.KeepPinned {
+		var err error
+		if pins, err = h.store.PinnedIDs(ctx, p, key); err != nil {
+			return nil, err
+		}
 	}
 	// Every id is listed before any is deleted, so a shrinking list cannot
 	// skip a page, and rows this key cannot open are deleted too.
@@ -432,12 +469,17 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	if err != nil {
 		return nil, err
 	}
+	deleted := 0
 	for _, id := range ids {
+		if slices.Contains(pins, id) {
+			continue
+		}
 		if _, err := h.deleteThread(ctx, p, key, &api.DeleteRequest{IDRequest: api.IDRequest{ID: id}}); err != nil {
 			return nil, err
 		}
+		deleted++
 	}
-	return deletedCount{len(ids)}, nil
+	return deletedCount{deleted}, nil
 }
 
 // deletedCount answers a bulk deletion.
@@ -508,8 +550,8 @@ func (h *harness) listProjects(ctx context.Context, p *auth.Principal, key auth.
 		return nil, err
 	}
 	return struct {
-		Projects   []domain.Project `json:"projects"`
-		NextCursor string           `json:"nextCursor"`
+		Projects   []domain.ListedProject `json:"projects"`
+		NextCursor string                 `json:"nextCursor"`
 	}{projects, next}, nil
 }
 func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.IDRequest) (any, error) {
@@ -521,10 +563,14 @@ func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.Co
 	if err != nil {
 		return nil, err
 	}
+	views := make([]domain.DocumentView, len(docs))
+	for i, doc := range docs {
+		views[i] = doc.View()
+	}
 	return struct {
 		domain.Project
-		Documents []domain.ProjectDocument `json:"documents"`
-	}{project, docs}, nil
+		Documents []domain.DocumentView `json:"documents"`
+	}{project, views}, nil
 }
 func (h *harness) createProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *projectRequest) (any, error) {
 	if strings.TrimSpace(domain.ValueOr(in.Name, "")) == "" {
@@ -562,6 +608,57 @@ func (h *harness) deleteAllProjects(ctx context.Context, p *auth.Principal, key 
 func (h *harness) deleteDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *projectDocumentRequest) (any, error) {
 	return struct{}{}, h.store.RemoveRow(ctx, p, key, "project_document", in.ProjectID+"/"+in.DocumentID)
 }
+
+// listArtifacts lists a page of the artifacts the replies in the user's
+// stored chats drew, or in a project's.
+func (h *harness) listArtifacts(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *listRequest) (any, error) {
+	if in.ProjectID != "" {
+		if _, err := h.store.LoadProject(ctx, p, key, in.ProjectID); err != nil {
+			return nil, err
+		}
+	}
+	page, err := h.store.Artifacts(ctx, p, key, in.ProjectID, in.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		Artifacts  []domain.Artifact `json:"artifacts"`
+		NextCursor string            `json:"nextCursor"`
+		Indexing   bool              `json:"indexing"`
+	}{page.Artifacts, page.NextCursor, page.Indexing}, nil
+}
+
+// getArtifact is an artifact's latest version, or a version a reply of a
+// stored chat drew, with the arguments it was drawn with.
+func (h *harness) getArtifact(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *artifactRequest) (any, error) {
+	open := h.store.Artifact
+	if in.ArtifactID == "" {
+		open = func(ctx context.Context, p *auth.Principal, key auth.ContentKey, _ string) (domain.Artifact, string, error) {
+			return h.store.DrawnArtifact(ctx, p, key, in.ThreadID, in.MessageID, in.ToolCallID)
+		}
+	}
+	artifact, arguments, err := open(ctx, p, key, in.ArtifactID)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		Artifact  domain.Artifact `json:"artifact"`
+		Arguments string          `json:"arguments"`
+	}{artifact, arguments}, nil
+}
+
+// chatArtifacts are the versions a stored chat's replies drew, each with its
+// artifact's latest version when another version is.
+func (h *harness) chatArtifacts(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *chatArtifactsRequest) (any, error) {
+	drawn, err := h.store.ChatArtifacts(ctx, p, key, in.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	return struct {
+		Artifacts []store.ChatArtifact `json:"artifacts"`
+	}{drawn}, nil
+}
+
 func (h *harness) searchThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *searchRequest) (any, error) {
 	ids, indexing, err := h.search.Query(ctx, p, key, in.Query, in.Limit)
 	if err != nil {

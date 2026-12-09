@@ -46,12 +46,12 @@ type ChatIndexer interface {
 // test's stand-in for it.
 type RowStore interface {
 	AuthorizeRun(context.Context, *auth.Principal, auth.ContentKey, string, *string, time.Duration) (*auth.StorageGrant, error)
-	AuthorizeStorage(context.Context, *auth.Principal, auth.ContentKey, string, string) (*auth.StorageGrant, error)
+	AuthorizeStorage(context.Context, *auth.Principal, auth.ContentKey, string, string, string) (*auth.StorageGrant, error)
 	Load(context.Context, *auth.Principal, auth.ContentKey, string, string) (*domain.StoredRow, error)
 	Pull(context.Context, *auth.Principal, auth.ContentKey, string, []string) ([]domain.StoredRow, map[string]error, error)
 	List(context.Context, *auth.Principal, auth.ContentKey, string, string, string, int) (Page, error)
 	// Revisions is one page of the rows List would open, unopened.
-	Revisions(context.Context, *auth.Principal, string, string, string, int) ([]Revision, string, error)
+	Revisions(context.Context, *auth.Principal, string, string, string, controlplane.ListSort, int) ([]Revision, string, error)
 	Push(context.Context, *auth.Principal, auth.ContentKey, string, *domain.StoredRow, string) (string, error)
 	// Remove deletes a row whatever its revision; a missing row is gone.
 	Remove(context.Context, *auth.Principal, auth.ContentKey, string, string) error
@@ -75,6 +75,9 @@ type Page struct {
 type Revision struct {
 	ID, ETag string
 	Project  *string
+	// ActivityAt is when the control plane says the row was last active,
+	// a project's counting its chats; nil when it does not say.
+	ActivityAt *time.Time
 }
 
 const (
@@ -143,19 +146,20 @@ func (r *Rows) AuthorizeRun(ctx context.Context, p *auth.Principal, key auth.Con
 }
 
 // AuthorizeStorage grants an operation its rows: an import's writes, an
-// export's reads, or a project upload's documents.
-func (r *Rows) AuthorizeStorage(ctx context.Context, p *auth.Principal, key auth.ContentKey, operation, projectID string) (*auth.StorageGrant, error) {
+// export's reads, or a project upload's documents, which may replace the
+// one document it names.
+func (r *Rows) AuthorizeStorage(ctx context.Context, p *auth.Principal, key auth.ContentKey, operation, projectID, documentID string) (*auth.StorageGrant, error) {
 	defer clear(key[:])
 	switch operation {
 	case "import", "export":
 	case "project-upload":
-		if !runIDValid(projectID) {
-			return nil, api.Err(400, "BAD_REQUEST", "invalid project id")
+		if !runIDValid(projectID) || documentID != "" && !runIDValid(documentID) {
+			return nil, api.Err(400, "BAD_REQUEST", "invalid project or document id")
 		}
 	default:
 		return nil, api.Err(400, "BAD_REQUEST", "invalid storage operation")
 	}
-	return &auth.StorageGrant{Operation: operation, ProjectID: projectID, KeyID: keyID(key), ExpiresAt: api.Now().Add(grantLifetime)}, nil
+	return &auth.StorageGrant{Operation: operation, ProjectID: projectID, DocumentID: documentID, KeyID: keyID(key), ExpiresAt: api.Now().Add(grantLifetime)}, nil
 }
 
 // Push seals a row under key and writes it at the revision it was read at,
@@ -173,12 +177,17 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	if p.Grant != nil && !(*grantScope)(p.Grant).permitsPush(key, scope, row) {
 		return "", errRunScope
 	}
+	// A row holding more values than a record is read with could not be
+	// read back, so it is not stored in place of one that can.
+	if api.Values(row.Data) > domain.MaxRecordValues {
+		return "", rowTooLarge()
+	}
 	path, err := controlplane.PathFor(scope, row.ID)
 	if err != nil {
 		return "", api.Err(400, "BAD_REQUEST", "invalid row id")
 	}
 	kidHex := keyID(key)
-	aad := seal.AAD{KeyIDHex: kidHex, Scope: seal.Scope(scope), ID: row.ID, ClerkUserID: p.ID}
+	aad := seal.AAD{KeyIDHex: kidHex, Scope: seal.Scope(scope), ID: row.ID, ClerkUserID: p.Account()}
 	payloadAAD, err := seal.CanonicalPayloadAAD(aad)
 	if err != nil {
 		return "", api.Err(400, "BAD_REQUEST", "invalid envelope inputs")
@@ -191,6 +200,7 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	if row.ETag != "" {
 		ifMatch = row.ETag
 	}
+	var artifacts *chatArtifacts
 	protocol := 0
 	if scope == "profile" {
 		protocol = profileSyncProtocol
@@ -198,8 +208,7 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	req := controlplane.PutBlobRequest{
 		Scope:               scope,
 		ID:                  row.ID,
-		JWT:                 string(p.JWT),
-		ClerkUserID:         p.ID,
+		Caller:              CallerOf(p),
 		KeyIDHex:            kidHex,
 		IfMatch:             ifMatch,
 		IdempotencyKey:      nonce,
@@ -222,13 +231,35 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 		if len(req.AttachmentRefs) > maxAttachmentRefsPerChat {
 			return "", api.Err(400, "BAD_REQUEST", fmt.Sprintf("The chat references more than %d attachments", maxAttachmentRefsPerChat))
 		}
-		if at, ok := chatActivityAt(row.Data); ok {
-			req.ActivityAt = &at
+		createdAt, activityAt := chatTimes(row.Data)
+		if !activityAt.IsZero() {
+			req.ActivityAt = &activityAt
 		}
+		// The creation time orders the list by the date chats were created.
+		if !createdAt.IsZero() {
+			req.ChatCreatedAt = &createdAt
+		}
+		// The artifacts the chat shows go with it, so a listing need not
+		// open it. Without them the chat is indexed when a listing finds
+		// it.
+		if indexed, err := artifactsOf(key, p.Account(), row); err == nil {
+			artifacts, req.ArtifactRefs, req.ChatCard = indexed, indexed.refs, indexed.card
+		}
+	}
+	if scope == "project_document" {
+		// The file the document keeps tells the control plane which of
+		// those registered under it to keep.
+		file := documentFileRef(row.Data)
+		req.DocumentFile = &file
 	}
 	resp, err := r.Controlplane.PutBlob(ctx, req)
 	if err != nil {
 		return "", FromControlplane(err)
+	}
+	if artifacts != nil && len(resp.PendingArtifacts) > 0 {
+		// A failure leaves the chat to be indexed when a listing finds it,
+		// rather than failing a stored write.
+		_ = writeArtifacts(ctx, r.Controlplane, p, key, row.ID, artifacts, resp.PendingArtifacts)
 	}
 	if scope == "chat" && r.Index != nil {
 		// The plaintext and key exist only for this request, so the index
@@ -342,7 +373,7 @@ func (r *Rows) pullBatch(ctx context.Context, p *auth.Principal, target seal.Key
 }
 
 func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, scope, id string, canRewrap func() bool) pulled {
-	blob, err := r.Controlplane.GetBlob(ctx, scope, id, string(p.JWT), p.ID)
+	blob, err := r.Controlplane.GetBlob(ctx, scope, id, CallerOf(p))
 	if err != nil {
 		var cpe *controlplane.Error
 		switch {
@@ -358,7 +389,7 @@ func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, 
 	legacy := false
 	switch seal.Detect(blob.Ciphertext) {
 	case seal.VersionV2:
-		dec, err := seal.DecryptV2(blob.Ciphertext, keys, seal.AAD{Scope: seal.Scope(scope), ID: aadID(scope, id), ClerkUserID: p.ID})
+		dec, err := seal.DecryptV2(blob.Ciphertext, keys, seal.AAD{Scope: seal.Scope(scope), ID: aadID(scope, id), ClerkUserID: p.Account()})
 		if errors.Is(err, seal.ErrNoMatchingKey) {
 			e := api.Err(409, "KEY_MISMATCH", "The stored data uses another content key")
 			e.KeyID = dec.KeyIDHex
@@ -388,7 +419,7 @@ func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, 
 			row.ETag = etag
 		}
 	}
-	r.backfillChatActivity(ctx, p, scope, id, blob, row.ETag, row.Data)
+	r.backfillChatTimes(ctx, p, scope, id, blob, row.ETag, row.Data)
 	return pulled{row: row}
 }
 
@@ -405,7 +436,7 @@ func aadID(scope, id string) string {
 // currentPrimaryKeyIs is whether the caller's registered current key is
 // kidHex. A probe that fails answers no, which leaves rows as they are.
 func (r *Rows) currentPrimaryKeyIs(ctx context.Context, p *auth.Principal, kidHex string) bool {
-	current, err := r.Controlplane.GetCurrentKey(ctx, string(p.JWT), p.ID)
+	current, err := r.Controlplane.GetCurrentKey(ctx, CallerOf(p))
 	return err == nil && current != nil && current.KeyID == kidHex
 }
 
@@ -428,7 +459,7 @@ func (r *Rows) Load(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 // listStatus is one page of rows, newest first: a project's chats, or a
 // project's documents, or every row of a scope. It leaves deletes out,
 // which would otherwise page it and serve the same rows again.
-func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor, project string, limit int) ([]Revision, string, error) {
+func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor, project string, sort controlplane.ListSort, limit int) ([]Revision, string, error) {
 	if !seal.Scope(scope).Valid() {
 		return nil, "", api.Err(400, "BAD_REQUEST", "invalid scope")
 	}
@@ -439,7 +470,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 	if scope == "chat" {
 		chatsOf = project
 	}
-	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, string(p.JWT), p.ID, chatsOf, "desc", true)
+	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), chatsOf, "desc", sort, true)
 	if err != nil {
 		return nil, "", FromControlplane(err)
 	}
@@ -450,7 +481,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 		if scope == "project_document" && project != "" && !strings.HasPrefix(item.ID, project+"/") {
 			continue
 		}
-		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID})
+		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID, ActivityAt: item.ActivityAt})
 	}
 	return listed, list.NextCursor, nil
 }
@@ -467,7 +498,7 @@ func revisionIDs(listed []Revision) []string {
 func (r *Rows) IDs(ctx context.Context, p *auth.Principal, scope, project string) ([]string, error) {
 	all, cursor := []string{}, ""
 	for {
-		listed, next, err := r.listStatus(ctx, p, scope, cursor, project, ListStatusPage)
+		listed, next, err := r.listStatus(ctx, p, scope, cursor, project, controlplane.ListByActivity, ListStatusPage)
 		if err != nil {
 			return nil, err
 		}
@@ -482,16 +513,16 @@ func (r *Rows) IDs(ctx context.Context, p *auth.Principal, scope, project string
 	}
 }
 
-func (r *Rows) Revisions(ctx context.Context, p *auth.Principal, scope, cursor, project string, limit int) ([]Revision, string, error) {
+func (r *Rows) Revisions(ctx context.Context, p *auth.Principal, scope, cursor, project string, sort controlplane.ListSort, limit int) ([]Revision, string, error) {
 	if limit <= 0 || limit > maxListPage {
 		limit = defaultListPage
 	}
-	return r.listStatus(ctx, p, scope, cursor, project, limit)
+	return r.listStatus(ctx, p, scope, cursor, project, sort, limit)
 }
 
 func (r *Rows) List(ctx context.Context, p *auth.Principal, key auth.ContentKey, scope, cursor, project string, limit int) (Page, error) {
 	defer clear(key[:])
-	listed, next, err := r.Revisions(ctx, p, scope, cursor, project, limit)
+	listed, next, err := r.Revisions(ctx, p, scope, cursor, project, controlplane.ListByActivity, limit)
 	if err != nil {
 		return Page{}, err
 	}
@@ -525,7 +556,7 @@ func (r *Rows) Remove(ctx context.Context, p *auth.Principal, key auth.ContentKe
 	// newer revision.
 	nonce := uuid.NewString()
 	for attempt := 0; attempt < removeAttempts; attempt++ {
-		blob, err := r.Controlplane.GetBlob(ctx, scope, id, string(p.JWT), p.ID)
+		blob, err := r.Controlplane.GetBlob(ctx, scope, id, CallerOf(p))
 		if err != nil {
 			var cpe *controlplane.Error
 			if errors.As(err, &cpe) && cpe.StatusCode == http.StatusNotFound {
@@ -581,8 +612,7 @@ func (r *Rows) removeAt(ctx context.Context, p *auth.Principal, key auth.Content
 	return r.Controlplane.DeleteBlob(ctx, controlplane.DeleteBlobRequest{
 		Scope:          scope,
 		ID:             id,
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		IfMatch:        revision,
 		IdempotencyKey: nonce,
 		OperationHash:  operationHash(key, http.MethodDelete, path, keyID(key), revision, nonce, 0, nil, nil),
@@ -595,7 +625,7 @@ func (r *Rows) finishRemove(ctx context.Context, p *auth.Principal, key auth.Con
 	if scope != "chat" {
 		return
 	}
-	deleteBucketAttachments(ctx, r.Buckets, p.ID, resp.WipedV2Attachments)
+	deleteBucketAttachments(ctx, r.Buckets, p.Account(), resp.WipedV2Attachments)
 	if r.Index != nil {
 		r.Index.ChatRemoved(p, key, id, resp.SourceRevision)
 	}

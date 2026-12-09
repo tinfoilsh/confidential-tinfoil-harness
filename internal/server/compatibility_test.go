@@ -3,9 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
-	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -20,6 +18,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 )
@@ -31,7 +30,7 @@ func TestImagePreprocessingBoundsAndTransparency(t *testing.T) {
 	if err := png.Encode(&source, img); err != nil {
 		t.Fatal(err)
 	}
-	resized, thumb, err := attach.ResizeImage(source.Bytes())
+	resized, thumb, err := attach.ResizeImage(context.Background(), source.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,24 +44,26 @@ func TestImagePreprocessingBoundsAndTransparency(t *testing.T) {
 			t.Fatal("transparent background became dark")
 		}
 	}
-	oversized := bytes.Clone(source.Bytes())
-	binary.BigEndian.PutUint32(oversized[16:20], 10000)
-	binary.BigEndian.PutUint32(oversized[20:24], 10000)
-	binary.BigEndian.PutUint32(oversized[29:33], crc32.ChecksumIEEE(oversized[12:29]))
-	if _, _, err := attach.ResizeImage(oversized); err == nil || api.AsError(err).Code != "ATTACHMENT_UNSUPPORTED" || !strings.Contains(api.AsError(err).Message, "pixel limit") {
+	// An image a pixel row past the limit, which decodes, so only the check
+	// before decoding refuses it.
+	var oversized bytes.Buffer
+	if err := png.Encode(&oversized, image.NewGray(image.Rect(0, 0, 8000, convert.MaxImagePixels/8000+1))); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := attach.ResizeImage(context.Background(), oversized.Bytes()); err == nil || api.AsError(err).Code != "ATTACHMENT_UNSUPPORTED" || !strings.Contains(api.AsError(err).Message, "pixel limit") {
 		t.Fatal("pixel limit was not checked before decoding", err)
 	}
 	source.Reset()
-	if err := png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 2000, 2))); err != nil {
+	if err := png.Encode(&source, image.NewRGBA(image.Rect(0, 0, 12000, 2))); err != nil {
 		t.Fatal(err)
 	}
-	resized, thumb, err = attach.ResizeImage(source.Bytes())
+	resized, thumb, err = attach.ResizeImage(context.Background(), source.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
 	for index, encoded := range [][]byte{resized, thumb} {
 		cfg, _, err := image.DecodeConfig(bytes.NewReader(encoded))
-		if err != nil || cfg.Height != 1 || cfg.Width != []int{1536, 256}[index] {
+		if err != nil || cfg.Height != 1 || cfg.Width != []int{convert.ModelStripSide, 256}[index] {
 			t.Fatal("unexpected resized dimensions", cfg, err)
 		}
 	}

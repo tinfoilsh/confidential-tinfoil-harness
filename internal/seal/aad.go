@@ -33,8 +33,16 @@ const (
 	ScopeProject         Scope = "project"
 	ScopeProjectDocument Scope = "project_document"
 	ScopeConnector       Scope = "connector"
+	// A chat's card is what a list shows of it; an artifact's card is
+	// what a list shows of the artifact, and its body the arguments it
+	// was drawn with. The control plane keeps them beside the chat rather
+	// than as rows of their own, so they are sealed but not rows.
+	ScopeChatCard     Scope = "chat_card"
+	ScopeArtifactCard Scope = "artifact_card"
+	ScopeArtifact     Scope = "artifact"
 )
 
+// Valid is whether s names a kind of row the control plane stores.
 func (s Scope) Valid() bool {
 	switch s {
 	case ScopeChat, ScopeProfile, ScopeProject, ScopeProjectDocument, ScopeConnector:
@@ -43,6 +51,19 @@ func (s Scope) Valid() bool {
 	return false
 }
 
+// sealable is whether an envelope may be bound to s: a row, or what the
+// control plane keeps beside a chat.
+func (s Scope) sealable() bool {
+	switch s {
+	case ScopeChatCard, ScopeArtifactCard, ScopeArtifact:
+		return true
+	}
+	return s.Valid()
+}
+
+// AAD is what a v2 envelope binds besides its bytes. ClerkUserID is the chat
+// account the row belongs to: its user's Clerk id in their personal
+// workspace, or an organization workspace's account id.
 type AAD struct {
 	KeyIDHex    string
 	Scope       Scope
@@ -61,7 +82,7 @@ var (
 // the data key and can leave the (potentially large) payload untouched.
 // JSON: sorted keys, no insignificant whitespace, UTF-8.
 func CanonicalPayloadAAD(a AAD) ([]byte, error) {
-	if !a.Scope.Valid() {
+	if !a.Scope.sealable() {
 		return nil, ErrAADInvalid
 	}
 	if a.ClerkUserID == "" {
@@ -92,7 +113,7 @@ func CanonicalPayloadAAD(a AAD) ([]byte, error) {
 // scope, or key. The kid lives here, not in the payload AAD, so
 // rewrapping can change it without touching the payload ciphertext.
 func CanonicalDEKWrapAAD(a AAD) ([]byte, error) {
-	if !a.Scope.Valid() {
+	if !a.Scope.sealable() {
 		return nil, ErrAADInvalid
 	}
 	if len(a.KeyIDHex) != 32 || !isLowerHex(a.KeyIDHex) {

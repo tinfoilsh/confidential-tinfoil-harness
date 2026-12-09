@@ -82,3 +82,51 @@ func TestKeyBufferGrowthErasesPreviousAllocation(t *testing.T) {
 		t.Fatal("growing the key buffer retained the old allocation or lost the key")
 	}
 }
+
+// A value is counted wherever JSON holds one, and never inside a string,
+// whatever the string escapes.
+func TestValuesCountsWhatDecodingMakes(t *testing.T) {
+	for text, want := range map[string]int{
+		`{}`:                       1,
+		`{"a":[{},{},{}]}`:         7,
+		`{"a":"x,y[{","b":[1,2]}`:  4,
+		`{"a":"\",[{","b":1}`:      2,
+		`{"a":"\\","b":[1,2,3]}`:   5,
+		`{"a":"\\\"],{\\","b":{}}`: 3,
+	} {
+		if got := Values([]byte(text)); got != want {
+			t.Errorf("Values(%s) = %d, want %d", text, got, want)
+		}
+	}
+}
+
+// A caller takes no more than its share of the slots, and all callers no
+// more than all of them; a request that finds none waits for one to free,
+// and is told to retry once it has waited its time.
+func TestSlotsKeepEachCallersShare(t *testing.T) {
+	slots := &Slots{All: 3, PerCaller: 2}
+	take := func(caller string, wait time.Duration) (func(), error) {
+		return slots.Take(t.Context(), caller, wait)
+	}
+	take("a", 0)
+	take("a", 0)
+	if _, err := take("a", time.Millisecond); AsError(err).HTTP != 503 || AsError(err).RetryAfter == 0 {
+		t.Fatalf("a caller past its share: %v", err)
+	}
+	freed, err := take("b", 0)
+	if err != nil {
+		t.Fatalf("another caller beside the first: %v", err)
+	}
+	if _, err := take("c", time.Millisecond); AsError(err).HTTP != 503 {
+		t.Fatalf("a caller past all the slots: %v", err)
+	}
+	waited := make(chan error, 1)
+	go func() {
+		_, err := take("c", time.Minute)
+		waited <- err
+	}()
+	freed()
+	if err := <-waited; err != nil {
+		t.Fatalf("a caller waiting for a slot to free: %v", err)
+	}
+}

@@ -41,26 +41,42 @@ type Model struct {
 // chatCompletionsPath is where the router takes model turns.
 const chatCompletionsPath = "/v1/chat/completions"
 
-// Requests without a caller's own cache secret fall back to this one, so the
-// SDK never tries to persist a secret under the read-only home directory.
-var cacheFallback = tinfoil.WithUserCacheSecret(api.Token())
-
 // attestedTLS pins the TLS connection to the key an enclave's attestation
 // names, so headers, status codes and bodiless requests, which EHBP leaves
 // open, reach no one else. Every enclave the harness dials uses it.
-var attestedTLS = tinfoil.WithTransport(tinfoil.TransportTLS)
+var attestedTLS = tinfoil.TLS{}
 
-// Attest verifies an enclave the harness dials directly.
+// Attest verifies an enclave the harness dials directly, under the release
+// of repo that it runs.
 func Attest(ctx context.Context, enclave, repo, usageSecret string) (*http.Client, error) {
-	return startupAttestation.run(ctx, func() (*http.Client, error) {
-		verified, err := tinfoil.NewClientWithOptions(tinfoil.WithEnclave(enclave), tinfoil.WithRepo(repo), attestedTLS, cacheFallback)
+	return startupAttestation.run(ctx, func(ctx context.Context) (*http.Client, error) {
+		verified, err := tinfoil.NewEnclaveHTTPClient(ctx, enclave, tinfoil.RepoPin{Repo: repo}, &tinfoil.EnclaveOptions{Transport: attestedTLS})
 		if err != nil {
 			return nil, err
 		}
-		client := verified.HTTPClient()
+		client := verified.Client
 		client.Transport = &auth.CallerTransport{Inner: client.Transport, UsageSecret: usageSecret}
 		return client, nil
 	})
+}
+
+// routerAttestationTimeout bounds how long boot waits for the router. It
+// outlasts the SDK's own bounds, so that the fallback is still reached and
+// verified: up to 30 seconds of discovery, then the fallback's attestation
+// fetch of up to 30 seconds, retried once after a second.
+const routerAttestationTimeout = 2 * time.Minute
+
+// NewRouter verifies the router that the harness's own account calls models
+// and embeds text through: the first router that Tinfoil's router
+// attestation endpoint names and that verifies, or else inference.tinfoil.sh.
+func NewRouter(ctx context.Context) (*tinfoil.RouterHTTPClient, error) {
+	ctx, cancel := context.WithTimeout(ctx, routerAttestationTimeout)
+	defer cancel()
+	router, err := tinfoil.NewRouterHTTPClient(ctx, &tinfoil.RouterOptions{Transport: attestedTLS})
+	if err != nil {
+		return nil, fmt.Errorf("inference: verify the router: %w", err)
+	}
+	return router, nil
 }
 
 // Offer holds the models the harness serves now.

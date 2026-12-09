@@ -143,7 +143,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	}
 	defer set.close()
 	// The artifact is drawn only once the report is asked for.
-	set.Widgets, set.Local = map[string]domain.Widget{}, eng.widgetResult
+	set.Widgets, set.Local, set.artifacts = map[string]domain.Widget{}, eng.widgetResult, req.artifacts
 	var asking []json.RawMessage
 	var artifact *domain.Widget
 	for _, w := range req.widgets {
@@ -209,7 +209,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			}
 			s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
 			drawn = slices.ContainsFunc(calls, func(call ToolCall) bool {
-				return call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil
+				return call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil && !set.wasRefused(call.ID)
 			})
 			// A report the artifact never showed is written as the reply.
 			if !drawn && drafts == reportTurns {
@@ -276,7 +276,7 @@ func (eng *Engine) makeRoom(c *runCaller, s *researching, tools json.RawMessage)
 	}
 	prompt := promptOf(s.req, true)
 	conversation := s.conversation()
-	reserved := fixedCost(s.req, true, tools) + tokensOf(conversation[len(prompt):]) + messageTokens(conversation[len(prompt)-1]) - messageTokens(prompt[len(prompt)-1])
+	reserved := fixedCost(s.req, true, tools) + s.req.tokensOf(conversation[len(prompt):]) + s.req.messageTokens(conversation[len(prompt)-1]) - s.req.messageTokens(prompt[len(prompt)-1])
 	if err := compactHistory(c.ctx, s.req, reserved); err != nil {
 		return err
 	}
@@ -422,7 +422,7 @@ func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal,
 	if p.Anonymous || !r.credential.FirstParty {
 		return errResearchUnavailable()
 	}
-	allowance, err := eng.Store.Controlplane.ResearchAllowance(ctx, p.ID)
+	allowance, err := eng.Store.Controlplane.ResearchAllowance(ctx, store.CallerOf(p))
 	if err != nil {
 		return store.FromControlplane(err)
 	}
@@ -435,9 +435,9 @@ func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal,
 // startResearch counts a run's research as its caller's for the hour.
 func (eng *Engine) startResearch(ctx context.Context, r *Run) error {
 	eng.Live.mu.Lock()
-	user := r.Principal.ID
+	caller := store.CallerOf(r.Principal)
 	eng.Live.mu.Unlock()
-	if err := eng.Store.Controlplane.StartResearch(ctx, user); err != nil {
+	if err := eng.Store.Controlplane.StartResearch(ctx, caller); err != nil {
 		return store.FromControlplane(err)
 	}
 	return nil

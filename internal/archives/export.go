@@ -22,6 +22,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
@@ -37,8 +38,9 @@ type Service struct {
 	Store        *store.Store
 	// Imports runs each caller's cloud import.
 	Imports *jobs.Runner[ImportReport]
-	// anonymous are the signed-out callers with an archive running.
-	anonymous anonymousArchives
+	// anonymousExports are the signed-out callers with an export running,
+	// and imports the accounts with an import running.
+	anonymousExports, imports runningArchives
 }
 
 func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *ShareRequest) (any, error) {
@@ -73,8 +75,12 @@ func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.Co
 		}
 		shared := domain.ShareMessage{Role: m.Role, Content: m.Content, Timestamp: domain.Millis(m.CreatedAt), Timeline: domain.CheckedWidgets(m.Timeline), ModelDisplayName: m.ModelDisplayName, IsError: m.IsError, Quote: m.Quote, Annotations: m.Annotations, Answers: m.Answers}
 		for _, a := range m.Attachments {
-			view := domain.ViewAttachment(&a)
+			view := domain.ViewAttachment(&a).Attachment
 			view.EncryptionKey = a.EncryptionKey
+			// A device chat keeps no uploaded files in the cloud.
+			if !in.Local {
+				view.Original = a.Original
+			}
 			shared.Attachments = append(shared.Attachments, view)
 		}
 		payload.Messages = append(payload.Messages, shared)
@@ -96,7 +102,8 @@ func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.Co
 	}{domain.ChatURL + "/share/" + url.PathEscape(id) + "#v2:" + shareKey}, nil
 }
 
-// The share endpoints authenticate the owner's Clerk session.
+// The share endpoints authenticate the owner's Clerk session, in the
+// workspace it names.
 func (ar *Service) shareRequest(ctx context.Context, p *auth.Principal, method, id string, body []byte) ([]byte, error) {
 	ctx = auth.WithCallerKey(ctx, string(p.JWT))
 	path := ar.Controlplane + "/api/shares/" + url.PathEscape(id)
@@ -106,6 +113,9 @@ func (ar *Service) shareRequest(ctx context.Context, p *auth.Principal, method, 
 	req, err := http.NewRequestWithContext(ctx, method, path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
+	}
+	if p.Org != "" {
+		req.Header.Set(controlplane.HeaderClerkOrgID, p.Org)
 	}
 	if method == http.MethodPut {
 		req.Header.Set("Content-Type", "application/octet-stream")
@@ -118,6 +128,12 @@ func (ar *Service) shareRequest(ctx context.Context, p *auth.Principal, method, 
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	if resp.StatusCode/100 != 2 {
+		var refused struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(b, &refused) == nil && refused.Code == controlplane.StatusChatSeatRequired {
+			return nil, store.SeatRequired()
+		}
 		return nil, api.DownstreamError(resp.StatusCode, b)
 	}
 	return b, nil
@@ -157,7 +173,11 @@ func SharedThreadView(id string, payload []byte) (domain.SharedThread, error) {
 		m := &t.Messages[i]
 		view := domain.SharedMessage{MessageView: domain.ViewMessage(m)}
 		for j, a := range view.MessageView.Attachments {
-			view.Attachments = append(view.Attachments, domain.SharedAttachment{Attachment: a, AttKey: domain.Present(m.Attachments[j].EncryptionKey)})
+			shared := domain.SharedAttachment{AttachmentView: a, AttKey: domain.Present(m.Attachments[j].EncryptionKey)}
+			if o := m.Attachments[j].Original; o != nil {
+				shared.Original = &domain.SharedOriginal{ID: o.ID, AttKey: o.EncryptionKey}
+			}
+			view.Attachments = append(view.Attachments, shared)
 		}
 		shared.Messages = append(shared.Messages, view)
 	}
@@ -242,7 +262,7 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 	limit := int64(maxExportBody)
 	if p.Anonymous {
 		limit = maxAnonymousExportBody
-		end, err := ar.anonymous.start(p)
+		end, err := ar.anonymousExports.start(p, maxAnonymousExports)
 		if err != nil {
 			api.Respond(w, nil, err)
 			return
@@ -260,7 +280,7 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer lease.Release()
-	lift := ar.Scratch.idleBody(w, r)
+	lift := api.IdleBody(w, r, ar.Scratch.Idle)
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	form, err := readExportForm(r, lease, func(options exportOptions) error {
 		if p.Anonymous && len(options.Key) != 0 {
@@ -356,18 +376,17 @@ func readExportForm(r *http.Request, lease *Lease, authorize func(exportOptions)
 			if !api.IsObject(data) {
 				return nil, api.Err(400, "BAD_REQUEST", "Each thread must be an object")
 			}
-			var named api.IDRequest
-			json.Unmarshal(data, &named)
-			if err := named.Validate(); err != nil {
+			id, err := domain.ThreadIDOf(data)
+			if err != nil {
 				return nil, err
 			}
 			if err := domain.ValidateLocalThread(data); err != nil {
 				return nil, err
 			}
-			if ids[named.ID] {
+			if ids[id] {
 				return nil, api.Err(400, "BAD_REQUEST", "Each thread is sent once")
 			}
-			ids[named.ID] = true
+			ids[id] = true
 			spooled, err := form.spoolPart(bytes.NewReader(data))
 			if err != nil {
 				return nil, err
@@ -422,9 +441,11 @@ func (f *exportForm) thread(i int) (domain.Thread, error) {
 	if err != nil {
 		return domain.Thread{}, err
 	}
-	var named api.IDRequest
-	json.Unmarshal(data, &named)
-	return domain.ReadDeviceThread(named.ID, data)
+	id, err := domain.ThreadIDOf(data)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	return domain.ReadDeviceThread(id, data)
 }
 
 // deviceImage is a device chat image's bytes: the original its client
@@ -549,6 +570,9 @@ func (ar *Service) writeBackup(ctx context.Context, p *auth.Principal, key *auth
 				return err
 			}
 			for _, doc := range docs {
+				if doc.File != nil {
+					b.omit(BackupOmission{Kind: "original_file", SourceID: doc.ID, ParentSourceID: project.ID, Category: "unsupported", Reason: "original_not_archived"})
+				}
 				entry := BackupDocument{ID: doc.ID, ProjectID: project.ID, Filename: doc.Filename, ContentType: doc.ContentType, SizeBytes: doc.SizeBytes, ExtractedText: doc.Content, CreatedAt: domain.LooseTime(doc.CreatedAt), UpdatedAt: domain.LooseTime(doc.UpdatedAt)}
 				if err := b.addJSON("project_documents", BackupDocumentPath(project.ID, doc.ID), entry); err != nil {
 					return err
@@ -674,6 +698,9 @@ func backupChat(b *BackupWriter, rel *backupRelationships, kind string, t *domai
 		message := backupMessage{Message: m}
 		for j, a := range m.Attachments {
 			id := fmt.Sprintf("%s/%d/%d", t.ID, i, j)
+			if a.Original != nil {
+				b.omit(BackupOmission{Kind: "original_file", SourceID: id, ParentSourceID: t.ID, Category: "unsupported", Reason: "original_not_archived"})
+			}
 			if !a.IsImage() && !a.HasContent() && a.StorageKey() != "" {
 				if err := document(&a); missing(err) {
 					omit(id, err)
@@ -683,7 +710,7 @@ func backupChat(b *BackupWriter, rel *backupRelationships, kind string, t *domai
 				}
 			}
 			attachment := backupAttachment{Attachment: a}
-			attachment.Base64, attachment.EncryptionKey, attachment.Key, attachment.StorageThreadID, attachment.Attachment.Pages = "", "", "", "", nil
+			attachment.Base64, attachment.EncryptionKey, attachment.Key, attachment.StorageThreadID, attachment.Attachment.Pages, attachment.Original = "", "", "", "", nil, nil
 			if a.IsImage() {
 				data, err := image(&a)
 				if missing(err) {
@@ -796,6 +823,7 @@ type conversationsExport struct {
 	conversations io.Writer
 	deflate       *flate.Writer
 	used          map[string]bool
+	suffixes      map[string]int // the number each image path is next tried with
 	manifest      ConversationsManifest
 	// images are those the chats written so far show, in the order they
 	// are written.
@@ -830,7 +858,7 @@ type heldImage struct {
 const imagesPerGrant = 100
 
 func (ar *Service) writeConversations(ctx context.Context, p *auth.Principal, key *auth.ContentKey, form *exportForm, out *archiveResponse, started time.Time) (err error) {
-	e := &conversationsExport{zip: zip.NewWriter(out), out: out, used: map[string]bool{}, manifest: ConversationsManifest{Version: 1, Attachments: []exportedFile{}, Warnings: []string{}}}
+	e := &conversationsExport{zip: zip.NewWriter(out), out: out, used: map[string]bool{}, suffixes: map[string]int{}, manifest: ConversationsManifest{Version: 1, Attachments: []exportedFile{}, Warnings: []string{}}}
 	e.zip.RegisterCompressor(zip.Deflate, func(w io.Writer) (io.WriteCloser, error) {
 		fw, err := flate.NewWriter(w, flate.DefaultCompression)
 		e.deflate = fw
@@ -1081,10 +1109,11 @@ func (e *conversationsExport) uniquePath(safeID, safeName string) string {
 	if dot := strings.LastIndex(safeName, "."); dot > 0 {
 		root, extension = safeName[:dot], safeName[dot:]
 	}
-	for suffix := 2; ; suffix++ {
+	for suffix := max(2, e.suffixes[base]); ; suffix++ {
 		candidate := fmt.Sprintf("attachments/%s/%s-%d%s", safeID, root, suffix, extension)
 		if !e.used[candidate] {
 			e.used[candidate] = true
+			e.suffixes[base] = suffix + 1
 			return candidate
 		}
 	}

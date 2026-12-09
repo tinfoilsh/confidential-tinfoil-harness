@@ -21,6 +21,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
+	"golang.org/x/sync/singleflight"
 )
 
 // Embedder turns text into vectors through the attested inference service.
@@ -47,6 +48,7 @@ type Service struct {
 	// index is read from is rewritten whole, so one caller's reads and
 	// writes take turns on their lock.
 	cache *indexCache
+	reads singleflight.Group
 	locks sync.Map // owner to *sync.RWMutex
 	// The inference service is shared by every caller, so embedding is
 	// rationed per caller and overall.
@@ -107,10 +109,10 @@ func (s *Service) callerOf(p *auth.Principal, key auth.ContentKey) (caller, erro
 // their credential, without the request's grant, with their own copies
 // of the keys.
 func (c caller) detached(key auth.ContentKey) caller {
-	return caller{p: &auth.Principal{ID: c.p.ID, JWT: c.p.JWT}, kid: c.kid, indexKey: bytes.Clone(c.indexKey), key: key}
+	return caller{p: &auth.Principal{ID: c.p.ID, Org: c.p.Org, JWT: c.p.JWT}, kid: c.kid, indexKey: bytes.Clone(c.indexKey), key: key}
 }
 
-func (c caller) owner() string { return c.p.ID }
+func (c caller) owner() string { return c.p.Account() }
 
 func (c *caller) zero() {
 	seal.Zero(c.indexKey)

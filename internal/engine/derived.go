@@ -21,8 +21,8 @@ func titleSource(t *domain.Thread) string {
 		text := m.Content
 		if text == "" {
 			for i := range m.Attachments {
-				// A document whose blob is gone must not name the chat.
-				if a := &m.Attachments[i]; attach.DocumentText(attach.Content(a)) != attach.UnavailableDocument(a) {
+				// A document the turn did not read back must not name the chat.
+				if a := &m.Attachments[i]; !attach.Unread(a) {
 					text += attach.DocumentText(attach.Content(a)) + " "
 				}
 			}

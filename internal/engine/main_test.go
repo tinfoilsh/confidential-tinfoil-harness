@@ -240,7 +240,7 @@ func TestASnapshotFitsItsBudget(t *testing.T) {
 	// but not their text, and the chat's own message keeps it.
 	document := strings.Repeat("x", maxSnapshotBytes)
 	question := "Summarize this"
-	messages = []domain.MessageView{{ID: "q", Role: "user", Content: &question, Attachments: []domain.Attachment{{ID: "doc", Kind: "document", FileName: "report.md", TextContent: document}}}}
+	messages = []domain.MessageView{{ID: "q", Role: "user", Content: &question, Attachments: []domain.AttachmentView{{Attachment: domain.Attachment{ID: "doc", Kind: "document", FileName: "report.md", TextContent: document}}}}}
 	snapshot = fittedSnapshot(messages, false)
 	if encoded, err = domain.EncodeEvent(snapshot, api.Timestamp()); err != nil {
 		t.Fatal(err)
@@ -313,4 +313,37 @@ func followed(t *testing.T, w *httptest.ResponseRecorder) []followedFrame {
 		frames = append(frames, frame)
 	}
 	return frames
+}
+
+// Held logs are let go, the oldest first, past their caller's share, then
+// past what the enclave keeps of anyone's.
+func TestHeldLogsAreBoundedPerCallerAndInAll(t *testing.T) {
+	perCaller, inAll := heldPerCaller, heldInAll
+	heldPerCaller, heldInAll = 3000, 5000
+	t.Cleanup(func() { heldPerCaller, heldInAll = perCaller, inAll })
+	var live liveRuns
+	ended := func(owner string, size int) *Run {
+		r := &Run{Thread: &threadSession{ID: api.Token(), owner: owner}, Log: NewLog(api.Token())}
+		r.Log.Frames.grow(make([]byte, size), frameKept, "")
+		live.Locked(func() { live.hold(r) })
+		r.Log.Frames.close(ErrDone)
+		live.weigh(r)
+		return r
+	}
+	kept := func(runs ...*Run) []bool {
+		held := []bool{}
+		for _, r := range runs {
+			held = append(held, live.held[r.Thread.owner+"/"+r.Log.ID] != nil)
+		}
+		return held
+	}
+	bob := ended("bob", 1000)
+	alice := []*Run{ended("alice", 1000), ended("alice", 1000), ended("alice", 1000), ended("alice", 1000)}
+	if held := kept(append([]*Run{bob}, alice...)...); !slices.Equal(held, []bool{true, false, true, true, true}) {
+		t.Fatalf("past alice's share, kept %v", held)
+	}
+	carol := ended("carol", 2000)
+	if held := kept(bob, carol); !slices.Equal(held, []bool{false, true}) || live.heldBytes != 5000 {
+		t.Fatalf("past what is kept in all, kept %v, %d bytes", held, live.heldBytes)
+	}
 }

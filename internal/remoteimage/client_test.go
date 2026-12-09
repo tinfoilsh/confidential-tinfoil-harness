@@ -9,7 +9,6 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +18,8 @@ import (
 
 	"code.dny.dev/ssrf"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 )
 
 const testImageURL = "https://image.example.test/private-token.png"
@@ -244,7 +245,7 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 		{"active SVG", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><image href="https://tracker.example/pixel"/></svg>`)},
 		{"oversized download", oversizedDownload},
 		{"oversized decoded image", testPNG(t, oversized)},
-		{"extreme image dimension", testPNG(t, image.NewGray(image.Rect(0, 0, maxImageSide+1, 1)))},
+		{"extreme image dimension", testPNG(t, image.NewGray(image.Rect(0, 0, convert.MaxRemoteSide+1, 1)))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -259,23 +260,14 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 	}
 }
 
-func TestFetchCapacityAndCancellation(t *testing.T) {
-	client := New()
-	for range maxConcurrentFetches {
-		client.slots <- struct{}{}
-	}
-	_, err := client.Fetch(t.Context(), testImageURL)
-	if e := api.AsError(err); e.HTTP != http.StatusServiceUnavailable || e.RetryAfter != busyRetrySeconds {
-		t.Fatalf("full fetcher was not refused: %v", err)
-	}
-	<-client.slots
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := client.Fetch(ctx, testImageURL); err == nil || len(client.slots) != maxConcurrentFetches-1 {
-		t.Fatal("canceled fetch leaked a slot")
-	}
-	var output boundedImage
-	if _, err := io.Copy(&output, io.LimitReader(strings.NewReader(strings.Repeat("x", maxImageBytes+1)), maxImageBytes+1)); err == nil || output.Len() > maxImageBytes {
-		t.Fatal("encoded image exceeded the output budget")
+// A converter's output that is not a PNG is refused as an image that could not
+// be loaded.
+func TestFetchRefusesAConvertedImageThatIsNotAPNG(t *testing.T) {
+	converttest.Fake(t, "printf 'not a png'")
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(testPNG(t, image.NewGray(image.Rect(0, 0, 1, 1))))
+	})
+	if _, err := client.Fetch(t.Context(), testImageURL); api.AsError(err).HTTP != http.StatusBadGateway || api.AsError(err).Message != "The image could not be loaded" {
+		t.Fatalf("a PNG copy that is not a PNG: %v", err)
 	}
 }

@@ -196,6 +196,16 @@ func TestPromptEditsApplyToTheStoredProfile(t *testing.T) {
 	if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "savePromptPresets": []any{api.Object{"id": "user:d"}}}, "alice"); w.Code != 400 {
 		t.Fatalf("a prompt without a name: HTTP %d", w.Code)
 	}
+	// Edits naming more prompts than a profile holds are refused before the
+	// profile is read.
+	favorites := make([]any, 1001)
+	for i := range favorites {
+		favorites[i] = "user:" + strconv.Itoa(i)
+	}
+	loaded := rows.loads["profile"]
+	if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "addFavoritePromptPresetIds": favorites}, "alice"); w.Code != 400 || rows.loads["profile"] != loaded {
+		t.Fatalf("1001 favorites: HTTP %d after %d profile reads", w.Code, rows.loads["profile"]-loaded)
+	}
 }
 
 // An update changes only the members it names, so a client that read a
@@ -367,5 +377,78 @@ func TestReadAloudSpeedIsKeptWithTheProfile(t *testing.T) {
 	}
 	if code := choose(4); code != 400 || speed() != 1.5 {
 		t.Fatalf("choosing 4: HTTP %d, then read %v", code, speed())
+	}
+}
+
+// A chat font follows the account: each font the harness offers is kept and
+// read back, and one it does not offer is refused.
+func TestAnOfferedChatFontIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	font := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["chatFont"]
+	}
+	choose := func(value string) int {
+		return postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"chatFont": value}}, "alice").Code
+	}
+	for _, offered := range []string{"serif", "mono", "dyslexic", "hyperlegible", "book", "code", "system"} {
+		if code := choose(offered); code != 200 || font() != offered {
+			t.Fatalf("choosing %s: HTTP %d, then read %v", offered, code, font())
+		}
+	}
+	if code := choose("handwritten"); code != 400 || font() != "system" {
+		t.Fatalf("choosing a font the harness does not offer: HTTP %d, then read %v", code, font())
+	}
+}
+
+// An accent follows the account: one that never chose reads teal, each
+// offered accent is kept and read back, and one not offered is refused.
+func TestAnOfferedAccentIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	accent := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["accent"]
+	}
+	choose := func(value string) int {
+		return postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"accent": value}}, "alice").Code
+	}
+	if got := accent(); got != "teal" {
+		t.Fatalf("an account that never chose an accent reads %v", got)
+	}
+	for _, offered := range []string{"blue", "oak", "teal", "twilight", "neutral"} {
+		if code := choose(offered); code != 200 || accent() != offered {
+			t.Fatalf("choosing %s: HTTP %d, then read %v", offered, code, accent())
+		}
+	}
+	if code := choose("orange"); code != 400 || accent() != "neutral" {
+		t.Fatalf("choosing an accent the harness does not offer: HTTP %d, then read %v", code, accent())
+	}
+}
+
+// Always being notified follows the account, as the session announces to a
+// signed-in caller: one that never chose is offered a notification each
+// time, and the choice either way is kept and read back.
+func TestAlwaysNotifyIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	offered := func(user string) bool {
+		t.Helper()
+		return api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, user).Body.Bytes()))["features"])["alwaysNotify"] == true
+	}
+	// A signed-out caller has no account to notify.
+	if !offered("alice") || offered("") {
+		t.Fatalf("always being notified offered to alice: %v, and to a signed-out caller: %v", offered("alice"), offered(""))
+	}
+	alwaysNotify := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["alwaysNotifyEnabled"]
+	}
+	if got := alwaysNotify(); got != false {
+		t.Fatalf("an account that never chose reads %v", got)
+	}
+	for _, choice := range []bool{true, false} {
+		w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"alwaysNotifyEnabled": choice}}, "alice")
+		if w.Code != 200 || alwaysNotify() != choice {
+			t.Fatalf("choosing %v: HTTP %d, then read %v", choice, w.Code, alwaysNotify())
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 type Profile struct {
 	ThemeMode                        *string         `json:"themeMode,omitempty"`
 	ChatFont                         *string         `json:"chatFont,omitempty"`
+	Accent                           *string         `json:"accent,omitempty"`
 	Language                         *string         `json:"language,omitempty"`
 	Nickname                         *string         `json:"nickname,omitempty"`
 	Profession                       *string         `json:"profession,omitempty"`
@@ -39,6 +40,7 @@ type Profile struct {
 	PixelateSidebarChatTitlesEnabled *bool           `json:"pixelateSidebarChatTitlesEnabled,omitempty"`
 	BrowserTabChatTitleEnabled       *bool           `json:"browserTabChatTitleEnabled,omitempty"`
 	EnterToNewlineEnabled            *bool           `json:"enterToNewlineEnabled,omitempty"`
+	AlwaysNotifyEnabled              *bool           `json:"alwaysNotifyEnabled,omitempty"`
 	ReadAloudSpeed                   *float64        `json:"readAloudSpeed,omitempty"`
 	HasSeenOnboarding                *bool           `json:"hasSeenOnboarding,omitempty"`
 	HasSeenWebSearchIntro            *bool           `json:"hasSeenWebSearchIntro,omitempty"`
@@ -221,12 +223,14 @@ type ProfileView struct {
 	UpdatedAt string `json:"updatedAt,omitempty"`
 }
 
-// maxProfileList bounds each list a profile holds.
-const maxProfileList = 500
+// maxProfileList bounds each list a profile holds, and each list of edits
+// to one.
+const maxProfileList = 1000
 
 var (
 	themeModes = []string{"light", "dark", "system"}
-	chatFonts  = []string{"system", "serif", "mono", "dyslexic"}
+	chatFonts  = []string{"system", "serif", "mono", "dyslexic", "hyperlegible", "book", "code"}
+	accents    = []string{"blue", "oak", "teal", "twilight", "neutral"}
 )
 
 // The defaults of profile fields that hold a choice.
@@ -236,6 +240,7 @@ const (
 	defaultEffort       = "medium"
 	defaultTheme        = "system"
 	defaultFont         = "system"
+	defaultAccent       = "teal"
 )
 
 // Read-aloud audio plays from MinSpeechSpeed to MaxSpeechSpeed times as fast
@@ -250,10 +255,10 @@ const (
 // unset. An empty default prompt preset is none. Thinking has no default:
 // left unset, it follows each model's own.
 func DefaultProfile() Profile {
-	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
+	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Accent: new(defaultAccent), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
 		IsUsingPersonalization: new(true), IsUsingCustomPrompt: new(false), CustomSystemPrompt: new(""), CustomPromptPresets: []CustomPreset{}, FavoritePromptPresetIDs: []string{}, DefaultPromptPresetID: new(""),
 		SelectedModel: new(AutoModelName), AutoIntelligence: new(DefaultIntelligence), ReasoningEffort: new(defaultEffort), WebSearchEnabled: new(true),
-		WebSearchAvailable: new(true), PIICheckEnabled: new(true), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false),
+		WebSearchAvailable: new(true), PIICheckEnabled: new(true), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false), AlwaysNotifyEnabled: new(false),
 		ReadAloudSpeed: new(float64(VoiceSpeed)), HasSeenOnboarding: new(false), HasSeenWebSearchIntro: new(false), Dismissed: map[string]bool{}}
 }
 
@@ -286,7 +291,7 @@ func (p *Profile) dropInvalid() *api.Error {
 		name    string
 		value   **string
 		choices []string
-	}{{"themeMode", &p.ThemeMode, themeModes}, {"chatFont", &p.ChatFont, chatFonts}, {"reasoningEffort", &p.ReasoningEffort, ReasoningEfforts}, {"autoIntelligence", &p.AutoIntelligence, intelligenceIDs()}} {
+	}{{"themeMode", &p.ThemeMode, themeModes}, {"chatFont", &p.ChatFont, chatFonts}, {"accent", &p.Accent, accents}, {"reasoningEffort", &p.ReasoningEffort, ReasoningEfforts}, {"autoIntelligence", &p.AutoIntelligence, intelligenceIDs()}} {
 		if *choice.value != nil && !slices.Contains(choice.choices, **choice.value) {
 			refuse("Invalid " + choice.name)
 			*choice.value = nil
@@ -434,8 +439,12 @@ func (u PresetUpdate) applied(preset CustomPreset) CustomPreset {
 	return preset
 }
 
-// Validate refuses edits that name a prompt without an id or name.
+// Validate refuses edits that name a prompt without an id or name, or more
+// prompts than a profile holds.
 func (e *PromptEdits) Validate() error {
+	if max(len(e.SavePromptPresets), len(e.UpdatePromptPresets), len(e.DeletePromptPresetIDs), len(e.AddFavoritePromptPresetIDs), len(e.RemoveFavoritePromptPresetIDs)) > maxProfileList {
+		return api.Err(400, "BAD_REQUEST", "The edits name more prompts than a profile holds")
+	}
 	if slices.ContainsFunc(e.SavePromptPresets, unnamedPreset) {
 		return api.Err(400, "BAD_REQUEST", "A custom preset requires an id and name")
 	}

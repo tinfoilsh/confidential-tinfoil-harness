@@ -76,7 +76,22 @@ func TestServiceRefusalsKeepTheirRetryDelay(t *testing.T) {
 	}
 }
 
-func uploadRoute(h *harness, path, filename string, data []byte, fields map[string]string, user string) *httptest.ResponseRecorder {
+type originalPart struct {
+	name string
+	data []byte
+}
+
+func uploadRoute(h *harness, path, filename string, data []byte, fields map[string]string, user string, originals ...originalPart) *httptest.ResponseRecorder {
+	r := uploadRequest(path, filename, data, fields, originals...)
+	signIn(r, user)
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, r)
+	return w
+}
+
+// uploadRequest is an upload of data as filename, with fields and the
+// originals beside it, from no caller yet.
+func uploadRequest(path, filename string, data []byte, fields map[string]string, originals ...originalPart) *http.Request {
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
 	for name, value := range fields {
@@ -84,11 +99,12 @@ func uploadRoute(h *harness, path, filename string, data []byte, fields map[stri
 	}
 	part, _ := form.CreateFormFile("file", filename)
 	part.Write(data)
+	for _, original := range originals {
+		part, _ := form.CreateFormFile("original", original.name)
+		part.Write(original.data)
+	}
 	form.Close()
 	r := httptest.NewRequest("POST", path, &body)
 	r.Header.Set("Content-Type", form.FormDataContentType())
-	signIn(r, user)
-	w := httptest.NewRecorder()
-	h.routes().ServeHTTP(w, r)
-	return w
+	return r
 }

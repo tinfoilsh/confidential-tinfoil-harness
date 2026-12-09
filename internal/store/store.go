@@ -36,6 +36,12 @@ type Store struct {
 	summaries     *expirable.LRU[summaryKey, keptSummary]
 }
 
+// CallerOf is who the control plane's calls for p's request act for: the
+// person, in the workspace their request names.
+func CallerOf(p *auth.Principal) controlplane.Caller {
+	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID, OrgID: p.Org}
+}
+
 // SearchResetter drops what is held for a caller's search index once the
 // control plane has fenced it off, and the object it named.
 type SearchResetter interface {
@@ -346,20 +352,37 @@ func (s *Store) LoadProject(ctx context.Context, p *auth.Principal, key auth.Con
 	return domain.ReadProject(row)
 }
 
-func (s *Store) ProjectPage(ctx context.Context, p *auth.Principal, key auth.ContentKey, cursor string, limit int) ([]domain.Project, string, error) {
-	page, err := s.Rows.List(ctx, p, key, "project", cursor, "", limit)
+// ProjectPage is one page of the projects, in the order the control plane
+// lists them, each with when the control plane says it was last active.
+func (s *Store) ProjectPage(ctx context.Context, p *auth.Principal, key auth.ContentKey, cursor string, limit int) ([]domain.ListedProject, string, error) {
+	listed, next, err := s.Rows.Revisions(ctx, p, "project", cursor, "", controlplane.ListByActivity, limit)
 	if err != nil {
 		return nil, "", err
 	}
-	projects := make([]domain.Project, 0, len(page.Rows))
-	for i := range page.Rows {
+	rows, _, err := s.Rows.Pull(ctx, p, key, "project", revisionIDs(listed))
+	if err != nil {
+		return nil, "", err
+	}
+	// A row fetched again comes after the others, so the rows are put back
+	// in the order listed.
+	opened := make(map[string]*domain.StoredRow, len(rows))
+	for i := range rows {
+		opened[rows[i].ID] = &rows[i]
+	}
+	projects := make([]domain.ListedProject, 0, len(rows))
+	for _, revision := range listed {
+		row, ok := opened[revision.ID]
+		if !ok {
+			continue
+		}
+		delete(opened, revision.ID)
 		// A project this harness cannot read is left out, as one the key cannot
 		// open is.
-		if project, err := domain.ReadProject(&page.Rows[i]); err == nil {
-			projects = append(projects, project)
+		if project, err := domain.ReadProject(row); err == nil {
+			projects = append(projects, project.Listed(revision.ActivityAt))
 		}
 	}
-	return projects, page.Next, nil
+	return projects, next, nil
 }
 
 // MutateProject applies change to a project, or with create to a new one.
@@ -392,8 +415,7 @@ func (s *Store) RemoveAllProjects(ctx context.Context, p *auth.Principal, key au
 	}
 	kidHex, nonce := keyID(key), uuid.NewString()
 	resp, err := s.Controlplane.DeleteAllProjects(ctx, controlplane.DeleteAllProjectsRequest{
-		JWT:            string(p.JWT),
-		ClerkUserID:    p.ID,
+		Caller:         CallerOf(p),
 		KeyIDHex:       kidHex,
 		IdempotencyKey: nonce,
 		OperationHash:  operationHash(key, http.MethodDelete, controlplane.DeleteAllProjectsPath, kidHex, "", nonce, 0, nil, nil),
@@ -466,10 +488,21 @@ type documentCopy struct {
 	err error
 }
 
-// CreateProjectDocument stores a new document under its project.
-func (s *Store) CreateProjectDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, doc domain.ProjectDocument) (domain.ProjectDocument, error) {
+// ProjectDocument is one document of a project.
+func (s *Store) ProjectDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, projectID, documentID string) (domain.ProjectDocument, error) {
+	row, err := s.Rows.Load(ctx, p, key, "project_document", projectID+"/"+documentID)
+	if err != nil {
+		return domain.ProjectDocument{}, err
+	}
+	return domain.ReadProjectDocument(row, projectID)
+}
+
+// SaveProjectDocument stores a document under its project: a new one, or
+// with replace, a new version of one stored, which keeps its id and when it
+// was added.
+func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, doc domain.ProjectDocument, replace bool) (domain.ProjectDocument, error) {
 	id := doc.ProjectID + "/" + doc.ID
-	err := s.CommitRow(ctx, p, key, "project_document", id, true, func(row *domain.StoredRow, exists bool) error {
+	err := s.CommitRow(ctx, p, key, "project_document", id, !replace, func(row *domain.StoredRow, exists bool) error {
 		row.Project, row.ProjectSet = &doc.ProjectID, true
 		doc.CreatedAt = api.Timestamp()
 		var origin *domain.ImportOrigin
@@ -482,7 +515,7 @@ func (s *Store) CreateProjectDocument(ctx context.Context, p *auth.Principal, ke
 			origin = domain.ReadImportOrigin(row)
 		}
 		doc.UpdatedAt = api.Timestamp()
-		row.Data, row.Project, row.ProjectSet = api.Raw(domain.StoredDocument{ProjectDocument: doc, RecordVersion: domain.RecordVersion, ImportedFrom: origin}), &doc.ProjectID, true
+		row.Data, row.Project, row.ProjectSet = api.Raw(domain.StoredDocument{ProjectDocument: doc, File: doc.File, RecordVersion: domain.RecordVersion, ImportedFrom: origin}), &doc.ProjectID, true
 		return nil
 	})
 	return doc, err
@@ -499,7 +532,7 @@ func (s *Store) AuthorizeArchive(ctx context.Context, p *auth.Principal, keyByte
 		return err
 	}
 	defer clear(key[:])
-	grant, err := s.Rows.AuthorizeStorage(ctx, p, key, operation, "")
+	grant, err := s.Rows.AuthorizeStorage(ctx, p, key, operation, "", "")
 	if err != nil {
 		return err
 	}

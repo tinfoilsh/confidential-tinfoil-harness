@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -11,13 +12,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
@@ -72,6 +77,41 @@ func TestDeletionsNeverOpenTheRowsTheyRemove(t *testing.T) {
 	rows.cp.Mu.Unlock()
 	if w.Code != 200 || api.Obj(api.Parsed(w.Body.Bytes()))["deleted"] != float64(2) || !reflect.DeepEqual(left, []string{"chat/c1"}) {
 		t.Fatalf("delete all projects: HTTP %d %s, leaving %v", w.Code, w.Body.String(), left)
+	}
+}
+
+// Deleting every chat can keep the account's favorites, which are read
+// before any chat goes: favorites this key cannot open delete nothing,
+// rather than go with the rest. Without keepPinned they go too.
+func TestDeletingEveryChatCanKeepTheFavorites(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	features := api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))["features"])
+	if features["keepPinned"] != true {
+		t.Fatalf("the session does not offer keeping favorites: %v", features)
+	}
+	for _, id := range []string{"favorite", "other", "sealed-to-a-retired-key"} {
+		storedThread(rows, "alice", id)
+	}
+	rows.sealed[rowMapKey(p, "chat", "sealed-to-a-retired-key")] = randomKey()
+	profile := rowMapKey(p, "profile", "profile")
+	rows.rows[profile] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(api.Object{"pinnedChatIds": []string{"favorite"}})}
+	rows.sealed[profile] = randomKey()
+	keeping := api.Object{"key": keyBase64(key), "keepPinned": true}
+	if w := postRoute(h, "/v1/threads/delete-all", keeping, "alice"); w.Code != 409 || len(storedIDs(rows, p, "chat")) != 3 {
+		t.Fatalf("with unreadable favorites: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
+	}
+	delete(rows.sealed, profile)
+	w := postRoute(h, "/v1/threads/delete-all", keeping, "alice")
+	if w.Code != 200 || api.Obj(api.Parsed(w.Body.Bytes()))["deleted"] != float64(2) || !slices.Equal(storedIDs(rows, p, "chat"), []string{"favorite"}) {
+		t.Fatalf("keeping favorites: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
+	}
+	if pins := mustRead(domain.ReadProfile(rows.rows[profile].Data)).PinnedChatIDs; !slices.Equal(pins, []string{"favorite"}) {
+		t.Fatalf("the kept chat left the favorites: %v", pins)
+	}
+	w = postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key)}, "alice")
+	if w.Code != 200 || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatalf("without keepPinned: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
 	}
 }
 
@@ -238,6 +278,50 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	}
 }
 
+// A row another client wrote with a negative hidden count lists and opens
+// with every message shown.
+func TestANegativeHiddenCountShowsEveryMessage(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	storedThread(rows, "alice", "chat-1")
+	row := rows.rows[rowMapKey(p, "chat", "chat-1")]
+	editRow(&row, func(data api.Object) { data["harnessHiddenCount"] = -1 })
+	rows.rows[rowMapKey(p, "chat", "chat-1")] = row
+	var list struct {
+		Threads []domain.ThreadSummary `json:"threads"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key)}, "alice").Body.Bytes(), &list)
+	var window domain.ThreadWindow
+	json.Unmarshal(postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": "chat-1"}, "alice").Body.Bytes(), &window)
+	if len(list.Threads) != 1 || list.Threads[0].MessageCount != 2 || len(window.Messages) != 2 {
+		t.Fatalf("listed %+v, opened %d messages", list.Threads, len(window.Messages))
+	}
+}
+
+// A title is at most MaxTitleLength characters: a longer one a user types
+// is refused, and one a row already holds is read cut to it.
+func TestAChatTitleHasAMaximumLength(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	storedThread(rows, "alice", "chat-1")
+	row := rows.rows[rowMapKey(p, "chat", "chat-1")]
+	editRow(&row, func(data api.Object) { data["title"] = strings.Repeat("é", domain.MaxTitleLength+1) })
+	rows.rows[rowMapKey(p, "chat", "chat-1")] = row
+	var list struct {
+		Threads []domain.ThreadSummary `json:"threads"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key)}, "alice").Body.Bytes(), &list)
+	if len(list.Threads) != 1 || list.Threads[0].Title != strings.Repeat("é", domain.MaxTitleLength) {
+		t.Fatalf("listed %+v", list.Threads)
+	}
+	rename := func(title string) int {
+		return postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": "chat-1", "title": title}, "alice").Code
+	}
+	if longest, longer := rename(strings.Repeat("é", domain.MaxTitleLength)), rename(strings.Repeat("é", domain.MaxTitleLength+1)); longest != http.StatusOK || longer != http.StatusBadRequest {
+		t.Fatalf("renaming to the longest title: HTTP %d, to a longer one: HTTP %d", longest, longer)
+	}
+}
+
 // pagedDocuments serves a project's documents in the pages a test scripts,
 // as the control plane lists them, and every other scope from the rows.
 type pagedDocuments struct {
@@ -284,6 +368,66 @@ func TestADocumentTheKeyCannotOpenIsNeverLeftOutUnsaid(t *testing.T) {
 	}
 }
 
+// A project document keeps the file it was read from, which downloads byte
+// for byte, and an upload naming a document is a new version of it: the
+// same document, added when it was, with the new file's name, text and
+// file. A document stored before files were kept has only its text.
+func TestProjectDocumentsKeepTheFileTheyWereReadFrom(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	trip := "trip"
+	rows.rows[rowMapKey(p, "project", trip)] = domain.StoredRow{ID: trip, ETag: "1", Data: api.Raw(api.Object{"name": "Trip"})}
+	upload := func(name string, data []byte, replaced string) (domain.DocumentView, int) {
+		t.Helper()
+		fields := map[string]string{"key": keyBase64(key), "projectId": trip}
+		if replaced != "" {
+			fields["documentId"] = replaced
+		}
+		w := uploadRoute(h, "/v1/projects/documents/upload", name, data, fields, "alice")
+		var doc domain.DocumentView
+		json.Unmarshal(w.Body.Bytes(), &doc)
+		return doc, w.Code
+	}
+	download := func(id string) *httptest.ResponseRecorder {
+		return postRoute(h, "/v1/projects/documents/download", api.Object{"key": keyBase64(key), "projectId": trip, "documentId": id}, "alice")
+	}
+
+	// The text reads what is not UTF-8 as U+FFFD; the file keeps it.
+	notes := []byte("Pack light \xff")
+	added, code := upload("notes.txt", notes, "")
+	if code != 200 || !added.HasFile || added.Content != "Pack light \uFFFD" {
+		t.Fatalf("upload: HTTP %d %+v", code, added)
+	}
+	if w := download(added.ID); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), notes) {
+		t.Fatalf("download: HTTP %d %q", w.Code, w.Body.Bytes())
+	}
+
+	replaced, code := upload("packing.md", []byte("Bring boots"), added.ID)
+	if code != 200 || replaced.ID != added.ID || replaced.CreatedAt != added.CreatedAt || replaced.Filename != "packing.md" || replaced.Content != "Bring boots" || !replaced.HasFile {
+		t.Fatalf("new version: HTTP %d %+v, first %+v", code, replaced, added)
+	}
+	var project struct {
+		Documents []domain.DocumentView `json:"documents"`
+	}
+	if w := postRoute(h, "/v1/projects/get", api.Object{"key": keyBase64(key), "id": trip}, "alice"); json.Unmarshal(w.Body.Bytes(), &project) != nil || len(project.Documents) != 1 || project.Documents[0].Content != "Bring boots" {
+		t.Fatalf("project: HTTP %d %s", w.Code, w.Body)
+	}
+	if w := download(added.ID); w.Code != 200 || w.Body.String() != "Bring boots" {
+		t.Fatalf("download of the new version: HTTP %d %q", w.Code, w.Body.Bytes())
+	}
+
+	// A new version of a document that is not there stores nothing.
+	stored := attachmentsStored(rows)
+	if _, code := upload("ghost.md", []byte("Boo"), "missing"); code != 404 || attachmentsStored(rows) != stored {
+		t.Fatalf("a new version of a missing document: HTTP %d, %d files stored, was %d", code, attachmentsStored(rows), stored)
+	}
+
+	rows.rows[rowMapKey(p, "project_document", trip+"/old")] = domain.StoredRow{ID: trip + "/old", ETag: "1", Data: api.Raw(api.Object{"filename": "old.txt", "contentType": "text/plain", "sizeBytes": 3, "content": "old"}), Project: &trip, ProjectSet: true}
+	if w := download("old"); w.Code != 404 {
+		t.Fatalf("a document without its file: HTTP %d %s", w.Code, w.Body)
+	}
+}
+
 // Listing again opens no chat that is unchanged, and reads the favorites
 // once: a favorite the page lists is not opened again, and one another
 // client marked in the profile alone still shows.
@@ -324,5 +468,221 @@ func TestListingAgainOpensNoUnchangedChat(t *testing.T) {
 	defer rows.mu.Unlock()
 	if !reflect.DeepEqual(rows.loads, map[string]int{"profile": 1}) {
 		t.Fatalf("listing again opened %v, want the profile once and no chat", rows.loads)
+	}
+}
+
+// Every write of a chat tells the control plane when the chat was created,
+// as the chat itself says: an imported chat when it was created where it
+// came from, which is neither when its row is written nor when its last
+// message was, and a fork when it was forked, which none of the messages
+// it copies says.
+func TestAChatsWritesReportWhenItWasCreated(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	keptAtControlplane(h)
+	// The creation time each chat's last write carried, by the chat's id.
+	var mu sync.Mutex
+	carried := map[string]string{}
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if id, ok := strings.CutPrefix(r.URL.Path, "/api/sync/blob/chat/"); ok && r.Method == http.MethodPut {
+			mu.Lock()
+			carried[id] = r.Header.Get(controlplane.HeaderChatCreatedAt)
+			mu.Unlock()
+		}
+	}
+	rows.cp.Mu.Unlock()
+	reported := func(id string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		return carried[id]
+	}
+
+	result := importOf(t, h, "alice", fixture(t, "tinfoil-export.zip"), "tinfoil-export.zip", api.Object{"target": "cloud", "key": keyBase64(key)})
+	importEnded(t, h, "alice", result.done)
+	var page struct {
+		Threads []domain.ThreadSummary `json:"threads"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key)}, "alice").Body.Bytes(), &page)
+	ids, created := map[string]string{}, map[string]string{}
+	for _, thread := range page.Threads {
+		ids[thread.Title], created[thread.Title] = thread.ID, reported(thread.ID)
+	}
+	if want := map[string]string{"Trip plans": "2026-04-01T08:00:00Z", "Sketches": "2026-04-02T08:00:00Z"}; !reflect.DeepEqual(created, want) {
+		t.Fatalf("the imported chats were reported created at %v, want %v as their export dates them", created, want)
+	}
+
+	var source domain.ThreadWindow
+	json.Unmarshal(postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": ids["Trip plans"]}, "alice").Body.Bytes(), &source)
+	if len(source.Messages) != 2 {
+		t.Fatalf("the imported chat reads as %+v", source)
+	}
+	var fork domain.ThreadSummary
+	w := postRoute(h, "/v1/threads/fork", api.Object{"key": keyBase64(key), "threadId": source.ID, "messageId": source.Messages[1].ID}, "alice")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &fork) != nil || fork.CreatedAt == nil || *fork.CreatedAt == created["Trip plans"] || reported(fork.ID) != *fork.CreatedAt {
+		t.Fatalf("fork: HTTP %d %s, reported created at %q, want when it was forked", w.Code, w.Body, reported(fork.ID))
+	}
+}
+
+// A chat whose row holds no creation time, as one written before the
+// control plane kept them, has its own reported when it is read, at the
+// revision read, to the account it is read in: a workspace's chat to the
+// workspace's, and nothing to the person's own. A row that holds one is
+// told nothing more, nor is a row told the activity time it already holds.
+func TestReadingAChatReportsTheCreationTimeItsRowLacks(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	rows.cp.Seat("alice", "org_b", true)
+	workspace := rows.cp.Workspace("alice", "org_b")
+	chat := searchTestThread("old", "hello")
+	chat.CreatedAt, chat.Messages[0].CreatedAt = "2025-03-01T00:00:00Z", "2025-06-01T00:00:00Z"
+	kid, active := keyIDOf(key), time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	envelope, err := seal.Encrypt(key[:], api.Raw(chat), seal.AAD{KeyIDHex: kid, Scope: "chat", ID: chat.ID, ClerkUserID: auth.ChatWorkspaceAccountID("alice", "org_b")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace.SetBlob("chat", chat.ID, cpstub.Blob{ETag: 3, KeyID: kid, Body: envelope, ActivityAt: &active})
+	for _, read := range []string{"first", "second"} {
+		var got domain.ThreadSummary
+		w := workspaceRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": chat.ID}, "alice", "org_b")
+		if json.Unmarshal(w.Body.Bytes(), &got); w.Code != 200 || got.ID != chat.ID {
+			t.Fatalf("the %s read: HTTP %d %s", read, w.Code, w.Body)
+		}
+	}
+	workspace.Mu.Lock()
+	created, activity := workspace.CreatedAtBackfills, workspace.ActivityBackfills
+	workspace.Mu.Unlock()
+	rows.cp.Mu.Lock()
+	personal := rows.cp.CreatedAtBackfills
+	rows.cp.Mu.Unlock()
+	if want := []cpstub.CreatedAtBackfill{{ID: "old", ETag: "3", ChatCreatedAt: "2025-03-01T00:00:00Z"}}; !reflect.DeepEqual(created, want) || len(activity) != 0 || len(personal) != 0 {
+		t.Fatalf("two reads reported the workspace creation times %+v and activity times %+v, and the person's own account %+v, want %+v once and nothing else", created, activity, personal, want)
+	}
+}
+
+// The chat list comes newest first by each chat's latest activity, or by
+// when each was created when asked, page after page, for the account and
+// for a project. An order the harness does not know is refused, and lists
+// nothing.
+func TestChatsListByTheirLatestActivityOrByWhenTheyWereCreated(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	// The rows are stored at the control plane, which orders the list.
+	keptAtControlplane(h)
+	var project domain.Project
+	if w := postRoute(h, "/v1/projects/create", api.Object{"key": keyBase64(key), "name": "Trip"}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &project) != nil {
+		t.Fatalf("project: HTTP %d %s", w.Code, w.Body)
+	}
+	// The chats were created in the order of their names, and each was
+	// last active in another; all but c are in the project.
+	chats := []struct {
+		id, created, active string
+		filed               bool
+	}{
+		{"a", "2025-01-01T00:00:00Z", "2025-08-01T00:00:00Z", true},
+		{"b", "2025-02-01T00:00:00Z", "2025-05-01T00:00:00Z", true},
+		{"c", "2025-03-01T00:00:00Z", "2025-07-01T00:00:00Z", false},
+		{"d", "2025-04-01T00:00:00Z", "2025-06-01T00:00:00Z", true},
+	}
+	for _, chat := range chats {
+		thread := searchTestThread(chat.id, "hello")
+		thread.CreatedAt, thread.Messages[0].CreatedAt = chat.created, chat.active
+		if w := postRoute(h, "/v1/threads/import", api.Object{"key": keyBase64(key), "threadId": chat.id, "thread": thread}, "alice"); w.Code != 200 {
+			t.Fatalf("storing %s: HTTP %d %s", chat.id, w.Code, w.Body)
+		}
+		if !chat.filed {
+			continue
+		}
+		if w := postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": chat.id, "projectId": project.ID}, "alice"); w.Code != 200 {
+			t.Fatalf("filing %s: HTTP %d %s", chat.id, w.Code, w.Body)
+		}
+	}
+	// listed are the chats a client pages through, two to a page.
+	listed := func(in api.Object) []string {
+		t.Helper()
+		in["key"], in["limit"] = keyBase64(key), 2
+		ids := []string{}
+		for len(ids) <= len(chats) {
+			var page struct {
+				Threads    []domain.ThreadSummary `json:"threads"`
+				NextCursor string                 `json:"nextCursor"`
+			}
+			w := postRoute(h, "/v1/threads/list", in, "alice")
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Threads) > 2 {
+				t.Fatalf("listing after %v: HTTP %d %s", ids, w.Code, w.Body)
+			}
+			for _, thread := range page.Threads {
+				ids = append(ids, thread.ID)
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			in["cursor"] = page.NextCursor
+		}
+		return ids
+	}
+	for _, tc := range []struct {
+		name string
+		in   api.Object
+		want []string
+	}{
+		{"with no order named", api.Object{}, []string{"a", "c", "d", "b"}},
+		{"by activity", api.Object{"sort": "activity"}, []string{"a", "c", "d", "b"}},
+		{"by creation", api.Object{"sort": "created"}, []string{"d", "c", "b", "a"}},
+		{"of the project by creation", api.Object{"sort": "created", "projectId": project.ID}, []string{"d", "b", "a"}},
+	} {
+		if got := listed(tc.in); !slices.Equal(got, tc.want) {
+			t.Errorf("the chats listed %s are %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	w := postRoute(h, "/v1/threads/list", api.Object{"key": keyBase64(key), "sort": "title"}, "alice")
+	if answer := api.Obj(api.Parsed(w.Body.Bytes())); w.Code != http.StatusBadRequest || api.Obj(answer["error"])["code"] != "BAD_REQUEST" || answer["threads"] != nil {
+		t.Errorf("listing in an order the harness does not know: HTTP %d %s", w.Code, w.Body)
+	}
+}
+
+// The project list comes in the order the control plane lists it, newest
+// first by when each project or one of its chats was last active, and says
+// when that was for each project: the time the control plane reports for
+// it, in UTC, or when the project was last updated where the control plane
+// reports none, as an older one does. A project the key cannot open is
+// left out without another taking its time, and one the control plane
+// serves only when asked again keeps its place.
+func TestProjectsListByTheirLatestActivity(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	// The rows are stored at the control plane, which orders the list.
+	keptAtControlplane(h)
+	create := func(name string, sealedWith auth.ContentKey) domain.Project {
+		t.Helper()
+		var project domain.Project
+		if w := postRoute(h, "/v1/projects/create", api.Object{"key": keyBase64(sealedWith), "name": name}, "alice"); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &project) != nil {
+			t.Fatalf("creating %s: HTTP %d %s", name, w.Code, w.Body)
+		}
+		return project
+	}
+	// Created in another order than they were last active in.
+	trip, garden, taxes, retired := create("Trip", key), create("Garden", key), create("Taxes", key), create("Retired", randomKey())
+	reported := map[string]time.Time{
+		trip.ID:    time.Date(2025, 8, 1, 9, 30, 0, 123_000_000, time.FixedZone("CEST", 2*60*60)),
+		retired.ID: time.Date(2025, 7, 1, 0, 0, 0, 0, time.UTC),
+		garden.ID:  time.Date(2025, 5, 1, 0, 0, 0, 0, time.UTC),
+	}
+	rows.cp.Mu.Lock()
+	for id, at := range reported {
+		rows.cp.Blobs[cpstub.Key("project", id)].ActivityAt = &at
+	}
+	rows.cp.GetBlobFailures[cpstub.Key("project", taxes.ID)] = []int{http.StatusServiceUnavailable}
+	rows.cp.Mu.Unlock()
+	var page struct {
+		Projects []domain.ListedProject `json:"projects"`
+	}
+	w := postRoute(h, "/v1/projects/list", api.Object{"key": keyBase64(key)}, "alice")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil {
+		t.Fatalf("list: HTTP %d %s", w.Code, w.Body)
+	}
+	listed := [][2]string{}
+	for _, project := range page.Projects {
+		listed = append(listed, [2]string{project.ID, project.ActivityAt})
+	}
+	if want := [][2]string{{taxes.ID, taxes.UpdatedAt}, {trip.ID, "2025-08-01T07:30:00.123Z"}, {garden.ID, "2025-05-01T00:00:00Z"}}; !reflect.DeepEqual(listed, want) {
+		t.Fatalf("the projects listed as %v, want %v", listed, want)
 	}
 }

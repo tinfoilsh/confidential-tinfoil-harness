@@ -23,7 +23,8 @@ func (in *PageRequest) Validate() error {
 // speechRequest names a message to read aloud: one of a stored chat, named
 // with the content key, or of a device chat its client sends. Text a client
 // selected, or a shared chat's message, is sent as it is. A device chat may
-// leave its id out, as clients released before it was asked for do.
+// leave its id out, as clients released before it was asked for do, and is
+// then named by the id it holds.
 type speechRequest struct {
 	domain.ThreadSource
 	api.KeyRequest
@@ -43,10 +44,15 @@ func (in *speechRequest) Validate() error {
 		}
 		return nil
 	}
-	if !in.Local || in.ThreadID != "" {
-		if err := api.RequireID("threadId", in.ThreadID); err != nil {
+	if in.Local && in.ThreadID == "" {
+		id, err := domain.ThreadIDOf(in.Thread)
+		if err != nil {
 			return err
 		}
+		in.ThreadID = id
+	}
+	if err := api.RequireID("threadId", in.ThreadID); err != nil {
+		return err
 	}
 	if err := api.RequireID("messageId", in.MessageID); err != nil {
 		return err
@@ -67,6 +73,9 @@ type attachmentRequest struct {
 	MimeType    string                `json:"mimeType"`
 	TextContent string                `json:"textContent"`
 	Pages       []domain.DocumentPage `json:"pages"`
+	// Original asks for the file as it was uploaded: of the attachment a
+	// stored chat names, or the one a share names by its id and key.
+	Original bool `json:"original"`
 }
 
 func (in *attachmentRequest) Validate() error {
@@ -77,6 +86,20 @@ func (in *attachmentRequest) Validate() error {
 		return api.RequireID("threadId", in.ThreadID)
 	}
 	return nil
+}
+
+// documentFileRequest downloads the file a project's document keeps.
+type documentFileRequest struct {
+	api.KeyRequest
+	ProjectID  string `json:"projectId"`
+	DocumentID string `json:"documentId"`
+}
+
+func (in *documentFileRequest) Validate() error {
+	if err := api.RequireID("projectId", in.ProjectID); err != nil {
+		return err
+	}
+	return api.RequireID("documentId", in.DocumentID)
 }
 
 // Sent is an upload's descriptor as a turn sends it back, or the
@@ -92,6 +115,8 @@ type Sent struct {
 	Description string                `json:"description,omitempty"`
 	Pages       []domain.DocumentPage `json:"pages,omitempty"`
 	Base64      string                `json:"base64,omitempty"`
+	// Original is where the upload kept the file as it was uploaded.
+	Original *domain.OriginalFile `json:"original,omitempty"`
 }
 
 func (a *Sent) Validate() error {
@@ -100,6 +125,9 @@ func (a *Sent) Validate() error {
 	}
 	if a.Kind != "" && !slices.Contains(domain.AttachmentKinds, a.Kind) {
 		return api.Err(400, "BAD_REQUEST", "An attachment kind must be image, document, or audio")
+	}
+	if o := a.Original; o != nil && (!domain.EnclaveAttachmentID.MatchString(o.ID) || o.EncryptionKey == "" || api.RequireID("original.storageThreadId", o.StorageThreadID) != nil) {
+		return api.Err(400, "BAD_REQUEST", "An original must name the file an upload kept")
 	}
 	if a.whole() {
 		return a.fitsUpload()

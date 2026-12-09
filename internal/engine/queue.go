@@ -6,6 +6,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
 func (eng *Engine) CancelThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *RunRequest) (any, error) {
@@ -50,7 +51,7 @@ func (eng *Engine) SendQueued(ctx context.Context, p *auth.Principal, _ auth.Con
 		return nil, api.Err(409, "RUN_IN_FLIGHT", "The queued turn has started")
 	}
 	s.Queue = append([]*Run{r}, slices.Delete(s.Queue, index, index+1)...)
-	queueChanged(s)
+	queueChanged(s, domain.QueuedFirst(r.Log.ID))
 	// A reply already stopped and finishing still hands the chat on.
 	s.Active.yielded = true
 	if !s.Active.ending {
@@ -90,7 +91,7 @@ func (eng *Engine) removeQueued(r *Run) bool {
 	s.Queue = slices.Delete(s.Queue, index, index+1)
 	r.cancelled = true
 	eng.endQueued(r, nil)
-	queueChanged(s)
+	queueChanged(s, domain.QueueRemoved(r.Log.ID))
 	eng.dropIdle(s)
 	return true
 }
@@ -117,21 +118,21 @@ func (eng *Engine) StopDeviceThread(p *auth.Principal, id string) {
 	eng.Live.dropHeld(func(h *heldRun) bool { return h.owner == p.Scope() && h.threadID == id })
 }
 
-// StopDeviceThreads stops every device chat of the caller, as
-// StopDeviceThread stops one, when the caller deletes them all. It returns
-// how many chats it held anything of.
-func (eng *Engine) StopDeviceThreads(p *auth.Principal) int {
+// StopDeviceThreads stops every device chat of the caller but those keep
+// names, as StopDeviceThread stops one, when the caller deletes them. It
+// returns how many chats it held anything of.
+func (eng *Engine) StopDeviceThreads(p *auth.Principal, keep []string) int {
 	eng.Live.mu.Lock()
 	defer eng.Live.mu.Unlock()
 	chats := map[string]bool{}
 	for _, s := range eng.Live.threads {
-		if s.owner == p.Scope() && isDevice(s) {
+		if s.owner == p.Scope() && isDevice(s) && !slices.Contains(keep, s.ID) {
 			chats[s.ID] = true
 			eng.stop(s)
 		}
 	}
 	eng.Live.dropHeld(func(h *heldRun) bool {
-		if h.owner != p.Scope() {
+		if h.owner != p.Scope() || slices.Contains(keep, h.threadID) {
 			return false
 		}
 		chats[h.threadID] = true

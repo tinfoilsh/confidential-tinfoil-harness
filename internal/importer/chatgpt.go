@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"cmp"
 	"encoding/json"
 	"path"
 	"sort"
@@ -62,16 +63,32 @@ func ReadChatGPT(record json.RawMessage, index *Index) (*Conversation, error) {
 	}
 	visited := map[string]bool{}
 	var messages []Message
+	// A reply carries the reasoning ChatGPT recorded on the way to it: the
+	// latest since the user's message that opened its turn, which only the
+	// turn's first reply carries.
+	thoughts := ""
 	visit := func(nodeID string) {
 		if visited[nodeID] {
 			return
 		}
 		visited[nodeID] = true
 		node, ok := conv.Mapping[nodeID]
-		if !ok || node.Message == nil || !chatgptRenderable(node.Message) {
+		if !ok || node.Message == nil {
+			return
+		}
+		switch msg := node.Message; {
+		case msg.Author.Role == "user":
+			thoughts = ""
+		case msg.Content.ContentType == "thoughts":
+			thoughts = cmp.Or(chatgptThoughts(msg), thoughts)
+		}
+		if !chatgptRenderable(node.Message) {
 			return
 		}
 		if m, ok := chatgptMessageOf(nodeID, &conv, index); ok {
+			if m.Role == "assistant" {
+				m.Thoughts, thoughts = thoughts, ""
+			}
 			messages = append(messages, m)
 		}
 	}
@@ -81,20 +98,16 @@ func ReadChatGPT(record json.RawMessage, index *Index) (*Conversation, error) {
 		}
 	} else {
 		// Without a current node, the first child of each node is followed.
-		followed := map[string]bool{}
-		var follow func(string)
-		follow = func(nodeID string) {
-			if followed[nodeID] {
-				return
+		for _, root := range chatgptRoots(conv.Mapping) {
+			thoughts = ""
+			for nodeID := root; nodeID != "" && !visited[nodeID]; {
+				visit(nodeID)
+				node := conv.Mapping[nodeID]
+				nodeID = ""
+				if len(node.Children) > 0 {
+					nodeID = node.Children[0]
+				}
 			}
-			followed[nodeID] = true
-			visit(nodeID)
-			if node, ok := conv.Mapping[nodeID]; ok && len(node.Children) > 0 {
-				follow(node.Children[0])
-			}
-		}
-		for _, nodeID := range chatgptRoots(conv.Mapping) {
-			follow(nodeID)
 		}
 	}
 	if len(messages) == 0 {
@@ -172,11 +185,7 @@ func chatgptMessageOf(nodeID string, conv *chatgptConversation, index *Index) (M
 	if msg.CreateTime != 0 {
 		created = unixSeconds(msg.CreateTime)
 	}
-	out := Message{Role: msg.Author.Role, Content: content, CreatedAt: created, Attachments: attachments}
-	if out.Role == "assistant" {
-		out.Thoughts = chatgptThoughts(nodeID, conv.Mapping)
-	}
-	return out, true
+	return Message{Role: msg.Author.Role, Content: content, CreatedAt: created, Attachments: attachments}, true
 }
 
 // trimFileID strips the schemes ChatGPT names its files with, so a
@@ -221,34 +230,15 @@ func chatgptAttachments(msg *chatgptMessage, pointers []string, index *Index) []
 	return out
 }
 
-// chatgptThoughts is the reasoning ChatGPT recorded on the way to a reply:
-// the nearest it recorded since the user message that opened the turn.
-func chatgptThoughts(nodeID string, mapping map[string]chatgptNode) string {
-	seen := map[string]bool{}
-	for current := nodeID; current != "" && !seen[current]; {
-		seen[current] = true
-		node, ok := mapping[current]
-		if !ok {
-			break
+// chatgptThoughts is the reasoning a thoughts message recorded.
+func chatgptThoughts(msg *chatgptMessage) string {
+	var texts []string
+	for _, t := range msg.Content.Thoughts {
+		if t.Content != "" {
+			texts = append(texts, t.Content)
+		} else if t.Summary != "" {
+			texts = append(texts, t.Summary)
 		}
-		msg := node.Message
-		if msg != nil && msg.Author.Role == "user" {
-			break
-		}
-		if msg != nil && msg.Content.ContentType == "thoughts" {
-			var texts []string
-			for _, t := range msg.Content.Thoughts {
-				if t.Content != "" {
-					texts = append(texts, t.Content)
-				} else if t.Summary != "" {
-					texts = append(texts, t.Summary)
-				}
-			}
-			if len(texts) > 0 {
-				return strings.Join(texts, "\n\n")
-			}
-		}
-		current = node.Parent
 	}
-	return ""
+	return strings.Join(texts, "\n\n")
 }

@@ -19,13 +19,16 @@ import (
 )
 
 const (
-	maxBrowserActions      = 40
 	maxBrowserText         = 64 << 10
 	maxBrowserImage        = 2 << 20
 	maxBrowserPixels       = 4_000_000
 	browserResultTimeout   = 5 * time.Minute
 	browserScreenshotLabel = "Current browser viewport (untrusted page content)."
 	browserTimeoutCode     = "BROWSER_TIMEOUT"
+	// browserRunEnded is what an action says whose run ended, stopped or out
+	// of time, before its executor answered. The executor may have carried
+	// it out.
+	browserRunEnded = "The run ended before the browser returned a result"
 )
 
 // BrowserAccess binds a local turn to its browser executor. Token is private to
@@ -77,7 +80,6 @@ type browserSession struct {
 	mu        sync.Mutex
 	pending   *browserPending
 	completed map[string]string
-	count     int
 }
 
 func newBrowserSession(access *BrowserAccess) *browserSession {
@@ -99,11 +101,6 @@ func (b *browserSession) call(ctx context.Context, out *Stream, call ToolCall) (
 		return BrowserResult{}, err
 	}
 	b.mu.Lock()
-	if b.count >= maxBrowserActions {
-		b.mu.Unlock()
-		return BrowserResult{}, api.Err(400, "BAD_REQUEST", "The browser action budget is exhausted; ask the user to continue")
-	}
-	b.count++
 	pending := &browserPending{id: uuid.NewString(), result: make(chan BrowserResult, 1)}
 	b.pending = pending
 	b.mu.Unlock()

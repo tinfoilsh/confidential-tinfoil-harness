@@ -36,6 +36,7 @@ type sessionView struct {
 type sessionUser struct {
 	ID        string `json:"id"`
 	Anonymous bool   `json:"anonymous"`
+	Org       string `json:"org,omitempty"`
 }
 
 // autoView is how hard Auto works: its default level, and each level's

@@ -149,19 +149,21 @@ func (b *nativeBackup) listed(kind string) []*zip.File {
 }
 
 // chatData reads one of the backup's chats, which must be filed under its
-// id. Its images were checked when the backup was opened.
+// id and hold no more than a chat is read with. Its images were checked
+// when the backup was opened.
 func chatData(f *zip.File) (string, []byte, error) {
 	data, err := readEntry(f, maxArchiveJSONEntry)
 	if err != nil {
 		return "", nil, err
 	}
-	var head struct {
-		ID string `json:"id"`
+	if api.Values(data) > domain.MaxRecordValues {
+		return "", nil, errRecordTooLarge
 	}
-	if json.Unmarshal(data, &head) != nil || head.ID == "" || BackupEntityPath(BackupKind(f.Name), head.ID) != f.Name {
+	id, err := domain.ThreadIDOf(data)
+	if err != nil || BackupEntityPath(BackupKind(f.Name), id) != f.Name {
 		return "", nil, errInvalidBackup("a chat is filed under another id")
 	}
-	return head.ID, data, nil
+	return id, data, nil
 }
 
 // chat reads one of the backup's chats with its images, leaving out each
@@ -173,7 +175,7 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 	if err != nil {
 		return "", domain.Thread{}, err
 	}
-	images := domain.BackupImages{}
+	images, loaded := domain.BackupImages{}, 0
 	for _, id := range b.chatImages[chatID] {
 		bytes, err := readEntry(b.entries[BackupImagePath(id, ".bin")], maxArchiveImage)
 		if err != nil {
@@ -182,6 +184,9 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 		meta := b.images[id]
 		if kind := http.DetectContentType(bytes); slices.Contains(sniffedImages, kind) {
 			images[id] = domain.HeldImage{FileName: meta.FileName, MimeType: kind, Description: meta.Description, Size: int64(len(bytes)), Base64: base64.StdEncoding.EncodeToString(bytes)}
+			if loaded += len(images[id].Base64); loaded > maxChatContent {
+				return "", domain.Thread{}, errContentTooLarge
+			}
 		} else if meta.Page != nil || meta.LegacyIndex != nil {
 			warnings.imagesLeftOut++
 		}
@@ -223,7 +228,7 @@ func (j *importRun) native(ctx context.Context, b *nativeBackup) error {
 		if err != nil {
 			return err
 		}
-		if err := j.toDevice(id, &t); err != nil {
+		if err := j.toDevice(ctx, id, &t); err != nil {
 			return err
 		}
 	}

@@ -277,13 +277,16 @@ func TestPullResealsALegacyRowAndMovesItsAttachmentUnderTheRegisteredKey(t *test
 		t.Fatalf("buckets item = %+v (present=%v), want the attachment under its own key", item, ok)
 	}
 	h.cp.Mu.Lock()
-	indexed, legacyLeft, backfills := h.cp.AttachmentIndex[attID], h.cp.LegacyAttachments[attID], h.cp.ActivityBackfills
+	indexed, legacyLeft, backfills, created := h.cp.AttachmentIndex[attID], h.cp.LegacyAttachments[attID], h.cp.ActivityBackfills, h.cp.CreatedAtBackfills
 	h.cp.Mu.Unlock()
 	if indexed != "c1" || legacyLeft != nil {
 		t.Fatalf("attachment index=%q legacy=%v, want the attachment indexed under c1 and its legacy bytes gone", indexed, legacyLeft)
 	}
 	if want := []cpstub.ActivityBackfill{{ID: "c1", ETag: "2", ActivityAt: "2025-02-03T04:05:06Z"}}; !reflect.DeepEqual(backfills, want) {
 		t.Fatalf("activity backfills = %+v, want %+v at the resealed revision", backfills, want)
+	}
+	if want := []cpstub.CreatedAtBackfill{{ID: "c1", ETag: "2", ChatCreatedAt: "2025-02-03T04:05:06Z"}}; !reflect.DeepEqual(created, want) {
+		t.Fatalf("creation time backfills = %+v, want %+v at the resealed revision", created, want)
 	}
 }
 
@@ -370,7 +373,8 @@ func TestChatPushReportsItsAttachmentsAndActivity(t *testing.T) {
 	chat := `{"id":"chat-refs","createdAt":"2026-01-01T00:00:00.000Z","messages":[` +
 		`{"role":"user","content":"a","timestamp":"2026-01-01T00:00:00.000Z","attachments":[` +
 		`{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"image","encryptionKey":"` + key + `"},` +
-		`{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","type":"document","fileSize":1.5,"key":"` + key + `"},` +
+		`{"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","type":"document","fileSize":1.5,"key":"` + key + `",` +
+		`"original":{"id":"cccccccccccccccccccccccccccccccccccc","encryptionKey":"` + key + `","storageThreadId":"chat-refs"}},` +
 		`{"id":"local-only","type":"image","base64":"AQID"}]},` +
 		`{"role":"assistant","content":"b","timestamp":"2026-02-03T04:05:06.789Z","attachments":[` +
 		`{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","type":"image","encryptionKey":"` + key + `"}]}]}`
@@ -380,8 +384,8 @@ func TestChatPushReportsItsAttachmentsAndActivity(t *testing.T) {
 	h.push(t, "project", "project-1", chat)
 
 	stored := h.stored("chat", "chat-refs")
-	if want := []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}; !reflect.DeepEqual(stored.AttachmentRefs, want) {
-		t.Fatalf("attachment refs = %v, want the uploaded attachments once each: %v", stored.AttachmentRefs, want)
+	if want := []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccc"}; !reflect.DeepEqual(stored.AttachmentRefs, want) {
+		t.Fatalf("attachment refs = %v, want the uploaded attachments and files once each: %v", stored.AttachmentRefs, want)
 	}
 	if want := time.Date(2026, 2, 3, 4, 5, 6, 789_000_000, time.UTC); stored.ActivityAt == nil || !stored.ActivityAt.Equal(want) {
 		t.Fatalf("activity = %v, want the newest message's %s", stored.ActivityAt, want)
@@ -389,14 +393,14 @@ func TestChatPushReportsItsAttachmentsAndActivity(t *testing.T) {
 	// A chat with no uploaded attachments says so, which tells the control
 	// plane every blob under it is dead; one whose references cannot be
 	// read says nothing, which keeps them all.
-	if empty := h.stored("chat", "chat-empty"); empty.AttachmentRefs == nil || len(empty.AttachmentRefs) != 0 || empty.ActivityAt != nil {
-		t.Fatalf("empty chat: refs=%v activity=%v", empty.AttachmentRefs, empty.ActivityAt)
+	if empty := h.stored("chat", "chat-empty"); empty.AttachmentRefs == nil || len(empty.AttachmentRefs) != 0 || empty.ActivityAt != nil || empty.ChatCreatedAt != nil {
+		t.Fatalf("empty chat: refs=%v activity=%v created=%v", empty.AttachmentRefs, empty.ActivityAt, empty.ChatCreatedAt)
 	}
 	if unreadable := h.stored("chat", "chat-unreadable"); unreadable.AttachmentRefs != nil {
 		t.Fatalf("a chat whose references cannot be read reported %v", unreadable.AttachmentRefs)
 	}
-	if project := h.stored("project", "project-1"); project.AttachmentRefs != nil || project.ActivityAt != nil {
-		t.Fatalf("a project reported refs=%v activity=%v", project.AttachmentRefs, project.ActivityAt)
+	if project := h.stored("project", "project-1"); project.AttachmentRefs != nil || project.ActivityAt != nil || project.ChatCreatedAt != nil {
+		t.Fatalf("a project reported refs=%v activity=%v created=%v", project.AttachmentRefs, project.ActivityAt, project.ChatCreatedAt)
 	}
 }
 
@@ -537,12 +541,15 @@ func TestAnOperationsGrantCoversWhatItIsFor(t *testing.T) {
 	ctx := context.Background()
 	h.push(t, "project", "project", `{"name":"House"}`)
 	h.push(t, "chat", "existing", `{"id":"existing"}`)
-	grant, err := h.rows.AuthorizeStorage(ctx, h.p, h.key, "project-upload", "project")
+	grant, err := h.rows.AuthorizeStorage(ctx, h.p, h.key, "project-upload", "project", "")
 	if err != nil || grant.Operation != "project-upload" || grant.ProjectID != "project" || grant.KeyID != h.kid {
 		t.Fatalf("grant = %+v (%v)", grant, err)
 	}
-	if _, err := h.rows.AuthorizeStorage(ctx, h.p, h.key, "project-upload", "a/b"); codeOf(err) != "BAD_REQUEST" {
+	if _, err := h.rows.AuthorizeStorage(ctx, h.p, h.key, "project-upload", "a/b", ""); codeOf(err) != "BAD_REQUEST" {
 		t.Fatalf("an upload to an invalid project was granted: %v", err)
+	}
+	if _, err := h.rows.AuthorizeStorage(ctx, h.p, h.key, "project-upload", "project", "../doc"); codeOf(err) != "BAD_REQUEST" {
+		t.Fatalf("a replacement of an invalid document was granted: %v", err)
 	}
 	upload := *h.p
 	upload.Grant = grant
@@ -577,10 +584,24 @@ func TestAnOperationsGrantCoversWhatItIsFor(t *testing.T) {
 	if _, err := h.rows.Load(ctx, &upload, h.key, "chat", "existing"); !errors.Is(err, errRunScope) {
 		t.Fatalf("an upload read a chat: %v", err)
 	}
+	// An upload that replaces a document overwrites that one alone.
+	h.push(t, "project_document", "project/kept", `{"projectId":"project","filename":"kept.md"}`)
+	replace := *h.p
+	replace.Grant, _ = h.rows.AuthorizeStorage(ctx, h.p, h.key, "project-upload", "project", "doc")
+	for id, allowed := range map[string]bool{"project/doc": true, "project/kept": false} {
+		row, _ := h.rows.Load(ctx, &replace, h.key, "project_document", id)
+		row.Project, row.ProjectSet = &project, true
+		if _, err := h.rows.Push(ctx, &replace, h.key, "project_document", row, "replace-"+id); allowed != (err == nil) {
+			t.Errorf("replacing %s under a grant for project/doc: %v", id, err)
+		}
+	}
+	if _, err := h.rows.Push(ctx, &replace, h.key, "project_document", &domain.StoredRow{ID: "project/new", Data: []byte(`{}`), Project: &project, ProjectSet: true}, "replace-create"); !errors.Is(err, errRunScope) {
+		t.Errorf("a replacement of project/doc created another document: %v", err)
+	}
 
 	export, imported := *h.p, *h.p
-	export.Grant, _ = h.rows.AuthorizeStorage(ctx, h.p, h.key, "export", "")
-	imported.Grant, _ = h.rows.AuthorizeStorage(ctx, h.p, h.key, "import", "")
+	export.Grant, _ = h.rows.AuthorizeStorage(ctx, h.p, h.key, "export", "", "")
+	imported.Grant, _ = h.rows.AuthorizeStorage(ctx, h.p, h.key, "import", "", "")
 	if page, err := h.rows.List(ctx, &export, h.key, "chat", "", "", 10); err != nil || len(page.Rows) != 1 || page.Rows[0].ID != "existing" {
 		t.Fatalf("an export's read of the chats = %+v (%v)", page, err)
 	}
@@ -727,6 +748,15 @@ func TestPushMapsWhatTheControlPlaneRefuses(t *testing.T) {
 	}
 	if _, err := h.rows.Push(ctx, h.p, h.key, "chat", &domain.StoredRow{ID: "huge", Data: append([]byte(`{"pad":"`), make([]byte, seal.MaxPlaintextBytes)...)}, "huge"); codeOf(err) != "THREAD_TOO_LARGE" {
 		t.Fatalf("an oversized push: %v, want THREAD_TOO_LARGE", err)
+	}
+	// A chat the harness could not read back is kept as it was stored.
+	h.push(t, "chat", "grown", `{"id":"grown","messages":[]}`)
+	grown := []byte(`{"id":"grown","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`)
+	if _, err := h.rows.Push(ctx, h.p, h.key, "chat", &domain.StoredRow{ID: "grown", ETag: "1", Data: grown}, "grown"); codeOf(err) != "THREAD_TOO_LARGE" {
+		t.Fatalf("a push of more values than a record is read with: %v, want THREAD_TOO_LARGE", err)
+	}
+	if rows, _, err := h.rows.Pull(ctx, h.p, h.key, "chat", []string{"grown"}); err != nil || len(rows) != 1 || rows[0].ETag != "1" {
+		t.Fatalf("the chat that could not grow: rows=%+v err=%v, want it as first stored", rows, err)
 	}
 	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

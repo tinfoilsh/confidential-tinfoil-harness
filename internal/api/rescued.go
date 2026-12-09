@@ -20,3 +20,13 @@ func Rescued(what string, p any) error {
 	slog.Error("recovered a panic", "in", what, "stack", string(debug.Stack()))
 	return fmt.Errorf("%s failed", what)
 }
+
+// Recovered runs f, and is the error Rescued makes of a panic in it.
+func Recovered(what string, f func() error) (err error) {
+	defer func() {
+		if rescued := Rescued(what, recover()); rescued != nil {
+			err = rescued
+		}
+	}()
+	return f()
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 )
 
 func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
@@ -22,9 +23,9 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 		{"modelName": "glm-5-3", "repo": "tinfoilsh/confidential-glm5-3-nvfp4", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 524288}},
 		{"modelName": "glm-5-3-flash", "repo": "tinfoilsh/confidential-glm5-3-flash", "type": "chat", "chat": true},
 		{"modelName": "gemma4-31b", "repo": "tinfoilsh/confidential-gemma4-31b", "type": "chat", "chat": true, "multimodal": true, "chatConfig": api.Object{"contextWindowTokens": 262144}},
-		{"modelName": "llama3-3-70b", "repo": "tinfoilsh/confidential-llama3-3-70b", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 131072}},
+		{"modelName": "llama3-3-70b", "repo": "tinfoilsh/confidential-llama3-3-70b", "type": "chat", "chat": false, "contextWindowTokens": 131072},
 		{"modelName": "new-model", "repo": "tinfoilsh/confidential-new-model", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 65536}},
-		{"modelName": "nomic-embed-text", "repo": "tinfoilsh/confidential-nomic-embed-text", "type": "embedding", "chatConfig": api.Object{"contextWindowTokens": 8192}},
+		{"modelName": "qwen-embed-text", "type": "embedding", "contextWindowTokens": 4096},
 		{"modelName": "deepseek-v4-flash", "repo": "tinfoilsh/confidential-deepseek-v4-flash", "type": "chat", "chat": true, "deprecated": true},
 	}
 	var mode atomic.Int32
@@ -54,7 +55,7 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := h.models.Catalog.Get()
-	want := map[string]int{"deepseek-v4-1-flash": 524288, "glm-5-3": 524288, "gemma4-31b": 262144, "llama3-3-70b": 131072, "new-model": 65536}
+	want := map[string]int{"deepseek-v4-1-flash": 524288, "glm-5-3": 524288, "gemma4-31b": 262144, "new-model": 65536}
 	if len(catalog.Models) != len(want) {
 		t.Fatalf("wrong available models: %v", catalog.Models)
 	}
@@ -81,6 +82,16 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 	}
 	if len(catalog.Deprecated) != 1 {
 		t.Fatal("lost the deprecated model metadata")
+	}
+	// A model kept off the chat list, whose configuration has no chat
+	// window, still writes the harness's summaries.
+	titled := 0
+	titles := summarize.New(summarizerFunc(func(string, string) (string, error) {
+		titled++
+		return "Planning a trip", nil
+	}), &h.models.Catalog, "llama3-3-70b", "glm-5-3")
+	if result, err := titles.Summarize(context.Background(), summarize.Title, summarize.Input{Documents: []summarize.Document{{Text: "Help me plan a trip to Kraków"}}}); err != nil || result.Text != "Planning a trip" || titled != 1 {
+		t.Fatalf("a model off the chat list wrote %+v after %d calls: %v", result, titled, err)
 	}
 	// The prompt is the measured one, whatever the control plane serves.
 	if want := domain.BuiltInPrompt(); catalog.Prompt != want.SystemPrompt || catalog.Rules != want.Rules || catalog.WidgetHeader != want.GenUI.Header || !slices.Equal(catalog.EnabledWidgets, want.GenUI.EnabledWidgets) {
@@ -152,9 +163,9 @@ func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 		Auto   json.RawMessage `json:"auto"`
 	}
 	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
-	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"auto":true},` +
-		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false},` +
-		`{"id":"old","label":"Old","shortLabel":"O","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true}]`
+	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"multimodal":true,"auto":true},` +
+		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false,"multimodal":true},` +
+		`{"id":"old","label":"Old","shortLabel":"O","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true,"multimodal":false}]`
 	if string(session.Models) != want {
 		t.Fatalf("the session offers\n%s\nwant\n%s", session.Models, want)
 	}

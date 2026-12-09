@@ -2,15 +2,20 @@
 // API as the harness uses it: sealed blobs with their revisions and
 // metadata, the key registry with its passkey bundles, the legacy
 // attachments and the attachment index with the purges, pending writes
-// and orphans its maintenance reclaims, chat activity, the rows left to
+// and orphans its maintenance reclaims, project documents' files, the
+// versions of artifacts each chat names with their cards, chat activity and
+// creation times, the rows left to
 // reseal with their cooldowns, the search index's publication with the
-// objects retired from it, the imports reported ended, and the answers
-// to changes made under an idempotency key, which a retry gets again.
-// Tests seed its state, read it back after a call, and inject the
+// objects retired from it, the imports and the replies reported ended, and
+// the answers to changes made under an idempotency key, which a retry gets
+// again.
+// Each organization workspace a user holds a seat in is a store of its
+// own. Tests seed its state, read it back after a call, and inject the
 // failures the control plane can answer with.
 package cpstub
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -29,6 +34,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 )
 
@@ -41,10 +47,32 @@ type Blob struct {
 	ProjectIDSet bool
 	ProjectID    *string
 	UpdatedAt    time.Time
-	ActivityAt   *time.Time
+	// ActivityAt is when a chat's writes said it was last active, or, as
+	// a test seeds it, when a project or one of its chats was; nil when
+	// none was recorded, as for a project from an older control plane.
+	ActivityAt *time.Time
+	// ChatCreatedAt is when a chat's writes said it was created; nil when
+	// none did.
+	ChatCreatedAt *time.Time
+	// CreatedAt is when the row was first written, which is when a chat
+	// with no ChatCreatedAt lists as created.
+	CreatedAt time.Time
 	// AttachmentRefs is the attachments a chat's last write said it
 	// still names; nil when the write did not say.
 	AttachmentRefs []string
+	// DocumentFile is the file a project document's writes last named;
+	// empty when none did.
+	DocumentFile string
+	// Card is a chat's sealed card, and ArtifactRefsETag the revision its
+	// artifacts were last named at; 0 when they never were.
+	Card             []byte
+	ArtifactRefsETag int64
+}
+
+// DocumentFile is a project document's file the control plane knows of:
+// whose it is, and the document it was registered for.
+type DocumentFile struct {
+	Owner, ProjectID, DocumentID string
 }
 
 // ActivityBackfill is one request to record a chat's activity time.
@@ -52,6 +80,13 @@ type ActivityBackfill struct {
 	ID         string `json:"id"`
 	ETag       string `json:"etag"`
 	ActivityAt string `json:"activity_at"`
+}
+
+// CreatedAtBackfill is one request to record when a chat was created.
+type CreatedAtBackfill struct {
+	ID            string `json:"id"`
+	ETag          string `json:"etag"`
+	ChatCreatedAt string `json:"chat_created_at"`
 }
 
 // Store is the stub's state. Handlers run under Mu, and a test holds it
@@ -72,6 +107,11 @@ type Store struct {
 	GoneAttachments   map[string]bool   // attachment ids already moved to buckets
 	AttachmentIndex   map[string]string // attachment id to chat id
 	AttachmentOwners  map[string]string // attachment id to the user it was registered for
+	// DocumentFiles are the project documents' files registered, by id. A
+	// purge reclaims each its document does not name, at once: the stub
+	// keeps no grace for a registration whose document is still to be
+	// written.
+	DocumentFiles map[string]DocumentFile
 	// AttachmentPurges are the attachments dropped from the index whose
 	// bytes are still to be deleted, in order; a claim leases a batch of
 	// them under a token, and an ack under that token drops them.
@@ -82,6 +122,9 @@ type Store struct {
 	// owner it drops for the next, each handed over once.
 	PendingAttachmentWrites []controlplane.PendingAttachmentRow
 	OrphanAttachments       []controlplane.OrphanAttachmentRow
+	// Versions are the versions of artifacts each chat's writes named, by
+	// chat id and version id.
+	Versions map[string]map[string]*Version
 	// MigrationFailures counts the recorded reseal failures by "scope/id",
 	// the id as the needs-migration list names it; a row with one is in
 	// its cooldown and is not listed.
@@ -101,13 +144,21 @@ type Store struct {
 	searchClaims         map[string]string // deletion id to the token that claimed it
 	// ImportOutcomes are the imports the enclave reported ended, in order.
 	ImportOutcomes []controlplane.ImportOutcome
+	// ReplyOutcomes are the replies the enclave reported ended, in order,
+	// whatever the stub answered each report with.
+	ReplyOutcomes []controlplane.ReplyOutcome
 	// ResearchStarts are when each user last started a deep research, by
-	// user id; the stub allows one a researchWindow, as the control plane does.
+	// user id, or by chat account in a workspace's store; the stub allows one
+	// a researchWindow, as the control plane does.
 	ResearchStarts map[string]time.Time
 	// RenewChatToken answers a renewal of the chat token a user's run holds
-	// with the next token, or with the status the control plane refuses it
-	// by. Unset, every renewal is refused as not found.
-	RenewChatToken func(user, held string) (token string, refused int)
+	// with the next token, or with the status and code the control plane
+	// refuses it by. Unset, every renewal is refused as not found.
+	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
+	// TradeFreeKey answers the trade of the free key a chat app holds with
+	// the key the enclaves accept in its place, or with the status and code
+	// the control plane refuses it by. Unset, every free key is unknown.
+	TradeFreeKey func(key string) (inner string, refused *controlplane.Error)
 	// answered are the changes made under an idempotency key, by the
 	// caller and the key. The control plane keeps them for a day, the
 	// stub for its life.
@@ -116,9 +167,19 @@ type Store struct {
 	// writers when set.
 	MinimumProfileSyncProtocol int
 	ActivityBackfills          []ActivityBackfill
+	CreatedAtBackfills         []CreatedAtBackfill
 	// Secret signs the claim on a legacy attachment, as the control plane
 	// does when it shares one with the enclave. Empty omits the claim.
 	Secret string
+	// seats are the organizations whose Tinfoil Chat seat each user holds,
+	// by seatKey; workspaces are the stores of the workspaces' chat
+	// accounts, by account id. A request naming a workspace is refused
+	// without the seat, and otherwise served by the workspace's store.
+	seats      map[string]bool
+	workspaces map[string]*Store
+	// account is the chat account a workspace's store keeps; empty for the
+	// store of the users' personal workspaces.
+	account string
 
 	// Failure injection. A count is how many calls fail before the next
 	// succeeds; a list of statuses is answered in turn. A reservation
@@ -140,8 +201,12 @@ type Store struct {
 	DeleteAttachmentIndexFailures   map[string]int
 	RegisterAttachmentIndexFailures map[string][]int
 	AttachmentOwnerFailures         map[string][]int
+	ReplyOutcomeFailures            []int
 	ReserveAttachmentPurges         map[string]int
 	SearchConflict                  func(controlplane.SearchIndexState) controlplane.SearchIndexState
+	// PutArtifactFailures is how many artifact writes are answered with a
+	// server error before the stub stores one again.
+	PutArtifactFailures int
 	// CaptureHeaders sees every request before it is served, outside Mu.
 	CaptureHeaders func(r *http.Request)
 
@@ -154,6 +219,8 @@ func New() *Store {
 		Bundles:                         map[string]map[string]controlplane.CurrentKeyBundle{},
 		AttachmentIndex:                 map[string]string{},
 		AttachmentOwners:                map[string]string{},
+		DocumentFiles:                   map[string]DocumentFile{},
+		Versions:                        map[string]map[string]*Version{},
 		MigrationFailures:               map[string]int{},
 		PutBlobFailures:                 map[string]int{},
 		ListStatusFailures:              map[string]int{},
@@ -167,6 +234,8 @@ func New() *Store {
 		purgeClaims:                     map[string]string{},
 		searchClaims:                    map[string]string{},
 		answered:                        map[string]idempotentAnswer{},
+		seats:                           map[string]bool{},
+		workspaces:                      map[string]*Store{},
 		mux:                             http.NewServeMux(),
 	}
 	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}", s.idempotent(s.handlePutBlob("chat")))
@@ -189,9 +258,15 @@ func New() *Store {
 	s.mux.HandleFunc("DELETE /api/sync/blob/project/{id}", s.idempotent(s.handleDeleteBlob("project")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/connector/{id}", s.idempotent(s.handleDeleteBlob("connector")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/project_document/{pid}/{did}", s.idempotent(s.handleDeleteBlob("project_document")))
+	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}/artifacts", s.handleSetChatArtifacts)
+	s.mux.HandleFunc("GET /api/sync/blob/chat/{id}/artifacts", s.handleChatArtifacts)
+	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}/artifacts/{vid}", s.handlePutArtifact)
+	s.mux.HandleFunc("GET "+controlplane.ArtifactsPath, s.handleListArtifacts)
+	s.mux.HandleFunc("GET "+controlplane.ArtifactsPath+"/{aid}", s.handleGetArtifact)
 	s.mux.HandleFunc("DELETE "+controlplane.DeleteAllProjectsPath, s.idempotent(s.handleDeleteAllProjects))
 	s.mux.HandleFunc("POST "+controlplane.RewrapPath, s.idempotent(s.handleRewrap))
 	s.mux.HandleFunc("POST "+controlplane.ChatActivityPath, s.handleBackfillChatActivity)
+	s.mux.HandleFunc("POST "+controlplane.ChatCreatedAtPath, s.handleBackfillChatCreatedAt)
 	s.mux.HandleFunc("GET /api/sync/list-status", s.handleListStatus)
 	s.mux.HandleFunc("GET "+controlplane.RevisionSummaryPath, s.handleRevisionSummary)
 	s.mux.HandleFunc("GET /api/sync/needs-migration", s.handleNeedsMigration)
@@ -208,17 +283,36 @@ func New() *Store {
 	s.mux.HandleFunc("POST /api/sync/attachment-index/{aid}", s.handleRegisterAttachmentIndex)
 	s.mux.HandleFunc("DELETE /api/sync/attachment-index/{aid}", s.handleDeleteAttachmentIndex)
 	s.mux.HandleFunc("GET /api/sync/attachment-owner/{aid}", s.handleAttachmentOwner)
+	s.mux.HandleFunc("POST "+controlplane.DocumentFilesPath+"{fid}", s.handleRegisterDocumentFile)
 	s.mux.HandleFunc("POST /api/sync/pending-attachments/{aid}", s.handleReservePendingAttachment)
 	s.mux.HandleFunc("POST /api/sync/pending-attachments/sweep", s.handleSweepPendingAttachments)
 	s.mux.HandleFunc("DELETE /api/sync/orphan-attachments", s.handleOrphanAttachments)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/purge", s.handlePurgeAttachments)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/claim", s.handleClaimAttachmentPurges)
 	s.mux.HandleFunc("POST /api/sync/attachment-purges/ack", s.handleAckAttachmentPurges)
-	s.mux.HandleFunc("POST /api/sync/notify-import-complete", s.handleNotifyImportOutcome)
+	s.mux.HandleFunc("POST "+controlplane.NotifyImportOutcomePath, s.handleNotifyImportOutcome)
+	s.mux.HandleFunc("POST "+controlplane.NotifyReplyOutcomePath, s.handleNotifyReplyOutcome)
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
+	s.mux.HandleFunc("POST "+controlplane.FreeKeyPath, s.handleTradeFreeKey)
 	return s
+}
+
+func (s *Store) handleTradeFreeKey(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || s.TradeFreeKey == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		return
+	}
+	inner, refused := s.TradeFreeKey(in.Key)
+	if refused != nil {
+		writeJSON(w, refused.StatusCode, map[string]any{"error": map[string]string{"code": refused.Code, "message": refused.Message}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": inner})
 }
 
 func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
@@ -230,8 +324,8 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, refused := s.RenewChatToken(r.Header.Get(controlplane.HeaderClerkUserID), in.Token)
-	if refused != 0 {
-		writeJSON(w, refused, map[string]string{"error": "refused"})
+	if refused != nil {
+		writeJSON(w, refused.StatusCode, map[string]string{"error": "refused", "code": refused.Code})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"key": token})
@@ -250,7 +344,7 @@ func (s *Store) researchLimit(user string) (time.Time, bool) {
 }
 
 func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) {
-	resets, limited := s.researchLimit(r.Header.Get(controlplane.HeaderClerkUserID))
+	resets, limited := s.researchLimit(s.owner(r))
 	if !limited {
 		writeJSON(w, http.StatusOK, controlplane.ResearchAllowance{Available: true})
 		return
@@ -259,7 +353,7 @@ func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
-	user := r.Header.Get(controlplane.HeaderClerkUserID)
+	user := s.owner(r)
 	if resets, limited := s.researchLimit(user); limited {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": controlplane.StatusDeepResearchLimitReached, "error": "deep research limit reached",
 			"resets_at": resets.UTC().Format(time.RFC3339), "retry_after_seconds": int64(time.Until(resets).Seconds()) + 1})
@@ -276,9 +370,78 @@ func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if capture != nil {
 		capture(r)
 	}
+	if org := r.Header.Get(controlplane.HeaderClerkOrgID); org != "" && s.account == "" && gated(r.URL.Path) {
+		user := r.Header.Get(controlplane.HeaderClerkUserID)
+		s.Mu.Lock()
+		seated := s.seats[seatKey(user, org)]
+		s.Mu.Unlock()
+		if !seated {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": controlplane.StatusChatSeatRequired, "error": "an active chat seat is required"})
+			return
+		}
+		s.Workspace(user, org).ServeHTTP(w, r)
+		return
+	}
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.mux.ServeHTTP(w, r)
+}
+
+// syncPrefix begins the routes the control plane puts behind its workspace
+// gate, apart from beforeTheGate, which it registers ahead of the gate: the
+// person's, which act for them in every workspace, and the service's own,
+// which no user calls. It serves those whatever workspace a request names,
+// as it does every route outside syncPrefix. A route ending in "/" stands for
+// every path below it.
+const syncPrefix = "/api/sync/"
+
+var beforeTheGate = []string{
+	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath, controlplane.NotifyReplyOutcomePath,
+	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
+	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath, controlplane.FreeKeyPath,
+}
+
+// gated is whether the control plane serves path for the workspace a request
+// names, once it has checked the seat.
+func gated(path string) bool {
+	return strings.HasPrefix(path, syncPrefix) && !slices.ContainsFunc(beforeTheGate, func(route string) bool {
+		return path == route || strings.HasSuffix(route, "/") && strings.HasPrefix(path, route)
+	})
+}
+
+func seatKey(user, org string) string { return user + "\x00" + org }
+
+// Seat gives user an active Tinfoil Chat seat in org, or takes it away.
+// The workspace's store keeps its data either way.
+func (s *Store) Seat(user, org string, active bool) {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.seats[seatKey(user, org)] = active
+}
+
+// Workspace is the store of user's workspace in org: its chat account's
+// own rows, keys, attachments and search index, as the control plane
+// keeps them apart from the user's.
+func (s *Store) Workspace(user, org string) *Store {
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	account := auth.ChatWorkspaceAccountID(user, org)
+	workspace := s.workspaces[account]
+	if workspace == nil {
+		workspace = New()
+		workspace.account, workspace.Secret = account, s.Secret
+		s.workspaces[account] = workspace
+	}
+	return workspace
+}
+
+// owner is the chat account a request's data belongs to: the workspace's
+// this store keeps, or the user a personal request names.
+func (s *Store) owner(r *http.Request) string {
+	if s.account != "" {
+		return s.account
+	}
+	return r.Header.Get(controlplane.HeaderClerkUserID)
 }
 
 // Key is the Blobs key of a row.
@@ -290,6 +453,9 @@ func (s *Store) SetBlob(scope, id string, blob Blob) {
 	defer s.Mu.Unlock()
 	if blob.UpdatedAt.IsZero() {
 		blob.UpdatedAt = time.Now().UTC()
+	}
+	if blob.CreatedAt.IsZero() {
+		blob.CreatedAt = blob.UpdatedAt
 	}
 	s.Blobs[Key(scope, id)] = &blob
 }
@@ -348,7 +514,7 @@ func (s *Store) idempotent(change http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "X-Operation-Hash is required"})
 			return
 		}
-		key = r.Header.Get(controlplane.HeaderClerkUserID) + "\x00" + key
+		key = s.owner(r) + "\x00" + key
 		request := idempotentAnswer{method: r.Method, path: r.URL.Path, operationHash: r.Header.Get(controlplane.HeaderOperationHash)}
 		if answer, ok := s.answered[key]; ok {
 			for _, compared := range []struct{ field, expected, got string }{
@@ -424,6 +590,7 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 			nextETag = blob.ETag + 1
 		}
 		stored := &Blob{ETag: nextETag, KeyID: r.Header.Get(controlplane.HeaderKeyID), Body: body, UpdatedAt: time.Now().UTC()}
+		stored.CreatedAt = stored.UpdatedAt
 		if blob != nil {
 			// A write that says nothing about the project leaves it as it is.
 			stored.ProjectIDSet, stored.ProjectID = blob.ProjectIDSet, blob.ProjectID
@@ -437,19 +604,56 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 		if activityAt, err := time.Parse(time.RFC3339Nano, r.Header.Get(controlplane.HeaderActivityAt)); err == nil {
 			stored.ActivityAt = &activityAt
 		}
+		// A write that does not say when the chat was created keeps the
+		// time an earlier one gave, and a row keeps when it was created.
+		if blob != nil {
+			stored.ChatCreatedAt, stored.CreatedAt = blob.ChatCreatedAt, blob.CreatedAt
+		}
+		if createdAt, err := time.Parse(time.RFC3339Nano, r.Header.Get(controlplane.HeaderChatCreatedAt)); err == nil {
+			stored.ChatCreatedAt = &createdAt
+		}
 		if refs, sent := r.Header[controlplane.HeaderAttachmentRefs]; sent {
 			stored.AttachmentRefs = []string{}
 			if refs[0] != "" {
 				stored.AttachmentRefs = strings.Split(refs[0], ",")
 			}
 		}
+		// A write that does not name the chat's artifacts leaves them, and
+		// its card, as they were.
+		if blob != nil {
+			stored.Card, stored.ArtifactRefsETag = blob.Card, blob.ArtifactRefsETag
+		}
+		artifacts, refused := readArtifactRefs(r)
+		if scope == "chat" && refused != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": refused})
+			return
+		}
+		if scope == "project_document" {
+			// A write that does not name a file keeps the one named before.
+			if blob != nil {
+				stored.DocumentFile = blob.DocumentFile
+			}
+			if file, sent := r.Header[controlplane.HeaderDocumentFile]; sent {
+				named := DocumentFile{s.owner(r), r.PathValue("pid"), r.PathValue("did")}
+				if file[0] != "" && s.DocumentFiles[file[0]] != named {
+					writeJSON(w, http.StatusConflict, map[string]any{"code": controlplane.StatusMissingAttachment, "missing_attachments": []string{file[0]}})
+					return
+				}
+				stored.DocumentFile = file[0]
+			}
+		}
 		s.Blobs[key] = stored
+		answer := map[string]any{"etag": FormatETag(nextETag)}
 		if scope == "chat" {
 			s.SourceRevision++
+			if artifacts != nil {
+				answer["pending_artifacts"] = s.nameArtifacts(s.owner(r), id, stored, artifacts)
+			}
 		}
+		answer["source_revision"] = s.SourceRevision
 		w.Header().Set(controlplane.HeaderETag, FormatETag(nextETag))
 		w.Header().Set(controlplane.HeaderKeyID, stored.KeyID)
-		writeJSON(w, http.StatusOK, map[string]any{"etag": FormatETag(nextETag), "source_revision": s.SourceRevision})
+		writeJSON(w, http.StatusOK, answer)
 	}
 }
 
@@ -476,6 +680,9 @@ func (s *Store) handleGetBlob(scope string) http.HandlerFunc {
 		}
 		if scope == "chat" && blob.ActivityAt != nil {
 			w.Header().Set(controlplane.HeaderActivityAt, blob.ActivityAt.Format(time.RFC3339Nano))
+		}
+		if scope == "chat" && blob.ChatCreatedAt != nil {
+			w.Header().Set(controlplane.HeaderChatCreatedAt, blob.ChatCreatedAt.Format(time.RFC3339Nano))
 		}
 		w.Header().Set(controlplane.HeaderUpdatedAt, blob.UpdatedAt.UTC().Format(time.RFC3339Nano))
 		_, _ = w.Write(blob.Body)
@@ -523,6 +730,7 @@ func (s *Store) handleDeleteBlob(scope string) http.HandlerFunc {
 		wiped := []string{}
 		if scope == "chat" {
 			s.SourceRevision++
+			delete(s.Versions, id)
 			for aid, cid := range s.AttachmentIndex {
 				if cid == id {
 					wiped = append(wiped, aid)
@@ -610,11 +818,31 @@ func (s *Store) handleBackfillChatActivity(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]bool{"updated": updated})
 }
 
+// handleBackfillChatCreatedAt records when a chat was created while its
+// row is at the revision named and no write has said.
+func (s *Store) handleBackfillChatCreatedAt(w http.ResponseWriter, r *http.Request) {
+	var req CreatedAtBackfill
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	s.CreatedAtBackfills = append(s.CreatedAtBackfills, req)
+	updated := false
+	createdAt, err := time.Parse(time.RFC3339Nano, req.ChatCreatedAt)
+	if blob := s.Blobs[Key("chat", req.ID)]; err == nil && blob != nil && blob.ChatCreatedAt == nil && FormatETag(blob.ETag) == req.ETag {
+		blob.ChatCreatedAt = &createdAt
+		updated = true
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"updated": updated})
+}
+
 // listCursor is the last row a page listed, by the time it was listed by
 // and its id.
 type listCursor struct {
 	At time.Time `json:"at"`
 	ID string    `json:"id"`
+	// Sort is the order the page was listed in, which the cursor continues.
+	Sort controlplane.ListSort `json:"sort"`
 }
 
 // handleListStatus lists a scope's rows, the last written first unless
@@ -631,11 +859,20 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, _ := strconv.Atoi(query.Get("limit"))
+	// As the control plane does, it lists by creation only chats, newest
+	// first and without their deletes, and refuses an order it does not
+	// know and a cursor another order issued.
+	order := controlplane.ListSort(cmp.Or(query.Get("sort"), string(controlplane.ListByActivity)))
+	byCreation := order == controlplane.ListByCreation
+	if order != controlplane.ListByActivity && !(byCreation && scope == "chat" && query.Get("direction") == "desc" && query.Get("deletes") == "omit") {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	var after *listCursor
 	if raw := query.Get("cursor"); raw != "" {
 		after = &listCursor{}
 		decoded, err := base64.RawURLEncoding.DecodeString(raw)
-		if err != nil || json.Unmarshal(decoded, after) != nil {
+		if err != nil || json.Unmarshal(decoded, after) != nil || after.Sort != order {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -652,13 +889,24 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		all = append(all, listed{id, blob})
 	}
-	// Newest activity first, as the control plane lists: a chat's
-	// activity time when it has one, else its write time, then id.
+	// Newest activity first, as the control plane lists: a chat's or a
+	// project's activity time when it has one, else its write time, then
+	// id.
 	listedAt := func(b *Blob) time.Time {
 		if b.ActivityAt != nil {
 			return *b.ActivityAt
 		}
 		return b.UpdatedAt
+	}
+	if byCreation {
+		// Newest created first: a chat's creation time when it has one,
+		// else its row's, then id.
+		listedAt = func(b *Blob) time.Time {
+			if b.ChatCreatedAt != nil {
+				return *b.ChatCreatedAt
+			}
+			return b.CreatedAt
+		}
 	}
 	ascending := query.Get("direction") == "asc"
 	first := func(at time.Time, id string, other time.Time, otherID string) bool {
@@ -677,7 +925,7 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 	if limit > 0 && len(page) >= limit {
 		page = page[:limit]
 		last := page[len(page)-1]
-		raw, _ := json.Marshal(listCursor{listedAt(last.blob), last.id})
+		raw, _ := json.Marshal(listCursor{listedAt(last.blob), last.id, order})
 		next = base64.RawURLEncoding.EncodeToString(raw)
 	}
 	updates := []controlplane.BlobMeta{}
@@ -729,7 +977,7 @@ func (s *Store) handleNeedsMigration(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if scope == "profile" {
-			id = r.Header.Get(controlplane.HeaderClerkUserID)
+			id = s.owner(r)
 		}
 		if s.MigrationFailures[Key(scope, id)] > 0 {
 			resp.BlockedUnmigrated++
@@ -1086,6 +1334,7 @@ func (s *Store) wipeAll() []string {
 	clear(s.AttachmentIndex)
 	clear(s.AttachmentOwners)
 	clear(s.LegacyAttachments)
+	clear(s.Versions)
 	return wiped
 }
 
@@ -1200,7 +1449,7 @@ func (s *Store) handleRegisterAttachmentIndex(w http.ResponseWriter, r *http.Req
 		s.AttachmentIndex = map[string]string{}
 	}
 	s.AttachmentIndex[aid] = body.ChatID
-	s.AttachmentOwners[aid] = r.Header.Get(controlplane.HeaderClerkUserID)
+	s.AttachmentOwners[aid] = s.owner(r)
 	delete(s.LegacyAttachments, aid)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1230,11 +1479,54 @@ func (s *Store) handleAttachmentOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, ok := s.AttachmentOwners[aid]
+	// The lookup is the service's own, across every chat account.
+	for _, workspace := range s.workspaces {
+		if ok {
+			break
+		}
+		workspace.Mu.Lock()
+		owner, ok = workspace.AttachmentOwners[aid]
+		workspace.Mu.Unlock()
+	}
 	if !ok || owner == "" {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"clerk_user_id": owner})
+}
+
+// handleRegisterDocumentFile records a file as about to be written for a
+// project document of the user the request names. It refuses an id a
+// chat's attachment holds, one queued for purging, and one registered for
+// another document; registering the same again is a retry.
+func (s *Store) handleRegisterDocumentFile(w http.ResponseWriter, r *http.Request) {
+	fid := r.PathValue("fid")
+	var body struct {
+		ProjectID  string `json:"project_id"`
+		DocumentID string `json:"document_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ProjectID == "" || body.DocumentID == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	file := DocumentFile{s.owner(r), body.ProjectID, body.DocumentID}
+	if slices.ContainsFunc(s.AttachmentPurges, func(purge controlplane.AttachmentPurge) bool { return purge.AttachmentID == fid }) {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": controlplane.StatusAttachmentPurgeInProgress})
+		return
+	}
+	if registered, ok := s.DocumentFiles[fid]; ok && registered != file || s.AttachmentIndex[fid] != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "CONFLICT"})
+		return
+	}
+	s.DocumentFiles[fid] = file
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// namedByDocument is whether a registered file is the one its document's
+// row names.
+func (s *Store) namedByDocument(fid string, file DocumentFile) bool {
+	blob := s.Blobs[Key("project_document", file.ProjectID+"/"+file.DocumentID)]
+	return blob != nil && blob.DocumentFile == fid
 }
 
 // The pending-write ledger accepts every reservation, except of an id
@@ -1315,6 +1607,8 @@ func batchSize(w http.ResponseWriter, r *http.Request, fallback, most int) (int,
 // handlePurgeAttachments moves the index entries no chat names any more
 // into the purge queue, up to the batch size: those whose chat is gone,
 // and those a chat's last write left out of the attachments it names.
+// Then it moves the documents' files no document names, which name no
+// chat.
 func (s *Store) handlePurgeAttachments(w http.ResponseWriter, r *http.Request) {
 	batch, ok := batchSize(w, r, defaultPurgeBatch, maxPurgeBatch)
 	if !ok {
@@ -1333,6 +1627,18 @@ func (s *Store) handlePurgeAttachments(w http.ResponseWriter, r *http.Request) {
 		s.AttachmentPurges = append(s.AttachmentPurges, controlplane.AttachmentPurge{AttachmentID: aid, ClerkUserID: s.AttachmentOwners[aid], ChatID: chat})
 		delete(s.AttachmentIndex, aid)
 		delete(s.AttachmentOwners, aid)
+		queued++
+	}
+	for _, fid := range slices.Sorted(maps.Keys(s.DocumentFiles)) {
+		if queued == batch {
+			break
+		}
+		file := s.DocumentFiles[fid]
+		if s.namedByDocument(fid, file) {
+			continue
+		}
+		s.AttachmentPurges = append(s.AttachmentPurges, controlplane.AttachmentPurge{AttachmentID: fid, ClerkUserID: file.Owner})
+		delete(s.DocumentFiles, fid)
 		queued++
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"queued": queued})
@@ -1408,5 +1714,29 @@ func (s *Store) handleNotifyImportOutcome(w http.ResponseWriter, r *http.Request
 	}
 	s.ImportOutcomes = append(s.ImportOutcomes, controlplane.ImportOutcome{ClerkUserID: user, JobID: body.JobID, Source: body.Source, Status: controlplane.ImportOutcomeStatus(body.Status),
 		Imported: body.Imported, Failed: body.Failed, FailureReason: body.FailureReason, FailureDetail: body.FailureDetail})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleNotifyReplyOutcome records each report that a reply ended, for the
+// user the request names, then answers it as a test has it fail or as the
+// control plane does before notifying them.
+func (s *Store) handleNotifyReplyOutcome(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Status controlplane.ReplyOutcomeStatus `json:"status"`
+		Tag    string                          `json:"tag"`
+		Device string                          `json:"device"`
+	}
+	user := r.Header.Get(controlplane.HeaderClerkUserID)
+	err := json.NewDecoder(r.Body).Decode(&body)
+	s.ReplyOutcomes = append(s.ReplyOutcomes, controlplane.ReplyOutcome{ClerkUserID: user, Status: body.Status, Tag: body.Tag, Device: body.Device})
+	if pending := s.ReplyOutcomeFailures; len(pending) > 0 {
+		s.ReplyOutcomeFailures = pending[1:]
+		w.WriteHeader(pending[0])
+		return
+	}
+	if err != nil || user == "" || body.Tag == "" || body.Status != controlplane.ReplyOutcomeCompleted && body.Status != controlplane.ReplyOutcomeFailed {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "invalid reply outcome"})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
