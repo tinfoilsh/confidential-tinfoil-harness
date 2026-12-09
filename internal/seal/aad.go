@@ -32,6 +32,7 @@ const (
 	ScopeProfile         Scope = "profile"
 	ScopeProject         Scope = "project"
 	ScopeProjectDocument Scope = "project_document"
+	ScopeConnector       Scope = "connector"
 	// A chat's card is what a list shows of it; an artifact's card is
 	// what a list shows of the artifact, and its body the arguments it
 	// was drawn with. The control plane keeps them beside the chat rather
@@ -44,7 +45,7 @@ const (
 // Valid is whether s names a kind of row the control plane stores.
 func (s Scope) Valid() bool {
 	switch s {
-	case ScopeChat, ScopeProfile, ScopeProject, ScopeProjectDocument:
+	case ScopeChat, ScopeProfile, ScopeProject, ScopeProjectDocument, ScopeConnector:
 		return true
 	}
 	return false

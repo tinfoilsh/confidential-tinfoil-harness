@@ -6,6 +6,8 @@ The harness fetches remote chat images so image hosts see its network address in
 
 The harness decodes no image's pixels itself: a converter beside it, [cmd/image-convert](cmd/image-convert), decodes each image uploaded, sent with a turn or fetched, in a process of its own under its own memory and CPU limits. The harness reads only image headers, with Go's standard library: those of the JPEGs and PNGs the converter writes, and of a browser screenshot's JPEG.
 
+Users can connect remote MCP servers, whose tools their stored chats' replies call. The harness signs in to them on the user's behalf and seals their tokens under the account's content key, so they never leave the enclave unsealed. It reaches these servers only at public HTTPS addresses, and asks the user before a reply calls a tool they did not allow outright.
+
 ## Development
 
 ```sh
@@ -31,6 +33,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 - `SUMMARY_MODEL`: required; the model that writes chat titles and reasoning labels
 - `LONG_SUMMARY_MODEL`: required; the model that summarizes a chat's older messages when its prompt outgrows the chat model's window
 - `CONTEXT_DEV_API_KEY`: required secret for reading link previews through [context.dev](https://docs.context.dev), which needs zero data retention enabled for its organization; site favicons come from DuckDuckGo by host
+- `CONNECTOR_CLIENT_ID` and `CONNECTOR_REDIRECT_URL`: the client metadata document the harness registers with users' connectors under, and the web app page users come back to after signing in to one; connectors are off without both
 - `SAFEGUARDS_URL`: the [safeguards](https://github.com/tinfoilsh/confidential-safeguards) sidecar that classifies completed first-party and API-key chats
 
 A chat model is offered when Tinfoil's model catalog lists it with a context window, and the system prompt names it as the catalog does. Turns reach it through the router, which verifies the replica serving it.
