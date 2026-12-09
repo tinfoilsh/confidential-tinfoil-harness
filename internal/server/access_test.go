@@ -64,45 +64,40 @@ func turnWith(h *harness, in api.Object, token string) *httptest.ResponseRecorde
 }
 
 // A signed-out caller's free key is traded at the control plane for the key
-// the enclaves accept, which the model is asked with instead. The app's own
-// key is carried only when the control plane knows no trade for it, as for a
-// key issued before apps had keys of their own.
+// the enclaves accept, which the model is asked with instead. A key the
+// control plane knows no trade for, as one expired at the end of its day, is
+// refused as its client's cue to fetch another, before any model is asked.
 func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		trade   func(key string) (string, *controlplane.Error)
-		carried string
-	}{
-		{"traded", func(key string) (string, *controlplane.Error) {
-			if key != "free_anonymous-key" {
+	var mu sync.Mutex
+	var presented []string
+	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		presented = append(presented, r.Header.Get("Authorization"))
+		mu.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	trade := func(known bool) {
+		rows.cp.Mu.Lock()
+		defer rows.cp.Mu.Unlock()
+		rows.cp.TradeFreeKey = func(key string) (string, *controlplane.Error) {
+			if !known || key != "free_anonymous-key" {
 				return "", &controlplane.Error{StatusCode: http.StatusNotFound}
 			}
 			return "free_enclave-key", nil
-		}, "free_enclave-key"},
-		{"issued before apps had keys of their own", func(string) (string, *controlplane.Error) {
-			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
-		}, "free_anonymous-key"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var presented []string
-			h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
-				mu.Lock()
-				presented = append(presented, r.Header.Get("Authorization"))
-				mu.Unlock()
-				io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
-			})
-			rows.cp.Mu.Lock()
-			rows.cp.TradeFreeKey = tc.trade
-			rows.cp.Mu.Unlock()
-			events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), ""))
-			if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
-				t.Fatalf("the run ended with %+v", last)
-			}
-			if !reflect.DeepEqual(presented, []string{"Bearer " + tc.carried}) {
-				t.Fatalf("the model was asked %d times, not once with %s", len(presented), tc.carried)
-			}
-		})
+		}
+	}
+	trade(true)
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), ""))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
+		t.Fatalf("the run ended with %+v", last)
+	}
+	if !reflect.DeepEqual(presented, []string{"Bearer free_enclave-key"}) {
+		t.Fatalf("the model was asked %d times, not once with the traded key", len(presented))
+	}
+	trade(false)
+	w := postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), "")
+	if refused := refusalOf(w); w.Code != http.StatusUnauthorized || refused.Code != "UNAUTHENTICATED" || len(presented) != 1 {
+		t.Fatalf("a key with no trade was answered HTTP %d %s after %d model calls", w.Code, refused.Code, len(presented))
 	}
 }
 

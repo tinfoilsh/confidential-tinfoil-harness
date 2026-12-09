@@ -330,6 +330,14 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 	t.Cleanup(server.Close)
 	storage := cpstub.New()
 	storage.Secret = testStorageSecret
+	// The anonymous caller's key is traded for itself, so the model is asked
+	// with the key the caller holds.
+	storage.TradeFreeKey = func(key string) (string, *controlplane.Error) {
+		if key != "free_anonymous-key" {
+			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
+		}
+		return key, nil
+	}
 	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/sync/") || strings.HasPrefix(r.URL.Path, "/api/storage/") {
 			storage.ServeHTTP(w, r)
@@ -342,8 +350,6 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 		var in api.Object
 		json.NewDecoder(r.Body).Decode(&in)
 		switch api.Str(in["api_key"]) {
-		case "free_anonymous-key":
-			io.WriteString(w, `{"ok":true}`)
 		case testAPIKey:
 			// The control plane reports no quota for an API key.
 			io.WriteString(w, `{"ok":true}`)
@@ -456,18 +462,6 @@ func signIn(r *http.Request, user string) {
 	}
 	r.Header.Set("Authorization", "Bearer clerk-"+user)
 	r.Header.Set(auth.InferenceKeyHeader, chatTokenOf(user))
-}
-
-// tradingNoFreeKeys is a control plane that hands apps no free keys of their
-// own, so it knows none to trade, and answers everything else with handler.
-func tradingNoFreeKeys(handler http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == controlplane.FreeKeyPath {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		handler(w, r)
-	}
 }
 
 // unflagged is a control plane that lists no safeguard flags and answers

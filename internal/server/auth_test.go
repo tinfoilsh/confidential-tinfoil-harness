@@ -24,6 +24,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
@@ -69,8 +70,8 @@ func TestAnonymousInferenceValidatesTheClientKey(t *testing.T) {
 	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var body api.Object
-		if r.Method != http.MethodPost || r.URL.Path != "/api/shim/validate-key" || json.NewDecoder(r.Body).Decode(&body) != nil || api.Str(body["api_key"]) != "free_client-key" || body["include_rate_limit"] != true {
-			t.Error("did not validate the supplied key using the existing endpoint")
+		if r.Method != http.MethodPost || r.URL.Path != controlplane.FreeKeyPath || json.NewDecoder(r.Body).Decode(&body) != nil || api.Str(body["key"]) != "free_client-key" {
+			t.Error("did not trade the supplied key")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -79,10 +80,11 @@ func TestAnonymousInferenceValidatesTheClientKey(t *testing.T) {
 				t.Errorf("forwarded an unexpected header: %s", header)
 			}
 		}
-		io.WriteString(w, `{"ok":true}`)
+		io.WriteString(w, `{"ok":true,"key":"free_enclave-key"}`)
 	}))
 	defer cp.Close()
-	a := auth.Configured(auth.Config{Client: cp.Client(), Controlplane: cp.URL, Verify: func(context.Context, string) (string, error) {
+	client := controlplane.NewClient(cp.URL, cp.Client(), controlplane.WithServiceSecret(testStorageSecret))
+	a := auth.Configured(auth.Config{Client: cp.Client(), Controlplane: cp.URL, FreeKeys: client.TradeFreeKey, Verify: func(context.Context, string) (string, error) {
 		return "", errors.New("invalid Clerk session")
 	}})
 	r := httptest.NewRequest(http.MethodPost, "/v1/session", nil)
@@ -93,7 +95,7 @@ func TestAnonymousInferenceValidatesTheClientKey(t *testing.T) {
 	}
 	for range 2 {
 		credential, err := a.Inference(context.Background(), p)
-		if err != nil || credential.Key != "free_client-key" || credential.Limit.Kind != nil || !credential.Expires.IsZero() || credential.APIKey {
+		if err != nil || credential.Key != "free_enclave-key" || credential.Limit.Kind != nil || !credential.Expires.IsZero() || credential.APIKey {
 			t.Fatalf("incorrect credential or invented quota/expiry metadata: err=%v", err)
 		}
 	}
@@ -169,8 +171,8 @@ func TestAnAPIKeySignsInAsASignedOutCaller(t *testing.T) {
 func TestSessionReadsFreeQuotaOncePerRequest(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	var calls atomic.Int32
-	cp := httptest.NewServer(tradingNoFreeKeys(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(api.Object{"ok": true, "rate_limit": api.Object{"max_requests": 10, "remaining": 10 - calls.Add(1)}})
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(api.Object{"ok": true, "key": "free_enclave-key", "rate_limit": api.Object{"max_requests": 10, "remaining": 10 - calls.Add(1)}})
 	}))
 	defer cp.Close()
 	h.useAuth(testAuth(cp))
@@ -324,17 +326,17 @@ func TestAnExpiredFreeKeyStillReachesTheRunItStarted(t *testing.T) {
 	var expired atomic.Bool
 	var validations atomic.Int32
 	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/shim/validate-key" {
-			w.WriteHeader(http.StatusNotFound)
+		if r.URL.Path != controlplane.FreeKeyPath {
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		validations.Add(1)
+		// The control plane knows no trade for a key past its day.
 		if expired.Load() {
-			w.WriteHeader(http.StatusUnauthorized)
-			io.WriteString(w, `{"error":{"code":"invalid_api_key"}}`)
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		io.WriteString(w, `{"ok":true}`)
+		io.WriteString(w, `{"ok":true,"key":"free_enclave-key"}`)
 	}))
 	t.Cleanup(cp.Close)
 	h.useAuth(testAuth(cp))
@@ -394,8 +396,8 @@ func TestAnExpiredFreeKeyStillReachesTheRunItStarted(t *testing.T) {
 	}
 	refused := httptest.NewRecorder()
 	h.routes().ServeHTTP(refused, request("/v1/threads/turn", localInput("", api.Object{})))
-	if refused.Code != 401 || validations.Load() != 2 {
-		t.Fatalf("a turn with the expired key: HTTP %d after %d validations", refused.Code, validations.Load())
+	if refused.Code != 401 || refusalOf(refused).Code != "UNAUTHENTICATED" || validations.Load() != 2 {
+		t.Fatalf("a turn with the expired key: HTTP %d %s after %d validations", refused.Code, refusalOf(refused).Code, validations.Load())
 	}
 }
 
@@ -568,10 +570,10 @@ func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 	})
 	router := routerHarness(t, func(w http.ResponseWriter, r *http.Request) { refusing(w) })
 	resets := api.Now().Add(5 * time.Hour).Format(time.RFC3339)
-	cp := httptest.NewServer(unflagged(tradingNoFreeKeys(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(api.Object{"ok": true, "rate_limit": api.Object{"max_requests": 10, "remaining": 7, "max_input_tokens": 1000, "input_tokens_used": 100, "input_tokens_remaining": 900,
+	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(api.Object{"ok": true, "key": "free_enclave-key", "rate_limit": api.Object{"max_requests": 10, "remaining": 7, "max_input_tokens": 1000, "input_tokens_used": 100, "input_tokens_remaining": 900,
 			"max_output_tokens": 500, "output_tokens_used": 0, "output_tokens_remaining": 500, "resets_at": resets}})
-	})))
+	}))
 	defer cp.Close()
 	for _, harness := range []*harness{h, router} {
 		harness.useAuth(testAuth(cp))
