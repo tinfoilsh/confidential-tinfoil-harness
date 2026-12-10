@@ -788,7 +788,14 @@ func (s *Store) handleRewrap(w http.ResponseWriter, r *http.Request) {
 		staleBlob(w, "0")
 		return
 	}
-	if req.IfMatch != FormatETag(blob.ETag) {
+	// Only a row sealed under no key is resealed. One the target key
+	// already seals is answered as resealed, and one another key seals
+	// is refused like a stale revision.
+	if blob.KeyID != "" && blob.KeyID == req.KeyID {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "etag": FormatETag(blob.ETag), "key_id": blob.KeyID})
+		return
+	}
+	if blob.KeyID != "" || req.IfMatch != FormatETag(blob.ETag) {
 		staleBlob(w, FormatETag(blob.ETag))
 		return
 	}
@@ -973,7 +980,7 @@ func (s *Store) handleNeedsMigration(w http.ResponseWriter, r *http.Request) {
 	resp := controlplane.ListNeedsMigrationResponse{IDs: []string{}}
 	for key, blob := range s.Blobs {
 		rowScope, id, _ := strings.Cut(key, "/")
-		if rowScope != scope || blob.KeyID != "" && blob.KeyID == s.CurrentKeyID {
+		if rowScope != scope || blob.KeyID != "" {
 			continue
 		}
 		if scope == "profile" {

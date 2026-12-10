@@ -14,9 +14,9 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 )
 
-// A reseal brings every row the control plane holds under the caller's
-// current key: rows older clients sealed without a key id, and rows an
-// earlier key sealed. It runs in the background, since an account may
+// A reseal brings every row the control plane holds without a key id
+// under the caller's current key: rows older clients sealed, with that
+// key or an earlier one. It runs in the background, since an account may
 // hold thousands of rows, and the caller asks again to see where it
 // stands.
 
