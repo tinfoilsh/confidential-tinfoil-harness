@@ -300,9 +300,78 @@
                 "markdown"
               ],
               "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "svg"
+                  ]
+                },
+                "svg": {
+                  "type": "string",
+                  "description": "One complete <svg> element with a viewBox, self-contained: no scripts, external images or web fonts. Use exactly {\"type\":\"svg\",\"svg\":\"<svg ...>...</svg>\"}."
+                }
+              },
+              "required": [
+                "type",
+                "svg"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "mermaid"
+                  ]
+                },
+                "mermaid": {
+                  "type": "string",
+                  "description": "Mermaid diagram source, without a code fence. Use exactly {\"type\":\"mermaid\",\"mermaid\":\"flowchart TD\\n  A --> B\"}."
+                }
+              },
+              "required": [
+                "type",
+                "mermaid"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "code"
+                  ]
+                },
+                "code": {
+                  "type": "string",
+                  "description": "The whole file, without a code fence."
+                },
+                "language": {
+                  "type": "string",
+                  "description": "The language as a code fence names it, e.g. \"python\" or \"tsx\"."
+                },
+                "filename": {
+                  "type": "string",
+                  "description": "Optional file name with its extension, e.g. \"server.py\"."
+                }
+              },
+              "required": [
+                "type",
+                "code",
+                "language"
+              ],
+              "additionalProperties": false
             }
           ],
-          "description": "The artifact payload. Pick the `type` that matches your content: `url` for a live site, `html` for a self-contained page, or `markdown` for rich text. For SVG illustrations and Mermaid diagrams, emit a fenced ```svg or ```mermaid code block in the regular assistant message instead — the renderer shows the source and a live preview side-by-side automatically."
+          "description": "The artifact payload. Pick the `type` that matches your content: `svg` for a picture, illustration, icon or schematic; `mermaid` for a flowchart, sequence, state, class or entity-relationship diagram, Gantt chart or mind map; `code` for a complete source file; `html` for a self-contained interactive page; `markdown` for a long document; or `url` for a live site."
         },
         "footer": {
           "type": "string",
@@ -320,8 +389,8 @@
       "additionalProperties": false
     },
     "name": "render_artifact_preview",
-    "description": "Display a visual artifact in a side panel: a hosted URL, a self-contained HTML snippet, or Markdown. Use for content worth inspecting at full size — interactive demos, long-form documents, or rich HTML mockups. For SVG illustrations and Mermaid diagrams, emit a fenced `svg` or `mermaid` code block in the regular assistant message instead. The chat shows a compact summary card; clicking it opens the full artifact in the right sidebar. To change an artifact, revise it with its artifactId rather than creating a near-copy.",
-    "promptHint": "large artifacts (markdown/html/url) opened in a side panel",
+    "description": "Display an artifact the user can open at full size, save and revise: a picture (SVG), a diagram (Mermaid), a complete code file, a self-contained HTML page, a long Markdown document, or a hosted URL. Draw every picture, illustration, schematic and diagram with this tool, never as a fenced `svg` or `mermaid` code block. Use a code artifact only for a complete file, roughly 40 lines or more, that the user will save, run or keep changing; keep shorter snippets, commands and code that illustrates a point in fenced code blocks in the reply. The chat shows a card, with the picture for SVG and Mermaid; opening it shows the full artifact. To change an artifact, revise it with its artifactId rather than creating a near-copy.",
+    "promptHint": "pictures (svg), diagrams (mermaid), complete code files, HTML pages and long documents (markdown/url) the user opens at full size; draw every picture and diagram with it, never as a code block",
     "surface": "inline"
   },
   {

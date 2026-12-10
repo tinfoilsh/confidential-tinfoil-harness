@@ -207,6 +207,15 @@ func TestValidWidgetArgumentsAreAcknowledged(t *testing.T) {
 	if model, shown := invokeWidget(t, set, engine.ToolCall{ID: "c3", Name: "render_artifact_preview", Args: extra}); model != "[rendered for the user]" || len(shown) != 1 {
 		t.Fatalf("a widget with undeclared fields read as %q and showed %q", model, shown)
 	}
+	for _, source := range []string{
+		`{"type":"svg","svg":"<svg viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>"}`,
+		`{"type":"mermaid","mermaid":"flowchart TD\n  A --> B"}`,
+		`{"type":"code","code":"print(1)","language":"python","filename":"one.py"}`,
+	} {
+		if model, _ := invokeWidget(t, set, engine.ToolCall{ID: "c4", Name: "render_artifact_preview", Args: `{"title":"Kind","source":` + source + `}`}); model != "[rendered for the user]" {
+			t.Errorf("an artifact of source %s read as %q", source, model)
+		}
+	}
 	if model, _ := invokeWidget(t, set, engine.ToolCall{ID: "c2", Name: "render_unknown", Args: `{"anything":1}`}); model != `{"error":"unknown tool"}` {
 		t.Fatalf("an unknown widget read as %q", model)
 	}

@@ -3614,7 +3614,7 @@ components:
         sourceType:
           description: The kind of source the artifact shows. A client shows one of a kind it does not know as a generic artifact.
           anyOf:
-            - {type: string, enum: [url, html, markdown]}
+            - {type: string, enum: [url, html, markdown, svg, mermaid, code]}
             - {type: string}
         createdAt: {type: string, description: "When the reply was written, as the message records it."}
 
