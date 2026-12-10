@@ -53,7 +53,9 @@ func (h *rowsHarness) resealEnded(t *testing.T, keys []auth.ContentKey, target a
 	return report
 }
 
-func TestResealSealsRowsAnOlderKeyOrNoneSealedUnderTheTarget(t *testing.T) {
+// The control plane lists and rewrites only rows it holds without a key
+// id: those older clients sealed, with the current key or an earlier one.
+func TestResealSealsRowsWithoutAKeyIDUnderTheTarget(t *testing.T) {
 	h := newRowsHarness(t)
 	ctx := context.Background()
 	old := randomKey()
@@ -66,10 +68,10 @@ func TestResealSealsRowsAnOlderKeyOrNoneSealedUnderTheTarget(t *testing.T) {
 		{"connector", "a1"}:           `{"id":"a1","auth":{"refreshToken":"token"}}`,
 	}
 	h.cp.SetBlob("profile", "profile", cpstub.Blob{ETag: 1, Body: sealLegacyV1(t, old, []byte(rows[[2]string{"profile", "profile"}]))})
-	h.cp.SetBlob("chat", "c1", cpstub.Blob{ETag: 1, KeyID: keyID(old), Body: h.sealV2(t, old, "chat", "c1", rows[[2]string{"chat", "c1"}])})
+	h.cp.SetBlob("chat", "c1", cpstub.Blob{ETag: 1, Body: sealLegacyV1(t, old, []byte(rows[[2]string{"chat", "c1"}]))})
 	h.cp.SetBlob("project", "p1", cpstub.Blob{ETag: 1, Body: sealLegacyV0(t, h.key, []byte(rows[[2]string{"project", "p1"}]))})
-	h.cp.SetBlob("project_document", "p1/d1", cpstub.Blob{ETag: 1, KeyID: keyID(old), Body: h.sealV2(t, old, "project_document", "p1/d1", rows[[2]string{"project_document", "p1/d1"}])})
-	h.cp.SetBlob("connector", "a1", cpstub.Blob{ETag: 1, KeyID: keyID(old), Body: h.sealV2(t, old, "connector", "a1", rows[[2]string{"connector", "a1"}])})
+	h.cp.SetBlob("project_document", "p1/d1", cpstub.Blob{ETag: 1, Body: sealLegacyV0(t, old, []byte(rows[[2]string{"project_document", "p1/d1"}]))})
+	h.cp.SetBlob("connector", "a1", cpstub.Blob{ETag: 1, Body: sealLegacyV1(t, old, []byte(rows[[2]string{"connector", "a1"}]))})
 	h.push(t, "chat", "c2", `{"id":"c2"}`)
 
 	keys := []auth.ContentKey{old, h.key}
@@ -162,7 +164,8 @@ func TestResealCountsARowAnotherWriterSealedUnderTheTarget(t *testing.T) {
 	h.registered(h.kid)
 	h.cp.SetBlob("chat", "c1", cpstub.Blob{ETag: 1, Body: sealLegacyV0(t, h.key, []byte(`{"id":"c1"}`))})
 	// Between the read and the reseal, another writer seals the row
-	// under the target; the reseal at the old revision is refused.
+	// under the target; the reseal at the old revision is answered as
+	// done.
 	var swapped sync.Once
 	replacement := h.sealV2(t, h.key, "chat", "c1", `{"id":"c1","v":2}`)
 	h.cp.Mu.Lock()
