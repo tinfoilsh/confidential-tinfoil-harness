@@ -98,11 +98,13 @@ func (in *messageRequest) Validate() error {
 
 // answerRequest changes the answers the user gave in a reply's questions
 // widget: each question named takes the options picked, or null to leave it
-// unanswered.
+// unanswered, and each named in written what the user wrote, or null to take
+// it back.
 type answerRequest struct {
 	messageRequest
 	ToolCallID string               `json:"toolCallId"`
 	Answers    map[string]*[]string `json:"answers"`
+	Written    map[string]*string   `json:"written"`
 }
 
 func (in *answerRequest) Validate() error {
@@ -112,8 +114,8 @@ func (in *answerRequest) Validate() error {
 	if in.ToolCallID == "" {
 		return api.Err(400, "BAD_REQUEST", "toolCallId is required")
 	}
-	if len(in.Answers) == 0 {
-		return api.Err(400, "BAD_REQUEST", "answers must name a question")
+	if len(in.Answers) == 0 && len(in.Written) == 0 {
+		return api.Err(400, "BAD_REQUEST", "answers or written must name a question")
 	}
 	return nil
 }

@@ -164,12 +164,12 @@ func TestAnswersTheWidgetDoesNotOfferAreRefused(t *testing.T) {
 }
 
 // Answers given while a reply is continued stay with it once the
-// continuation is saved.
+// continuation is saved, what the user wrote as what they picked.
 func TestAnswersGivenDuringAContinuationAreKept(t *testing.T) {
 	model, release := heldModel()
 	h, rows, key := testChatHarness(t, model)
 	t.Cleanup(release)
-	storeQuiz(rows, quizThread())
+	storeQuiz(rows, surveyThread())
 	in := continueInput(key, "chat-1")
 	in["kind"], in["messageId"] = "continue", "a1"
 	delete(in, "content")
@@ -178,13 +178,13 @@ func TestAnswersGivenDuringAContinuationAreKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
-	if w := answer(h, key, "quiz", api.Object{"q1": []any{"a"}}); w.Code != 200 {
+	if w := answerWith(h, key, api.Object{"answers": api.Object{"q3": []any{"m"}}, "written": api.Object{"q1": "By train"}}); w.Code != 200 {
 		t.Fatalf("answering during the run: HTTP %d %s", w.Code, w.Body.String())
 	}
 	release()
 	<-run.Finished
 	reply := storedChat(t, rows, key, "chat-1").Messages[1]
-	if !strings.HasSuffix(reply.Content, "partial done") || !reflect.DeepEqual(reply.Timeline[1].Answers, map[string][]string{"q1": {"a"}}) {
+	if !strings.HasSuffix(reply.Content, "partial done") || !reflect.DeepEqual(reply.Timeline[1].Answers, map[string][]string{"q3": {"m"}}) || !reflect.DeepEqual(reply.Timeline[1].Written, map[string]string{"q1": "By train"}) {
 		t.Fatalf("the continued reply was saved as %+v", reply)
 	}
 }
@@ -216,13 +216,159 @@ func TestRetriedQuestionsStartUnanswered(t *testing.T) {
 	h.models.Catalog.Get().EnabledWidgets = []string{domain.QuestionsWidget}
 	thread := quizThread()
 	call := api.Obj(api.Arr(api.Obj(api.Arr(thread["messages"])[1])["timeline"])[1])
-	call["answers"] = api.Object{"q1": []any{"a"}}
+	call["answers"], call["written"] = api.Object{"q1": []any{"a"}}, api.Object{"q2": "Fog lights"}
 	storeQuiz(rows, thread)
 	in := continueInput(key, "chat-1")
 	in["kind"], in["toolCallId"], in["widgets"] = "retryToolCall", "quiz", []any{domain.QuestionsWidget}
 	delete(in, "content")
 	finishedRun(t, h, "/v1/threads/turn", in)
-	if retried := storedChat(t, rows, key, "chat-1").Messages[1].Timeline[1]; retried.Arguments != replacement || retried.Answers != nil {
-		t.Fatalf("the retried questions were saved as %s with answers %v", retried.Arguments, retried.Answers)
+	if retried := storedChat(t, rows, key, "chat-1").Messages[1].Timeline[1]; retried.Arguments != replacement || retried.Answers != nil || retried.Written != nil {
+		t.Fatalf("the retried questions were saved as %s with answers %v and written answers %v", retried.Arguments, retried.Answers, retried.Written)
+	}
+}
+
+// surveyThread is a chat whose reply asks a single-choice question and a
+// checklist that also take a written answer, and a question that takes none.
+func surveyThread() api.Object {
+	survey := api.Object{"title": "Trip", "questions": []any{
+		api.Object{"id": "q1", "prompt": "How do you travel?", "selection": "single", "freeText": true, "options": []any{
+			api.Object{"id": "a", "label": "By car"}, api.Object{"id": "b", "label": "By plane"}}},
+		api.Object{"id": "q2", "prompt": "What do you pack?", "selection": "multiple", "freeText": true, "options": []any{
+			api.Object{"id": "x", "label": "Maps"}, api.Object{"id": "y", "label": "Snacks"}}},
+		api.Object{"id": "q3", "prompt": "Window or aisle?", "selection": "single", "options": []any{
+			api.Object{"id": "m", "label": "Window"}, api.Object{"id": "n", "label": "Aisle"}}},
+	}}
+	thread := quizThread()
+	api.Obj(api.Arr(api.Obj(api.Arr(thread["messages"])[1])["timeline"])[1])["arguments"] = string(api.Raw(survey))
+	return thread
+}
+
+// answerWith saves picks and written answers to the stored chat's questions
+// as alice.
+func answerWith(h *harness, key auth.ContentKey, answers api.Object) *httptest.ResponseRecorder {
+	in := api.Object{"key": keyBase64(key), "threadId": "chat-1", "messageId": "a1", "toolCallId": "quiz"}
+	for member, value := range answers {
+		in[member] = value
+	}
+	return postRoute(h, "/v1/threads/messages/answer", in, "alice")
+}
+
+// What the user writes in answer to a question that takes it is saved as
+// their picks are, as the session announces, and reaches the model with
+// them. A single-choice question holds an option or a written answer, the
+// one given last, and a checklist both. A written answer that changed is
+// sent again, and a message keeps what it sent.
+func TestWrittenAnswersReachTheModelBesideThePicks(t *testing.T) {
+	var prompt string
+	h, rows, key := testChatHarness(t, capturePrompt(&prompt))
+	storeQuiz(rows, surveyThread())
+	if features := api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))["features"]); features["writtenAnswers"] != true {
+		t.Fatalf("the session offers %v", features)
+	}
+	saved := func() (map[string][]string, map[string]string) {
+		t.Helper()
+		block := storedChat(t, rows, key, "chat-1").Messages[1].Timeline[1]
+		return block.Answers, block.Written
+	}
+	for _, step := range []struct {
+		change  api.Object
+		picks   map[string][]string
+		written map[string]string
+	}{
+		{api.Object{"answers": api.Object{"q1": []any{"a"}, "q2": []any{"x"}}}, map[string][]string{"q1": {"a"}, "q2": {"x"}}, nil},
+		{api.Object{"written": api.Object{"q1": "By train", "q2": "and a tent"}}, map[string][]string{"q2": {"x"}}, map[string]string{"q1": "By train", "q2": "and a tent"}},
+		{api.Object{"answers": api.Object{"q1": []any{"b"}}}, map[string][]string{"q1": {"b"}, "q2": {"x"}}, map[string]string{"q2": "and a tent"}},
+		{api.Object{"written": api.Object{"q1": "By train"}, "answers": api.Object{"q2": []any{"y", "x"}}}, map[string][]string{"q2": {"x", "y"}}, map[string]string{"q1": "By train", "q2": "and a tent"}},
+	} {
+		if w := answerWith(h, key, step.change); w.Code != 200 {
+			t.Fatalf("answering %v: HTTP %d %s", step.change, w.Code, w.Body.String())
+		}
+		if picks, written := saved(); !reflect.DeepEqual(picks, step.picks) || !reflect.DeepEqual(written, step.written) {
+			t.Fatalf("answering %v left the picks %v and the written answers %v", step.change, picks, written)
+		}
+	}
+	lastQuestion := func() string {
+		t.Helper()
+		var sent struct {
+			Messages []struct {
+				Content any `json:"content"`
+			} `json:"messages"`
+		}
+		json.Unmarshal([]byte(prompt), &sent)
+		if len(sent.Messages) < 2 {
+			t.Fatalf("the model was asked %s", prompt)
+		}
+		text, _ := sent.Messages[len(sent.Messages)-2].Content.(string)
+		return withoutSent(text)
+	}
+	answers := "<question_answers>\nThe user's answers to the questions of render_questions call quiz (Trip):\n1. How do you travel?\nWritten answer: By train\n2. What do you pack?\nAnswer: [x] Maps; [y] Snacks\nWritten answer: and a tent\n3. Window or aisle?\nAnswer: (not answered)\n</question_answers>"
+	submit := continueInput(key, "chat-1")
+	delete(submit, "content")
+	finishedRun(t, h, "/v1/threads/turn", submit)
+	if got := lastQuestion(); got != answers {
+		t.Fatalf("written answers read as %q", got)
+	}
+	next := continueInput(key, "chat-1")
+	next["content"] = "what next?"
+	finishedRun(t, h, "/v1/threads/turn", next)
+	if got := lastQuestion(); got != "what next?" {
+		t.Fatalf("written answers that did not change were sent again: %q", got)
+	}
+	if w := answerWith(h, key, api.Object{"written": api.Object{"q2": "and a stove"}}); w.Code != 200 {
+		t.Fatalf("writing another answer: HTTP %d %s", w.Code, w.Body.String())
+	}
+	again := continueInput(key, "chat-1")
+	again["content"] = "plan it"
+	finishedRun(t, h, "/v1/threads/turn", again)
+	want := strings.Replace(answers, "and a tent", "and a stove", 1) + "\n\nplan it"
+	if got := lastQuestion(); got != want {
+		t.Fatalf("a changed written answer was sent as %q, want %q", got, want)
+	}
+	stored := storedChat(t, rows, key, "chat-1")
+	if first, latest := stored.Messages[2].Answers, stored.Messages[6].Answers; len(first) != 1 || len(latest) != 1 ||
+		first[0].Questions[0].Written != "By train" || !first[0].Questions[0].Answered || len(first[0].Questions[0].Selected) != 0 ||
+		first[0].Questions[1].Written != "and a tent" || latest[0].Questions[1].Written != "and a stove" || len(latest[0].Questions[1].Selected) != 2 || first[0].Questions[2].Answered {
+		t.Fatalf("the questions keep the answers %+v and %+v", first, latest)
+	}
+	if w := answerWith(h, key, api.Object{"written": api.Object{"q1": nil, "q2": nil}}); w.Code != 200 {
+		t.Fatalf("taking back what was written: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if picks, written := saved(); !reflect.DeepEqual(picks, map[string][]string{"q2": {"x", "y"}}) || written != nil {
+		t.Fatalf("taking back what was written left the picks %v and the written answers %v", picks, written)
+	}
+}
+
+// A written answer the widget cannot take is refused and leaves the answers
+// saved before it: one to a question that takes none or is not asked, one
+// that says nothing or runs past the limit, counted in characters, and one
+// sent beside a pick for the same single-choice question.
+func TestWrittenAnswersTheWidgetDoesNotTakeAreRefused(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	storeQuiz(rows, surveyThread())
+	longest := strings.Repeat("é", domain.MaxWrittenAnswer)
+	if w := answerWith(h, key, api.Object{"answers": api.Object{"q3": []any{"m"}}, "written": api.Object{"q2": longest}}); w.Code != 200 {
+		t.Fatalf("answering: HTTP %d %s", w.Code, w.Body.String())
+	}
+	for _, tc := range []struct {
+		name   string
+		change api.Object
+		code   string
+	}{
+		{"a question that takes no written answer", api.Object{"written": api.Object{"q3": "Either"}}, "REVISION_CONFLICT"},
+		{"a question the widget does not ask", api.Object{"written": api.Object{"q9": "Either"}}, "REVISION_CONFLICT"},
+		{"white space", api.Object{"written": api.Object{"q1": " \n\t"}}, "BAD_REQUEST"},
+		{"a character past the limit", api.Object{"written": api.Object{"q1": longest + "é"}}, "BAD_REQUEST"},
+		{"an option and a written answer for a single choice", api.Object{"answers": api.Object{"q1": []any{"a"}}, "written": api.Object{"q1": "By train"}}, "BAD_REQUEST"},
+		{"a refused answer beside one that would be saved", api.Object{"answers": api.Object{"q1": []any{"a"}}, "written": api.Object{"q3": "Either"}}, "REVISION_CONFLICT"},
+		{"no question named", api.Object{"answers": api.Object{}, "written": api.Object{}}, "BAD_REQUEST"},
+	} {
+		w := answerWith(h, key, tc.change)
+		if code := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])["code"]; w.Code == 200 || code != tc.code {
+			t.Errorf("%s: HTTP %d %s", tc.name, w.Code, w.Body.String())
+		}
+	}
+	block := storedChat(t, rows, key, "chat-1").Messages[1].Timeline[1]
+	if !reflect.DeepEqual(block.Answers, map[string][]string{"q3": {"m"}}) || !reflect.DeepEqual(block.Written, map[string]string{"q2": longest}) {
+		t.Fatalf("a refused answer left the picks %v and the written answers %v", block.Answers, block.Written)
 	}
 }

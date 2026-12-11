@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 )
@@ -19,6 +20,10 @@ const QuestionsShown = "The questions are shown to the user, who answers them in
 // SingleSelection is how a question that takes one option says so.
 const SingleSelection = "single"
 
+// MaxWrittenAnswer bounds what the user writes in answer to one question, in
+// Unicode code points.
+const MaxWrittenAnswer = 2000
+
 // questions are a questions widget's arguments.
 type questions struct {
 	Title     string     `json:"title"`
@@ -30,6 +35,10 @@ type question struct {
 	Prompt    string           `json:"prompt"`
 	Selection string           `json:"selection"`
 	Options   []QuestionOption `json:"options"`
+	// FreeText is whether the user may write an answer of their own: in
+	// place of an option of a single-choice question, or beside those picked
+	// of any other.
+	FreeText bool `json:"freeText"`
 }
 
 // QuestionOption is one answer a question offers.
@@ -97,10 +106,28 @@ func (q *question) picked(ids []string) ([]string, error) {
 	return chosen, nil
 }
 
+// writes is what the user wrote in answer to the question, or why it cannot
+// be its answer.
+func (q *question) writes(text string) (string, error) {
+	if !q.FreeText {
+		return "", api.Err(409, "REVISION_CONFLICT", "The question no longer takes a written answer")
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", api.Err(400, "BAD_REQUEST", "A written answer says something")
+	}
+	if utf8.RuneCountInString(text) > MaxWrittenAnswer {
+		return "", api.Err(400, "BAD_REQUEST", fmt.Sprintf("A written answer is at most %d characters", MaxWrittenAnswer))
+	}
+	return text, nil
+}
+
 // AnswerQuestions changes the answers the user gave in a questions widget of
-// a reply: each question named takes the options picked, or none to leave it
-// unanswered. Questions not named keep their answers.
-func AnswerQuestions(m *Message, callID string, changes map[string]*[]string) error {
+// a reply: each question named in changes takes the options picked, or none
+// to forget its picks, and each named in written takes what the user wrote,
+// or none to forget that. A question with neither is unanswered. A
+// single-choice question holds an option or a written answer, so giving it
+// one removes the other. Questions not named keep their answers.
+func AnswerQuestions(m *Message, callID string, changes map[string]*[]string, written map[string]*string) error {
 	// Only a reply's widgets are read for the answers the next message sends.
 	if m.Role != "assistant" {
 		return api.Err(400, "BAD_REQUEST", "Only a reply takes answers")
@@ -117,28 +144,65 @@ func AnswerQuestions(m *Message, callID string, changes map[string]*[]string) er
 	if !ok {
 		return api.Err(400, "BAD_REQUEST", "The widget's questions cannot be answered")
 	}
-	answers := maps.Clone(block.Answers)
+	answers, texts := maps.Clone(block.Answers), maps.Clone(block.Written)
 	if answers == nil {
 		answers = map[string][]string{}
 	}
-	for id, ids := range changes {
+	if texts == nil {
+		texts = map[string]string{}
+	}
+	questionOf := func(id string) (*question, error) {
 		at := slices.IndexFunc(asked.Questions, func(q question) bool { return q.ID == id })
 		if at < 0 {
-			return api.Err(409, "REVISION_CONFLICT", "The widget no longer asks that question")
+			return nil, api.Err(409, "REVISION_CONFLICT", "The widget no longer asks that question")
+		}
+		return &asked.Questions[at], nil
+	}
+	for id, ids := range changes {
+		q, err := questionOf(id)
+		if err != nil {
+			return err
 		}
 		if ids == nil {
 			delete(answers, id)
 			continue
 		}
-		chosen, err := asked.Questions[at].picked(*ids)
+		chosen, err := q.picked(*ids)
 		if err != nil {
 			return err
 		}
+		if q.Selection == SingleSelection {
+			if text := written[id]; text != nil {
+				return api.Err(400, "BAD_REQUEST", "A single-choice question takes an option or a written answer")
+			}
+			delete(texts, id)
+		}
 		answers[id] = chosen
 	}
-	block.Answers = answers
+	for id, text := range written {
+		q, err := questionOf(id)
+		if err != nil {
+			return err
+		}
+		if text == nil {
+			delete(texts, id)
+			continue
+		}
+		wrote, err := q.writes(*text)
+		if err != nil {
+			return err
+		}
+		if q.Selection == SingleSelection {
+			delete(answers, id)
+		}
+		texts[id] = wrote
+	}
+	block.Answers, block.Written = answers, texts
 	if len(answers) == 0 {
 		block.Answers = nil
+	}
+	if len(texts) == 0 {
+		block.Written = nil
 	}
 	return nil
 }
@@ -152,13 +216,15 @@ type WidgetAnswers struct {
 	Questions  []AnsweredQuestion `json:"questions"`
 }
 
-// AnsweredQuestion is a question and the options picked for it. An answered
-// question may have none picked, as a checklist with nothing ticked.
+// AnsweredQuestion is a question, the options picked for it and what the
+// user wrote in answer to it. An answered question may have none picked, as
+// a checklist with nothing ticked.
 type AnsweredQuestion struct {
 	ID       string           `json:"id"`
 	Prompt   string           `json:"prompt"`
 	Answered bool             `json:"answered"`
 	Selected []QuestionOption `json:"selected"`
+	Written  string           `json:"written,omitempty"`
 }
 
 // answersOf is what a questions widget's call holds answered now.
@@ -176,34 +242,49 @@ func answersOf(b *Block) (WidgetAnswers, bool) {
 				item.Selected = append(item.Selected, o)
 			}
 		}
+		if text := b.Written[q.ID]; text != "" {
+			item.Answered, item.Written = true, text
+		}
 		answers.Questions = append(answers.Questions, item)
 	}
 	return answers, true
 }
 
-// picks are the options picked for each answered question, by its id.
-func (w *WidgetAnswers) picks() map[string][]string {
-	picks := map[string][]string{}
+// answer is what one question was answered with: the options picked, by
+// their ids, and what the user wrote.
+type answer struct {
+	picked  []string
+	written string
+}
+
+func (a answer) equal(other answer) bool {
+	return slices.Equal(a.picked, other.picked) && a.written == other.written
+}
+
+// given is what each answered question was answered with, by its id.
+func (w *WidgetAnswers) given() map[string]answer {
+	given := map[string]answer{}
 	for _, q := range w.Questions {
 		if !q.Answered {
 			continue
 		}
-		picks[q.ID] = []string{}
+		a := answer{picked: []string{}, written: q.Written}
 		for _, o := range q.Selected {
-			picks[q.ID] = append(picks[q.ID], o.ID)
+			a.picked = append(a.picked, o.ID)
 		}
+		given[q.ID] = a
 	}
-	return picks
+	return given
 }
 
 // PendingAnswers are the answers a new message after messages sends: those
 // of each questions widget whose answers changed since a message last sent
 // them, or that no message has sent yet.
 func PendingAnswers(messages []Message) []WidgetAnswers {
-	sent := map[string]map[string][]string{}
+	sent := map[string]map[string]answer{}
 	for _, m := range messages {
 		for _, answers := range m.Answers {
-			sent[answers.ToolCallID] = answers.picks()
+			sent[answers.ToolCallID] = answers.given()
 		}
 	}
 	var pending []WidgetAnswers
@@ -213,7 +294,7 @@ func PendingAnswers(messages []Message) []WidgetAnswers {
 		}
 		for j := range messages[i].Timeline {
 			current, ok := answersOf(&messages[i].Timeline[j])
-			if !ok || maps.EqualFunc(current.picks(), sent[current.ToolCallID], slices.Equal) {
+			if !ok || maps.EqualFunc(current.given(), sent[current.ToolCallID], answer.equal) {
 				continue
 			}
 			pending = append(pending, current)
@@ -225,10 +306,10 @@ func PendingAnswers(messages []Message) []WidgetAnswers {
 // KeepAnswers gives the questions widgets of a reply the answers another
 // copy of it holds, as a continued reply takes those given while it ran.
 func (m *Message) KeepAnswers(from *Message) {
-	given := map[string]map[string][]string{}
-	for _, b := range from.Timeline {
+	given := map[string]*Block{}
+	for i, b := range from.Timeline {
 		if b.Type == "tool_call" && b.Name == QuestionsWidget {
-			given[b.CallID()] = b.Answers
+			given[b.CallID()] = &from.Timeline[i]
 		}
 	}
 	if len(given) == 0 {
@@ -237,8 +318,8 @@ func (m *Message) KeepAnswers(from *Message) {
 	m.Timeline = clonedSlice(m.Timeline)
 	for i := range m.Timeline {
 		b := &m.Timeline[i]
-		if answers, ok := given[b.CallID()]; ok && b.Type == "tool_call" && b.Name == QuestionsWidget {
-			b.Answers = answers
+		if answered, ok := given[b.CallID()]; ok && b.Type == "tool_call" && b.Name == QuestionsWidget {
+			b.Answers, b.Written = answered.Answers, answered.Written
 		}
 	}
 }
@@ -267,7 +348,14 @@ func AnswersPrompt(answers []WidgetAnswers) string {
 			case len(labels) == 0:
 				answer = "(none selected)"
 			}
-			fmt.Fprintf(&b, "\n%d. %s\nAnswer: %s", i+1, q.Prompt, answer)
+			fmt.Fprintf(&b, "\n%d. %s", i+1, q.Prompt)
+			// What the user wrote stands alone where they picked nothing.
+			if q.Written == "" || len(labels) > 0 {
+				fmt.Fprintf(&b, "\nAnswer: %s", answer)
+			}
+			if q.Written != "" {
+				fmt.Fprintf(&b, "\nWritten answer: %s", q.Written)
+			}
 		}
 	}
 	b.WriteString("\n</question_answers>")
