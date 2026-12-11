@@ -2282,6 +2282,41 @@ func TestAModelChunkOverAMebibyteIsRead(t *testing.T) {
 	}
 }
 
+func TestAModelTurnThatWritesNothingIsAskedOnceMoreThenFails(t *testing.T) {
+	for _, recovers := range []bool{true, false} {
+		t.Run(strconv.FormatBool(recovers), func(t *testing.T) {
+			var turns atomic.Int32
+			h, _, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+				if turns.Add(1) == 2 && recovers {
+					io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"second try\"}}]}\n\ndata: [DONE]\n\n")
+					return
+				}
+				// Tokens spent, nothing written: no text and no call.
+				io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":42,\"total_tokens\":51}}\n\ndata: [DONE]\n\n")
+			})
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", sendInput(key), "alice"))
+			last := events[len(events)-1]
+			if recovers {
+				// The second attempt's answer reaches the client.
+				var text string
+				for _, e := range events {
+					if delta, ok := e.Delta.(string); ok && e.Type == "TEXT_MESSAGE_CHUNK" {
+						text += delta
+					}
+				}
+				if last.Type != "RUN_FINISHED" || text != "second try" {
+					t.Fatalf("the retried turn ended with %+v after the text %q", last, text)
+				}
+			} else if last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry {
+				t.Fatalf("the empty turn ended the run with %+v", last)
+			}
+			if turns.Load() != 2 {
+				t.Fatalf("the model was asked %d times", turns.Load())
+			}
+		})
+	}
+}
+
 func TestToolCapEndsWithOneTurnWithoutTools(t *testing.T) {
 	for _, obeys := range []bool{true, false} {
 		t.Run(strconv.FormatBool(obeys), func(t *testing.T) {

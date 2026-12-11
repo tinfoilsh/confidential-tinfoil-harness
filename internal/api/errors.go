@@ -56,6 +56,7 @@ var Actions = map[string]string{
 	"CONNECTOR_UNSUPPORTED":    ActionStop,
 	"CONTEXT_TOO_LARGE":        ActionRevise,
 	"CREDENTIAL_REQUIRED":      ActionReauthenticate,
+	"EMPTY_REPLY":              ActionRetry,
 	"IMPORT_INVALID":           ActionRevise,
 	"IMPORT_TOO_LARGE":         ActionRevise,
 	"KEY_MISMATCH":             ActionUnlock,

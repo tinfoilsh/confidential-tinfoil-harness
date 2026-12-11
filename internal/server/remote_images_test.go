@@ -108,7 +108,11 @@ func TestImageRequestsTakeNoSlotWhileTheyArrive(t *testing.T) {
 // gives back its slot.
 func TestImageRequestsAndAnswersHaveDeadlines(t *testing.T) {
 	read, write := attach.ImageRequestRead, attach.ImageResponseWrite
-	attach.ImageRequestRead, attach.ImageResponseWrite = 200*time.Millisecond, 200*time.Millisecond
+	// The answer's deadline starts before it is written: a busy machine
+	// (the race detector) can stall that long, and the answer is then cut
+	// off before its first byte. A second still ends an unread answer well
+	// within the wait below.
+	attach.ImageRequestRead, attach.ImageResponseWrite = 200*time.Millisecond, time.Second
 	t.Cleanup(func() { attach.ImageRequestRead, attach.ImageResponseWrite = read, write })
 	h, _, _ := testChatHarness(t, nil)
 	const slow, large = "https://slow.example/photo.png", "https://large.example/photo.png"
