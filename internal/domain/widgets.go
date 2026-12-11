@@ -342,7 +342,7 @@ func ReplaceWidget(t *Thread, messageID, callID, expected string, replacement Re
 				return api.Err(409, "REVISION_CONFLICT", "The widget changed during its retry")
 			}
 			// Answers belong to the questions the user was shown.
-			block.Arguments, block.Result, block.Answers = replacement.Arguments, replacement.Result, nil
+			block.Arguments, block.Result, block.Answers, block.Written = replacement.Arguments, replacement.Result, nil, nil
 			return nil
 		}
 	}

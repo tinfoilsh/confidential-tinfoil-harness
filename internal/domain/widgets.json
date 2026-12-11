@@ -1094,6 +1094,10 @@
                 },
                 "minItems": 1,
                 "maxItems": 20
+              },
+              "freeText": {
+                "type": "boolean",
+                "description": "`true` to also give the user a field to write an answer of their own, in place of an option of a `single` question or beside the options of a `multiple` one. Set it when the options may not cover what the user would answer, as when you ask what they want or need; leave it out of a quiz"
               }
             },
             "required": [
@@ -1115,8 +1119,8 @@
       "additionalProperties": false
     },
     "name": "render_questions",
-    "description": "Show multiple-choice questions the user answers in place: a quiz, a questionnaire, a poll, or a checklist to tick off. Put every question you are asking in one call. The user's selections are saved as they pick them and reach you with their next message, so do not reveal the correct answers or assume the user's choices in the same reply. When the answers arrive, respond to them, for example by grading a quiz.",
-    "promptHint": "multiple-choice questions or a checklist the user answers in place, such as a quiz; use it whenever you ask the user to pick among options instead of listing the choices in markdown, and their selections reach you with their next message",
+    "description": "Show multiple-choice questions the user answers in place: a quiz, a questionnaire, a poll, a checklist to tick off, or what you need to know before you go on. Put every question you are asking in one call. A question with `freeText` also takes an answer the user writes themselves. The user's selections and what they wrote are saved as they answer and reach you with their next message, so do not reveal the correct answers or assume the user's choices in the same reply. When the answers arrive, respond to them, for example by grading a quiz.",
+    "promptHint": "multiple-choice questions or a checklist the user answers in place, such as a quiz; use it whenever you ask the user to pick among options instead of listing the choices in markdown, with freeText on a question whose options may not cover their answer so that they can write their own, and their answers reach you with their next message",
     "surface": "inline"
   }
 ]

@@ -143,6 +143,10 @@ type Block struct {
 	// question id. A question absent from them is unanswered. They are
 	// replaced whole, never changed in place, so copies of a block share them.
 	Answers map[string][]string `json:"answers,omitempty"`
+	// Written is what the user wrote in answer to a questions widget's
+	// questions that take a written answer, by question id. It is replaced
+	// whole, as Answers are.
+	Written map[string]string `json:"written,omitempty"`
 	// InvalidArguments marks a widget call whose arguments the widget's
 	// current declaration refuses, so its client offers to regenerate them.
 	// It is worked out again for whatever clients are sent, never taken
