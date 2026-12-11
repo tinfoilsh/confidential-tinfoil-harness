@@ -2064,6 +2064,7 @@ components:
             - CONNECTOR_UNSUPPORTED
             - CONTEXT_TOO_LARGE
             - CREDENTIAL_REQUIRED
+            - EMPTY_REPLY
             - IMPORT_INVALID
             - IMPORT_TOO_LARGE
             - KEY_MISMATCH

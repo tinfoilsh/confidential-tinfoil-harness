@@ -84,6 +84,10 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
+	// A run whose first model turn writes nothing, neither text nor a call,
+	// is asked once more, then fails: a run that finished without a reply
+	// would read as answered.
+	emptyTurns := 0
 	for turn := 1; ; turn++ {
 		// Past the cap the model answers from what it has, with no tools to call.
 		// A browser turn has no cap: it works until its task is done, the user
@@ -117,7 +121,13 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			return err
 		}
 		if len(calls) == 0 {
-			return nil
+			if strings.TrimSpace(answer) != "" || turn > 1+emptyTurns || wasCutOff(out) {
+				return nil
+			}
+			if emptyTurns++; emptyTurns > 1 {
+				return errEmptyReply()
+			}
+			continue
 		}
 		if capped {
 			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
@@ -134,6 +144,17 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			return err
 		}
 	}
+}
+
+// wasCutOff is whether the last model turn filled the room its window left.
+func wasCutOff(out *Stream) bool {
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	return out.truncated
+}
+
+func errEmptyReply() error {
+	return api.Err(502, "EMPTY_REPLY", "The model returned no answer")
 }
 
 // runCaller is who a run's model turns are asked for: the caller whose key
