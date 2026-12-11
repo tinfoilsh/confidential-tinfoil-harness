@@ -452,3 +452,63 @@ func TestAlwaysNotifyIsKeptWithTheProfile(t *testing.T) {
 		}
 	}
 }
+
+// The prompt cache secret follows the account, as the session announces to a
+// signed-in caller, so that the account's clients send the same one. Only a
+// client draws it: an account whose clients saved none has none, and the
+// session offers no default. One of the form a turn takes is kept and read
+// back, the one last saved standing, and any other is refused.
+func TestThePromptCacheSecretIsKeptWithTheProfile(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	session := func(user string) api.Object {
+		t.Helper()
+		return api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, user).Body.Bytes()))
+	}
+	if offered := func(user string) bool { return api.Obj(session(user)["features"])["promptCacheSecret"] == true }; !offered("alice") || offered("") {
+		t.Fatalf("keeping the secret offered to alice: %v, and to a signed-out caller: %v", offered("alice"), offered(""))
+	}
+	secret := func() any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))["promptCacheSecret"]
+	}
+	save := func(value any) int {
+		return postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"promptCacheSecret": value}}, "alice").Code
+	}
+	if _, defaulted := api.Obj(session("alice")["profileDefaults"])["promptCacheSecret"]; defaulted || secret() != nil {
+		t.Fatalf("an account whose clients saved no secret reads %v, with a default offered: %v", secret(), defaulted)
+	}
+	first, second := strings.Repeat("0a", 32), strings.Repeat("f1", 32)
+	if code := save(first); code != 200 || secret() != first {
+		t.Fatalf("saving a secret: HTTP %d, then read %v", code, secret())
+	}
+	for _, refused := range []any{"", first[:62], first + "0a", strings.ToUpper(second), strings.Repeat("g", 64), 7} {
+		if code := save(refused); code != 400 || secret() != first {
+			t.Fatalf("saving %v: HTTP %d, then read %v", refused, code, secret())
+		}
+	}
+	if code := save(second); code != 200 || secret() != second {
+		t.Fatalf("saving another secret: HTTP %d, then read %v", code, secret())
+	}
+}
+
+// A device's settings merge into the account's with the account's prompt
+// cache secret kept, even where the device says it changed its own: the
+// account's other clients go on sending it. An account without one takes the
+// device's.
+func TestAnAccountKeepsItsPromptCacheSecretOverAMergingDevices(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	merge := func(device string) any {
+		t.Helper()
+		return profileOf(t, postRoute(h, "/v1/profile/merge", api.Object{"key": keyBase64(key), "profile": api.Object{"promptCacheSecret": device, "nickname": "Al"}, "changedFields": []string{"promptCacheSecret", "nickname"}}, "alice"))["promptCacheSecret"]
+	}
+	device, other := strings.Repeat("0a", 32), strings.Repeat("f1", 32)
+	if got := merge(device); got != device {
+		t.Fatalf("an account without a secret merged a device's as %v", got)
+	}
+	if got := merge(other); got != device {
+		t.Fatalf("an account with a secret merged another device's as %v", got)
+	}
+	if got := profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice")); got["promptCacheSecret"] != device || got["nickname"] != "Al" {
+		t.Fatalf("after the merges the account reads %v", got)
+	}
+}
