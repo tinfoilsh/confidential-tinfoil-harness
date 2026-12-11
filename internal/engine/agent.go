@@ -32,7 +32,8 @@ const (
 	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
 	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
 	// ClearedResult is what the model reads in place of a tool result it
-	// already answered, once the run's exchange outgrows the window.
+	// already answered, once the run's exchange outgrows the window, and in
+	// place of a page an earlier reply observed.
 	ClearedResult = "[This result was cleared to make room in the context window. Call the tool again if you need it.]"
 
 	// lengthFinish is the finish reason of a model turn that filled the room

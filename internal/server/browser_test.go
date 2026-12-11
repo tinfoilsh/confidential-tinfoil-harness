@@ -264,6 +264,49 @@ func TestBrowserTurnTakesAsManyActionsAsItsTaskNeeds(t *testing.T) {
 	}
 }
 
+// A later turn of a chat does not read again the pages an earlier reply
+// observed: the reply's browser actions are replayed, a page with
+// ClearedResult in its place, and a result no longer than that as it was.
+func TestALaterTurnDoesNotReadThePagesAnEarlierReplyObserved(t *testing.T) {
+	sent := make(chan []any, 2)
+	h, _, _ := testChatHarness(t, toolRounds(sent,
+		toolCallChunk(0, "read", domain.BrowserTool, `{"action":"read","interactive":true}`),
+		toolCallChunk(0, "close", domain.BrowserTool, `{"action":"close","tabId":12}`),
+	))
+	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Log.Frames.Detach()
+	page := `e1:heading "Tide tables"` + "\n" + filler(10)
+	for index, result := range []string{page, "Closed tab 12."} {
+		if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, awaitBrowser(t, run.Log, index+1), result), "alice"); w.Code != 200 {
+			t.Fatalf("result %d refused: %s", index+1, w.Body)
+		}
+	}
+	awaitFrame(t, run.Log, "RUN_FINISHED")
+	<-run.Finished
+	if during := <-sent; toolMessage(during, "read") != page {
+		t.Fatalf("the run that observed the page was sent %s", api.Raw(during))
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": run.Thread.ID, "runId": run.Log.ID}, "alice"))
+	thread := api.Obj(api.Obj(api.Parsed(events[len(events)-1].Metadata))["thread"])
+	finishedRun(t, h, "/v1/threads/turn", localInput(run.Thread.ID, thread))
+	later := <-sent
+	called := map[string]any{}
+	for _, m := range later {
+		for _, call := range api.Arr(api.Obj(m)["tool_calls"]) {
+			called[api.Str(api.Obj(call)["id"])] = api.Obj(api.Obj(call)["function"])["arguments"]
+		}
+	}
+	if called["read"] != `{"action":"read","interactive":true}` || toolMessage(later, "read") != engine.ClearedResult {
+		t.Fatalf("the later turn was sent the page the reply observed as %s", api.Raw(later))
+	}
+	if called["close"] != `{"action":"close","tabId":12}` || toolMessage(later, "close") != `{"text":"Closed tab 12."}` {
+		t.Fatalf("the later turn was sent the reply's short result as %s", api.Raw(later))
+	}
+}
+
 func TestOnlyAResponsesFirstBrowserActionRunsOrIsShown(t *testing.T) {
 	// A response that opens more calls than one may.
 	var flood strings.Builder

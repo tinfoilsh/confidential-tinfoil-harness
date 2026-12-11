@@ -425,12 +425,19 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 			if note, ok := drawn[drawing{message.ID, id}]; ok {
 				result = note
 			} else if block.Result != nil && !strings.HasPrefix(block.Name, "render_") {
-				// Results are replayed as the harness has always written them.
+				// Results are replayed as the harness has always written them,
+				// but for a page a browser action observed: it says little
+				// once the page has changed, and every later turn of the chat
+				// would read it again. A result no longer than ClearedResult,
+				// such as an error, is kept.
 				value := api.Parsed(block.Result)
 				if text, ok := value.(string); ok {
 					result = text
 				} else {
 					result = string(api.Raw(value))
+				}
+				if block.Name == domain.BrowserTool && len(result) > len(ClearedResult) {
+					result = ClearedResult
 				}
 			}
 			results = append(results, answered(id, result))
