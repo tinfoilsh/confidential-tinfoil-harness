@@ -2295,7 +2295,19 @@ func TestAModelTurnThatWritesNothingIsAskedOnceMoreThenFails(t *testing.T) {
 				io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":42,\"total_tokens\":51}}\n\ndata: [DONE]\n\n")
 			})
 			events := eventsIn(t, postRoute(h, "/v1/threads/turn", sendInput(key), "alice"))
-			if last := events[len(events)-1]; recovers && last.Type != "RUN_FINISHED" || !recovers && (last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY") {
+			last := events[len(events)-1]
+			if recovers {
+				// The second attempt's answer reaches the client.
+				var text string
+				for _, e := range events {
+					if delta, ok := e.Delta.(string); ok && e.Type == "TEXT_MESSAGE_CHUNK" {
+						text += delta
+					}
+				}
+				if last.Type != "RUN_FINISHED" || text != "second try" {
+					t.Fatalf("the retried turn ended with %+v after the text %q", last, text)
+				}
+			} else if last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry {
 				t.Fatalf("the empty turn ended the run with %+v", last)
 			}
 			if turns.Load() != 2 {
