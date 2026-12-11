@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -42,6 +43,7 @@ type Profile struct {
 	EnterToNewlineEnabled            *bool           `json:"enterToNewlineEnabled,omitempty"`
 	AlwaysNotifyEnabled              *bool           `json:"alwaysNotifyEnabled,omitempty"`
 	ReadAloudSpeed                   *float64        `json:"readAloudSpeed,omitempty"`
+	PromptCacheSecret                *string         `json:"promptCacheSecret,omitempty"`
 	HasSeenOnboarding                *bool           `json:"hasSeenOnboarding,omitempty"`
 	HasSeenWebSearchIntro            *bool           `json:"hasSeenWebSearchIntro,omitempty"`
 	Dismissed                        map[string]bool `json:"dismissed,omitzero"`
@@ -251,9 +253,14 @@ const (
 	VoiceSpeed     = 1
 )
 
+// CacheSecretPattern is the form of a prompt cache secret: 256 random bits,
+// hex encoded.
+var CacheSecretPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 // DefaultProfile holds the value of every profile field a profile leaves
 // unset. An empty default prompt preset is none. Thinking has no default:
-// left unset, it follows each model's own.
+// left unset, it follows each model's own. Nor has the prompt cache secret,
+// which only a client draws.
 func DefaultProfile() Profile {
 	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Accent: new(defaultAccent), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
 		IsUsingPersonalization: new(true), IsUsingCustomPrompt: new(false), CustomSystemPrompt: new(""), CustomPromptPresets: []CustomPreset{}, FavoritePromptPresetIDs: []string{}, DefaultPromptPresetID: new(""),
@@ -301,6 +308,10 @@ func (p *Profile) dropInvalid() *api.Error {
 		refuse("Invalid readAloudSpeed")
 		p.ReadAloudSpeed = nil
 	}
+	if p.PromptCacheSecret != nil && !CacheSecretPattern.MatchString(*p.PromptCacheSecret) {
+		refuse("Invalid promptCacheSecret")
+		p.PromptCacheSecret = nil
+	}
 	if len(p.Traits) > maxProfileList {
 		refuse("traits has too many entries")
 		p.Traits = nil
@@ -334,6 +345,8 @@ func (p *Profile) Apply(patch Profile) {
 
 // MergeDeviceProfile imports missing settings and prompts, with explicit
 // device edits taking precedence. Conflicting prompt text gets its own copy.
+// The account's prompt cache secret is kept over the device's, so that its
+// other devices go on sharing it.
 func MergeDeviceProfile(remote, local Profile, changed []string) Profile {
 	merged := local
 	merged.Apply(remote)
@@ -346,6 +359,9 @@ func MergeDeviceProfile(remote, local Profile, changed []string) Profile {
 		if slices.Contains(changed, name) && !from.Field(i).IsZero() {
 			to.Field(i).Set(from.Field(i))
 		}
+	}
+	if remote.PromptCacheSecret != nil {
+		merged.PromptCacheSecret = remote.PromptCacheSecret
 	}
 	presets := slices.Clone(remote.CustomPromptPresets)
 	remapped := map[string]string{}

@@ -117,8 +117,6 @@ type turnOptions struct {
 	CacheSecret string `json:"cacheSecret,omitempty"`
 }
 
-var cacheSecretPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
-
 var (
 	turnKinds = []string{"send", "edit", "regenerate", "continue", "retryToolCall", "ask", "retry", "compact"}
 	// researchKinds are the turns that answer a question anew, which a
@@ -143,7 +141,7 @@ func (in *TurnRequest) Validate() error {
 	if in.Ephemeral && in.Kind != "ask" {
 		return api.Err(400, "BAD_REQUEST", "Temporary chats are kept on the device")
 	}
-	if secret := in.Options.CacheSecret; secret != "" && !cacheSecretPattern.MatchString(secret) {
+	if secret := in.Options.CacheSecret; secret != "" && !domain.CacheSecretPattern.MatchString(secret) {
 		return api.Err(400, "BAD_REQUEST", "cacheSecret must be 64 hex characters")
 	}
 	if in.Options.Research && !slices.Contains(researchKinds, in.Kind) {
@@ -156,7 +154,7 @@ func (in *TurnRequest) Validate() error {
 		if !in.Local || in.Kind != "send" || in.Options.Research {
 			return api.Err(400, "BAD_REQUEST", "Browser actions require a local send turn without research")
 		}
-		if _, err := uuid.Parse(in.Browser.ExecutorID); err != nil || !cacheSecretPattern.MatchString(in.Browser.Token) {
+		if _, err := uuid.Parse(in.Browser.ExecutorID); err != nil || !domain.CacheSecretPattern.MatchString(in.Browser.Token) {
 			return api.Err(400, "BAD_REQUEST", "Browser access requires an executor UUID and a 256-bit token")
 		}
 	}
