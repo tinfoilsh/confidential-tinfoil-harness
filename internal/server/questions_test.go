@@ -338,6 +338,31 @@ func TestWrittenAnswersReachTheModelBesideThePicks(t *testing.T) {
 	}
 }
 
+// A client that changes a single-choice question's option for a written
+// answer, or the reverse, may name the one it takes away as null beside the
+// one it gives, as the apps do: only an option and a written answer given
+// together are refused.
+func TestASingleChoiceAnswerIsChangedForTheOtherKindInOneRequest(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	storeQuiz(rows, surveyThread())
+	for _, step := range []struct {
+		change  api.Object
+		picks   map[string][]string
+		written map[string]string
+	}{
+		{api.Object{"answers": api.Object{"q1": []any{"a"}}}, map[string][]string{"q1": {"a"}}, nil},
+		{api.Object{"answers": api.Object{"q1": nil}, "written": api.Object{"q1": "By train"}}, nil, map[string]string{"q1": "By train"}},
+		{api.Object{"answers": api.Object{"q1": []any{"b"}}, "written": api.Object{"q1": nil}}, map[string][]string{"q1": {"b"}}, nil},
+	} {
+		if w := answerWith(h, key, step.change); w.Code != 200 {
+			t.Fatalf("answering %v: HTTP %d %s", step.change, w.Code, w.Body.String())
+		}
+		if block := storedChat(t, rows, key, "chat-1").Messages[1].Timeline[1]; !reflect.DeepEqual(block.Answers, step.picks) || !reflect.DeepEqual(block.Written, step.written) {
+			t.Fatalf("answering %v left the picks %v and the written answers %v", step.change, block.Answers, block.Written)
+		}
+	}
+}
+
 // A written answer the widget cannot take is refused and leaves the answers
 // saved before it: one to a question that takes none or is not asked, one
 // that says nothing or runs past the limit, counted in characters, and one
