@@ -2335,11 +2335,13 @@ components:
       description: Arguments validated against the model-facing browser tool schema. The executor additionally validates selected tabs, URL schemes, current references, and action permissions before dispatch.
       type: object
       required: [action]
+      if: {properties: {action: {const: fill}}}
+      then: {required: [text]}
       properties:
         action: {type: string, enum: [tabs, read, text, screenshot, click, hover, fill, select, press, scroll, navigate, back, forward, open, switch, close, wait]}
         tabId: {type: integer}
         ref: {type: string}
-        text: {type: string}
+        text: {type: string, description: "Required for fill. An empty string explicitly clears the field."}
         url: {type: string}
         key: {type: string, enum: [Enter, Tab, Escape, ArrowDown, ArrowUp, ArrowLeft, ArrowRight, Backspace]}
         direction: {type: string, enum: [up, down]}

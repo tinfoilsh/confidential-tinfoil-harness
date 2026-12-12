@@ -140,6 +140,33 @@ func TestBrowserToolsRoundTripAndReplay(t *testing.T) {
 	conformance(t, "browser", "A device chat executes two browser tools, one per model turn, returning each observation before the model's next turn.", framesOf(t, w.Body.Bytes()), metadata.Thread)
 }
 
+func TestBrowserFillRequiresTextAndPreservesAnExplicitClear(t *testing.T) {
+	sent := make(chan []any, 1)
+	h, _, _ := testChatHarness(t, toolRounds(sent,
+		toolCallChunk(0, "missing", domain.BrowserTool, `{"action":"fill","ref":"e1"}`),
+		toolCallChunk(0, "write", domain.BrowserTool, `{"action":"fill","ref":"e1","text":"Product 123"}`),
+		toolCallChunk(0, "clear", domain.BrowserTool, `{"action":"fill","ref":"e1","text":""}`),
+	))
+	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Log.Frames.Detach()
+	for index, want := range []struct{ call, text string }{{"write", "Product 123"}, {"clear", ""}} {
+		request := awaitBrowser(t, run.Log, index+1)
+		if request.ToolCallID != want.call || request.Action.Action != "fill" || request.Action.Ref != "e1" || request.Action.Text == nil || *request.Action.Text != want.text {
+			t.Fatalf("expected %s with text %q, got %s", want.call, want.text, api.Raw(request))
+		}
+		if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, "Field updated"), "alice"); w.Code != 200 {
+			t.Fatalf("result refused: %s", w.Body)
+		}
+	}
+	awaitFrame(t, run.Log, "RUN_FINISHED")
+	if failure := toolMessage(<-sent, "missing"); !strings.Contains(failure, "text") {
+		t.Fatalf("model was not told to supply text: %s", failure)
+	}
+}
+
 func TestBrowserCancellationRejectsLateResults(t *testing.T) {
 	h, _, _ := testChatHarness(t, toolTurns(toolCallChunk(0, "read", domain.BrowserTool, `{"action":"read","tabId":1}`), nil))
 	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
