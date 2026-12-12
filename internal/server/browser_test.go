@@ -351,6 +351,76 @@ func TestOnlyAResponsesFirstBrowserActionRunsOrIsShown(t *testing.T) {
 	}
 }
 
+// A browser task that shows the user questions ends its reply there: the
+// model is not asked what to do next, and a browser action its response calls
+// after the questions is dropped, since either would act before the user
+// answered. An action called before them runs first. Questions their widget
+// refuses were never shown, so the task goes on, without the action its
+// response called after them, as a chat without a browser goes on once it
+// has asked.
+func TestABrowserTaskEndsItsReplyOnceItAsksTheUser(t *testing.T) {
+	ask := func(index int) string {
+		return toolCallChunk(index, "ask", domain.QuestionsWidget, `{"questions":[{"id":"q1","prompt":"Which address?","selection":"single","freeText":true,"options":[{"id":"home","label":"Home"}]}]}`)
+	}
+	refused := toolCallChunk(0, "refused", domain.QuestionsWidget, `{"questions":[]}`)
+	act := func(index int, id string) string {
+		return toolCallChunk(index, id, domain.BrowserTool, `{"action":"click","tabId":1,"ref":"e1"}`)
+	}
+	for name, tc := range map[string]struct {
+		turns   []string
+		browser bool
+		// The model turns the run takes, and the calls its caller is shown.
+		taken int
+		shown []string
+	}{
+		"an action called after the questions":  {[]string{ask(0) + act(1, "after"), act(0, "next")}, true, 1, []string{"ask"}},
+		"an action called before the questions": {[]string{act(0, "before") + ask(1), act(0, "next")}, true, 1, []string{"before", "ask"}},
+		"questions the widget refuses":          {[]string{refused, act(0, "next"), contentChunk("done")}, true, 3, []string{"refused", "next"}},
+		"an action called after such questions": {[]string{refused + act(1, "after"), ask(0), act(0, "next")}, true, 2, []string{"refused", "ask"}},
+		"a chat without a browser":              {[]string{ask(0), contentChunk("done")}, false, 2, []string{"ask"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(tc.turns...)
+			h, _, _ := testChatHarness(t, model.ServeHTTP)
+			h.models.Catalog.Get().EnabledWidgets = []string{domain.QuestionsWidget}
+			in := localInput("", priorThread())
+			if tc.browser {
+				in = browserInput()
+			}
+			in["widgets"] = []any{domain.QuestionsWidget}
+			run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](in))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer run.Log.Frames.Detach()
+			// The browser carries out the actions the run should ask it for,
+			// and no other.
+			acted := 0
+			for _, call := range tc.shown {
+				if call == "ask" || call == "refused" {
+					continue
+				}
+				acted++
+				request := awaitBrowser(t, run.Log, acted)
+				if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, request, "Clicked"), "alice"); request.ToolCallID != call || w.Code != 200 {
+					t.Fatalf("action %s was asked for as %+v and its result answered %s", call, request, w.Body)
+				}
+			}
+			awaitFrame(t, run.Log, "RUN_FINISHED")
+			<-run.Finished
+			var shown []string
+			for _, e := range eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": run.Thread.ID, "runId": run.Log.ID}, "alice")) {
+				if e.Type == "TOOL_CALL_START" {
+					shown = append(shown, e.ToolCallID)
+				}
+			}
+			if taken := len(model.sent()); taken != tc.taken || !slices.Equal(shown, tc.shown) {
+				t.Fatalf("the run took %d model turns and showed its caller %v", taken, shown)
+			}
+		})
+	}
+}
+
 func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T) {
 	sent := make(chan []any, 1)
 	h, _, _ := testChatHarness(t, toolRounds(sent,
