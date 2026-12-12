@@ -107,6 +107,13 @@ func (t *Toolset) retry(name string) bool {
 	return true
 }
 
+// asks reports whether a call shows the user questions: the questions
+// widget's, with arguments it draws.
+func (t *Toolset) asks(call ToolCall) bool {
+	w, offered := t.Widgets[call.Name]
+	return offered && call.Name == domain.QuestionsWidget && domain.WidgetFailure(w, call.Args) == nil
+}
+
 // refuse records an artifact drawing that was refused.
 func (t *Toolset) refuse(id string) {
 	t.mu.Lock()

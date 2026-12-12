@@ -2320,6 +2320,11 @@ components:
         most five minutes for its executor; a timeout ends the run with
         BROWSER_TIMEOUT and leaves later actions unexecuted. Clients cancel a run when they
         relinquish browser control, and stop local dispatch immediately.
+        A response that shows the user questions with the questions widget,
+        when the turn's widgets name it, ends the run once they are shown, and
+        the harness drops a browser action the response calls after them, as
+        it drops those after the first: the answers reach the model with the
+        next send.
       type: object
       required: [executorId, token]
       properties:

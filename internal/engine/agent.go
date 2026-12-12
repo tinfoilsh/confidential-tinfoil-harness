@@ -134,6 +134,13 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// A browser task that asks the user its questions ends its reply
+		// there: their answers reach the model with their next message, so
+		// whatever it went on to do in their browser would be done without
+		// them.
+		if req.browser != nil && slices.ContainsFunc(calls, set.asks) {
+			return nil
+		}
 	}
 }
 
@@ -559,7 +566,7 @@ type ToolCall struct {
 	ID, Name, Args string
 	open           bool
 	held           bool // a widget: its arguments reach the caller whole, once repaired
-	skipped        bool // a browser action after its response's first: it never runs, and neither the caller nor the model's next turn sees it
+	skipped        bool // a browser action after its response's first, or after its questions: it never runs, and neither the caller nor the model's next turn sees it
 }
 
 type toolCallDelta struct {
@@ -593,9 +600,9 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 	if !call.open && call.Name != "" {
 		_, call.held = widgets[call.Name]
 		call.open = true
-		// A response runs only its first browser action, and the caller sees
-		// only what runs.
-		call.skipped = call.Name == domain.BrowserTool && browsing(calls, delta.Index)
+		// A response runs only its first browser action, and none after the
+		// questions it asks the user, and the caller sees only what runs.
+		call.skipped = call.Name == domain.BrowserTool && (browsing(calls, delta.Index) || asking(calls[:delta.Index]))
 		if !call.skipped {
 			out.callStart(call.ID, call.Name, message)
 			if !call.held && call.Args != "" {
@@ -617,6 +624,13 @@ func browsing(calls []ToolCall, index int) bool {
 		}
 	}
 	return false
+}
+
+// asking reports whether calls open the questions widget.
+func asking(calls []ToolCall) bool {
+	return slices.ContainsFunc(calls, func(call ToolCall) bool {
+		return call.open && call.held && call.Name == domain.QuestionsWidget
+	})
 }
 
 func requested(answer string, calls []ToolCall) json.RawMessage {
