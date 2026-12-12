@@ -15,7 +15,7 @@ type BrowserAction struct {
 	Action       string   `json:"action"`
 	TabID        int      `json:"tabId,omitempty"`
 	Ref          string   `json:"ref,omitempty"`
-	Text         string   `json:"text,omitempty"`
+	Text         *string  `json:"text,omitempty"`
 	URL          string   `json:"url,omitempty"`
 	Key          string   `json:"key,omitempty"`
 	Direction    string   `json:"direction,omitempty"`
@@ -57,7 +57,7 @@ const browserParameters = `{
     "action":{"type":"string","enum":["tabs","read","text","screenshot","click","hover","fill","select","press","scroll","navigate","back","forward","open","switch","close","wait"]},
     "tabId":{"type":"integer","minimum":1},
     "ref":{"type":"string","minLength":1},
-    "text":{"type":"string"},
+    "text":{"type":"string","description":"Required for fill. Supply the full text to type, including letters and digits. Use an empty string only to clear the field."},
     "url":{"type":"string","minLength":1},
     "key":{"type":"string","enum":["Enter","Tab","Escape","ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Backspace"]},
     "direction":{"type":"string","enum":["up","down"]},
@@ -76,6 +76,7 @@ const browserParameters = `{
   "additionalProperties":false,
   "allOf":[
     {"if":{"properties":{"action":{"enum":["fill","select","press"]}}},"then":{"required":["ref"]}},
+    {"if":{"properties":{"action":{"const":"fill"}}},"then":{"required":["text"]}},
     {"if":{"properties":{"action":{"const":"press"}}},"then":{"required":["key"]}},
     {"if":{"properties":{"action":{"enum":["navigate","open"]}}},"then":{"required":["url"]}},
     {"if":{"properties":{"action":{"enum":["click","hover"]}}},"then":{"oneOf":[{"required":["ref"]},{"required":["screenshotId","x","y"]}]}}
@@ -102,6 +103,9 @@ func ParseBrowserAction(arguments string) (BrowserAction, error) {
 	}
 	for _, form := range []any{written, api.Parsed(api.Raw(action))} {
 		if err := browserSchema().Validate(form); err != nil {
+			if action.Action == "fill" && action.Text == nil {
+				return action, api.Err(400, "BAD_REQUEST", "Provide text for fill. Use an empty string only to clear the field.")
+			}
 			return action, api.Err(400, "BAD_REQUEST", "The browser action does not match its parameter schema")
 		}
 	}
