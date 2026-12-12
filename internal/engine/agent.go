@@ -601,7 +601,9 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 		_, call.held = widgets[call.Name]
 		call.open = true
 		// A response runs only its first browser action, and none after the
-		// questions it asks the user, and the caller sees only what runs.
+		// questions it asks the user, and the caller sees only what runs. An
+		// action called after questions their widget refuses is dropped too:
+		// it was to follow the user's answers, and the user was not asked.
 		call.skipped = call.Name == domain.BrowserTool && (browsing(calls, delta.Index) || asking(calls[:delta.Index]))
 		if !call.skipped {
 			out.callStart(call.ID, call.Name, message)

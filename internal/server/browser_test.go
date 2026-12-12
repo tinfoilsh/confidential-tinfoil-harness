@@ -355,12 +355,14 @@ func TestOnlyAResponsesFirstBrowserActionRunsOrIsShown(t *testing.T) {
 // model is not asked what to do next, and a browser action its response calls
 // after the questions is dropped, since either would act before the user
 // answered. An action called before them runs first. Questions their widget
-// refuses were never shown, so the task goes on, as a chat without a browser
-// goes on once it has asked.
+// refuses were never shown, so the task goes on, without the action its
+// response called after them, as a chat without a browser goes on once it
+// has asked.
 func TestABrowserTaskEndsItsReplyOnceItAsksTheUser(t *testing.T) {
 	ask := func(index int) string {
 		return toolCallChunk(index, "ask", domain.QuestionsWidget, `{"questions":[{"id":"q1","prompt":"Which address?","selection":"single","freeText":true,"options":[{"id":"home","label":"Home"}]}]}`)
 	}
+	refused := toolCallChunk(0, "refused", domain.QuestionsWidget, `{"questions":[]}`)
 	act := func(index int, id string) string {
 		return toolCallChunk(index, id, domain.BrowserTool, `{"action":"click","tabId":1,"ref":"e1"}`)
 	}
@@ -373,7 +375,8 @@ func TestABrowserTaskEndsItsReplyOnceItAsksTheUser(t *testing.T) {
 	}{
 		"an action called after the questions":  {[]string{ask(0) + act(1, "after"), act(0, "next")}, true, 1, []string{"ask"}},
 		"an action called before the questions": {[]string{act(0, "before") + ask(1), act(0, "next")}, true, 1, []string{"before", "ask"}},
-		"questions the widget refuses":          {[]string{toolCallChunk(0, "ask", domain.QuestionsWidget, `{"questions":[]}`), act(0, "next"), contentChunk("done")}, true, 3, []string{"ask", "next"}},
+		"questions the widget refuses":          {[]string{refused, act(0, "next"), contentChunk("done")}, true, 3, []string{"refused", "next"}},
+		"an action called after such questions": {[]string{refused + act(1, "after"), ask(0), act(0, "next")}, true, 2, []string{"refused", "ask"}},
 		"a chat without a browser":              {[]string{ask(0), contentChunk("done")}, false, 2, []string{"ask"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -394,7 +397,7 @@ func TestABrowserTaskEndsItsReplyOnceItAsksTheUser(t *testing.T) {
 			// and no other.
 			acted := 0
 			for _, call := range tc.shown {
-				if call == "ask" {
+				if call == "ask" || call == "refused" {
 					continue
 				}
 				acted++
