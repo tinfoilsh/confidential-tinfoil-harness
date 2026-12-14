@@ -154,21 +154,40 @@ type Block struct {
 	InvalidArguments bool `json:"invalidArguments,omitempty"`
 }
 
+// PromptInjectionDisplay summarizes prompt-injection screening for a web
+// search or page fetch.
+type PromptInjectionDisplay struct {
+	Status    string `json:"status"`
+	Passed    int    `json:"passed,omitempty"`
+	Blocked   int    `json:"blocked,omitempty"`
+	Unchecked int    `json:"unchecked,omitempty"`
+}
+
+// FailedDisplayURL names a fetched URL that did not succeed, with its
+// prompt-injection check outcome when screening rejected or could not run on it.
+type FailedDisplayURL struct {
+	URL            string `json:"url"`
+	InjectionCheck string `json:"injectionCheck,omitempty"`
+}
+
 // ToolDisplay is what a web search or page fetch shows its client, kept
 // current while the call runs.
 type ToolDisplay struct {
-	Query   string          `json:"query,omitempty"`
-	URL     string          `json:"url,omitempty"`
-	Status  string          `json:"status"`
-	Sources []DisplaySource `json:"sources"`
+	Query           string                  `json:"query,omitempty"`
+	URL             string                  `json:"url,omitempty"`
+	Status          string                  `json:"status"`
+	Sources         []DisplaySource         `json:"sources"`
+	Failed          []FailedDisplayURL      `json:"failed,omitempty"`
+	PromptInjection *PromptInjectionDisplay `json:"promptInjection,omitempty"`
 	// Connector is the connected server a call reached.
 	Connector *ConnectorCall `json:"connector,omitempty"`
 }
 
 type DisplaySource struct {
-	URL     string `json:"url"`
-	Title   string `json:"title"`
-	Snippet string `json:"snippet,omitempty"`
+	URL            string `json:"url"`
+	Title          string `json:"title"`
+	Snippet        string `json:"snippet,omitempty"`
+	InjectionCheck string `json:"injectionCheck,omitempty"`
 }
 
 // SearchDisplay is what a web search or page fetch shows, read from its
@@ -185,11 +204,13 @@ func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
 	}
 	readLenient([]byte(HistoryArgs(args)), &arguments)
 	var shown struct {
-		Query   string          `json:"query"`
-		URL     string          `json:"url"`
-		Error   json.RawMessage `json:"error"`
-		Results []DisplaySource `json:"results"`
-		Pages   []DisplaySource `json:"pages"`
+		Query           string                  `json:"query"`
+		URL             string                  `json:"url"`
+		Error           json.RawMessage         `json:"error"`
+		Results         []DisplaySource         `json:"results"`
+		Pages           []DisplaySource         `json:"pages"`
+		Failed          []FailedDisplayURL      `json:"failed"`
+		PromptInjection *PromptInjectionDisplay `json:"promptInjection"`
 	}
 	readLenient(result, &shown)
 	display := &ToolDisplay{Status: "completed", Sources: []DisplaySource{}}
@@ -198,6 +219,9 @@ func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
 		display.Status = "running"
 	case shown.Error != nil:
 		display.Status = "failed"
+	}
+	if shown.PromptInjection != nil && shown.PromptInjection.Status != "" {
+		display.PromptInjection = shown.PromptInjection
 	}
 	if name == "web_search" {
 		display.Query = cmp.Or(shown.Query, arguments.Query)
@@ -209,7 +233,12 @@ func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
 		display.URL = arguments.URLs[0]
 	}
 	for _, page := range shown.Pages {
-		display.Sources = append(display.Sources, DisplaySource{URL: page.URL, Title: page.Title})
+		display.Sources = append(display.Sources, DisplaySource{URL: page.URL, Title: page.Title, InjectionCheck: page.InjectionCheck})
+	}
+	for _, failed := range shown.Failed {
+		if failed.URL != "" {
+			display.Failed = append(display.Failed, FailedDisplayURL{URL: failed.URL, InjectionCheck: failed.InjectionCheck})
+		}
 	}
 	return display
 }

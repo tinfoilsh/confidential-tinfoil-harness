@@ -385,11 +385,19 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		// The model reads the failure and can retry rather than the turn dying;
 		// the caller learns only that the call failed, never the tool's own text.
 		failure, _ := json.Marshal(map[string]string{"error": err.Error()})
-		read, meta, shown = string(failure), nil, json.RawMessage(domain.ToolError)
+		shown = json.RawMessage(domain.ToolError)
+		var structuredErr *toolCallFailure
+		if errors.As(err, &structuredErr) && structuredErr.code == domain.InjectionCheckUnavailableCode {
+			shown = json.RawMessage(domain.InjectionUnavailableToolError)
+		}
+		read, meta = string(failure), nil
 	} else {
 		shown = domain.NormalizeToolResult(call.Name, call.Args, content)
 	}
 	out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown), Metadata: meta, Display: domain.SearchDisplay(call.Name, call.Args, api.Raw(shown))})
+	if call.Name == "web_fetch" && (set.webFetchMaxChars == domain.NoWebFetchCharLimit || set.webFetchMaxChars > MaxToolOutput) {
+		return answered(call.ID, cmp.Or(read, "[no output]"))
+	}
 	return answered(call.ID, clip(read, MaxToolOutput))
 }
 

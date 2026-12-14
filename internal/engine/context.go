@@ -48,6 +48,8 @@ type Request struct {
 	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
 	rendered                    []json.RawMessage // their declarations
 	webSearch, piiCheck         bool
+	injectionFailClosed         bool
+	webFetchMaxChars            int
 	searchBilled                bool // the caller pays for the run's web search, as an API request's caller does
 	research                    bool // the turn researches its question on the web before it answers
 	// apps are the user's connectors the run offers the tools of, and
@@ -317,6 +319,8 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	}
 	req.window, req.policy = window, policy
 	req.piiCheck = domain.ValueOr(options.PIICheck, domain.ValueOr(profile.PIICheckEnabled, true))
+	req.injectionFailClosed = domain.ValueOr(options.PromptInjectionFailClosed, domain.ValueOr(profile.PromptInjectionFailClosed, false))
+	req.webFetchMaxChars = domain.ValueOr(options.WebFetchMaxChars, domain.ValueOr(profile.WebFetchMaxChars, domain.DefaultWebFetchMaxChars))
 	// Turning web search off in the settings leaves each chat's own setting.
 	req.webSearch = domain.ValueOr(profile.WebSearchAvailable, true) && domain.ValueOr(options.WebSearch, thread.WebSearchEnabled)
 	// A research searches the web whatever the chat's setting, unless the
