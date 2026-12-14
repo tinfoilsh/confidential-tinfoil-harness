@@ -2294,7 +2294,7 @@ components:
         local: {type: boolean, description: "The chat is kept on the device, which sends it as thread."}
         thread: {$ref: "#/components/schemas/ThreadInput"}
         profile: {$ref: "#/components/schemas/ProfileInput"}
-        projectId: {type: [string, "null"]}
+        projectId: {type: [string, "null"], description: "The project a new stored chat is filed under, whose instructions and documents its replies read. It is read only from the turn that creates the chat: a chat that exists keeps its own project, which /v1/threads/update changes, and an ask reads the project of the chat it asks about. A turn with local that names a project is refused, as device chats are in no project."}
         presetId: {type: [string, "null"]}
         content: {type: string, description: "A send without content, a quote or an attachment sends only the answers the user changed since their last question, and is refused when there are none. At most 1 MiB of UTF-8."}
         quote: {type: string, description: "At most 1 MiB of UTF-8."}
