@@ -348,6 +348,8 @@ github.com/tinfoilsh/tinfoil-go v0.18.3 h1:rYxWyD0i3SX0x/DBcrYq2BO5GwoQKChe9zFrE
 github.com/tinfoilsh/tinfoil-go v0.18.3/go.mod h1:v6LXefcSlVF6bCS1Hb7ldDCdgLTw5LcBCfAAz7frZhQ=
 github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215014634-a4183fb71679 h1:nZGjDhGhXb1GJa1iqyrKvK5ER6/ggaOzG/ijLmD5KY4=
 github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215014634-a4183fb71679/go.mod h1:v6LXefcSlVF6bCS1Hb7ldDCdgLTw5LcBCfAAz7frZhQ=
+github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215021425-26eb92aba903 h1:L0WOtEg9QoqXz+P1qe9UllheDU2Cryw924jPkd3ZORU=
+github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215021425-26eb92aba903/go.mod h1:v6LXefcSlVF6bCS1Hb7ldDCdgLTw5LcBCfAAz7frZhQ=
 github.com/tinfoilsh/usage-reporting-go v0.1.4 h1:RS2DhXG6VitnlZb2628gqO16ZU1NxGJ1gQdqzlp50Es=
 github.com/tinfoilsh/usage-reporting-go v0.1.4/go.mod h1:1lXVGmDbEmlAdUo+0YPsUYuFVtr74xycCs0K4fSnwYs=
 github.com/tink-crypto/tink-go-awskms/v3 v3.0.0 h1:XSohRhCkXAVI0iaCnWB/GS05TEmpnKurQmzaY1jzt3Y=

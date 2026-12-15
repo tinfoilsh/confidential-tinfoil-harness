@@ -17,7 +17,7 @@ require (
 	github.com/prometheus/client_golang v1.23.2
 	github.com/tiktoken-go/tokenizer v0.5.1
 	github.com/tinfoilsh/confidential-model-router v0.0.184
-	github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215014634-a4183fb71679
+	github.com/tinfoilsh/tinfoil-go v0.18.4-0.20261215021425-26eb92aba903
 	github.com/tinfoilsh/usage-reporting-go v0.1.4
 	github.com/yuin/goldmark v1.8.6
 	go.yaml.in/yaml/v3 v3.0.5
