@@ -357,9 +357,6 @@ func promptInjectionReport(raw any) api.Object {
 	if blocked := api.Int(summary["blocked"]); blocked > 0 {
 		report["blocked"] = blocked
 	}
-	if unchecked := api.Int(summary["unchecked"]); unchecked > 0 {
-		report["unchecked"] = unchecked
-	}
 	return report
 }
 

@@ -97,17 +97,17 @@ type TurnRequest struct {
 }
 
 type turnOptions struct {
-	Model                     string `json:"model,omitempty"`
-	AutoIntelligence          string `json:"autoIntelligence,omitempty"`
-	ReasoningEffort           string `json:"reasoningEffort,omitempty"`
-	Timezone                  string `json:"timezone,omitempty"`
-	Locale                    string `json:"locale,omitempty"`
-	Thinking                  *bool  `json:"thinking,omitempty"`
-	WebSearch                 *bool  `json:"webSearch,omitempty"`
-	PIICheck                  *bool  `json:"piiCheck,omitempty"`
-	PromptInjectionFailClosed *bool  `json:"promptInjectionFailClosed,omitempty"`
-	WebFetchMaxChars          *int   `json:"webFetchMaxChars,omitempty"`
-	GenUI                     *bool  `json:"genUI,omitempty"`
+	Model                string `json:"model,omitempty"`
+	AutoIntelligence     string `json:"autoIntelligence,omitempty"`
+	ReasoningEffort      string `json:"reasoningEffort,omitempty"`
+	Timezone             string `json:"timezone,omitempty"`
+	Locale               string `json:"locale,omitempty"`
+	Thinking             *bool  `json:"thinking,omitempty"`
+	WebSearch            *bool  `json:"webSearch,omitempty"`
+	PIICheck             *bool  `json:"piiCheck,omitempty"`
+	PromptInjectionCheck *bool  `json:"promptInjectionCheck,omitempty"`
+	WebFetchMaxChars     *int   `json:"webFetchMaxChars,omitempty"`
+	GenUI                *bool  `json:"genUI,omitempty"`
 	// Research has the turn research its question on the web at length
 	// before it answers with a report.
 	Research bool `json:"research,omitempty"`
