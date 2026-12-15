@@ -82,9 +82,10 @@ type Toolset struct {
 	searchBilled        bool
 	injectionFailClosed bool
 	webFetchMaxChars    int
-	// fetchReadLimit is how many bytes of a page fetch the model reads: past
-	// the default page length, up to half the room the prompt has.
-	fetchReadLimit int
+	// fetchReadTokens is how many tokens of a page fetch the model may read
+	// past the default clip, half the room the prompt has, when pages may run
+	// past the default length.
+	fetchReadTokens int
 
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
@@ -148,10 +149,9 @@ func openTools(ctx context.Context, req *Request, model string, progress func(st
 		searchBilled:        req.searchBilled,
 		injectionFailClosed: req.injectionFailClosed,
 		webFetchMaxChars:    req.webFetchMaxChars,
-		fetchReadLimit:      MaxToolOutput,
 	}
 	if req.webFetchMaxChars == domain.NoWebFetchCharLimit || req.webFetchMaxChars > domain.DefaultWebFetchMaxChars {
-		set.fetchReadLimit = max(MaxToolOutput, req.limit()/2*fetchBytesPerToken)
+		set.fetchReadTokens = req.limit() / 2
 	}
 	if req.apps != nil {
 		openApps(ctx, set, req, progress)

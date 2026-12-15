@@ -29,10 +29,6 @@ const (
 	// MaxToolCalls bounds the calls one model turn may open.
 	MaxToolCalls = 128
 
-	// fetchBytesPerToken is a low estimate of the bytes a token of a fetched
-	// page holds, so a fetch's share of the prompt is not overstated.
-	fetchBytesPerToken = 3
-
 	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
 	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
 	// ClearedResult is what the model reads in place of a tool result it
@@ -389,19 +385,18 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		// The model reads the failure and can retry rather than the turn dying;
 		// the caller learns only that the call failed, never the tool's own text.
 		failure, _ := json.Marshal(map[string]string{"error": err.Error()})
-		shown = json.RawMessage(domain.ToolError)
+		read, meta, shown = string(failure), nil, json.RawMessage(domain.ToolError)
 		var structuredErr *toolCallFailure
 		if errors.As(err, &structuredErr) && structuredErr.code == domain.InjectionCheckUnavailableCode {
 			shown = json.RawMessage(domain.InjectionUnavailableToolError)
 		}
-		read, meta = string(failure), nil
 	} else {
 		shown = domain.NormalizeToolResult(call.Name, call.Args, content)
 	}
 	out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown), Metadata: meta, Display: domain.SearchDisplay(call.Name, call.Args, api.Raw(shown))})
 	limit := MaxToolOutput
-	if call.Name == "web_fetch" {
-		limit = max(limit, set.fetchReadLimit)
+	if call.Name == "web_fetch" && set.fetchReadTokens > 0 && len(read) > limit {
+		limit = max(limit, len(inference.Prefix(read, set.fetchReadTokens)))
 	}
 	return answered(call.ID, clip(read, limit))
 }

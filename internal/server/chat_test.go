@@ -2203,6 +2203,9 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 	})
 
 	t.Run("webFetchMaxChars forwards the page length and reads past the default clip up to the window", func(t *testing.T) {
+		const window = 1 << 16
+		// Half the room a prompt has in the window.
+		readTokens := window * 4 / 5 / 2
 		for _, tc := range []struct {
 			name    string
 			page    int
@@ -2212,7 +2215,9 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 			{"a page longer than half the window", 1 << 17, true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				body := strings.Repeat("x", tc.page)
+				// Dense text, about two bytes a token, so a bound on bytes
+				// cannot stand in for the bound on tokens.
+				body := strings.TrimSpace(strings.Repeat("a ", tc.page/2))
 				enclave := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
 					return nil, api.Object{
 						"pages":            []api.Object{{"url": "https://a.test", "content": body, "injection_check": "passed"}},
@@ -2222,7 +2227,7 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 				})
 				sent := make(chan []any, 1)
 				h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"],"max_content_chars":5}`), sent))
-				h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 16
+				h.models.Catalog.Get().Models[0]["budgetWindow"] = window
 				if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"webFetchMaxChars": -1}}, "alice"); w.Code != 200 {
 					t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
 				}
@@ -2235,8 +2240,11 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 				if got := strings.Contains(read, body); got == tc.clipped {
 					t.Fatalf("the model read %d bytes of a %d-byte page, clipped=%v", len(read), tc.page, !got)
 				}
-				if tc.clipped && (!strings.HasSuffix(read, "[truncated]") || len(read) <= engine.MaxToolOutput+len("\n[truncated]")) {
-					t.Fatalf("an oversized page was clipped to %d bytes, not to the window's share", len(read))
+				if tc.clipped {
+					kept, cut := strings.CutSuffix(read, "\n[truncated]")
+					if !cut || len(kept) <= engine.MaxToolOutput || inference.Tokens(kept) > readTokens {
+						t.Fatalf("an oversized page was clipped to %d bytes and %d tokens, not to the window's %d-token share", len(kept), inference.Tokens(kept), readTokens)
+					}
 				}
 			})
 		}
