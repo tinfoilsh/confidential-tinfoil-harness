@@ -157,10 +157,9 @@ type Block struct {
 // PromptInjectionDisplay summarizes prompt-injection screening for a web
 // search or page fetch.
 type PromptInjectionDisplay struct {
-	Status    string `json:"status"`
-	Passed    int    `json:"passed,omitempty"`
-	Blocked   int    `json:"blocked,omitempty"`
-	Unchecked int    `json:"unchecked,omitempty"`
+	Status  string `json:"status"`
+	Passed  int    `json:"passed,omitempty"`
+	Blocked int    `json:"blocked,omitempty"`
 }
 
 // FailedDisplayURL names a fetched URL that did not succeed, with its
