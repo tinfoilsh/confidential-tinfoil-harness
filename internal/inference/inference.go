@@ -12,8 +12,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	routerconfig "github.com/tinfoilsh/confidential-model-router/config"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -30,7 +32,8 @@ type Models struct {
 	// config lists for them.
 	Replicated []*Replicas
 
-	auto autoChoices
+	auto         autoChoices
+	routerConfig atomic.Pointer[routerconfig.Config]
 }
 
 // A model the harness serves through the gateway, each request sealed to a
@@ -120,8 +123,9 @@ type Service struct {
 }
 
 // Boot signs the requests through gateway with the caller's key and usage,
-// and reads the hosts of the document service, the catalog of models the
-// harness serves and what Auto chooses between, which it keeps refreshing.
+// and reads the router config, for the hosts of the document service and
+// for whom each model may serve, the catalog of models the harness serves
+// and what Auto chooses between, which it keeps refreshing.
 func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
 	served := &Service{
 		URL:    strings.TrimRight(gateway.BaseURL(), "/"),
@@ -130,21 +134,19 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 	documents := NewReplicas(documentService, documentRepo, usageSecret)
 	inf.Replicated = []*Replicas{documents}
 	inf.Services = map[string]*Service{"gateway": served, "documents": documents.Service()}
-	// The route answers only Tinfoil's hosts. A harness it refuses converts
-	// no document, which it says here and not at its first upload.
-	if err := inf.RefreshReplicas(ctx); err != nil {
-		return fmt.Errorf("read the hosts of the document service from the router config: %w", err)
-	}
 	inf.ChooseAuto(served)
+	// The control plane serves the router config only to the addresses of
+	// Tinfoil's hosts. A harness it refuses converts no document and cannot
+	// tell which models a caller may be served, which it says here and not at
+	// its first upload or turn.
+	if err := inf.RefreshRouterConfig(ctx); err != nil {
+		return fmt.Errorf("read the router config: %w", err)
+	}
 	// Auto refuses its requests until the gateway has listed a model to
 	// choose, which a failed reading at boot leaves to the next.
 	if err := inf.RefreshAuto(ctx); err != nil {
 		slog.Warn("auto models refresh refused", "error", err)
 	}
-	if err := inf.RefreshAutoHealth(ctx); err != nil {
-		slog.Warn("auto health refresh refused", "error", err)
-	}
-	go inf.keepAutoCurrent(ctx)
 	if err := inf.RefreshCatalog(ctx); err != nil {
 		return err
 	}
@@ -165,8 +167,11 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 						slog.Warn("catalog refresh refused", "error", err)
 					}
 				}
-				if err := inf.RefreshReplicas(ctx); err != nil {
+				if err := inf.RefreshRouterConfig(ctx); err != nil {
 					slog.Warn("router config refresh refused", "error", err)
+				}
+				if err := inf.RefreshAuto(ctx); err != nil {
+					slog.Warn("auto models refresh refused", "error", err)
 				}
 			}
 		}

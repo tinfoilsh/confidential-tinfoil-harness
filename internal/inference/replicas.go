@@ -2,30 +2,15 @@ package inference
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
-	"time"
-
-	routerconfig "github.com/tinfoilsh/confidential-model-router/config"
 )
 
-const (
-	// routerConfigPath is where the control plane serves the model router's
-	// live config, which lists the hosts of every service the routers reach.
-	// It answers only the addresses of Tinfoil's hosts.
-	routerConfigPath = "/api/shim/router-config"
-	// routerConfigTimeout bounds one reading of the config, and
-	// maxRouterConfigBytes its size.
-	routerConfigTimeout  = 15 * time.Second
-	maxRouterConfigBytes = 1 << 20
-	// replicaAttempts is how many of a service's hosts one request tries.
-	replicaAttempts = 3
-)
+// replicaAttempts is how many of a service's hosts one request tries.
+const replicaAttempts = 3
 
 // Replicas is a service the harness dials itself, at the hosts the router
 // config lists for it. The list is not trusted: a host serves only once it
@@ -174,43 +159,4 @@ func closeBody(req *http.Request) {
 	if req.Body != nil {
 		req.Body.Close()
 	}
-}
-
-// RefreshReplicas reads the router config and gives each service the hosts it
-// lists for it. A reading that fails, or that the router's own parser
-// refuses, keeps the hosts of the last.
-func (inf *Models) RefreshReplicas(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, routerConfigTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, inf.Controlplane+routerConfigPath, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("the router config answered %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRouterConfigBytes+1))
-	if err != nil {
-		return err
-	}
-	if len(raw) > maxRouterConfigBytes {
-		return errors.New("the router config exceeds its size limit")
-	}
-	config, err := routerconfig.FromBytes(raw)
-	if err != nil {
-		return err
-	}
-	for _, service := range inf.Replicated {
-		hosts := config.Models[service.name].Hostnames
-		if len(hosts) == 0 {
-			slog.Warn("the router config lists no host for a service", "service", service.name)
-		}
-		service.list(hosts)
-	}
-	return nil
 }
