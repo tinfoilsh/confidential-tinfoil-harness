@@ -28,17 +28,18 @@ type Models struct {
 	Controlplane string
 }
 
-// A model the harness serves through the router, which verifies the replica
-// it relays each request to.
+// A model the harness serves: Auto through the router, which picks the model
+// and verifies the replica it relays each request to, and any other through
+// the gateway, each request sealed to a replica the harness verifies.
 type Model struct {
 	Endpoint string
 	Name     string
 	Vision   bool
 
-	Client *http.Client // pinned to the attested router
+	Client *http.Client // pinned to the attested router, or sealing to a verified replica
 }
 
-// chatCompletionsPath is where the router takes model turns.
+// chatCompletionsPath is where the router and the gateway take model turns.
 const chatCompletionsPath = "/v1/chat/completions"
 
 // attestedTLS pins the TLS connection to the key an enclave's attestation
@@ -60,23 +61,24 @@ func Attest(ctx context.Context, enclave, repo, usageSecret string) (*http.Clien
 	})
 }
 
-// routerAttestationTimeout bounds how long boot waits for the router. It
-// outlasts the SDK's own bounds, so that the fallback is still reached and
-// verified: up to 30 seconds of discovery, then the fallback's attestation
-// fetch of up to 30 seconds, retried once after a second.
-const routerAttestationTimeout = 2 * time.Minute
+// gatewayURLEnv names the gateway the harness sends through every request
+// that names its model.
+const gatewayURLEnv = "TINFOIL_GATEWAY_URL"
 
-// NewRouter verifies the router that the harness's own account calls models
-// and embeds text through: the first router that Tinfoil's router
-// attestation endpoint names and that verifies, or else inference.tinfoil.sh.
-func NewRouter(ctx context.Context) (*tinfoil.RouterHTTPClient, error) {
-	ctx, cancel := context.WithTimeout(ctx, routerAttestationTimeout)
-	defer cancel()
-	router, err := tinfoil.NewRouterHTTPClient(ctx, &tinfoil.RouterOptions{Transport: attestedTLS})
-	if err != nil {
-		return nil, fmt.Errorf("inference: verify the router: %w", err)
+// NewGateway returns the client of the gateway that gatewayURLEnv names. It
+// seals each request to a replica of the request's model, which the gateway
+// picks and the client verifies on the model's first request, so the gateway
+// reads the headers of a request and never its body.
+func NewGateway() (*tinfoil.GatewayHTTPClient, error) {
+	base := strings.TrimRight(os.Getenv(gatewayURLEnv), "/")
+	if base == "" {
+		return nil, errors.New(gatewayURLEnv + " is required")
 	}
-	return router, nil
+	gateway, err := tinfoil.NewGatewayHTTPClient(&tinfoil.GatewayOptions{URL: base})
+	if err != nil {
+		return nil, fmt.Errorf("inference: configure the gateway %s: %w", base, err)
+	}
+	return gateway, nil
 }
 
 // Offer holds the models the harness serves now.
@@ -105,9 +107,10 @@ type Service struct {
 	Client *http.Client
 }
 
-// Boot verifies the router and reads the catalog of models the harness
-// serves, which it keeps refreshing.
-func (inf *Models) Boot(ctx context.Context, usageSecret string) error {
+// Boot verifies the router, which serves Auto and converts documents, signs
+// the requests through gateway as it signs the router's, and reads the
+// catalog of models the harness serves, which it keeps refreshing.
+func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
 	host := os.Getenv("TINFOIL_ROUTER_ENCLAVE")
 	if host == "" {
 		return errors.New("TINFOIL_ROUTER_ENCLAVE is required")
@@ -117,7 +120,10 @@ func (inf *Models) Boot(ctx context.Context, usageSecret string) error {
 		return fmt.Errorf("verify required router enclave %s: %w", host, err)
 	}
 	router := &Service{URL: "https://" + host, Client: client}
-	inf.Services = map[string]*Service{"router": router}
+	inf.Services = map[string]*Service{"router": router, "gateway": {
+		URL:    strings.TrimRight(gateway.BaseURL(), "/"),
+		Client: &http.Client{Transport: &auth.CallerTransport{Inner: gateway.Transport, UsageSecret: usageSecret}},
+	}}
 	inf.Auto = &Model{Name: "auto", Client: router.Client, Endpoint: router.URL + chatCompletionsPath}
 	if err := inf.RefreshCatalog(ctx); err != nil {
 		return err

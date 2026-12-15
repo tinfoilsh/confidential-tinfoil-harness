@@ -36,6 +36,7 @@ containers:
       - CLERK_ISSUER: https://clerk.tinfoil.sh
       - TINFOIL_TOOLS_ENCLAVE: websearch.tinfoil.sh
       - TINFOIL_ROUTER_ENCLAVE: inference.tinfoil.sh
+      - TINFOIL_GATEWAY_URL: https://inference-gateway.tinfoil.sh
       - SAFEGUARDS_URL: "http://safeguards:8090"
       - BUCKETS_URL: "http://buckets:9000"
       - CHAT_ATTACHMENTS_BUCKET: "sync-chat-attachments"

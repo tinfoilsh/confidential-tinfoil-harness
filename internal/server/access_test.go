@@ -105,8 +105,8 @@ func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 // model is asked, with its quota, as its turns are. All a refused trade
 // leaves is the app's own key, which the enclaves would refuse as unknown.
 func TestASpentFreeKeyIsRefusedBeforeAnyModelIsAsked(t *testing.T) {
-	var routerCalls atomic.Int32
-	h := routerHarness(t, func(http.ResponseWriter, *http.Request) { routerCalls.Add(1) })
+	var gatewayCalls atomic.Int32
+	h := gatewayHarness(t, func(http.ResponseWriter, *http.Request) { gatewayCalls.Add(1) })
 	stub := h.store.Rows.(*memoryRows).cp
 	stub.Mu.Lock()
 	stub.TradeFreeKey = func(string) (string, *controlplane.Error) {
@@ -121,8 +121,8 @@ func TestASpentFreeKeyIsRefusedBeforeAnyModelIsAsked(t *testing.T) {
 			t.Errorf("%s was answered HTTP %d %s of kind %q", name, w.Code, refused.Code, refused.Kind)
 		}
 	}
-	if routerCalls.Load() != 0 {
-		t.Fatalf("the router was asked %d times", routerCalls.Load())
+	if gatewayCalls.Load() != 0 {
+		t.Fatalf("the gateway was asked %d times", gatewayCalls.Load())
 	}
 }
 

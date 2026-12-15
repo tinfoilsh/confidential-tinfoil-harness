@@ -49,8 +49,8 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 		json.NewEncoder(w).Encode(response)
 	}))
 	defer server.Close()
-	router := &http.Client{}
-	h := &harness{models: &inference.Models{Controlplane: server.URL, Services: map[string]*inference.Service{"router": {URL: "https://router.example", Client: router}}}}
+	gateway := &http.Client{}
+	h := &harness{models: &inference.Models{Controlplane: server.URL, Services: map[string]*inference.Service{"router": {URL: "https://router.example", Client: &http.Client{}}, "gateway": {URL: "https://gateway.example", Client: gateway}}}}
 	if err := h.models.RefreshCatalog(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -73,8 +73,8 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 	}
 	for name := range want {
 		vision := name == "deepseek-v4-1-flash" || name == "gemma4-31b"
-		if got := offered[name]; got != (inference.Model{Name: name, Vision: vision, Endpoint: "https://router.example/v1/chat/completions", Client: router}) {
-			t.Errorf("%s is not served through the router as configured: %+v", name, got)
+		if got := offered[name]; got != (inference.Model{Name: name, Vision: vision, Endpoint: "https://gateway.example/v1/chat/completions", Client: gateway}) {
+			t.Errorf("%s is not served through the gateway as configured: %+v", name, got)
 		}
 	}
 	if len(offered) != len(want) {
@@ -127,7 +127,7 @@ func TestHarnessStartsBeforeTheControlplaneListsAModel(t *testing.T) {
 	defer server.Close()
 	h, _, _ := testChatHarness(t, nil)
 	h.models.Controlplane, h.controlplane = server.URL, server.URL
-	h.models.Services["router"] = &inference.Service{URL: server.URL, Client: server.Client()}
+	h.models.Services["gateway"] = &inference.Service{URL: server.URL, Client: server.Client()}
 	h.models.Offer.Set(nil)
 	h.models.Catalog.Set(nil)
 	if err := h.models.RefreshCatalog(context.Background()); err != nil {

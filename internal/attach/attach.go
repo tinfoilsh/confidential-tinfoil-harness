@@ -690,14 +690,14 @@ func (at *Service) transcribe(ctx context.Context, filename string, data []byte)
 	if !audioUploads.accepts(filename) {
 		return "", api.Err(415, "ATTACHMENT_UNSUPPORTED", "Unsupported recording type")
 	}
-	// The router reads the model from the form, as the web client's SDK sends it.
-	router := at.Models.Services["router"]
-	if router == nil {
+	// The gateway client reads the model from the form, as the web client's SDK sends it.
+	gateway := at.Models.Services["gateway"]
+	if gateway == nil {
 		return "", api.Err(503, "TOOL_UNAVAILABLE", "Transcription is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, TranscriptionDeadline)
 	defer cancel()
-	b, err := multipartCall(ctx, router, "/v1/audio/transcriptions", "file", filename, data, map[string]string{"model": "voxtral-small-24b", "response_format": "text"})
+	b, err := multipartCall(ctx, gateway, "/v1/audio/transcriptions", "file", filename, data, map[string]string{"model": "voxtral-small-24b", "response_format": "text"})
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "", api.Err(http.StatusGatewayTimeout, "UPSTREAM_REFUSED", "The recording took too long to transcribe")
 	}

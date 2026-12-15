@@ -29,10 +29,10 @@ import (
 	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
 
-func TestSpeechStreamsTheRoutersAudio(t *testing.T) {
+func TestSpeechStreamsTheGatewaysAudio(t *testing.T) {
 	pcm := []byte{0x01, 0x00, 0xff, 0x7f, 0x00, 0x80}
 	var got atomic.Value
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		json.NewDecoder(r.Body).Decode(&body)
 		got.Store(api.Object{"path": r.URL.Path, "auth": r.Header.Get("Authorization"), "body": body})
@@ -54,7 +54,7 @@ func TestSpeechStreamsTheRoutersAudio(t *testing.T) {
 		}
 		want := api.Object{"path": "/v1/audio/speech", "auth": tc.auth, "body": map[string]any{"model": "qwen3-tts", "voice": attach.SpeechVoice, "instructions": attach.SpeechInstructions, "input": "Hello there.", "response_format": "pcm", "stream_format": "audio"}}
 		if !reflect.DeepEqual(got.Load(), want) {
-			t.Fatalf("router got %v, want %v", got.Load(), want)
+			t.Fatalf("gateway got %v, want %v", got.Load(), want)
 		}
 	}
 	var session struct {
@@ -68,7 +68,7 @@ func TestSpeechStreamsTheRoutersAudio(t *testing.T) {
 
 func TestSpeechRefusesWhatTheClientWouldNotSend(t *testing.T) {
 	var calls atomic.Int32
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "audio/pcm")
 		w.Write([]byte{0, 0})
@@ -104,7 +104,7 @@ func TestSpeechRefusesWhatTheClientWouldNotSend(t *testing.T) {
 	w := httptest.NewRecorder()
 	h.routes().ServeHTTP(w, r)
 	if w.Code != 401 || calls.Load() != 0 {
-		t.Fatalf("speech without a credential: HTTP %d, router calls %d", w.Code, calls.Load())
+		t.Fatalf("speech without a credential: HTTP %d, gateway calls %d", w.Code, calls.Load())
 	}
 }
 
@@ -119,7 +119,7 @@ func TestSpeechPassesOnRefusalsWithTheirDelay(t *testing.T) {
 		{"not audio", "audio/wav", "", "RIFF", 200, 502, "UPSTREAM_REFUSED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tc.contentType)
 				if tc.retryAfter != "" {
 					w.Header().Set("Retry-After", tc.retryAfter)
@@ -148,7 +148,7 @@ func TestAMessageIsReadAloudInOrderWithoutItsCode(t *testing.T) {
 	second := make(chan struct{})
 	another := sync.OnceFunc(func() { close(second) })
 	var overlapped atomic.Bool
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Input string `json:"input"`
 		}
@@ -235,7 +235,7 @@ func TestAMessageIsReadAloudInOrderWithoutItsCode(t *testing.T) {
 func TestAReadingIsBilledOnce(t *testing.T) {
 	var mu sync.Mutex
 	usages := map[string]usagereporting.Context{}
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Input string `json:"input"`
 		}
@@ -283,7 +283,7 @@ func TestAReadingIsBilledOnce(t *testing.T) {
 // for again, so a passing failure does not end the reading.
 func TestSpeechAsksAgainForAPieceThatFailedBeforeItsAudio(t *testing.T) {
 	var calls atomic.Int32
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -330,7 +330,7 @@ func pitchOf(pcm []byte) float64 {
 // even when its samples arrive split across reads.
 func TestSpeechReadsFasterWithoutRaisingThePitch(t *testing.T) {
 	audio := tone()
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/pcm")
 		w.Write(audio[:len(audio)/3|1])
 		w.(http.Flusher).Flush()
@@ -345,7 +345,7 @@ func TestSpeechReadsFasterWithoutRaisingThePitch(t *testing.T) {
 		t.Fatalf("an unknown speed: HTTP %d", w.Code)
 	}
 	// No audio played faster is still no audio.
-	silent := routerHarness(t, func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "audio/pcm") })
+	silent := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) { w.Header().Set("Content-Type", "audio/pcm") })
 	if w := postRoute(silent, "/v1/speech", api.Object{"text": "Hello there.", "speed": 2}, ""); w.Code != 502 {
 		t.Fatalf("no audio at twice the speed: HTTP %d, %d bytes", w.Code, w.Body.Len())
 	}
@@ -361,7 +361,7 @@ const (
 
 // A voice that runs on past what its text takes is cut off soon after.
 func TestSpeechCutsOffAVoiceThatRunsOn(t *testing.T) {
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/pcm")
 		w.Write(make([]byte, loopingAudioBytes))
 	})
@@ -380,7 +380,7 @@ const widePieceCharacters = 300
 func TestWideTextIsReadAloudInWholeSentences(t *testing.T) {
 	var mu sync.Mutex
 	var asked []string
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Input string `json:"input"`
 		}
@@ -413,7 +413,7 @@ func TestWideTextIsReadAloudInWholeSentences(t *testing.T) {
 // A piece that fails once audio has streamed cuts the response short, so
 // its client does not take the audio for the whole message.
 func TestSpeechThatFailsPartwayEndsIncomplete(t *testing.T) {
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Input string `json:"input"`
 		}
@@ -452,7 +452,7 @@ func TestAReadingOutlastsTheChatTokenItStartedWith(t *testing.T) {
 	held, traded, renewed := chatTokenOf("alice"), issuedChatToken("alice", nil), issuedChatToken("alice", nil)
 	var mu sync.Mutex
 	var spoken []string
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Input string `json:"input"`
 		}

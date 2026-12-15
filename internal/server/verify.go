@@ -25,7 +25,11 @@ const (
 )
 
 func (h *harness) bootChat(ctx context.Context, usageSecret string) error {
-	if err := h.models.Boot(ctx, usageSecret); err != nil {
+	gateway, err := inference.NewGateway()
+	if err != nil {
+		return err
+	}
+	if err := h.models.Boot(ctx, gateway, usageSecret); err != nil {
 		return err
 	}
 	// This harness seals rows, stores attachments and keeps the search
@@ -60,15 +64,11 @@ func (h *harness) bootChat(ctx context.Context, usageSecret string) error {
 	if !sbk.Configured() {
 		return fmt.Errorf("SEARCH_INDEXES_BUCKET %q is not a valid bucket name", searchBucket)
 	}
-	attested, err := inference.NewRouter(ctx)
+	embedder, err := inference.NewEmbedder(gateway, apiKey, model)
 	if err != nil {
 		return err
 	}
-	embedder, err := inference.NewEmbedder(attested, apiKey, model)
-	if err != nil {
-		return err
-	}
-	account, err := inference.NewAccount(attested, apiKey, h.models.Services["router"])
+	account, err := inference.NewAccount(gateway, apiKey, h.models.Services["gateway"])
 	if err != nil {
 		return err
 	}
