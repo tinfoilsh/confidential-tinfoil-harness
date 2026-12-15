@@ -28,13 +28,31 @@ func Tokens(s string) int {
 	total := 0
 	for s != "" {
 		piece := s[:pieceEnd(s)]
-		count, err := encoder().Count(piece)
-		if err != nil {
-			count = len(piece)
-		}
-		total, s = total+count, s[len(piece):]
+		total, s = total+pieceTokens(piece), s[len(piece):]
 	}
 	return total
+}
+
+// Prefix is the longest start of s, cut where Tokens cuts it, that Tokens
+// counts at no more than tokens.
+func Prefix(s string, tokens int) string {
+	end := 0
+	for rest := s; rest != ""; {
+		piece := rest[:pieceEnd(rest)]
+		if tokens -= pieceTokens(piece); tokens < 0 {
+			break
+		}
+		end, rest = end+len(piece), rest[len(piece):]
+	}
+	return s[:end]
+}
+
+func pieceTokens(piece string) int {
+	count, err := encoder().Count(piece)
+	if err != nil {
+		return len(piece)
+	}
+	return count
 }
 
 // pieceEnd is where the piece of s the tokenizer reads next ends.

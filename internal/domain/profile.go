@@ -37,6 +37,8 @@ type Profile struct {
 	WebSearchEnabled                 *bool           `json:"webSearchEnabled,omitempty"`
 	WebSearchAvailable               *bool           `json:"webSearchAvailable,omitempty"`
 	PIICheckEnabled                  *bool           `json:"piiCheckEnabled,omitempty"`
+	PromptInjectionFailClosed        *bool           `json:"promptInjectionFailClosed,omitempty"`
+	WebFetchMaxChars                 *int            `json:"webFetchMaxChars,omitempty"`
 	GenUIEnabled                     *bool           `json:"genUIEnabled,omitempty"`
 	PixelateSidebarChatTitlesEnabled *bool           `json:"pixelateSidebarChatTitlesEnabled,omitempty"`
 	BrowserTabChatTitleEnabled       *bool           `json:"browserTabChatTitleEnabled,omitempty"`
@@ -257,6 +259,11 @@ const (
 // hex encoded.
 var CacheSecretPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+const (
+	DefaultWebFetchMaxChars = 50000
+	NoWebFetchCharLimit     = -1
+)
+
 // DefaultProfile holds the value of every profile field a profile leaves
 // unset. An empty default prompt preset is none. Thinking has no default:
 // left unset, it follows each model's own. Nor has the prompt cache secret,
@@ -265,7 +272,7 @@ func DefaultProfile() Profile {
 	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Accent: new(defaultAccent), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
 		IsUsingPersonalization: new(true), IsUsingCustomPrompt: new(false), CustomSystemPrompt: new(""), CustomPromptPresets: []CustomPreset{}, FavoritePromptPresetIDs: []string{}, DefaultPromptPresetID: new(""),
 		SelectedModel: new(AutoModelName), AutoIntelligence: new(DefaultIntelligence), ReasoningEffort: new(defaultEffort), WebSearchEnabled: new(true),
-		WebSearchAvailable: new(true), PIICheckEnabled: new(true), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false), AlwaysNotifyEnabled: new(false),
+		WebSearchAvailable: new(true), PIICheckEnabled: new(true), PromptInjectionFailClosed: new(false), WebFetchMaxChars: new(DefaultWebFetchMaxChars), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false), AlwaysNotifyEnabled: new(false),
 		ReadAloudSpeed: new(float64(VoiceSpeed)), HasSeenOnboarding: new(false), HasSeenWebSearchIntro: new(false), Dismissed: map[string]bool{}}
 }
 
@@ -307,6 +314,10 @@ func (p *Profile) dropInvalid() *api.Error {
 	if p.ReadAloudSpeed != nil && (*p.ReadAloudSpeed < MinSpeechSpeed || *p.ReadAloudSpeed > MaxSpeechSpeed) {
 		refuse("Invalid readAloudSpeed")
 		p.ReadAloudSpeed = nil
+	}
+	if p.WebFetchMaxChars != nil && *p.WebFetchMaxChars != NoWebFetchCharLimit && *p.WebFetchMaxChars < 1 {
+		refuse("Invalid webFetchMaxChars")
+		p.WebFetchMaxChars = nil
 	}
 	if p.PromptCacheSecret != nil && !CacheSecretPattern.MatchString(*p.PromptCacheSecret) {
 		refuse("Invalid promptCacheSecret")

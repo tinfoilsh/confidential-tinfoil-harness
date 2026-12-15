@@ -97,15 +97,17 @@ type TurnRequest struct {
 }
 
 type turnOptions struct {
-	Model            string `json:"model,omitempty"`
-	AutoIntelligence string `json:"autoIntelligence,omitempty"`
-	ReasoningEffort  string `json:"reasoningEffort,omitempty"`
-	Timezone         string `json:"timezone,omitempty"`
-	Locale           string `json:"locale,omitempty"`
-	Thinking         *bool  `json:"thinking,omitempty"`
-	WebSearch        *bool  `json:"webSearch,omitempty"`
-	PIICheck         *bool  `json:"piiCheck,omitempty"`
-	GenUI            *bool  `json:"genUI,omitempty"`
+	Model                     string `json:"model,omitempty"`
+	AutoIntelligence          string `json:"autoIntelligence,omitempty"`
+	ReasoningEffort           string `json:"reasoningEffort,omitempty"`
+	Timezone                  string `json:"timezone,omitempty"`
+	Locale                    string `json:"locale,omitempty"`
+	Thinking                  *bool  `json:"thinking,omitempty"`
+	WebSearch                 *bool  `json:"webSearch,omitempty"`
+	PIICheck                  *bool  `json:"piiCheck,omitempty"`
+	PromptInjectionFailClosed *bool  `json:"promptInjectionFailClosed,omitempty"`
+	WebFetchMaxChars          *int   `json:"webFetchMaxChars,omitempty"`
+	GenUI                     *bool  `json:"genUI,omitempty"`
 	// Research has the turn research its question on the web at length
 	// before it answers with a report.
 	Research bool `json:"research,omitempty"`
@@ -143,6 +145,9 @@ func (in *TurnRequest) Validate() error {
 	}
 	if secret := in.Options.CacheSecret; secret != "" && !domain.CacheSecretPattern.MatchString(secret) {
 		return api.Err(400, "BAD_REQUEST", "cacheSecret must be 64 hex characters")
+	}
+	if in.Options.WebFetchMaxChars != nil && *in.Options.WebFetchMaxChars != domain.NoWebFetchCharLimit && *in.Options.WebFetchMaxChars < 1 {
+		return api.Err(400, "BAD_REQUEST", "webFetchMaxChars must be positive or -1 for no limit")
 	}
 	if in.Options.Research && !slices.Contains(researchKinds, in.Kind) {
 		return api.Err(400, "BAD_REQUEST", "Only a question can be researched")

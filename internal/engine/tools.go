@@ -79,7 +79,13 @@ type Toolset struct {
 	// searchBilled has the run's caller pay for its web search, as an API
 	// request's caller does: once, since the search service bills a run's
 	// calls as one session.
-	searchBilled bool
+	searchBilled        bool
+	injectionFailClosed bool
+	webFetchMaxChars    int
+	// fetchReadTokens is how many tokens of a page fetch the model may read
+	// past the default clip, half the room the prompt has, when pages may run
+	// past the default length.
+	fetchReadTokens int
 
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
@@ -139,7 +145,14 @@ type session struct {
 }
 
 func openTools(ctx context.Context, req *Request, model string, progress func(string, string, float64)) (*Toolset, error) {
-	set := &Toolset{searchBilled: req.searchBilled}
+	set := &Toolset{
+		searchBilled:        req.searchBilled,
+		injectionFailClosed: req.injectionFailClosed,
+		webFetchMaxChars:    req.webFetchMaxChars,
+	}
+	if req.webFetchMaxChars == domain.NoWebFetchCharLimit || req.webFetchMaxChars > domain.DefaultWebFetchMaxChars {
+		set.fetchReadTokens = req.limit() / 2
+	}
 	if req.apps != nil {
 		openApps(ctx, set, req, progress)
 	}
@@ -148,6 +161,7 @@ func openTools(ctx context.Context, req *Request, model string, progress func(st
 	}
 	header := http.Header{"X-Tinfoil-Tool-Model": {model}, "X-Tinfoil-Tool-Route": {"/v1/threads/turn"}, "X-Tinfoil-Tool-Streaming": {"true"}}
 	header.Set("X-Tinfoil-Tool-PII-Check", strconv.FormatBool(req.piiCheck))
+	header.Set("X-Tinfoil-Tool-Injection-Fail-Closed", strconv.FormatBool(req.injectionFailClosed))
 	opened, err := webSearch.dial(ctx, header, progress)
 	if err != nil {
 		set.close()
@@ -227,6 +241,49 @@ func (t *Toolset) searches(name string) bool {
 	return t.search != nil && t.search.remote[name] != ""
 }
 
+type toolCallFailure struct {
+	message string
+	code    string
+}
+
+func (e *toolCallFailure) Error() string { return e.message }
+
+func structuredFieldMap(raw any) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	if m, ok := raw.(map[string]any); ok {
+		return m
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(encoded, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func injectionCheckVerified(structured any) bool {
+	content := structuredFieldMap(structured)
+	summary, _ := content["prompt_injection"].(map[string]any)
+	if summary == nil {
+		return false
+	}
+	status, _ := summary["status"].(string)
+	switch status {
+	case "passed", "blocked":
+	default:
+		return false
+	}
+	if unchecked, ok := summary["unchecked"].(float64); ok && unchecked > 0 {
+		return false
+	}
+	return true
+}
+
 func (t *Toolset) call(ctx context.Context, name, progress string, args json.RawMessage) (string, json.RawMessage, error) {
 	if !t.searches(name) {
 		return "", nil, fmt.Errorf("no such tool %q", name)
@@ -245,6 +302,13 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 	}
 	domain.SanitizeToolCallArguments(arguments)
 	domain.CoerceArgumentsToSchema(name, arguments, s.schemas)
+	if s.remote[name] == "fetch" {
+		if t.webFetchMaxChars != 0 && t.webFetchMaxChars != domain.DefaultWebFetchMaxChars {
+			arguments["max_content_chars"] = t.webFetchMaxChars
+		} else {
+			delete(arguments, "max_content_chars")
+		}
+	}
 	params := &mcp.CallToolParams{Name: s.remote[name], Arguments: arguments}
 	params.SetProgressToken(progress)
 	result, err := s.mcp.CallTool(ctx, params)
@@ -253,7 +317,18 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 	}
 	out := output(result)
 	if result.IsError {
-		return "", nil, errors.New(domain.HumanizeToolArgError(name, errors.New(cmp.Or(out, "tool call failed")), arguments))
+		code, _ := structuredFieldMap(result.StructuredContent)["error_code"].(string)
+		msg := domain.HumanizeToolArgError(name, errors.New(cmp.Or(out, "tool call failed")), arguments)
+		if code != "" {
+			return "", nil, &toolCallFailure{message: msg, code: code}
+		}
+		return "", nil, errors.New(msg)
+	}
+	if t.injectionFailClosed && !injectionCheckVerified(result.StructuredContent) {
+		return "", nil, &toolCallFailure{
+			message: "prompt injection check unavailable",
+			code:    domain.InjectionCheckUnavailableCode,
+		}
 	}
 	var meta json.RawMessage
 	if len(result.Meta) > 0 {

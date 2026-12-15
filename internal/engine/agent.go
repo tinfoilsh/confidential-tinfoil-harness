@@ -386,11 +386,19 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		// the caller learns only that the call failed, never the tool's own text.
 		failure, _ := json.Marshal(map[string]string{"error": err.Error()})
 		read, meta, shown = string(failure), nil, json.RawMessage(domain.ToolError)
+		var structuredErr *toolCallFailure
+		if errors.As(err, &structuredErr) && structuredErr.code == domain.InjectionCheckUnavailableCode {
+			shown = json.RawMessage(domain.InjectionUnavailableToolError)
+		}
 	} else {
 		shown = domain.NormalizeToolResult(call.Name, call.Args, content)
 	}
 	out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown), Metadata: meta, Display: domain.SearchDisplay(call.Name, call.Args, api.Raw(shown))})
-	return answered(call.ID, clip(read, MaxToolOutput))
+	limit := MaxToolOutput
+	if call.Name == "web_fetch" && set.fetchReadTokens > 0 && len(read) > limit {
+		limit = max(limit, len(inference.Prefix(read, set.fetchReadTokens)))
+	}
+	return answered(call.ID, clip(read, limit))
 }
 
 func clip(out string, limit int) string {
