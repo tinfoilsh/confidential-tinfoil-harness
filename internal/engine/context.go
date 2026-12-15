@@ -95,8 +95,9 @@ type Request struct {
 // prompt against its prefix. A client's secret is known to no one outside
 // the enclaves, so every instance derives the same scope from it. An account
 // and a chat id are known outside them, so a chat without a client secret
-// is scoped under a key that this instance alone holds: when such a chat
-// moves to another instance, it gets another salt and another prefix there.
+// is scoped under a key that this instance alone holds, and only while it
+// runs: when such a chat moves to another instance, or this one restarts, it
+// gets another salt and another prefix.
 func (eng *Engine) cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 	if clientSecret == "" {
 		mac := hmac.New(sha256.New, eng.scope.get())
@@ -112,7 +113,7 @@ func (eng *Engine) cacheScope(p *auth.Principal, threadID, clientSecret string) 
 const cacheScopeContext = "confidential-tinfoil-harness cache scope\x00"
 
 // scopeKey is the key an instance scopes the chats without a client secret
-// under, drawn once and never sent or stored.
+// under, drawn once each time the instance starts and never sent or stored.
 type scopeKey struct {
 	once sync.Once
 	key  [sha256.Size]byte
