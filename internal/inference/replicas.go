@@ -79,6 +79,13 @@ func (r *Replicas) list(hosts []string) {
 	}
 }
 
+// pinned is the client of a host that has attested, or nil.
+func (r *Replicas) pinned(host string) *http.Client {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.attested[host]
+}
+
 // order is the hosts a request tries, the one that last answered first.
 func (r *Replicas) order() []string {
 	r.mu.Lock()
@@ -91,14 +98,15 @@ func (r *Replicas) order() []string {
 }
 
 // client returns the client pinned to host, which it attests first unless
-// it has.
+// it has. A request for a host that has attested waits for no attestation.
 func (r *Replicas) client(ctx context.Context, host string) (*http.Client, error) {
+	if client := r.pinned(host); client != nil {
+		return client, nil
+	}
 	r.attesting.Lock()
 	defer r.attesting.Unlock()
-	r.mu.Lock()
-	client := r.attested[host]
-	r.mu.Unlock()
-	if client != nil {
+	// The attestation this one waited for may have been of the same host.
+	if client := r.pinned(host); client != nil {
 		return client, nil
 	}
 	client, err := r.attest(ctx, host)

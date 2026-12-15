@@ -22,11 +22,11 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 
 ## Deployment
 
-[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration and the only place the harness reads its hosts from. It provides:
+[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration. The harness reads its hosts from it and nowhere else, except the hosts of the document service, which the control plane lists and which must attest before they are used. It provides:
 
 - `USAGE_CONTEXT_SECRET`: required secret for usage accounting
 - `TINFOIL_API_KEY`: secret for the safeguards sidecar, and for embedding chats and search queries and writing chat titles, reasoning labels and compaction summaries through the inference service
-- `TINFOIL_CONTROLPLANE_URL` and `CLERK_ISSUER`: required; the control plane also serves the model router's config, which lists the hosts of the document service. The harness reads it at boot and every minute, and uses a host only once it attests to the document service's repository, the next listed host when one does not attest or cannot be reached. That config is served only to the addresses of Tinfoil's hosts: a harness it refuses does not boot
+- `TINFOIL_CONTROLPLANE_URL` and `CLERK_ISSUER`: required. The control plane also serves the model router's config, which lists the hosts of the document service, and the harness reads it at boot and every minute. It uses a host only once the host attests to the document service's repository. A request goes to the host that last answered one, and to the next listed host when a host does not attest or cannot be reached, three hosts at most. The control plane serves that config only to the addresses of Tinfoil's hosts, and a harness it refuses does not boot.
 - `TINFOIL_GATEWAY_URL`: required; the gateway that takes every model request, sealed to a replica of the model that the harness verifies on the model's first request
 - `TINFOIL_TOOLS_ENCLAVE`: the web search enclave, used once its attestation succeeds
 - `SYNC_ENCLAVE_SECRET`, `BUCKETS_URL`, `CHAT_ATTACHMENTS_BUCKET`, `SEARCH_BUCKETS_URL`, `SEARCH_INDEXES_BUCKET` and `EMBEDDING_MODEL`: required; the control plane's service secret for its storage API, the buckets sidecar that holds attachments and search indexes, and the model that embeds chats for search
