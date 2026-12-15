@@ -37,7 +37,7 @@ type Profile struct {
 	WebSearchEnabled                 *bool           `json:"webSearchEnabled,omitempty"`
 	WebSearchAvailable               *bool           `json:"webSearchAvailable,omitempty"`
 	PIICheckEnabled                  *bool           `json:"piiCheckEnabled,omitempty"`
-	PromptInjectionFailClosed        *bool           `json:"promptInjectionFailClosed,omitempty"`
+	PromptInjectionCheckEnabled      *bool           `json:"promptInjectionCheckEnabled,omitempty"`
 	WebFetchMaxChars                 *int            `json:"webFetchMaxChars,omitempty"`
 	GenUIEnabled                     *bool           `json:"genUIEnabled,omitempty"`
 	PixelateSidebarChatTitlesEnabled *bool           `json:"pixelateSidebarChatTitlesEnabled,omitempty"`
@@ -272,7 +272,7 @@ func DefaultProfile() Profile {
 	return Profile{ThemeMode: new(defaultTheme), ChatFont: new(defaultFont), Accent: new(defaultAccent), Language: new(DefaultLanguage), Nickname: new(""), Profession: new(""), Traits: []string{}, AdditionalContext: new(""),
 		IsUsingPersonalization: new(true), IsUsingCustomPrompt: new(false), CustomSystemPrompt: new(""), CustomPromptPresets: []CustomPreset{}, FavoritePromptPresetIDs: []string{}, DefaultPromptPresetID: new(""),
 		SelectedModel: new(AutoModelName), AutoIntelligence: new(DefaultIntelligence), ReasoningEffort: new(defaultEffort), WebSearchEnabled: new(true),
-		WebSearchAvailable: new(true), PIICheckEnabled: new(true), PromptInjectionFailClosed: new(false), WebFetchMaxChars: new(DefaultWebFetchMaxChars), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false), AlwaysNotifyEnabled: new(false),
+		WebSearchAvailable: new(true), PIICheckEnabled: new(true), PromptInjectionCheckEnabled: new(true), WebFetchMaxChars: new(DefaultWebFetchMaxChars), GenUIEnabled: new(true), PixelateSidebarChatTitlesEnabled: new(false), BrowserTabChatTitleEnabled: new(true), EnterToNewlineEnabled: new(false), AlwaysNotifyEnabled: new(false),
 		ReadAloudSpeed: new(float64(VoiceSpeed)), HasSeenOnboarding: new(false), HasSeenWebSearchIntro: new(false), Dismissed: map[string]bool{}}
 }
 
