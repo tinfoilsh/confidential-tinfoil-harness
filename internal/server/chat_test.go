@@ -1734,7 +1734,44 @@ func serveWebsearch(t *testing.T, respond func(name string, args map[string]any)
 
 // serveWebsearchBehind is serveWebsearch with shim answering each request
 // before the enclave does, as the shim that checks its caller's key does.
+// Like the enclave, it reports a result's prompt-injection screening, as
+// passed or as turned off, unless respond reports it itself.
 func serveWebsearchBehind(t *testing.T, shim func(enclave http.Handler) http.Handler, respond func(name string, args map[string]any) (*mcp.CallToolResult, any)) *recordedCalls {
+	t.Helper()
+	return serveWebsearchReporting(t, shim, true, respond)
+}
+
+// serveUnscreenedWebsearch is serveWebsearch as an enclave that predates
+// screening reports sends results: without one.
+func serveUnscreenedWebsearch(t *testing.T, respond func(name string, args map[string]any) (*mcp.CallToolResult, any)) *recordedCalls {
+	t.Helper()
+	return serveWebsearchReporting(t, func(enclave http.Handler) http.Handler { return enclave }, false, respond)
+}
+
+// withScreeningReport is structured with the prompt-injection report the
+// websearch enclave adds to a tool's result, unless it holds one.
+func withScreeningReport(name string, header http.Header, structured any) any {
+	content, ok := structured.(api.Object)
+	if !ok {
+		return structured
+	}
+	if _, reported := content["prompt_injection"]; reported {
+		return structured
+	}
+	report := api.Object{"status": "disabled"}
+	if header.Get("X-Tinfoil-Tool-Injection-Check") != "false" {
+		items := content["results"]
+		if name == "fetch" {
+			items = content["pages"]
+		}
+		report = api.Object{"status": "passed", "passed": len(api.Arr(items))}
+	}
+	reported := maps.Clone(content)
+	reported["prompt_injection"] = report
+	return reported
+}
+
+func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.Handler, reportsScreening bool, respond func(name string, args map[string]any) (*mcp.CallToolResult, any)) *recordedCalls {
 	t.Helper()
 	type searchArgs struct {
 		Query      string `json:"query"`
@@ -1752,6 +1789,9 @@ func serveWebsearchBehind(t *testing.T, shim func(enclave http.Handler) http.Han
 		recorded.calls = append(recorded.calls, recordedCall{req.Params.Name, args, req.Extra.Header.Clone()})
 		recorded.mu.Unlock()
 		result, structured := respond(req.Params.Name, args)
+		if reportsScreening && (result == nil || !result.IsError) {
+			structured = withScreeningReport(req.Params.Name, req.Extra.Header, structured)
+		}
 		return result, structured, nil
 	}
 	server := httptest.NewTLSServer(shim(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
@@ -2089,26 +2129,22 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 		serveWebsearch(t, func(name string, _ map[string]any) (*mcp.CallToolResult, any) {
 			if name == "fetch" {
 				return nil, api.Object{
-					"pages": []api.Object{
-						{"url": "https://a.test", "content": "clean page", "injection_check": "passed"},
-						{"url": "https://u.test", "content": "unchecked page", "injection_check": "unchecked"},
-					},
+					"pages": []api.Object{{"url": "https://a.test", "content": "clean page", "injection_check": "passed"}},
 					"results": []api.Object{
 						{"url": "https://a.test", "status": "completed", "content": "clean page", "injection_check": "passed"},
-						{"url": "https://u.test", "status": "completed", "content": "unchecked page", "injection_check": "unchecked"},
 						{"url": "https://b.test", "status": "failed", "error": "content blocked by safety filters", "injection_check": "blocked"},
 					},
-					"prompt_injection": api.Object{"status": "partial", "passed": 1, "blocked": 1, "unchecked": 1},
+					"prompt_injection": api.Object{"status": "passed", "passed": 1, "blocked": 1},
 				}
 			}
 			return nil, api.Object{
 				"results":          []api.Object{{"title": "A", "url": "https://a.test", "content": "alpha", "injection_check": "passed"}},
-				"prompt_injection": api.Object{"status": "passed", "passed": 1, "blocked": 0, "unchecked": 0},
+				"prompt_injection": api.Object{"status": "passed", "passed": 1, "blocked": 0},
 			}
 		})
 		h, _, key := testChatHarness(t, toolTurns(
 			toolCallChunk(0, "s", "web_search", `{"query":"cats"}`)+
-				toolCallChunk(1, "f", "web_fetch", `{"urls":["https://a.test","https://u.test","https://b.test"]}`),
+				toolCallChunk(1, "f", "web_fetch", `{"urls":["https://a.test","https://b.test"]}`),
 			nil,
 		))
 		events := finishedRun(t, h, "/v1/threads/turn", searchInput(key))
@@ -2122,10 +2158,10 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 			t.Fatalf("search display = %+v", s)
 		}
 		f := displays["f"]
-		if f == nil || f.PromptInjection == nil || f.PromptInjection.Status != "partial" || f.PromptInjection.Unchecked != 1 {
+		if f == nil || f.PromptInjection == nil || f.PromptInjection.Status != "passed" || f.PromptInjection.Blocked != 1 {
 			t.Fatalf("fetch display = %+v", f)
 		}
-		if len(f.Sources) != 2 || f.Sources[0].InjectionCheck != "passed" || f.Sources[1].InjectionCheck != "unchecked" {
+		if len(f.Sources) != 1 || f.Sources[0].InjectionCheck != "passed" {
 			t.Fatalf("fetch sources = %+v", f.Sources)
 		}
 		if len(f.Failed) != 1 || f.Failed[0].URL != "https://b.test" || f.Failed[0].InjectionCheck != "blocked" {
@@ -2133,8 +2169,8 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 		}
 	})
 
-	t.Run("fail-closed forwards header and refuses unchecked or missing metadata", func(t *testing.T) {
-		enclave := serveWebsearch(t, func(name string, _ map[string]any) (*mcp.CallToolResult, any) {
+	t.Run("screening is on by default and refuses results it cannot vouch for", func(t *testing.T) {
+		enclave := serveUnscreenedWebsearch(t, func(name string, _ map[string]any) (*mcp.CallToolResult, any) {
 			if name == "search" {
 				return &mcp.CallToolResult{
 					IsError:           true,
@@ -2142,7 +2178,6 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 					StructuredContent: map[string]any{"error_code": domain.InjectionCheckUnavailableCode, "pii_filter_requests": 1},
 				}, nil
 			}
-			// Simulate an older enclave that omits prompt_injection metadata.
 			return nil, api.Object{
 				"pages":   []api.Object{{"url": "https://a.test", "content": "secret-unchecked-body"}},
 				"results": []api.Object{{"url": "https://a.test", "status": "completed", "content": "secret-unchecked-body"}},
@@ -2154,17 +2189,14 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 				toolCallChunk(1, "f", "web_fetch", `{"urls":["https://a.test"]}`),
 			sent,
 		))
-		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"promptInjectionFailClosed": true}}, "alice"); w.Code != 200 {
-			t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
-		}
 		events := finishedRun(t, h, "/v1/threads/turn", searchInput(key))
 		messages := <-sent
 		if got := toolMessage(messages, "f"); strings.Contains(got, "secret-unchecked-body") {
-			t.Fatalf("fail-closed leaked unchecked fetch body to model: %q", got)
+			t.Fatalf("an unscreened fetch body reached the model: %q", got)
 		}
 		for _, call := range enclave.list() {
-			if got := call.header.Get("X-Tinfoil-Tool-Injection-Fail-Closed"); got != "true" {
-				t.Fatalf("%s header X-Tinfoil-Tool-Injection-Fail-Closed = %q, want true", call.name, got)
+			if got := call.header.Get("X-Tinfoil-Tool-Injection-Check"); got != "true" {
+				t.Fatalf("%s header X-Tinfoil-Tool-Injection-Check = %q, want true", call.name, got)
 			}
 		}
 		for _, id := range []string{"s", "f"} {
@@ -2180,25 +2212,70 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 		}
 	})
 
+	t.Run("a partial report from an enclave that screened only some pages fails the call", func(t *testing.T) {
+		serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+			return nil, api.Object{
+				"pages":            []api.Object{{"url": "https://a.test", "content": "secret-unchecked-body", "injection_check": "unchecked"}},
+				"results":          []api.Object{{"url": "https://a.test", "status": "completed", "content": "secret-unchecked-body", "injection_check": "unchecked"}},
+				"prompt_injection": api.Object{"status": "partial", "passed": 0, "unchecked": 1},
+			}
+		})
+		sent := make(chan []any, 1)
+		h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"]}`), sent))
+		events := finishedRun(t, h, "/v1/threads/turn", searchInput(key))
+		if got := toolMessage(<-sent, "f"); strings.Contains(got, "secret-unchecked-body") {
+			t.Fatalf("a partly screened fetch reached the model: %q", got)
+		}
+		var shown *domain.ToolDisplay
+		for _, e := range events {
+			if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "f" {
+				shown = e.Display
+			}
+		}
+		if shown == nil || shown.Status != "failed" || shown.PromptInjection == nil || shown.PromptInjection.Status != "unavailable" {
+			t.Fatalf("display = %+v, want failed/unavailable", shown)
+		}
+	})
+
+	t.Run("screening turned off reads results it has no report for", func(t *testing.T) {
+		enclave := serveUnscreenedWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+			return nil, api.Object{
+				"pages":   []api.Object{{"url": "https://a.test", "content": "page-body"}},
+				"results": []api.Object{{"url": "https://a.test", "status": "completed", "content": "page-body"}},
+			}
+		})
+		sent := make(chan []any, 1)
+		h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"]}`), sent))
+		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"promptInjectionCheckEnabled": false}}, "alice"); w.Code != 200 {
+			t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
+		}
+		finishedRun(t, h, "/v1/threads/turn", searchInput(key))
+		if got := toolMessage(<-sent, "f"); !strings.Contains(got, "page-body") {
+			t.Fatalf("a fetch with screening off was withheld from the model: %q", got)
+		}
+		if calls := enclave.list(); len(calls) != 1 || calls[0].header.Get("X-Tinfoil-Tool-Injection-Check") != "false" {
+			t.Fatalf("fetch calls = %+v, want screening turned off", calls)
+		}
+	})
+
 	t.Run("a turn's options override the profile's screening and page length", func(t *testing.T) {
 		enclave := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
 			return nil, api.Object{
-				"pages":            []api.Object{{"url": "https://a.test", "content": "page", "injection_check": "passed"}},
-				"results":          []api.Object{{"url": "https://a.test", "status": "completed", "content": "page", "injection_check": "passed"}},
-				"prompt_injection": api.Object{"status": "passed", "passed": 1},
+				"pages":   []api.Object{{"url": "https://a.test", "content": "page", "injection_check": "passed"}},
+				"results": []api.Object{{"url": "https://a.test", "status": "completed", "content": "page", "injection_check": "passed"}},
 			}
 		})
 		h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"]}`), nil))
-		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"promptInjectionFailClosed": false, "webFetchMaxChars": 5000}}, "alice"); w.Code != 200 {
+		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"promptInjectionCheckEnabled": false, "webFetchMaxChars": 5000}}, "alice"); w.Code != 200 {
 			t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
 		}
 		in := searchInput(key)
 		options := api.Obj(in["options"])
-		options["promptInjectionFailClosed"], options["webFetchMaxChars"] = true, 20000
+		options["promptInjectionCheck"], options["webFetchMaxChars"] = true, 20000
 		finishedRun(t, h, "/v1/threads/turn", in)
 		calls := enclave.list()
-		if len(calls) != 1 || calls[0].header.Get("X-Tinfoil-Tool-Injection-Fail-Closed") != "true" || calls[0].args["max_content_chars"] != float64(20000) {
-			t.Fatalf("fetch calls = %+v, want the turn's fail-closed screening and 20000-character pages", calls)
+		if len(calls) != 1 || calls[0].header.Get("X-Tinfoil-Tool-Injection-Check") != "true" || calls[0].args["max_content_chars"] != float64(20000) {
+			t.Fatalf("fetch calls = %+v, want the turn's screening and 20000-character pages", calls)
 		}
 	})
 
@@ -2284,13 +2361,14 @@ func TestSearchResultsReachTheModelAsTextAndTheCallerAsData(t *testing.T) {
 	search := map[string]any{"query": "cats", "results": []any{
 		map[string]any{"url": "https://a.test/1", "title": "A", "snippet": "alpha", "publishedDate": "2026-04-17", "author": "Ann"},
 		map[string]any{"url": "https://b.test", "title": "B", "snippet": "beta"},
-	}}
+	}, "promptInjection": map[string]any{"status": "passed", "passed": float64(4)}}
 	if got := toolResult(events, "s"); !reflect.DeepEqual(map[string]any(got), search) {
 		t.Fatalf("the caller was shown the search as %v", got)
 	}
 	fetch := map[string]any{"url": "https://a.test/1", "title": "Fetched page", "text": "first page",
-		"pages":  []any{map[string]any{"url": "https://a.test/1", "title": "Fetched page", "text": "first page"}, map[string]any{"url": "https://b.test", "title": "Fetched page", "text": "second page"}},
-		"failed": []any{map[string]any{"url": "https://c.test", "error": "timeout"}}}
+		"pages":           []any{map[string]any{"url": "https://a.test/1", "title": "Fetched page", "text": "first page"}, map[string]any{"url": "https://b.test", "title": "Fetched page", "text": "second page"}},
+		"failed":          []any{map[string]any{"url": "https://c.test", "error": "timeout"}},
+		"promptInjection": map[string]any{"status": "passed", "passed": float64(2)}}
 	if got := toolResult(events, "f"); !reflect.DeepEqual(map[string]any(got), fetch) {
 		t.Fatalf("the caller was shown the fetch as %v", got)
 	}

@@ -79,9 +79,9 @@ type Toolset struct {
 	// searchBilled has the run's caller pay for its web search, as an API
 	// request's caller does: once, since the search service bills a run's
 	// calls as one session.
-	searchBilled        bool
-	injectionFailClosed bool
-	webFetchMaxChars    int
+	searchBilled     bool
+	injectionCheck   bool
+	webFetchMaxChars int
 	// fetchReadTokens is how many tokens of a page fetch the model may read
 	// past the default clip, half the room the prompt has, when pages may run
 	// past the default length.
@@ -146,9 +146,9 @@ type session struct {
 
 func openTools(ctx context.Context, req *Request, model string, progress func(string, string, float64)) (*Toolset, error) {
 	set := &Toolset{
-		searchBilled:        req.searchBilled,
-		injectionFailClosed: req.injectionFailClosed,
-		webFetchMaxChars:    req.webFetchMaxChars,
+		searchBilled:     req.searchBilled,
+		injectionCheck:   req.injectionCheck,
+		webFetchMaxChars: req.webFetchMaxChars,
 	}
 	if req.webFetchMaxChars == domain.NoWebFetchCharLimit || req.webFetchMaxChars > domain.DefaultWebFetchMaxChars {
 		set.fetchReadTokens = req.limit() / 2
@@ -161,7 +161,7 @@ func openTools(ctx context.Context, req *Request, model string, progress func(st
 	}
 	header := http.Header{"X-Tinfoil-Tool-Model": {model}, "X-Tinfoil-Tool-Route": {"/v1/threads/turn"}, "X-Tinfoil-Tool-Streaming": {"true"}}
 	header.Set("X-Tinfoil-Tool-PII-Check", strconv.FormatBool(req.piiCheck))
-	header.Set("X-Tinfoil-Tool-Injection-Fail-Closed", strconv.FormatBool(req.injectionFailClosed))
+	header.Set("X-Tinfoil-Tool-Injection-Check", strconv.FormatBool(req.injectionCheck))
 	opened, err := webSearch.dial(ctx, header, progress)
 	if err != nil {
 		set.close()
@@ -273,15 +273,7 @@ func injectionCheckVerified(structured any) bool {
 		return false
 	}
 	status, _ := summary["status"].(string)
-	switch status {
-	case "passed", "blocked":
-	default:
-		return false
-	}
-	if unchecked, ok := summary["unchecked"].(float64); ok && unchecked > 0 {
-		return false
-	}
-	return true
+	return status == "passed" || status == "blocked"
 }
 
 func (t *Toolset) call(ctx context.Context, name, progress string, args json.RawMessage) (string, json.RawMessage, error) {
@@ -324,7 +316,7 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 		}
 		return "", nil, errors.New(msg)
 	}
-	if t.injectionFailClosed && !injectionCheckVerified(result.StructuredContent) {
+	if t.injectionCheck && !injectionCheckVerified(result.StructuredContent) {
 		return "", nil, &toolCallFailure{
 			message: "prompt injection check unavailable",
 			code:    domain.InjectionCheckUnavailableCode,
