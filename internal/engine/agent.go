@@ -252,8 +252,9 @@ func body(req *Request, conversation []json.RawMessage, defs json.RawMessage) ([
 	payload := map[string]any{
 		"model":  req.model,
 		"stream": true,
-		// Without this the stream carries no usage chunk and nothing is metered.
-		"stream_options":    map[string]any{"include_usage": true},
+		// Without these the stream carries no usage and nothing is metered,
+		// or only at its end, which a turn that is cut short never reaches.
+		"stream_options":    map[string]any{"include_usage": true, "continuous_usage_stats": true},
 		"messages":          conversation,
 		"user_cache_secret": req.cacheScope,
 	}
@@ -432,8 +433,8 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 	out.mu.Lock()
 	out.modelAccepted = true
 	out.mu.Unlock()
-	// The router has vLLM attach the usage so far to every chunk, so only
-	// the last one a turn streams counts, once the turn ends.
+	// The model attaches the usage so far to every chunk, so only the last
+	// one a turn streams counts, once the turn ends.
 	var usage json.RawMessage
 	defer func() {
 		if len(usage) > 0 {
