@@ -73,15 +73,19 @@ func (c *autoChoices) get() ([]autoModel, map[string]bool) {
 // the model router does, and send the request through gateway under the
 // chosen model's name.
 func (inf *Models) ChooseAuto(gateway *Service) {
-	mount := ""
-	if base, err := url.Parse(gateway.URL); err == nil {
-		mount = base.Path
-	}
 	inf.Auto = &Model{
 		Name:     domain.AutoModelName,
 		Endpoint: gateway.URL + chatCompletionsPath,
-		Client:   &http.Client{Transport: &autoTransport{next: gateway.Client.Transport, choices: &inf.auto, mount: mount}},
+		Client:   &http.Client{Transport: &autoTransport{next: gateway.Client.Transport, choices: &inf.auto, mount: mountOf(gateway.URL)}},
 	}
+}
+
+// mountOf is the path the gateway at base is served under.
+func mountOf(base string) string {
+	if parsed, err := url.Parse(base); err == nil {
+		return parsed.Path
+	}
+	return ""
 }
 
 // RefreshAuto reads the models Auto chooses between from the gateway's model

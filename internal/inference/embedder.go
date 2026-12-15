@@ -9,7 +9,6 @@ import (
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
-	tinfoil "github.com/tinfoilsh/tinfoil-go"
 )
 
 const (
@@ -32,23 +31,22 @@ type Embedder struct {
 	embeddings embeddingService
 }
 
-// NewEmbedder embeds text with model and apiKey through gateway, the client
-// that NewGateway returns.
-func NewEmbedder(gateway *tinfoil.GatewayHTTPClient, apiKey, model string) (*Embedder, error) {
+// NewEmbedder embeds text with model and apiKey through own, the gateway as
+// the harness's own account reaches it.
+func NewEmbedder(own *Service, apiKey, model string) *Embedder {
 	client := &Embedder{model: model}
 	if apiKey == "" || model == "" {
-		return client, nil
+		return client
 	}
-	secureClient, err := tinfoil.NewOpenAIClient(gateway,
+	secureClient := openai.NewClient(
+		option.WithBaseURL(own.URL+"/v1"),
+		option.WithHTTPClient(own.Client),
 		option.WithAPIKey(apiKey),
 		option.WithRequestTimeout(defaultRequestTimeout),
 		option.WithMaxRetries(0),
 	)
-	if err != nil {
-		return nil, fmt.Errorf("inference: initialize attested embedder: %w", err)
-	}
 	client.embeddings = &secureClient.Embeddings
-	return client, nil
+	return client
 }
 
 // Configured reports whether the client has everything it needs to

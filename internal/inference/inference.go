@@ -80,13 +80,14 @@ const (
 // NewGateway returns the client of the gateway that gatewayURLEnv names. It
 // seals each request to a replica of the request's model, which the gateway
 // picks and the client verifies on the model's first request, so the gateway
-// reads the headers of a request and never its body.
+// reads the headers of a request and never its body. It leaves the scope of
+// the prompt cache to the harness, which Boot puts in front of it.
 func NewGateway() (*tinfoil.GatewayHTTPClient, error) {
 	base := strings.TrimRight(os.Getenv(gatewayURLEnv), "/")
 	if base == "" {
 		return nil, errors.New(gatewayURLEnv + " is required")
 	}
-	gateway, err := tinfoil.NewGatewayHTTPClient(&tinfoil.GatewayOptions{URL: base})
+	gateway, err := tinfoil.NewGatewayHTTPClient(&tinfoil.GatewayOptions{URL: base, CallerScopesCache: true})
 	if err != nil {
 		return nil, fmt.Errorf("inference: configure the gateway %s: %w", base, err)
 	}
@@ -119,17 +120,22 @@ type Service struct {
 	Client *http.Client
 }
 
-// Boot signs the requests through gateway with the caller's key and usage,
-// and reads the hosts of the document service, the catalog of models the
-// harness serves and what Auto chooses between, which it keeps refreshing.
+// Boot scopes the prompt cache of the requests through gateway and signs
+// those of callers with their key and usage, and reads the hosts of the
+// document service, the catalog of models the harness serves and what Auto
+// chooses between, which it keeps refreshing.
 func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
-	served := &Service{
-		URL:    strings.TrimRight(gateway.BaseURL(), "/"),
-		Client: &http.Client{Transport: &auth.CallerTransport{Inner: gateway.Transport, UsageSecret: usageSecret}},
-	}
+	base := strings.TrimRight(gateway.BaseURL(), "/")
+	scoped := newCacheScope(gateway.Transport, mountOf(base))
+	served := &Service{URL: base, Client: &http.Client{Transport: &auth.CallerTransport{Inner: scoped, UsageSecret: usageSecret}}}
 	documents := NewReplicas(documentService, documentRepo, usageSecret)
 	inf.Replicated = []*Replicas{documents}
-	inf.Services = map[string]*Service{"gateway": served, "documents": documents.Service()}
+	inf.Services = map[string]*Service{
+		"gateway": served,
+		// The harness's own account names its key in each request.
+		"account":   {URL: base, Client: &http.Client{Transport: scoped}},
+		"documents": documents.Service(),
+	}
 	// The route answers only Tinfoil's hosts. A harness it refuses converts
 	// no document, which it says here and not at its first upload.
 	if err := inf.RefreshReplicas(ctx); err != nil {
@@ -195,9 +201,9 @@ type UsageSink interface {
 
 func (inf *Models) Completion(ctx context.Context, m *Model, payload api.Object) (string, error) {
 	payload["stream"] = false
-	// Without a scope of its own, a request would share the process-wide
-	// cache secret with everyone holding the same credential.
-	if _, scoped := payload["user_cache_secret"]; !scoped {
+	// Without a scope of its own, a request would share one cache with
+	// every other request of its caller.
+	if _, scoped := payload[userCacheSecretField]; !scoped {
 		payload["user_cache_secret"] = api.Token()
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", m.Endpoint, bytes.NewReader(api.Raw(payload)))
