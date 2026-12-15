@@ -26,7 +26,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 
 - `USAGE_CONTEXT_SECRET`: required secret for usage accounting
 - `TINFOIL_API_KEY`: secret for the safeguards sidecar, and for embedding chats and search queries and writing chat titles, reasoning labels and compaction summaries through the inference service
-- `TINFOIL_CONTROLPLANE_URL` and `CLERK_ISSUER`: required
+- `TINFOIL_CONTROLPLANE_URL` and `CLERK_ISSUER`: required. The control plane also serves the model router's config, which the harness reads at boot and every minute to tell which models' replicas are reserved for other callers. The control plane serves that config only to the addresses of Tinfoil's hosts, and a harness it refuses does not boot.
 - `TINFOIL_GATEWAY_URL`: required; the gateway that takes every model request, sealed to a replica of the model that the harness verifies on the model's first request
 - `TINFOIL_ROUTER_ENCLAVE`: required, must attest at boot, and serves document conversion
 - `TINFOIL_TOOLS_ENCLAVE`: the web search enclave, used once its attestation succeeds
@@ -37,7 +37,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 - `CONNECTOR_CLIENT_ID` and `CONNECTOR_REDIRECT_URL`: the client metadata document the harness registers with users' connectors under, and the web app page users come back to after signing in to one; connectors are off without both
 - `SAFEGUARDS_URL`: the [safeguards](https://github.com/tinfoilsh/confidential-safeguards) sidecar that classifies completed first-party and API-key chats
 
-A chat model is offered when Tinfoil's model catalog lists it with a context window, and the system prompt names it as the catalog does. A turn reaches its model through the gateway, sealed to a replica the harness verifies, so the gateway reads the turn's headers and never the chat. For an Auto turn the harness chooses the model as Tinfoil's model router does: the one whose published intelligence score is nearest the level the turn asks for, among those that read images when the turn carries images or files. It passes over a model the gateway lists no healthy replica for while another has one, and sends the turn to the nearest model all the same when none has, so that the gateway answers with the outage.
+A chat model is offered when Tinfoil's model catalog lists it with a context window, and the system prompt names it as the catalog does. A turn reaches its model through the gateway, sealed to a replica the harness verifies, so the gateway reads the turn's headers and never the chat. For an Auto turn the harness chooses the model as Tinfoil's model router does: the one whose published intelligence score is nearest the level the turn asks for, among those that read images when the turn carries images or files and that the model router's config lets the caller be served. When the gateway has no healthy replica of that model, the turn goes to the next nearest one, three models at most, and is then answered as the nearest model being unavailable.
 
 `GET /metrics` exports aggregate HTTP rates and latency, active and queued turns, retained replies, completed/canceled/failed run durations, and Go runtime metrics. The measured shim requires an admin key with `metrics.read`; metrics contain no chat text, caller identifiers, keys, URLs, or model/tool arguments.
 

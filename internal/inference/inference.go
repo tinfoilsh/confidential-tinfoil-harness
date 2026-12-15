@@ -12,8 +12,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	routerconfig "github.com/tinfoilsh/confidential-model-router/config"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -27,7 +29,8 @@ type Models struct {
 	Services     map[string]*Service
 	Controlplane string
 
-	auto autoChoices
+	auto         autoChoices
+	routerConfig atomic.Pointer[routerconfig.Config]
 }
 
 // A model the harness serves through the gateway, each request sealed to a
@@ -111,8 +114,8 @@ type Service struct {
 
 // Boot verifies the router, which converts documents, signs the requests
 // through gateway as it signs the router's, and reads the catalog of models
-// the harness serves and what Auto chooses between, which it keeps
-// refreshing.
+// the harness serves, what Auto chooses between and whom the router config
+// lets each model serve, which it keeps refreshing.
 func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
 	host := os.Getenv("TINFOIL_ROUTER_ENCLAVE")
 	if host == "" {
@@ -129,15 +132,17 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 	}
 	inf.Services = map[string]*Service{"router": router, "gateway": served}
 	inf.ChooseAuto(served)
+	// The control plane serves the router config only to the addresses of
+	// Tinfoil's hosts. A harness it refuses cannot tell which models a caller
+	// may be served, which it says here and not at its first turn.
+	if err := inf.RefreshRouterConfig(ctx); err != nil {
+		return fmt.Errorf("read the router config: %w", err)
+	}
 	// Auto refuses its requests until the gateway has listed a model to
 	// choose, which a failed reading at boot leaves to the next.
 	if err := inf.RefreshAuto(ctx); err != nil {
 		slog.Warn("auto models refresh refused", "error", err)
 	}
-	if err := inf.RefreshAutoHealth(ctx); err != nil {
-		slog.Warn("auto health refresh refused", "error", err)
-	}
-	go inf.keepAutoCurrent(ctx)
 	if err := inf.RefreshCatalog(ctx); err != nil {
 		return err
 	}
@@ -157,6 +162,12 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 					if err := inf.RefreshCatalog(ctx); err != nil {
 						slog.Warn("catalog refresh refused", "error", err)
 					}
+				}
+				if err := inf.RefreshRouterConfig(ctx); err != nil {
+					slog.Warn("router config refresh refused", "error", err)
+				}
+				if err := inf.RefreshAuto(ctx); err != nil {
+					slog.Warn("auto models refresh refused", "error", err)
 				}
 			}
 		}
