@@ -91,7 +91,7 @@ func (h *replicaHosts) listed(inf *Models, names ...string) {
 	}))
 	defer controlplane.Close()
 	inf.Controlplane = controlplane.URL
-	if err := inf.RefreshReplicas(context.Background()); err != nil {
+	if err := inf.RefreshRouterConfig(context.Background()); err != nil {
 		h.t.Fatal(err)
 	}
 }
@@ -201,7 +201,7 @@ func TestAServiceFollowsTheRouterConfig(t *testing.T) {
 	}))
 	defer refusing.Close()
 	inf.Controlplane = refusing.URL
-	if err := inf.RefreshReplicas(context.Background()); err == nil {
+	if err := inf.RefreshRouterConfig(context.Background()); err == nil {
 		t.Fatal("a refused reading of the router config was taken")
 	}
 	if got, err := hosts.post(service); err != nil || got != "first took a file" {

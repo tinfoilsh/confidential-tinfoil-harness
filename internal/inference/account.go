@@ -9,6 +9,7 @@ import (
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	tinfoil "github.com/tinfoilsh/tinfoil-go"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 )
@@ -70,12 +71,18 @@ type modelAccount struct {
 	callers completionService
 }
 
-// NewAccount calls models with apiKey through own, the gateway as the
-// harness's own account reaches it, and those a caller pays for through
-// callers, whose client signs each request with the caller's key and usage.
-func NewAccount(own *Service, apiKey string, callers *Service) Account {
-	client := openai.NewClient(option.WithBaseURL(own.URL+"/v1"), option.WithHTTPClient(own.Client), option.WithAPIKey(apiKey), option.WithMaxRetries(0))
-	return &modelAccount{completions: &client.Chat.Completions, callers: callerCompletions(callers)}
+// NewAccount calls models with apiKey through gateway, the client that
+// NewGateway returns, and those a caller pays for through callers, whose
+// client signs each request with the caller's key and usage.
+func NewAccount(gateway *tinfoil.GatewayHTTPClient, apiKey string, callers *Service) (Account, error) {
+	secureClient, err := tinfoil.NewOpenAIClient(gateway,
+		option.WithAPIKey(apiKey),
+		option.WithMaxRetries(0),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("inference: initialize the attested account client: %w", err)
+	}
+	return &modelAccount{completions: &secureClient.Chat.Completions, callers: callerCompletions(callers)}, nil
 }
 
 // callerCompletions takes completions through service, whose client signs

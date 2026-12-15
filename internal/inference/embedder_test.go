@@ -89,11 +89,17 @@ func TestEmbedRejectsNilResponse(t *testing.T) {
 }
 
 func TestConfigured(t *testing.T) {
-	c := NewEmbedder(nil, "", "m")
+	c, err := NewEmbedder(nil, "", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if c.Configured() {
 		t.Fatal("empty api key should not be configured")
 	}
-	c = NewEmbedder(nil, "k", "")
+	c, err = NewEmbedder(nil, "k", "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if c.Configured() {
 		t.Fatal("empty model should not be configured")
 	}

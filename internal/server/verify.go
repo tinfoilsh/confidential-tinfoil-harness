@@ -64,8 +64,14 @@ func (h *harness) bootChat(ctx context.Context, usageSecret string) error {
 	if !sbk.Configured() {
 		return fmt.Errorf("SEARCH_INDEXES_BUCKET %q is not a valid bucket name", searchBucket)
 	}
-	embedder := inference.NewEmbedder(h.models.Services["account"], apiKey, model)
-	account := inference.NewAccount(h.models.Services["account"], apiKey, h.models.Services["gateway"])
+	embedder, err := inference.NewEmbedder(gateway, apiKey, model)
+	if err != nil {
+		return err
+	}
+	account, err := inference.NewAccount(gateway, apiKey, h.models.Services["gateway"])
+	if err != nil {
+		return err
+	}
 	h.summaries = summarize.New(account, &h.models.Catalog, summaryModel, longSummaryModel)
 	h.pages = pages.New(contextDevKey)
 	rows := &store.Rows{Controlplane: cp, Buckets: bk}
