@@ -2212,6 +2212,31 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 		}
 	})
 
+	t.Run("a partial report from an enclave that screened only some pages fails the call", func(t *testing.T) {
+		serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+			return nil, api.Object{
+				"pages":            []api.Object{{"url": "https://a.test", "content": "secret-unchecked-body", "injection_check": "unchecked"}},
+				"results":          []api.Object{{"url": "https://a.test", "status": "completed", "content": "secret-unchecked-body", "injection_check": "unchecked"}},
+				"prompt_injection": api.Object{"status": "partial", "passed": 0, "unchecked": 1},
+			}
+		})
+		sent := make(chan []any, 1)
+		h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"]}`), sent))
+		events := finishedRun(t, h, "/v1/threads/turn", searchInput(key))
+		if got := toolMessage(<-sent, "f"); strings.Contains(got, "secret-unchecked-body") {
+			t.Fatalf("a partly screened fetch reached the model: %q", got)
+		}
+		var shown *domain.ToolDisplay
+		for _, e := range events {
+			if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "f" {
+				shown = e.Display
+			}
+		}
+		if shown == nil || shown.Status != "failed" || shown.PromptInjection == nil || shown.PromptInjection.Status != "unavailable" {
+			t.Fatalf("display = %+v, want failed/unavailable", shown)
+		}
+	})
+
 	t.Run("screening turned off reads results it has no report for", func(t *testing.T) {
 		enclave := serveUnscreenedWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
 			return nil, api.Object{
