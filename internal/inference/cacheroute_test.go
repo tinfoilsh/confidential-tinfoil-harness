@@ -70,13 +70,22 @@ func TestRouteKeyEndpointShapes(t *testing.T) {
 		}
 		return key
 	}
-	keyOf(map[string]any{"instructions": "sys", "input": long}, "/v1/responses")
-	keyOf(map[string]any{"instructions": "sys", "input": []any{map[string]any{"role": "user", "content": long}}}, "/v1/responses")
-	keyOf(map[string]any{"prompt": long}, "/v1/completions")
-
-	// The instructions field must feed the key on /v1/responses.
-	if keyOf(map[string]any{"instructions": "one", "input": long}, "/v1/responses") == keyOf(map[string]any{"instructions": "two", "input": long}, "/v1/responses") {
-		t.Error("instructions must change the key on /v1/responses")
+	other := strings.Repeat("y", 5000)
+	// Each endpoint's own prompt fields must feed its key.
+	for name, shape := range map[string]struct {
+		path       string
+		one, other map[string]any
+	}{
+		"responses instructions": {"/v1/responses", map[string]any{"instructions": "one", "input": long}, map[string]any{"instructions": "two", "input": long}},
+		"responses string input": {"/v1/responses", map[string]any{"instructions": "sys", "input": long}, map[string]any{"instructions": "sys", "input": other}},
+		"responses list input": {"/v1/responses",
+			map[string]any{"instructions": "sys", "input": []any{map[string]any{"role": "user", "content": long}}},
+			map[string]any{"instructions": "sys", "input": []any{map[string]any{"role": "user", "content": other}}}},
+		"completions prompt": {"/v1/completions", map[string]any{"prompt": long}, map[string]any{"prompt": other}},
+	} {
+		if keyOf(shape.one, shape.path) == keyOf(shape.other, shape.path) {
+			t.Errorf("%s does not change the key on %s", name, shape.path)
+		}
 	}
 }
 
