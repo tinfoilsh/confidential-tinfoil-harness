@@ -318,12 +318,34 @@ func (g *autoGateway) ask(credential string) (int, string, string) {
 	return resp.StatusCode, resp.Header.Get("Retry-After"), string(body)
 }
 
-// models are the models of the model requests the gateway took or refused.
-func (g *autoGateway) models() []string {
+// lacks leaves the gateway without a healthy replica of model, and refuses
+// has it answer a model request for model with refuse instead of taking it.
+func (g *autoGateway) lacks(model string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.without[model] = true
+}
+
+func (g *autoGateway) refuses(model string, refuse func(http.ResponseWriter)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refusals[model] = refuse
+}
+
+// requests are the bodies of the model requests the gateway took or
+// refused, the models a replica was asked for and the credentials those
+// questions carried.
+func (g *autoGateway) requests() (taken, asked, askedWith []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.taken), slices.Clone(g.asked), slices.Clone(g.askedWith)
+}
+
+// models are the models of the model requests the gateway took or refused.
+func (g *autoGateway) models() []string {
+	taken, _, _ := g.requests()
 	var models []string
-	for _, body := range g.taken {
+	for _, body := range taken {
 		var named struct{ Model string }
 		json.Unmarshal([]byte(body), &named)
 		models = append(models, named.Model)
@@ -350,7 +372,8 @@ func TestAutoRequestsLeaveUnderTheChosenModel(t *testing.T) {
 	if status, _, body := g.ask(""); status != http.StatusOK || !strings.Contains(body, "answer from smart-text") {
 		t.Fatalf("HTTP %d %s", status, body)
 	}
-	raw := g.taken[0]
+	taken, asked, _ := g.requests()
+	raw := taken[0]
 	var sent map[string]any
 	if err := json.Unmarshal([]byte(raw), &sent); err != nil {
 		t.Fatal(err)
@@ -361,8 +384,8 @@ func TestAutoRequestsLeaveUnderTheChosenModel(t *testing.T) {
 	if _, kept := sent["auto_model_options"]; kept || !strings.Contains(raw, `"seed":12345678901234567890`) {
 		t.Fatalf("the gateway took %s, want no options of Auto and the request's numbers as sent", raw)
 	}
-	if len(g.asked) != 0 {
-		t.Fatalf("a request that was answered asked for a replica of %v", g.asked)
+	if len(asked) != 0 {
+		t.Fatalf("a request that was answered asked for a replica of %v", asked)
 	}
 }
 
@@ -371,11 +394,11 @@ func TestAutoRequestsLeaveUnderTheChosenModel(t *testing.T) {
 // request for it or the client fails before sending one.
 func TestAutoFallsThroughAModelWithoutAReplica(t *testing.T) {
 	g := newAutoGateway(t, autoListedModels)
-	g.without["smart-text"] = true
-	g.refusals["smart-text"] = func(w http.ResponseWriter) {
+	g.lacks("smart-text")
+	g.refuses("smart-text", func(w http.ResponseWriter) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, noHealthyReplicas)
-	}
+	})
 	credential := accessToken(`{"sub":"user_1"}`)
 	if status, _, body := g.ask(credential); status != http.StatusOK || !strings.Contains(body, "answer from smart-vision") {
 		t.Fatalf("HTTP %d %s", status, body)
@@ -383,14 +406,14 @@ func TestAutoFallsThroughAModelWithoutAReplica(t *testing.T) {
 	if !slices.Equal(g.models(), []string{"smart-text", "smart-vision"}) {
 		t.Fatalf("model requests for %v, want smart-text once, then smart-vision", g.models())
 	}
-	if !slices.Equal(g.asked, []string{"smart-text"}) || g.askedWith[0] != "Bearer "+credential {
-		t.Fatalf("replicas asked for %v with %q, want smart-text for the caller", g.asked, g.askedWith)
+	if _, asked, askedWith := g.requests(); !slices.Equal(asked, []string{"smart-text"}) || askedWith[0] != "Bearer "+credential {
+		t.Fatalf("replicas asked for %v with %q, want smart-text for the caller", asked, askedWith)
 	}
 
 	// The model's other efforts, which fit next best, are not tried.
 	g = newAutoGateway(t, `{"data":[{"id":"deep","type":"chat","intelligence":{"low":44,"high":45}},{"id":"shallow","type":"chat","intelligence":{"off":30}}]}`)
-	g.without["deep"] = true
-	g.refusals["deep"] = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
+	g.lacks("deep")
+	g.refuses("deep", func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) })
 	if status, _, body := g.ask(""); status != http.StatusOK || !slices.Equal(g.models(), []string{"deep", "shallow"}) {
 		t.Fatalf("HTTP %d %s after model requests for %v", status, body, g.models())
 	}
@@ -398,7 +421,7 @@ func TestAutoFallsThroughAModelWithoutAReplica(t *testing.T) {
 	// The gateway client fails a request before it seals one when the
 	// gateway gives it no replica.
 	g = newAutoGateway(t, autoListedModels)
-	g.without["smart-text"] = true
+	g.lacks("smart-text")
 	auto := g.inf.Auto.Client.Transport.(*autoTransport)
 	sealing := auto.next
 	auto.next = roundTrip(func(r *http.Request) (*http.Response, error) {
@@ -438,12 +461,15 @@ func TestAutoKeepsAnAnswerThatIsNotAMissingReplica(t *testing.T) {
 		"the model's own error": {func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadRequest) }, true, http.StatusBadRequest, 0},
 	} {
 		g := newAutoGateway(t, autoListedModels)
-		g.refusals["smart-text"], g.without["smart-text"] = tc.refuse, tc.without
+		g.refuses("smart-text", tc.refuse)
+		if tc.without {
+			g.lacks("smart-text")
+		}
 		if status, _, _ := g.ask(""); status != tc.status {
 			t.Errorf("%s: HTTP %d, want %d", name, status, tc.status)
 		}
-		if !slices.Equal(g.models(), []string{"smart-text"}) || len(g.asked) != tc.asks {
-			t.Errorf("%s: model requests for %v after asking for %d replicas", name, g.models(), len(g.asked))
+		if _, asked, _ := g.requests(); !slices.Equal(g.models(), []string{"smart-text"}) || len(asked) != tc.asks {
+			t.Errorf("%s: model requests for %v after asking for %d replicas", name, g.models(), len(asked))
 		}
 	}
 }
@@ -453,8 +479,8 @@ func TestAutoKeepsAnAnswerThatIsNotAMissingReplica(t *testing.T) {
 func TestAutoAnswersForItsBestFitWhenNoModelHasAReplica(t *testing.T) {
 	g := newAutoGateway(t, autoListedModels)
 	for _, model := range []string{"smart-text", "smart-vision", "fast-vision", "tiny-text"} {
-		g.without[model] = true
-		g.refusals[model] = func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }
+		g.lacks(model)
+		g.refuses(model, func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) })
 	}
 	status, delay, body := g.ask("")
 	var refusal struct {
@@ -509,7 +535,7 @@ func TestAutoRefusesARequestItCannotChooseFor(t *testing.T) {
 	if status != http.StatusBadRequest || refusal.Error.Message != errMsgAutoNoScores || refusal.Error.Type != "invalid_request_error" || refusal.Error.Param == nil || *refusal.Error.Param != "model" || refusal.Error.Code != nil {
 		t.Fatalf("HTTP %d %+v", status, refusal.Error)
 	}
-	if len(g.taken) != 0 {
-		t.Fatalf("the gateway was asked %d times", len(g.taken))
+	if taken, _, _ := g.requests(); len(taken) != 0 {
+		t.Fatalf("the gateway was asked %d times", len(taken))
 	}
 }

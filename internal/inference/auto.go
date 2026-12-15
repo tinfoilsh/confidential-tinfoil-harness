@@ -255,8 +255,7 @@ func (t *autoTransport) withoutReplica(ctx context.Context, model string, resp *
 	}
 	ctx, cancel := context.WithTimeout(ctx, replicaRequestTimeout)
 	defer cancel()
-	// The status answers the question: the replica's document is not asked for.
-	ask, err := http.NewRequestWithContext(ctx, http.MethodHead, t.gateway+replicaRequestPath, nil)
+	ask, err := http.NewRequestWithContext(ctx, http.MethodGet, t.gateway+replicaRequestPath, nil)
 	if err != nil {
 		return false
 	}
@@ -268,6 +267,7 @@ func (t *autoTransport) withoutReplica(ctx context.Context, model string, resp *
 	if err != nil {
 		return false
 	}
+	// The status answers the question: the replica's document is not read.
 	answer.Body.Close()
 	return answer.StatusCode == http.StatusServiceUnavailable
 }
