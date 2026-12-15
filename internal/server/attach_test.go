@@ -38,9 +38,9 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
 
-func routerHarness(t *testing.T, router http.HandlerFunc) *harness {
+func documentsHarness(t *testing.T, documents http.HandlerFunc) *harness {
 	t.Helper()
-	return serviceHarness(t, "router", router)
+	return serviceHarness(t, "documents", documents)
 }
 
 func gatewayHarness(t *testing.T, gateway http.HandlerFunc) *harness {
@@ -59,13 +59,13 @@ func serviceHarness(t *testing.T, role string, service http.HandlerFunc) *harnes
 	return h
 }
 
-func TestDocumentsConvertThroughTheRouter(t *testing.T) {
+func TestDocumentsConvertAtTheDocumentService(t *testing.T) {
 	var reply atomic.Value
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := documentsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		file, header, err := r.FormFile("files")
 		data, _ := io.ReadAll(file)
 		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.RawQuery != "mode=images" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
-			t.Errorf("router got %s %s?%s auth %q", r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"))
+			t.Errorf("the document service got %s %s?%s auth %q", r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"))
 		}
 		io.WriteString(w, reply.Load().(string))
 	})
@@ -99,7 +99,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 // not start as files of its type do is refused without being converted.
 func TestMoreDocumentTypesConvertWhenTheirContentsMatch(t *testing.T) {
 	var conversions atomic.Int32
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := documentsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		conversions.Add(1)
 		_, header, err := r.FormFile("files")
 		if err != nil {
@@ -170,7 +170,7 @@ func TestDocumentConversionWaitsOutCapacityRejections(t *testing.T) {
 			attach.ConversionDeadline = 10 * time.Second
 			t.Cleanup(func() { attach.ConversionDeadline = deadline })
 			var calls atomic.Int32
-			h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			h := documentsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 				if calls.Add(1) > 1 {
 					io.WriteString(w, `{"document":{"md_content":"converted"},"status":"success"}`)
 					return
@@ -204,7 +204,7 @@ func TestDocumentConversionWaitsOutCapacityRejections(t *testing.T) {
 
 func TestDocumentConversionStopsWaitingWithItsCaller(t *testing.T) {
 	var calls atomic.Int32
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := documentsHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -269,7 +269,7 @@ func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 // Each group of files the session's composer offers is what uploads take,
 // up to the group's size, and text, which is read whole, has its own.
 func TestTheComposerOffersWhatUploadsAccept(t *testing.T) {
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+	h := documentsHarness(t, func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
 	// Small limits stand in for the real ones, which take tens of MiB to reach.
 	for i, g := range attach.AttachmentGroups {
 		saved := g.MaxBytes

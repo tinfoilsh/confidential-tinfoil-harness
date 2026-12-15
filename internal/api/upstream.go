@@ -39,7 +39,7 @@ func WithRetryAfter(e *Error, header http.Header) *Error {
 	return e
 }
 
-// OpenAIRefusal maps the OpenAI error shape that the router and model and
+// OpenAIRefusal maps the OpenAI error shape that the gateway and the model and
 // document enclaves answer with, nested or flat. Other bodies keep
 // their status mapping, as does a 401, which callers answer by refreshing
 // the credential.

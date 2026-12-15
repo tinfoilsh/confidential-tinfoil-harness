@@ -83,11 +83,10 @@ type Request struct {
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
 // client, told apart by the secret it sends, or one chat alone when it sends
-// none. The router, and the gateway client for a model a turn names, salt
-// the engine's prompt cache with this scope and the credential, so it
-// must hold something besides the credential: the client's secret, or the
-// chat id. Signed-out callers behind one address hold the same free key, so
-// neither is the key alone.
+// none. The gateway client salts the engine's prompt cache with this scope
+// and the credential, so it must hold something besides the credential: the
+// client's secret, or the chat id. Signed-out callers behind one address
+// hold the same free key, so neither is the key alone.
 func cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 	scope := p.Scope() + "\x00client:" + clientSecret
 	if clientSecret == "" {
