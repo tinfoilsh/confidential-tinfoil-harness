@@ -125,8 +125,8 @@ func (c *Catalog) DisplayName(name string) string {
 	return api.Str(c.Definition(name)["name"])
 }
 
-// Vision reports whether a model reads images. The router gives an Auto turn
-// that carries images to a multimodal model.
+// Vision reports whether a model reads images. An Auto turn that carries
+// images is given to a multimodal model.
 func (c *Catalog) Vision(name string) bool {
 	return name == "auto" || api.Bool(c.Definition(name)["multimodal"], false)
 }
@@ -169,7 +169,7 @@ func (c *Catalog) retired(name string) bool {
 	return name != AutoModelName && c.Definition(name) == nil && !slices.Contains(c.Listed, name)
 }
 
-// AutoModelName is the model that has the router choose one per turn.
+// AutoModelName is the model that has the harness choose one per turn.
 const AutoModelName = "auto"
 
 // legacyAutoModels are the Auto tiers of an earlier design, which old chats
@@ -257,7 +257,7 @@ type modelConfig struct {
 }
 
 // SessionModel is a chat model as a client offers it, every field ready to
-// show. Auto is the entry that has the router choose a model for each turn.
+// show. Auto is the entry that has the harness choose a model for each turn.
 type SessionModel struct {
 	ID          string           `json:"id"`
 	Label       string           `json:"label"`
