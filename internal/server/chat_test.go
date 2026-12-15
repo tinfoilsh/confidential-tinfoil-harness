@@ -2180,6 +2180,28 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 		}
 	})
 
+	t.Run("a turn's options override the profile's screening and page length", func(t *testing.T) {
+		enclave := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+			return nil, api.Object{
+				"pages":            []api.Object{{"url": "https://a.test", "content": "page", "injection_check": "passed"}},
+				"results":          []api.Object{{"url": "https://a.test", "status": "completed", "content": "page", "injection_check": "passed"}},
+				"prompt_injection": api.Object{"status": "passed", "passed": 1},
+			}
+		})
+		h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"]}`), nil))
+		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"promptInjectionFailClosed": false, "webFetchMaxChars": 5000}}, "alice"); w.Code != 200 {
+			t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
+		}
+		in := searchInput(key)
+		options := api.Obj(in["options"])
+		options["promptInjectionFailClosed"], options["webFetchMaxChars"] = true, 20000
+		finishedRun(t, h, "/v1/threads/turn", in)
+		calls := enclave.list()
+		if len(calls) != 1 || calls[0].header.Get("X-Tinfoil-Tool-Injection-Fail-Closed") != "true" || calls[0].args["max_content_chars"] != float64(20000) {
+			t.Fatalf("fetch calls = %+v, want the turn's fail-closed screening and 20000-character pages", calls)
+		}
+	})
+
 	t.Run("webFetchMaxChars forwards the page length and reads past the default clip up to the window", func(t *testing.T) {
 		for _, tc := range []struct {
 			name    string
