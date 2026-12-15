@@ -29,6 +29,10 @@ const (
 	// MaxToolCalls bounds the calls one model turn may open.
 	MaxToolCalls = 128
 
+	// fetchBytesPerToken is a low estimate of the bytes a token of a fetched
+	// page holds, so a fetch's share of the prompt is not overstated.
+	fetchBytesPerToken = 3
+
 	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
 	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
 	// ClearedResult is what the model reads in place of a tool result it
@@ -395,10 +399,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		shown = domain.NormalizeToolResult(call.Name, call.Args, content)
 	}
 	out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown), Metadata: meta, Display: domain.SearchDisplay(call.Name, call.Args, api.Raw(shown))})
-	if call.Name == "web_fetch" && (set.webFetchMaxChars == domain.NoWebFetchCharLimit || set.webFetchMaxChars > MaxToolOutput) {
-		return answered(call.ID, cmp.Or(read, "[no output]"))
+	limit := MaxToolOutput
+	if call.Name == "web_fetch" {
+		limit = max(limit, set.fetchReadLimit)
 	}
-	return answered(call.ID, clip(read, MaxToolOutput))
+	return answered(call.ID, clip(read, limit))
 }
 
 func clip(out string, limit int) string {

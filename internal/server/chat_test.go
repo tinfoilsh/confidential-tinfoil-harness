@@ -2180,28 +2180,48 @@ func TestWebSearchPromptInjectionControlsAndDisplay(t *testing.T) {
 		}
 	})
 
-	t.Run("webFetchMaxChars forwards cap and disables harness clip for unlimited", func(t *testing.T) {
-		longBody := strings.Repeat("x", engine.MaxToolOutput+5000)
-		enclave := serveWebsearch(t, func(name string, _ map[string]any) (*mcp.CallToolResult, any) {
-			return nil, api.Object{
-				"pages":            []api.Object{{"url": "https://a.test", "content": longBody, "injection_check": "passed"}},
-				"results":          []api.Object{{"url": "https://a.test", "status": "completed", "content": longBody, "injection_check": "passed"}},
-				"prompt_injection": api.Object{"status": "passed", "passed": 1},
-			}
-		})
-		sent := make(chan []any, 1)
-		h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"]}`), sent))
-		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"webFetchMaxChars": -1}}, "alice"); w.Code != 200 {
-			t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
+	t.Run("webFetchMaxChars forwards the page length and reads past the default clip up to the window", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			page    int
+			clipped bool
+		}{
+			{"a page longer than the default clip", engine.MaxToolOutput + 5000, false},
+			{"a page longer than half the window", 1 << 17, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := strings.Repeat("x", tc.page)
+				enclave := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+					return nil, api.Object{
+						"pages":            []api.Object{{"url": "https://a.test", "content": body, "injection_check": "passed"}},
+						"results":          []api.Object{{"url": "https://a.test", "status": "completed", "content": body, "injection_check": "passed"}},
+						"prompt_injection": api.Object{"status": "passed", "passed": 1},
+					}
+				})
+				sent := make(chan []any, 1)
+				h, _, key := testChatHarness(t, toolTurns(toolCallChunk(0, "f", "web_fetch", `{"urls":["https://a.test"],"max_content_chars":5}`), sent))
+				h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 16
+				if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"webFetchMaxChars": -1}}, "alice"); w.Code != 200 {
+					t.Fatalf("profile update failed: %d %s", w.Code, w.Body)
+				}
+				finishedRun(t, h, "/v1/threads/turn", searchInput(key))
+				calls := enclave.list()
+				if len(calls) != 1 || calls[0].args["max_content_chars"] != float64(-1) {
+					t.Fatalf("fetch args = %+v, want the setting's max_content_chars=-1 over the model's", calls)
+				}
+				read := toolMessage(<-sent, "f")
+				if got := strings.Contains(read, body); got == tc.clipped {
+					t.Fatalf("the model read %d bytes of a %d-byte page, clipped=%v", len(read), tc.page, !got)
+				}
+				if tc.clipped && (!strings.HasSuffix(read, "[truncated]") || len(read) <= engine.MaxToolOutput+len("\n[truncated]")) {
+					t.Fatalf("an oversized page was clipped to %d bytes, not to the window's share", len(read))
+				}
+			})
 		}
-		finishedRun(t, h, "/v1/threads/turn", searchInput(key))
-		calls := enclave.list()
-		if len(calls) != 1 || calls[0].args["max_content_chars"] != float64(-1) {
-			t.Fatalf("fetch args = %+v, want max_content_chars=-1", calls)
-		}
-		if read := toolMessage(<-sent, "f"); !strings.Contains(read, longBody) {
-			t.Fatalf("unlimited fetch was unexpectedly clipped (len=%d, want >= %d)", len(read), len(longBody))
-		}
+	})
+
+	t.Run("webFetchMaxChars rejects a length that is neither positive nor -1", func(t *testing.T) {
+		h, _, key := testChatHarness(t, nil)
 		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "patch": api.Object{"webFetchMaxChars": 0}}, "alice"); w.Code != 400 {
 			t.Fatalf("expected 400 for webFetchMaxChars=0, got %d %s", w.Code, w.Body)
 		}
