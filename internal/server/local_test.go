@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/png"
@@ -542,5 +544,48 @@ func TestChatsShareAPromptCacheOnlyThroughTheClientsSecret(t *testing.T) {
 	}
 	if w := postRoute(h, "/v1/threads/turn", scoped(sendInput(key), "not hex"), "alice"); w.Code != 400 {
 		t.Fatalf("a malformed cache secret was accepted: %d", w.Code)
+	}
+}
+
+// A client's secret is known to no one outside the enclaves, so every
+// instance of the harness scopes that client's chats alike. An account and a
+// chat id are known outside them, so a chat sent without a secret is scoped
+// under a key of the instance that runs it: another instance scopes it
+// otherwise, and neither scope is the hash that the account and the chat
+// alone would give.
+func TestAChatWithoutAClientSecretIsScopedByItsInstance(t *testing.T) {
+	chat := domain.RowID()
+	scopeOn := func(secret string) string {
+		t.Helper()
+		var mu sync.Mutex
+		var scope string
+		h, _, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			var body api.Object
+			json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			scope = api.Str(body["user_cache_secret"])
+			mu.Unlock()
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+		})
+		in := sendInput(key)
+		in["threadId"] = chat
+		if secret != "" {
+			api.Obj(in["options"])["cacheSecret"] = secret
+		}
+		if events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice")); events[len(events)-1].Type != "RUN_FINISHED" {
+			t.Fatalf("the run ended with %+v", events[len(events)-1])
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return scope
+	}
+	one, other := scopeOn(""), scopeOn("")
+	computable := sha256.Sum256([]byte("confidential-tinfoil-harness cache scope\x00user:alice\x00thread:" + chat))
+	if one == "" || one == other || one == hex.EncodeToString(computable[:]) || other == hex.EncodeToString(computable[:]) {
+		t.Fatalf("two instances scope a chat without a client secret as %q and %q", one, other)
+	}
+	secret := strings.Repeat("ab", 32)
+	if one, other := scopeOn(secret), scopeOn(secret); one == "" || one != other {
+		t.Fatalf("two instances scope a client's chat as %q and %q", one, other)
 	}
 }
