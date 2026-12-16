@@ -2,7 +2,6 @@ package inference
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	routerconfig "github.com/tinfoilsh/confidential-model-router/config"
+	"github.com/tinfoilsh/encrypted-http-body-protocol/protocol"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 )
@@ -56,7 +55,7 @@ func levelHeader(level string) http.Header {
 // bestFit is the model and effort a request for Auto is first sent under.
 func bestFit(t *testing.T, header http.Header, body map[string]any) autoCandidate {
 	t.Helper()
-	candidates, refused := autoCandidates(autoTestCatalog(), nil, autoCaller{}, header, body)
+	candidates, refused := autoCandidates(autoTestCatalog(), header, body)
 	if refused != nil {
 		t.Fatalf("refused: %+v", refused)
 	}
@@ -109,18 +108,18 @@ func TestAutoCandidatesVisualInputWithoutMultimodalModels(t *testing.T) {
 		"model": "auto",
 		"input": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_image", "image_url": "https://x/y.png"}}}},
 	}
-	_, refused := autoCandidates(models, nil, autoCaller{}, http.Header{}, body)
+	_, refused := autoCandidates(models, http.Header{}, body)
 	if refused == nil || refused.status != http.StatusBadRequest || refused.param != "model" || refused.message != errMsgAutoNoMultimodal {
 		t.Fatalf("an image request with no multimodal candidates was answered %+v", refused)
 	}
 }
 
 func TestAutoCandidatesInvalidLevel(t *testing.T) {
-	if _, refused := autoCandidates(autoTestCatalog(), nil, autoCaller{}, levelHeader("101"), map[string]any{"model": "auto"}); refused == nil {
+	if _, refused := autoCandidates(autoTestCatalog(), levelHeader("101"), map[string]any{"model": "auto"}); refused == nil {
 		t.Fatal("expected a refusal for an out-of-range intelligence header")
 	}
 	body := map[string]any{"model": "auto", "auto_model_options": map[string]any{"intelligence": "high"}}
-	_, refused := autoCandidates(autoTestCatalog(), nil, autoCaller{}, http.Header{}, body)
+	_, refused := autoCandidates(autoTestCatalog(), http.Header{}, body)
 	if refused == nil {
 		t.Fatal("expected a refusal for non-numeric body intelligence")
 	}
@@ -148,141 +147,51 @@ func TestAutoCandidatesLegacyArrayIgnored(t *testing.T) {
 }
 
 func TestAutoCandidatesEmptyCatalog(t *testing.T) {
-	_, refused := autoCandidates(nil, nil, autoCaller{}, http.Header{}, map[string]any{"model": "auto"})
+	_, refused := autoCandidates(nil, http.Header{}, map[string]any{"model": "auto"})
 	if refused == nil || refused.message != errMsgAutoNoScores {
 		t.Fatalf("no model with intelligence scores was answered %+v", refused)
 	}
 }
 
-// reservedConfig is a router config in which each model has the hosts and
-// reservations given.
-func reservedConfig(models map[string]routerconfig.Model) *routerconfig.Config {
-	return &routerconfig.Config{Models: models}
-}
-
-func TestAutoEligibleReservedPools(t *testing.T) {
-	const model = "reserved-model"
-	config := reservedConfig(map[string]routerconfig.Model{model: {
-		Hostnames: []string{"a", "b"},
-		Reservations: []routerconfig.ReservationConfig{
-			{OrgIDs: []string{"org-a"}, UserIDs: []string{"user-a"}, Enclaves: []string{"a"}},
-			{OrgIDs: []string{"org-b"}, UserIDs: []string{"user-b"}, Enclaves: []string{"b"}},
-		},
-	}})
-	for _, tc := range []struct {
-		caller   autoCaller
-		eligible bool
-	}{
-		{autoCaller{org: "org-a"}, true},
-		{autoCaller{org: "org-b"}, true},
-		{autoCaller{org: "org-other"}, false},
-		{autoCaller{}, false},
-		{autoCaller{user: "user-a", org: "org-b"}, true},
-		{autoCaller{user: "user-b", org: "org-other"}, true},
-	} {
-		if eligible := autoEligible(config, model, tc.caller); eligible != tc.eligible {
-			t.Errorf("caller %+v eligible = %v, want %v", tc.caller, eligible, tc.eligible)
-		}
-	}
-	if autoEligible(config, "unknown-model", autoCaller{org: "org-a"}) {
-		t.Error("a model the config does not name is eligible")
-	}
-
-	// A replica reserved for nobody serves everyone.
-	config = reservedConfig(map[string]routerconfig.Model{model: {
-		Hostnames:    []string{"a", "b"},
-		Reservations: []routerconfig.ReservationConfig{{OrgIDs: []string{"org-a"}, Enclaves: []string{"a"}}},
-	}})
-	for _, org := range []string{"org-a", "org-other", ""} {
-		if !autoEligible(config, model, autoCaller{org: org}) {
-			t.Errorf("org %q with a shared replica is not eligible", org)
-		}
-	}
-
-	// A reservation of a host the model does not list reserves nothing.
-	config = reservedConfig(map[string]routerconfig.Model{model: {
-		Hostnames:    []string{"a"},
-		Reservations: []routerconfig.ReservationConfig{{OrgIDs: []string{"org-a"}, Enclaves: []string{"gone"}}},
-	}})
-	if !autoEligible(config, model, autoCaller{}) {
-		t.Error("a reservation of an unlisted host took the model from other callers")
-	}
-}
-
-func TestAutoCandidatesRespectReservations(t *testing.T) {
-	hosts := func(name string) routerconfig.Model { return routerconfig.Model{Hostnames: []string{name + "-0"}} }
-	owned := hosts("smart-text")
-	owned.Reservations = []routerconfig.ReservationConfig{{OrgIDs: []string{"org-owner"}, Enclaves: []string{"smart-text-0"}}}
-	config := reservedConfig(map[string]routerconfig.Model{"smart-text": owned, "smart-vision": hosts("smart-vision"), "fast-vision": hosts("fast-vision"), "tiny-text": hosts("tiny-text")})
-	for _, tc := range []struct{ org, want string }{
-		{"org-owner", "smart-text"},
-		{"org-other", "smart-vision"},
-		{"", "smart-vision"},
-	} {
-		candidates, refused := autoCandidates(autoTestCatalog(), config, autoCaller{org: tc.org}, levelHeader("100"), map[string]any{"model": "auto"})
-		if refused != nil || candidates[0].Model.Name != tc.want {
-			t.Errorf("org %q: best fit %v, refusal %+v, want %q", tc.org, candidates, refused, tc.want)
-		}
-	}
-
-	// Every model reserved for another caller leaves none to choose.
-	all := map[string]routerconfig.Model{}
-	for _, model := range autoTestCatalog() {
-		reserved := hosts(model.Name)
-		reserved.Reservations = []routerconfig.ReservationConfig{{OrgIDs: []string{"org-owner"}, Enclaves: reserved.Hostnames}}
-		all[model.Name] = reserved
-	}
-	_, refused := autoCandidates(autoTestCatalog(), reservedConfig(all), autoCaller{org: "org-other"}, http.Header{}, map[string]any{"model": "auto"})
-	if refused == nil || refused.status != http.StatusServiceUnavailable || refused.code != errCodeModelUnavailable || !strings.Contains(refused.message, "'auto'") || refused.retryAfter != 0 {
-		t.Fatalf("a caller no model may serve was answered %+v", refused)
-	}
-}
-
-// accessToken is a compact JWS typed as an access token with the claims
-// given. Its signature is not read here.
-func accessToken(claims string) string {
-	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
-	return enc(`{"alg":"EdDSA","typ":"at+jwt"}`) + "." + enc(claims) + "." + enc("sig")
-}
-
-// autoGateway is a gateway that lists models, takes model requests and
-// answers requests for a replica. refusals is what it answers a model
-// request with instead of taking it, by model, and without the models it
-// has no healthy replica of.
+// autoGateway is a gateway that lists models and takes model requests.
+// refusals is what it answers a model request with instead of taking it, by
+// model, and holders the one credential it has a replica of a model for.
 type autoGateway struct {
-	t         *testing.T
-	inf       *Models
-	mu        sync.Mutex
-	refusals  map[string]func(http.ResponseWriter)
-	without   map[string]bool
-	taken     []string // the bodies of the model requests taken or refused
-	asked     []string // the models a replica was asked for
-	askedWith []string // the credentials those requests carried
+	t        *testing.T
+	inf      *Models
+	mu       sync.Mutex
+	refusals map[string]func(http.ResponseWriter)
+	holders  map[string]string
+	taken    []string // the bodies of the model requests taken or refused
 }
 
 const noHealthyReplicas = `{"error":{"message":"no healthy replicas","type":"server_error"}}`
 
+// withoutReplicas answers as the gateway does while it has no replica of a
+// request's model for the caller.
+func withoutReplicas(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusServiceUnavailable)
+	io.WriteString(w, noHealthyReplicas)
+}
+
 func newAutoGateway(t *testing.T, models string) *autoGateway {
 	t.Helper()
-	g := &autoGateway{t: t, refusals: map[string]func(http.ResponseWriter){}, without: map[string]bool{}}
+	g := &autoGateway{t: t, refusals: map[string]func(http.ResponseWriter){}, holders: map[string]string{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		switch r.URL.Path {
 		case "/mounted/v1/models":
 			io.WriteString(w, models)
-		case "/mounted/replica-attestation/timestamped":
-			model := r.Header.Get("X-Tinfoil-Model")
-			g.asked, g.askedWith = append(g.asked, model), append(g.askedWith, r.Header.Get("Authorization"))
-			if g.without[model] {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				io.WriteString(w, noHealthyReplicas)
-			}
 		case "/mounted/v1/chat/completions":
 			body, _ := io.ReadAll(r.Body)
 			g.taken = append(g.taken, string(body))
 			var named struct{ Model string }
 			json.Unmarshal(body, &named)
+			if holder, reserved := g.holders[named.Model]; reserved && r.Header.Get("Authorization") != "Bearer "+holder {
+				withoutReplicas(w)
+				return
+			}
 			if refuse := g.refusals[named.Model]; refuse != nil {
 				refuse(w)
 				return
@@ -293,7 +202,7 @@ func newAutoGateway(t *testing.T, models string) *autoGateway {
 		}
 	}))
 	t.Cleanup(server.Close)
-	gateway := &Service{URL: server.URL + "/mounted", Client: server.Client()}
+	gateway := &Service{URL: server.URL + "/mounted", Client: &http.Client{Transport: &auth.CallerTransport{Inner: server.Client().Transport, UsageSecret: "test-usage-secret"}}}
 	g.inf = &Models{Services: map[string]*Service{"gateway": gateway}}
 	g.inf.ChooseAuto(gateway)
 	if err := g.inf.RefreshAuto(context.Background()); err != nil {
@@ -318,12 +227,15 @@ func (g *autoGateway) ask(credential string) (int, string, string) {
 	return resp.StatusCode, resp.Header.Get("Retry-After"), string(body)
 }
 
-// lacks leaves the gateway without a healthy replica of model, and refuses
-// has it answer a model request for model with refuse instead of taking it.
-func (g *autoGateway) lacks(model string) {
+// lacks leaves the gateway without a replica of model for anyone, reserves
+// with one for the holder of credential alone, and refuses has it answer a
+// model request for model with refuse instead of taking it.
+func (g *autoGateway) lacks(model string) { g.refuses(model, withoutReplicas) }
+
+func (g *autoGateway) reserves(model, credential string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.without[model] = true
+	g.holders[model] = credential
 }
 
 func (g *autoGateway) refuses(model string, refuse func(http.ResponseWriter)) {
@@ -333,19 +245,17 @@ func (g *autoGateway) refuses(model string, refuse func(http.ResponseWriter)) {
 }
 
 // requests are the bodies of the model requests the gateway took or
-// refused, the models a replica was asked for and the credentials those
-// questions carried.
-func (g *autoGateway) requests() (taken, asked, askedWith []string) {
+// refused.
+func (g *autoGateway) requests() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return slices.Clone(g.taken), slices.Clone(g.asked), slices.Clone(g.askedWith)
+	return slices.Clone(g.taken)
 }
 
 // models are the models of the model requests the gateway took or refused.
 func (g *autoGateway) models() []string {
-	taken, _, _ := g.requests()
 	var models []string
-	for _, body := range taken {
+	for _, body := range g.requests() {
 		var named struct{ Model string }
 		json.Unmarshal([]byte(body), &named)
 		models = append(models, named.Model)
@@ -372,8 +282,7 @@ func TestAutoRequestsLeaveUnderTheChosenModel(t *testing.T) {
 	if status, _, body := g.ask(""); status != http.StatusOK || !strings.Contains(body, "answer from smart-text") {
 		t.Fatalf("HTTP %d %s", status, body)
 	}
-	taken, asked, _ := g.requests()
-	raw := taken[0]
+	raw := g.requests()[0]
 	var sent map[string]any
 	if err := json.Unmarshal([]byte(raw), &sent); err != nil {
 		t.Fatal(err)
@@ -384,57 +293,38 @@ func TestAutoRequestsLeaveUnderTheChosenModel(t *testing.T) {
 	if _, kept := sent["auto_model_options"]; kept || !strings.Contains(raw, `"seed":12345678901234567890`) {
 		t.Fatalf("the gateway took %s, want no options of Auto and the request's numbers as sent", raw)
 	}
-	if len(asked) != 0 {
-		t.Fatalf("a request that was answered asked for a replica of %v", asked)
-	}
 }
 
-// A model the gateway has no healthy replica of is passed over for the next
-// best one, once for all its efforts, whether the gateway refuses the
-// request for it or the client fails before sending one.
+// A model the gateway has no replica of is passed over for the next best
+// one, once for all its efforts.
 func TestAutoFallsThroughAModelWithoutAReplica(t *testing.T) {
 	g := newAutoGateway(t, autoListedModels)
 	g.lacks("smart-text")
-	g.refuses("smart-text", func(w http.ResponseWriter) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		io.WriteString(w, noHealthyReplicas)
-	})
-	credential := accessToken(`{"sub":"user_1"}`)
-	if status, _, body := g.ask(credential); status != http.StatusOK || !strings.Contains(body, "answer from smart-vision") {
+	if status, _, body := g.ask(""); status != http.StatusOK || !strings.Contains(body, "answer from smart-vision") {
 		t.Fatalf("HTTP %d %s", status, body)
 	}
 	if !slices.Equal(g.models(), []string{"smart-text", "smart-vision"}) {
 		t.Fatalf("model requests for %v, want smart-text once, then smart-vision", g.models())
 	}
-	if _, asked, askedWith := g.requests(); !slices.Equal(asked, []string{"smart-text"}) || askedWith[0] != "Bearer "+credential {
-		t.Fatalf("replicas asked for %v with %q, want smart-text for the caller", asked, askedWith)
-	}
 
 	// The model's other efforts, which fit next best, are not tried.
 	g = newAutoGateway(t, `{"data":[{"id":"deep","type":"chat","intelligence":{"low":44,"high":45}},{"id":"shallow","type":"chat","intelligence":{"off":30}}]}`)
 	g.lacks("deep")
-	g.refuses("deep", func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) })
 	if status, _, body := g.ask(""); status != http.StatusOK || !slices.Equal(g.models(), []string{"deep", "shallow"}) {
 		t.Fatalf("HTTP %d %s after model requests for %v", status, body, g.models())
 	}
+}
 
-	// The gateway client fails a request before it seals one when the
-	// gateway gives it no replica.
-	g = newAutoGateway(t, autoListedModels)
-	g.lacks("smart-text")
-	auto := g.inf.Auto.Client.Transport.(*autoTransport)
-	sealing := auto.next
-	auto.next = roundTrip(func(r *http.Request) (*http.Response, error) {
-		body, _ := io.ReadAll(r.Body)
-		if strings.Contains(string(body), `"model":"smart-text"`) {
-			return nil, errors.New("network error: no replica")
+// Which replicas serve a caller is the gateway's to say: the caller it has a
+// reserved replica of a model for is served by that model, and any other by
+// the next best one.
+func TestAutoLeavesACallersReplicasToTheGateway(t *testing.T) {
+	g := newAutoGateway(t, autoListedModels)
+	g.reserves("smart-text", "holder")
+	for credential, want := range map[string]string{"holder": "smart-text", "another": "smart-vision", "": "smart-vision"} {
+		if status, _, body := g.ask(credential); status != http.StatusOK || !strings.Contains(body, "answer from "+want) {
+			t.Errorf("credential %q: HTTP %d %s, want an answer from %s", credential, status, body, want)
 		}
-		again, _ := r.GetBody()
-		r.Body = again
-		return sealing.RoundTrip(r)
-	})
-	if status, _, body := g.ask(""); status != http.StatusOK || !strings.Contains(body, "answer from smart-vision") {
-		t.Fatalf("HTTP %d %s", status, body)
 	}
 }
 
@@ -442,35 +332,43 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Only a missing replica moves a request on: a rate limit, an overloaded
-// model, which names a delay, and what a model itself answers stay the
-// request's answer, and so does a failure while the gateway has a replica.
+// Only the gateway's missing replica moves a request on: a rate limit, an
+// overloaded model, which names a delay, and what a model's enclave itself
+// answers, sealed, stay the request's answer, and a request that fails
+// stays failed.
 func TestAutoKeepsAnAnswerThatIsNotAMissingReplica(t *testing.T) {
 	for name, tc := range map[string]struct {
-		refuse  func(http.ResponseWriter)
-		without bool
-		status  int
-		asks    int
+		refuse func(http.ResponseWriter)
+		status int
 	}{
-		"rate limit": {func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) }, true, http.StatusTooManyRequests, 0},
+		"rate limit": {func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) }, http.StatusTooManyRequests},
 		"overloaded": {func(w http.ResponseWriter) {
 			w.Header().Set("Retry-After", "7")
 			w.WriteHeader(http.StatusServiceUnavailable)
-		}, true, http.StatusServiceUnavailable, 0},
-		"the model's own 503":   {func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }, false, http.StatusServiceUnavailable, 1},
-		"the model's own error": {func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadRequest) }, true, http.StatusBadRequest, 0},
+		}, http.StatusServiceUnavailable},
+		"the model's own 503": {func(w http.ResponseWriter) {
+			w.Header().Set(protocol.ResponseNonceHeader, strings.Repeat("ab", 32))
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}, http.StatusServiceUnavailable},
+		"the model's own error": {func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadRequest) }, http.StatusBadRequest},
 	} {
 		g := newAutoGateway(t, autoListedModels)
 		g.refuses("smart-text", tc.refuse)
-		if tc.without {
-			g.lacks("smart-text")
-		}
 		if status, _, _ := g.ask(""); status != tc.status {
 			t.Errorf("%s: HTTP %d, want %d", name, status, tc.status)
 		}
-		if _, asked, _ := g.requests(); !slices.Equal(g.models(), []string{"smart-text"}) || len(asked) != tc.asks {
-			t.Errorf("%s: model requests for %v after asking for %d replicas", name, g.models(), len(asked))
+		if !slices.Equal(g.models(), []string{"smart-text"}) {
+			t.Errorf("%s: model requests for %v", name, g.models())
 		}
+	}
+
+	g := newAutoGateway(t, autoListedModels)
+	auto := g.inf.Auto.Client.Transport.(*autoTransport)
+	unreachable := errors.New("network error")
+	auto.next = roundTrip(func(*http.Request) (*http.Response, error) { return nil, unreachable })
+	req, _ := http.NewRequest(http.MethodPost, g.inf.Auto.Endpoint, strings.NewReader(`{"model":"auto","messages":[{"role":"user","content":"hi"}]}`))
+	if resp, err := g.inf.Auto.Client.Do(req); !errors.Is(err, unreachable) {
+		t.Fatalf("a request that failed was answered %v, %v", resp, err)
 	}
 }
 
@@ -480,7 +378,6 @@ func TestAutoAnswersForItsBestFitWhenNoModelHasAReplica(t *testing.T) {
 	g := newAutoGateway(t, autoListedModels)
 	for _, model := range []string{"smart-text", "smart-vision", "fast-vision", "tiny-text"} {
 		g.lacks(model)
-		g.refuses(model, func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) })
 	}
 	status, delay, body := g.ask("")
 	var refusal struct {
@@ -495,25 +392,51 @@ func TestAutoAnswersForItsBestFitWhenNoModelHasAReplica(t *testing.T) {
 	}
 }
 
-// A caller is sent only to the models the router config lets it be served:
-// the user and organization of an access token hold its reservations, and
-// any other credential holds none.
-func TestAutoServesACallerTheModelsItMayUse(t *testing.T) {
-	g := newAutoGateway(t, autoListedModels)
-	shared := func(name string) routerconfig.Model { return routerconfig.Model{Hostnames: []string{name + "-0"}} }
-	owned := shared("smart-text")
-	owned.Reservations = []routerconfig.ReservationConfig{{OrgIDs: []string{"org_owner"}, UserIDs: []string{"user_owner"}, Enclaves: owned.Hostnames}}
-	g.inf.routerConfig.Store(&routerconfig.Config{Models: map[string]routerconfig.Model{"smart-text": owned, "smart-vision": shared("smart-vision")}})
-	for credential, want := range map[string]string{
-		accessToken(`{"sub":"user_1","org":"org_owner"}`): "smart-text",
-		accessToken(`{"sub":"user_owner"}`):               "smart-text",
-		accessToken(`{"sub":"user_1","org":"org_other"}`): "smart-vision",
-		"tk_a-key-of-org_owner":                           "smart-vision",
-		"":                                                "smart-vision",
-	} {
-		if status, _, body := g.ask(credential); status != http.StatusOK || !strings.Contains(body, "answer from "+want) {
-			t.Errorf("HTTP %d %s, want an answer from %s", status, body, want)
-		}
+// The gateway client hands on the gateway's refusal to pick a replica as the
+// request's answer, which Auto reads as a missing replica: through the
+// client the harness serves with, a request for Auto asks the gateway for a
+// replica of each model it tries and is answered for its best fit.
+func TestAutoFallsThroughWhatTheGatewayClientIsRefused(t *testing.T) {
+	var mu sync.Mutex
+	var picked []string
+	gatewayServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		picked = append(picked, r.Header.Get("X-Tinfoil-Model"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		withoutReplicas(w)
+	}))
+	defer gatewayServer.Close()
+	// The gateway client asks for a replica through the default client.
+	saved := http.DefaultClient.Transport
+	http.DefaultClient.Transport = gatewayServer.Client().Transport
+	defer func() { http.DefaultClient.Transport = saved }()
+	t.Setenv(gatewayURLEnv, gatewayServer.URL)
+	gateway, err := NewGateway()
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := &Service{URL: strings.TrimRight(gateway.BaseURL(), "/"), Client: &http.Client{Transport: &auth.CallerTransport{Inner: gateway.Transport, UsageSecret: "test-usage-secret"}}}
+	inf := &Models{Services: map[string]*Service{"gateway": served}}
+	inf.ChooseAuto(served)
+	inf.auto.models = autoTestCatalog()
+	req, _ := http.NewRequestWithContext(auth.WithCallerKey(context.Background(), "tk_test"), http.MethodPost, inf.Auto.Endpoint,
+		strings.NewReader(`{"model":"auto","auto_model_options":{"intelligence":100},"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := inf.Auto.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "30" || !strings.Contains(string(body), "'smart-text'") {
+		t.Fatalf("HTTP %d after %q: %s", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// The client may ask more than once for a replica of one model.
+	if want := []string{"smart-text", "smart-vision", "fast-vision"}; !slices.Equal(slices.Compact(picked), want) {
+		t.Fatalf("the gateway was asked for replicas of %v, want %v", picked, want)
 	}
 }
 
@@ -535,7 +458,7 @@ func TestAutoRefusesARequestItCannotChooseFor(t *testing.T) {
 	if status != http.StatusBadRequest || refusal.Error.Message != errMsgAutoNoScores || refusal.Error.Type != "invalid_request_error" || refusal.Error.Param == nil || *refusal.Error.Param != "model" || refusal.Error.Code != nil {
 		t.Fatalf("HTTP %d %+v", status, refusal.Error)
 	}
-	if taken, _, _ := g.requests(); len(taken) != 0 {
+	if taken := g.requests(); len(taken) != 0 {
 		t.Fatalf("the gateway was asked %d times", len(taken))
 	}
 }

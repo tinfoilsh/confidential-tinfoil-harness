@@ -321,22 +321,6 @@ func (a *Authenticator) chatTokenClaimChecks(audiences ...string) []jwt.ParserOp
 	return []jwt.ParserOption{jwt.WithIssuer(a.chatIssuer), jwt.WithAudience(audiences...), jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(chatTokenLeeway)}
 }
 
-// AccessTokenOwner is the user an access token names as its subject and the
-// organization whose workspace it was minted for, "" for the personal one.
-// Any other credential names neither. The token is not verified here: it is
-// read to tell whose a credential the harness already holds is.
-func AccessTokenOwner(credential string) (user, org string) {
-	var claims chatTokenClaims
-	parsed, _, err := jwt.NewParser().ParseUnverified(credential, &claims)
-	if err != nil {
-		return "", ""
-	}
-	if kind, _ := parsed.Header["typ"].(string); !strings.EqualFold(kind, ChatTokenType) {
-		return "", ""
-	}
-	return claims.Subject, claims.Org
-}
-
 // mintedFor is whether a chat token's header and claims make it one the
 // control plane minted for the Tinfoil Chat client, for userID in the
 // workspace org names ("" for the personal one).

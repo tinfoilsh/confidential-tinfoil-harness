@@ -263,7 +263,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}
 	row, request, model, titleText := plan.row, plan.request, plan.model, plan.titleText
 	r.screening, r.retryTarget, r.turn = eng.screening(request), plan.retryTarget, plan.turn
-	request.cacheScope = cacheScope(p, s.ID, r.input.Options.CacheSecret)
+	request.cacheScope = eng.cacheScope(p, s.ID, r.input.Options.CacheSecret)
 	request.browser = r.browser
 	request.searchBilled = r.credential.APIKey || r.credential.Credits
 	if eng.offersApps(r, request) {

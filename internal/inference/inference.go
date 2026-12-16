@@ -12,10 +12,8 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	routerconfig "github.com/tinfoilsh/confidential-model-router/config"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -32,8 +30,7 @@ type Models struct {
 	// config lists for them.
 	Replicated []*Replicas
 
-	auto         autoChoices
-	routerConfig atomic.Pointer[routerconfig.Config]
+	auto autoChoices
 }
 
 // A model the harness serves through the gateway, each request sealed to a
@@ -123,9 +120,9 @@ type Service struct {
 }
 
 // Boot signs the requests through gateway with the caller's key and usage,
-// and reads the router config, for the hosts of the document service and
-// for whom each model may serve, the catalog of models the harness serves
-// and what Auto chooses between, which it keeps refreshing.
+// and reads the router config, for the hosts of the document service, the
+// catalog of models the harness serves and what Auto chooses between, which
+// it keeps refreshing.
 func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
 	served := &Service{
 		URL:    strings.TrimRight(gateway.BaseURL(), "/"),
@@ -136,9 +133,8 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 	inf.Services = map[string]*Service{"gateway": served, "documents": documents.Service()}
 	inf.ChooseAuto(served)
 	// The control plane serves the router config only to the addresses of
-	// Tinfoil's hosts. A harness it refuses converts no document and cannot
-	// tell which models a caller may be served, which it says here and not at
-	// its first upload or turn.
+	// Tinfoil's hosts. A harness it refuses converts no document, which it
+	// says here and not at its first upload.
 	if err := inf.RefreshRouterConfig(ctx); err != nil {
 		return fmt.Errorf("read the router config: %w", err)
 	}
@@ -200,8 +196,8 @@ type UsageSink interface {
 
 func (inf *Models) Completion(ctx context.Context, m *Model, payload api.Object) (string, error) {
 	payload["stream"] = false
-	// Without a scope of its own, a request would share the process-wide
-	// cache secret with everyone holding the same credential.
+	// Without a scope of its own, a request would share the gateway
+	// client's process-wide cache secret with every other one.
 	if _, scoped := payload["user_cache_secret"]; !scoped {
 		payload["user_cache_secret"] = api.Token()
 	}

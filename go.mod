@@ -17,7 +17,8 @@ require (
 	github.com/prometheus/client_golang v1.23.2
 	github.com/tiktoken-go/tokenizer v0.5.1
 	github.com/tinfoilsh/confidential-model-router v0.0.184
-	github.com/tinfoilsh/tinfoil-go v0.18.3
+	github.com/tinfoilsh/encrypted-http-body-protocol v0.8.0
+	github.com/tinfoilsh/tinfoil-go v0.18.4-rc.1
 	github.com/tinfoilsh/usage-reporting-go v0.1.4
 	github.com/yuin/goldmark v1.8.6
 	go.yaml.in/yaml/v3 v3.0.5
@@ -96,7 +97,6 @@ require (
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/tidwall/sjson v1.2.5 // indirect
-	github.com/tinfoilsh/encrypted-http-body-protocol v0.8.0 // indirect
 	github.com/tinfoilsh/go-sev-guest v0.0.0-20261118213236-e9f4702918d3 // indirect
 	github.com/transparency-dev/formats v0.1.1 // indirect
 	github.com/transparency-dev/merkle v0.0.2 // indirect
