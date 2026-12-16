@@ -98,6 +98,9 @@ type TurnRequest struct {
 	// exchange too, for a client that shows a marker at the end of a chat.
 	CompactLatest bool        `json:"compactLatest,omitempty"`
 	Options       turnOptions `json:"options"`
+	// spoken marks a turn of a voice session, whose reply is read aloud. No
+	// client sets it: a voice session's turns are made by the harness.
+	spoken bool
 }
 
 type turnOptions struct {

@@ -100,7 +100,7 @@ func Run() {
 	}
 	// Spoken conversations are carried by the voice harness beside this
 	// one, when the enclave runs it.
-	if h.engine.Voice, err = engine.NewVoice(os.Getenv("VOICE_URL")); err != nil {
+	if h.engine.Voice, err = engine.NewVoice(os.Getenv("VOICE_URL"), usageSecret); err != nil {
 		slog.Error("reach the voice harness", "error", err)
 		os.Exit(1)
 	}

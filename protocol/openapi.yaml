@@ -1831,11 +1831,14 @@ paths:
         enclave, hears the caller, finds their turns and speaks the replies;
         this harness writes each reply as a send turn of a chat kept on the
         device, which starts from what this request sends and holds what was
-        said since. Nothing of it is stored: the client keeps the chat, from
-        the items its voice session reports as they were heard. The harness
-        holds what this request sends in memory until the session's connection
-        closes, or for a minute when none opens. A spoken turn neither
-        researches nor calls the tools of connected apps, and draws no widget.
+        said since. The replies are runs of that one chat, one at a time, and
+        the model is told that they are read aloud. Nothing of the
+        conversation is stored: the client keeps the chat, from the items its
+        voice session reports as they were heard. The harness holds what this
+        request sends in memory until the voice harness has left the session
+        for ten minutes, or for a minute when it never takes it up. A spoken
+        turn neither researches nor calls the tools of connected apps, and
+        draws no widget. A caller has at most four sessions.
       requestBody:
         required: true
         content:
@@ -1843,6 +1846,7 @@ paths:
             schema:
               type: object
               properties:
+                threadId: {$ref: "#/components/schemas/Identifier", description: "The chat the conversation is of, which the replies are runs of. A new chat's id when absent."}
                 thread: {$ref: "#/components/schemas/ThreadInput", description: "The chat the conversation goes on from, as a device chat's turn sends it. A new chat when absent."}
                 profile: {$ref: "#/components/schemas/ProfileInput"}
                 presetId: {type: [string, "null"]}
@@ -1855,6 +1859,41 @@ paths:
               schema: {$ref: "#/components/schemas/VoiceSession"}
         default: {$ref: "#/components/responses/Error"}
 
+  /v1/voice/runs:
+    post:
+      operationId: voiceRuns
+      summary: Find a voice session's latest reply
+      tags: [voice]
+      description: >-
+        Answers with the run of the session's latest reply once it is another
+        than the one the request names, waiting some twenty seconds for one to
+        start, and with null when none did. A client asks again each time, and
+        follows the run with /v1/threads/follow, under the session's threadId
+        and instance, to show what the reply does besides being spoken: what
+        it searches and reads, its sources, and how it ends. A reply the voice
+        harness dropped, because the caller spoke on, ends cancelled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket]
+              properties:
+                ticket: {type: string}
+                after: {type: string, description: "The run the client already follows or followed."}
+      responses:
+        "200":
+          description: The run of the session's latest reply.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runId]
+                properties:
+                  runId: {type: [string, "null"]}
+        default: {$ref: "#/components/responses/Error"}
+
   /v1/voice/realtime:
     get:
       operationId: voiceRealtime
@@ -1862,18 +1901,43 @@ paths:
       tags: [voice]
       description: >-
         The WebSocket of a voice session, relayed to the voice harness. A client
-        offers two subprotocols, tinfoil-noise-v1 and tinfoil-voice-ticket.
-        followed by its ticket, and is answered with the first. Every message
-        after that is sealed between the client and the voice harness, under
-        the key this enclave's attestation endorses as voice-session, and this
-        harness reads none of them. The client sends the voice harness no
-        credential: this harness adds the one the caller's model calls carry,
-        which no client holds. In its settings the client sets metadata to an
-        object whose session member is the session's id. A ticket connects
-        once.
+        offers the subprotocol tinfoil-noise-v1. Every message after that is
+        sealed between the client and the voice harness, under the key this
+        enclave's attestation endorses as voice-session, and this harness
+        reads none of them. The client sends its session's ticket as the
+        credential of its first event, inside that channel, and nothing that
+        names the caller with the request itself: the voice harness trades the
+        ticket with this harness for what its model calls carry, which no
+        client holds.
       responses:
         "101":
           description: The connection is the voice harness's session from here on.
+        default: {$ref: "#/components/responses/Error"}
+
+  /internal/voice/credential:
+    post:
+      operationId: voiceCredential
+      summary: Trade a voice session's ticket
+      tags: [voice]
+      description: >-
+        Not a route of clients: the voice harness asks it over the enclave's
+        network, and the enclave forwards no outside request to it. The
+        request carries a session's ticket as its bearer credential. The
+        answer is what the voice harness's model calls carry for that session:
+        the caller's credential as it is now, and a signed usage context that
+        has the session's audio report its usage without billing a request of
+        its own, as each spoken turn bills one. The voice harness trades again
+        before the answer's time is over, which also keeps the session.
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200":
+          description: What the session's model calls carry.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/VoiceCredential"}
         default: {$ref: "#/components/responses/Error"}
 
   /internal/voice/chat/completions:
@@ -1885,11 +1949,11 @@ paths:
         Not a route of clients: the voice harness asks it for each reply over
         the enclave's network, and the enclave forwards no outside request to
         it. The request is a chat completions request whose messages are the
-        conversation as it was heard and whose credential is the one this
-        harness gave the session's connection. The answer streams the reply's
-        text, and nothing of its reasoning or its tools. A request the voice
-        harness abandons, as it does when the caller speaks on, stops the
-        reply's run.
+        conversation as it was heard and whose bearer credential is the
+        session's ticket. The answer streams the reply's text, and nothing of
+        its reasoning or its tools. A request the voice harness abandons, as
+        it does when the caller speaks on, stops the reply's run, and so does
+        the request for the next reply.
       requestBody:
         required: true
         content:
@@ -1909,16 +1973,13 @@ paths:
                       content: {type: [string, "null"]}
                       tool_calls: {type: array, items: {type: object}}
                       tool_call_id: {type: string}
-                metadata:
-                  type: object
-                  properties:
-                    session: {type: string, description: "The session's id, which tells apart the sessions one credential opened."}
                 model: {type: string, description: "Read past, as the members below are: the session's own options choose the model and how it works."}
                 stream: {type: boolean}
                 stream_options: {type: object}
                 max_tokens: {type: integer}
                 reasoning_effort: {type: string}
                 tools: {type: array, items: {type: object}}
+                metadata: {type: object}
       responses:
         "200":
           description: The reply's text as it is written.
@@ -2531,13 +2592,23 @@ components:
     # --- Turns and runs -------------------------------------------------------
 
     VoiceSession:
-      description: A voice session that waits for its connection.
+      description: A voice session, until the voice harness has left it.
       type: object
-      required: [session, ticket, expiresAt]
+      required: [ticket, expiresAt, threadId, instance]
       properties:
-        session: {type: string, description: "The session's id, which the client sets as the session member of its voice session's metadata."}
-        ticket: {type: string, description: "What opens the session's connection, once, until expiresAt."}
-        expiresAt: {type: string, format: date-time}
+        ticket: {type: string, description: "The credential of the session's client at the voice harness, which the client sends only inside its sealed channel."}
+        expiresAt: {type: string, format: date-time, description: "When the session is over unless the voice harness has taken up its ticket by then."}
+        threadId: {$ref: "#/components/schemas/Identifier", description: "The chat the session's replies are runs of."}
+        instance: {type: string, description: "The instance that holds the session, which requests about it and its runs name in X-Tinfoil-Harness-Instance."}
+
+    VoiceCredential:
+      description: What a voice session's ticket is traded for.
+      type: object
+      required: [authorization, headers, expires_in]
+      properties:
+        authorization: {type: string, description: "The Authorization header of the session's model calls."}
+        headers: {type: object, additionalProperties: {type: string}, description: "The other headers of those calls: the session's signed usage context."}
+        expires_in: {type: integer, description: "The seconds the answer is good for."}
 
     VoiceReplyEvent:
       description: A piece of a spoken turn's reply, as a chat completions stream sends it. The last event of a reply names why it finished, or the error that ended it.

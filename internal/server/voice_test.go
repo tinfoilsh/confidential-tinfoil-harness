@@ -9,17 +9,30 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
 
-// voiceWait bounds a wait for what a voice test expects.
-const voiceWait = 5 * time.Second
+const (
+	// voiceWait bounds a wait for what a voice test expects.
+	voiceWait = 5 * time.Second
+	// voiceUsageSecret signs the usage of the tests' voice sessions.
+	voiceUsageSecret = "the tests' usage secret"
+	// spokenChat is the device chat the tests' spoken conversations are of.
+	spokenChat = "0000000000001_spoken"
+	// overfullChat is more messages than a chat kept on a device may hold,
+	// and an odd number, so a conversation of as many ends with its caller.
+	overfullChat = 10001
+)
 
 // voiceSidecar stands in for the voice harness: it takes a session's
 // upgrade, notes what came with it, and sends back what it is sent.
@@ -42,16 +55,6 @@ func (s *voiceSidecar) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.Copy(conn, buffered)
 }
 
-func (s *voiceSidecar) upgrade(t *testing.T) http.Header {
-	t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.upgrades) != 1 || s.paths[0] != engine.VoiceRealtimePath {
-		t.Fatalf("the voice harness took %d upgrades, at %q", len(s.upgrades), s.paths)
-	}
-	return s.upgrades[0]
-}
-
 // voiceHarness is a harness with a voice harness beside it, served at the
 // address it returns as a client reaches it.
 func voiceHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memoryRows, *voiceSidecar, string) {
@@ -60,25 +63,30 @@ func voiceHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memoryRow
 	sidecar := &voiceSidecar{}
 	beside := httptest.NewServer(sidecar)
 	t.Cleanup(beside.Close)
-	voice, err := engine.NewVoice(beside.URL)
+	voice, err := engine.NewVoice(beside.URL, voiceUsageSecret)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A question about a session's next reply is not held open for long.
+	voice.RunWait = 50 * time.Millisecond
 	h.engine.Voice = voice
 	front := httptest.NewServer(h.routes())
 	t.Cleanup(front.Close)
 	return h, rows, sidecar, front.Listener.Addr().String()
 }
 
-// voiceTicket opens a voice session for user and returns its id and ticket.
-func voiceTicket(t *testing.T, h *harness, in api.Object, user string) (session, ticket string) {
+// voiceSession is a voice session as its client is told of it.
+type voiceSession struct{ Ticket, ThreadID, Instance, ExpiresAt string }
+
+// openVoice opens a voice session for user.
+func openVoice(t *testing.T, h *harness, in api.Object, user string) voiceSession {
 	t.Helper()
 	w := postRoute(h, "/v1/voice/session", in, user)
-	var opened struct{ Session, Ticket, ExpiresAt string }
-	if json.Unmarshal(w.Body.Bytes(), &opened); w.Code != http.StatusOK || len(opened.Ticket) != 64 || len(opened.Session) != 64 || opened.Ticket == opened.Session {
+	var opened voiceSession
+	if json.Unmarshal(w.Body.Bytes(), &opened); w.Code != http.StatusOK || len(opened.Ticket) != 64 || opened.ThreadID == "" || opened.Instance != engine.InstanceID() {
 		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 	}
-	return opened.Session, opened.Ticket
+	return opened
 }
 
 // voiceConnection opens the WebSocket of a voice session as a browser does,
@@ -102,16 +110,23 @@ func voiceConnection(t *testing.T, address, protocols string) (net.Conn, *bufio.
 	return conn, reader, answer
 }
 
+// asVoiceHarness asks a route of the enclave's network as the voice harness
+// does, with a session's ticket.
+func asVoiceHarness(h *harness, path, ticket string, in api.Object) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", path, bytes.NewReader(api.Raw(in)))
+	r.Header.Set("Content-Type", "application/json")
+	if ticket != "" {
+		r.Header.Set("Authorization", "Bearer "+ticket)
+	}
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, r)
+	return w
+}
+
 // spokenReply asks for a reply as the voice harness does and returns its
 // text, how it finished, and the answer.
-func spokenReply(h *harness, credential string, in api.Object) (text, finish string, w *httptest.ResponseRecorder) {
-	r := httptest.NewRequest("POST", voiceReplyPath, bytes.NewReader(api.Raw(in)))
-	r.Header.Set("Content-Type", "application/json")
-	if credential != "" {
-		r.Header.Set("Authorization", credential)
-	}
-	w = httptest.NewRecorder()
-	h.routes().ServeHTTP(w, r)
+func spokenReply(h *harness, ticket string, in api.Object) (text, finish string, w *httptest.ResponseRecorder) {
+	w = asVoiceHarness(h, voiceReplyPath, ticket, in)
 	for line := range strings.SplitSeq(w.Body.String(), "\n") {
 		data, found := strings.CutPrefix(line, "data: ")
 		if !found {
@@ -132,7 +147,9 @@ func spokenReply(h *harness, credential string, in api.Object) (text, finish str
 	return text, finish, w
 }
 
-func heard(words ...string) []any {
+// heard is a conversation as the voice harness sends it: its own
+// instructions, then what the caller and the assistant said in turn.
+func heard(words ...string) api.Object {
 	messages := []any{api.Object{"role": "system", "content": "You are in a spoken conversation."}}
 	for index, said := range words {
 		role := "user"
@@ -141,15 +158,22 @@ func heard(words ...string) []any {
 		}
 		messages = append(messages, api.Object{"role": role, "content": said})
 	}
-	return messages
+	return api.Object{"model": "any", "stream": true, "messages": messages}
 }
 
-func TestVoiceSessionIsRelayedWithTheCallersCredentialAndNothingOfThePage(t *testing.T) {
-	h, _, sidecar, address := voiceHarness(t, nil)
-	_, ticket := voiceTicket(t, h, api.Object{"options": api.Object{"model": "kimi-k3"}}, "alice")
-	offered := engine.VoiceProtocol + ", " + engine.VoiceTicketProtocol + ticket
+// latestRun asks for the run of a session's latest reply, as its client does.
+func latestRun(h *harness, ticket, after, user string) (run *string, status int) {
+	w := postRoute(h, "/v1/voice/runs", api.Object{"ticket": ticket, "after": after}, user)
+	var latest struct {
+		RunID *string `json:"runId"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &latest)
+	return latest.RunID, w.Code
+}
 
-	conn, reader, answer := voiceConnection(t, address, offered)
+func TestVoiceSessionIsRelayedWithNothingOfThePage(t *testing.T) {
+	_, _, sidecar, address := voiceHarness(t, nil)
+	conn, reader, answer := voiceConnection(t, address, engine.VoiceProtocol)
 	if answer.StatusCode != http.StatusSwitchingProtocols || answer.Header.Get("Sec-WebSocket-Protocol") != engine.VoiceProtocol {
 		t.Fatalf("the connection was answered %d with the protocol %q", answer.StatusCode, answer.Header.Get("Sec-WebSocket-Protocol"))
 	}
@@ -160,188 +184,235 @@ func TestVoiceSessionIsRelayedWithTheCallersCredentialAndNothingOfThePage(t *tes
 	if _, err := io.ReadFull(reader, back); err != nil || !bytes.Equal(back, sealed) {
 		t.Fatalf("relayed %x, %v", back, err)
 	}
-	upgrade := sidecar.upgrade(t)
-	if got := upgrade.Get("Authorization"); got != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
-		t.Fatalf("the voice harness was given the credential %q", got)
+	sidecar.mu.Lock()
+	upgrades, paths := sidecar.upgrades, sidecar.paths
+	sidecar.mu.Unlock()
+	if len(upgrades) != 1 || paths[0] != engine.VoiceRealtimePath {
+		t.Fatalf("the voice harness took %d upgrades, at %q", len(upgrades), paths)
 	}
-	if upgrade.Get("Sec-WebSocket-Protocol") != engine.VoiceProtocol || upgrade.Get("Sec-WebSocket-Key") == "" {
-		t.Fatalf("the voice harness was offered %q", upgrade)
+	if upgrades[0].Get("Sec-WebSocket-Protocol") != engine.VoiceProtocol || upgrades[0].Get("Sec-WebSocket-Key") == "" {
+		t.Fatalf("the voice harness was offered %q", upgrades[0])
 	}
-	for _, name := range []string{"Cookie", "Origin"} {
-		if upgrade.Get(name) != "" {
+	// Whoever the caller is travels inside the channel, never beside it.
+	for _, name := range []string{"Authorization", "Cookie", "Origin"} {
+		if upgrades[0].Get(name) != "" {
 			t.Errorf("the voice harness was sent the page's %s", name)
 		}
 	}
-
-	// A caller has one session waiting at a time: a newer one takes the
-	// place of the one before it.
-	_, replaced := voiceTicket(t, h, api.Object{}, "bob")
-	_, latest := voiceTicket(t, h, api.Object{}, "bob")
-	if _, _, refused := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+replaced); refused.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("a ticket that a newer one replaced was answered %d", refused.StatusCode)
+	if _, _, refused := voiceConnection(t, address, "another-protocol"); refused.StatusCode != http.StatusBadRequest {
+		t.Fatalf("a connection that does not offer the session's protocol was answered %d", refused.StatusCode)
 	}
-	if _, _, taken := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+latest); taken.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("the newer ticket was answered %d", taken.StatusCode)
-	}
-
-	// A ticket connects once, and only a ticket does.
-	for protocols, want := range map[string]int{
-		offered: http.StatusUnauthorized,
-		engine.VoiceProtocol + ", " + engine.VoiceTicketProtocol + strings.Repeat("0", 64): http.StatusUnauthorized,
-		engine.VoiceProtocol:                      http.StatusBadRequest,
-		engine.VoiceTicketProtocol + "0123456789": http.StatusBadRequest,
-	} {
-		if _, _, refused := voiceConnection(t, address, protocols); refused.StatusCode != want {
-			t.Fatalf("a connection offering %q was answered %d, want %d", protocols, refused.StatusCode, want)
-		}
-	}
-	if sidecar.mu.Lock(); len(sidecar.upgrades) != 2 {
-		t.Fatalf("the voice harness took %d upgrades, want alice's and bob's", len(sidecar.upgrades))
-	}
-	sidecar.mu.Unlock()
 }
 
-func TestACallerHoldsOnlySoManyVoiceSessions(t *testing.T) {
-	h, _, _, address := voiceHarness(t, nil)
-	connect := func(ticket string) (net.Conn, int) {
-		conn, _, answer := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+ticket)
-		return conn, answer.StatusCode
-	}
-	var first net.Conn
-	for held := range engine.MaxVoiceSessionsPerCaller {
-		_, ticket := voiceTicket(t, h, api.Object{}, "alice")
-		conn, status := connect(ticket)
-		if status != http.StatusSwitchingProtocols {
-			t.Fatalf("with %d sessions open the next was answered %d", held, status)
+func TestTicketIsTradedForTheCallersCredentialAndItsSignedUsage(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, nil)
+	traded := func(ticket string) (answer struct {
+		Authorization string
+		Headers       map[string]string
+		ExpiresIn     int `json:"expires_in"`
+	}, usage usagereporting.Context, status int) {
+		w := asVoiceHarness(h, voiceCredentialPath, ticket, api.Object{})
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		signed := http.Header{}
+		for name, value := range answer.Headers {
+			signed.Set(name, value)
 		}
-		if first == nil {
-			first = conn
+		usage, _, _ = usagereporting.FromHeaders(signed, voiceUsageSecret, time.Now(), time.Minute)
+		return answer, usage, w.Code
+	}
+	first, second := openVoice(t, h, api.Object{}, "alice"), openVoice(t, h, api.Object{}, "alice")
+	answer, usage, status := traded(first.Ticket)
+	key := tradedTokenOf(chatTokenOf("alice"))
+	if status != http.StatusOK || answer.Authorization != "Bearer "+key || answer.ExpiresIn < 60 || answer.ExpiresIn > 600 {
+		t.Fatalf("HTTP %d, traded for %q, good for %d s", status, answer.Authorization, answer.ExpiresIn)
+	}
+	// The session's audio reports its usage under the session and bills no
+	// request: each spoken turn bills its own.
+	if usage.ContextID == "" || usage.RootRequestID != usage.ContextID || usage.ParentService != "harness" || usage.BillCustomerRequest || usage.APIKeyHash != usagereporting.HashAPIKey(key) {
+		t.Fatalf("the trade's usage is %+v under the headers %v", usage, answer.Headers)
+	}
+	if _, other, _ := traded(second.Ticket); other.ContextID == "" || other.ContextID == usage.ContextID {
+		t.Fatalf("two sessions report their usage as %q and %q", usage.ContextID, other.ContextID)
+	}
+	for _, credential := range []string{"", strings.Repeat("0", 64), "clerk-alice", key} {
+		if _, _, status := traded(credential); status != http.StatusUnauthorized {
+			t.Fatalf("the credential %q was traded: HTTP %d", credential, status)
 		}
 	}
-	_, waiting := voiceTicket(t, h, api.Object{}, "alice")
-	if _, status := connect(waiting); status != http.StatusServiceUnavailable {
-		t.Fatalf("one session more than a caller may hold was answered %d", status)
+}
+
+func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, nil)
+	h.engine.Voice.TicketTTL, h.engine.Voice.Lease = 40*time.Millisecond, 150*time.Millisecond
+	status := func(ticket string) int { return asVoiceHarness(h, voiceCredentialPath, ticket, api.Object{}).Code }
+	// A ticket nobody takes up is good for a moment only.
+	unused := openVoice(t, h, api.Object{}, "alice")
+	time.Sleep(2 * h.engine.Voice.TicketTTL)
+	if got := status(unused.Ticket); got != http.StatusUnauthorized {
+		t.Fatalf("a ticket nobody took up in time was traded: HTTP %d", got)
 	}
-	_, other := voiceTicket(t, h, api.Object{}, "bob")
-	if _, status := connect(other); status != http.StatusSwitchingProtocols {
-		t.Fatalf("another caller was answered %d", status)
+	// A session lasts while the voice harness keeps trading its ticket.
+	kept := openVoice(t, h, api.Object{}, "alice")
+	for began := time.Now(); time.Since(began) < 2*h.engine.Voice.Lease; time.Sleep(h.engine.Voice.TicketTTL / 2) {
+		if got := status(kept.Ticket); got != http.StatusOK {
+			t.Fatalf("a session the voice harness serves ended: HTTP %d", got)
+		}
 	}
-	// The ticket that was told to try again connects once a session closed.
-	first.Close()
-	for deadline := time.Now().Add(voiceWait); ; time.Sleep(5 * time.Millisecond) {
-		_, status := connect(waiting)
-		if status == http.StatusSwitchingProtocols {
-			break
-		}
-		if status != http.StatusServiceUnavailable || time.Now().After(deadline) {
-			t.Fatalf("the ticket that waited for room was answered %d", status)
-		}
+	time.Sleep(2 * h.engine.Voice.Lease)
+	if got := status(kept.Ticket); got != http.StatusUnauthorized {
+		t.Fatalf("a session the voice harness left was still traded for: HTTP %d", got)
 	}
 }
 
 func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
 	var prompt []any
 	var asked string
-	h, rows, sidecar, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h, rows, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		prompt, asked = lastRequest(r), r.Header.Get("Authorization")
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"third \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 	})
-	session, ticket := voiceTicket(t, h, api.Object{"thread": priorThread(), "profile": api.Object{"nickname": "Sam"}, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
-	said := api.Object{"model": "any", "stream": true, "messages": heard("second question", "second answer", "third question"), "metadata": api.Object{"session": session}}
-
-	// Nothing answers for a session that is not connected, or for a
-	// credential that opened none.
-	if _, _, refused := spokenReply(h, "Bearer "+tradedTokenOf(chatTokenOf("alice")), said); refused.Code != http.StatusUnauthorized {
-		t.Fatalf("a session that waits for its connection was answered %d", refused.Code)
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "thread": priorThread(), "profile": api.Object{"nickname": "Sam"}, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	if session.ThreadID != spokenChat {
+		t.Fatalf("the session's chat is %q", session.ThreadID)
 	}
-	conn, _, answer := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+ticket)
-	if answer.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("the connection was answered %d", answer.StatusCode)
-	}
-	credential := sidecar.upgrade(t).Get("Authorization")
-	for _, other := range []string{"", "Bearer " + tradedTokenOf(chatTokenOf("bob")), "Bearer clerk-alice"} {
-		if _, _, refused := spokenReply(h, other, said); refused.Code != http.StatusUnauthorized {
-			t.Fatalf("the credential %q was answered %d", other, refused.Code)
+	for _, ticket := range []string{"", strings.Repeat("0", 64), "clerk-alice"} {
+		if _, _, refused := spokenReply(h, ticket, heard("second question")); refused.Code != http.StatusUnauthorized {
+			t.Fatalf("the ticket %q was answered %d", ticket, refused.Code)
 		}
 	}
 
-	text, finish, w := spokenReply(h, credential, said)
-	if w.Code != http.StatusOK || text != "third answer" || finish != "stop" {
+	text, finish, w := spokenReply(h, session.Ticket, heard("second question", "second answer", "third question"))
+	if w.Code != http.StatusOK || text != "an answer" || finish != "stop" {
 		t.Fatalf("HTTP %d, reply %q, finished %q: %s", w.Code, text, finish, w.Body.String())
 	}
-	if asked != credential {
-		t.Fatalf("the model was asked with %q, not the session's credential", asked)
+	if asked != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
+		t.Fatalf("the model was asked with %q, not the caller's credential", asked)
 	}
 	contents := []string{}
 	for _, message := range prompt {
 		contents = append(contents, api.Str(api.Obj(message)["role"])+":"+api.Str(api.Obj(message)["content"]))
 	}
-	// The chat the session started from, then what was said in it, and the
-	// harness's own prompt in place of the voice harness's.
+	// The chat the session started from, then what was said in it, under the
+	// harness's own prompt, which ends by saying the reply is read aloud.
 	want := []string{"user:first question", "assistant:first answer", "user:second question", "assistant:second answer", "user:third question"}
-	if len(contents) != 7 || !strings.Contains(contents[0], "<nickname>Sam</nickname>") || strings.Contains(contents[0], "spoken conversation") ||
-		strings.Join(contents[1:6], "|") != strings.Join(want, "|") {
+	if len(contents) != 7 || !strings.Contains(contents[0], "<nickname>Sam</nickname>") || strings.Contains(strings.Join(contents, "|"), "You are in a spoken conversation") ||
+		strings.Join(contents[1:6], "|") != strings.Join(want, "|") || !strings.Contains(contents[6], engine.SpokenInstruction) {
 		t.Fatalf("the model read %q", contents)
 	}
 	if rows.calls != 0 {
 		t.Fatalf("a spoken turn used storage %d times", rows.calls)
 	}
-	// A conversation that does not end with the caller's words has no reply.
-	if _, _, refused := spokenReply(h, credential, api.Object{"messages": heard("second question", "second answer")}); refused.Code != http.StatusBadRequest {
-		t.Fatalf("a conversation that ends with a reply was answered %d", refused.Code)
+
+	// The session's client finds the reply's run and follows it as any run
+	// of the chat; nobody else is told of it.
+	first, status := latestRun(h, session.Ticket, "", "alice")
+	if status != http.StatusOK || first == nil {
+		t.Fatalf("the reply's run: HTTP %d, %v", status, first)
+	}
+	if _, status := latestRun(h, session.Ticket, "", "bob"); status != http.StatusUnauthorized {
+		t.Fatalf("another caller asked for the session's runs: HTTP %d", status)
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": spokenChat, "runId": *first}, "alice"))
+	if events[len(events)-1].Type != "RUN_FINISHED" || eventOfType(events, "TEXT_MESSAGE_CHUNK") == nil {
+		t.Fatalf("the reply's run was followed as %d events ending with %s", len(events), events[len(events)-1].Type)
+	}
+	// With no newer reply the question is answered with none.
+	if none, status := latestRun(h, session.Ticket, *first, "alice"); status != http.StatusOK || none != nil {
+		t.Fatalf("with no newer reply: HTTP %d, run %v", status, none)
 	}
 
-	// The session ends with its connection.
-	conn.Close()
-	deadline := time.Now().Add(voiceWait)
-	for {
-		if _, _, refused := spokenReply(h, credential, said); refused.Code == http.StatusUnauthorized {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("after its connection closed the session was still answered %d", refused.Code)
-		}
-		time.Sleep(5 * time.Millisecond)
+	// The next reply is a run of the same chat, on what was heard by then.
+	if text, _, w := spokenReply(h, session.Ticket, heard("second question", "second answer", "third question", "an answer", "fourth question")); w.Code != http.StatusOK || text != "an answer" {
+		t.Fatalf("the next reply: HTTP %d, %q", w.Code, text)
+	}
+	if last := api.Str(api.Obj(prompt[len(prompt)-2])["content"]); last != "fourth question" || len(prompt) != 9 {
+		t.Fatalf("the next reply's prompt has %d messages and ends with %q", len(prompt), last)
+	}
+	if second, _ := latestRun(h, session.Ticket, *first, "alice"); second == nil || *second == *first {
+		t.Fatalf("the next reply's run is %v after %s", second, *first)
+	}
+	// A conversation that does not end with the caller's words has no reply.
+	if _, _, refused := spokenReply(h, session.Ticket, heard("second question", "second answer")); refused.Code != http.StatusBadRequest {
+		t.Fatalf("a conversation that ends with a reply was answered %d", refused.Code)
+	}
+	// The chat with what was heard is held to what a device chat may be.
+	asked = ""
+	if _, _, refused := spokenReply(h, session.Ticket, heard(slices.Repeat([]string{"word"}, overfullChat)...)); refused.Code != http.StatusRequestEntityTooLarge || asked != "" {
+		t.Fatalf("a conversation longer than a chat may be was answered %d, the model asked: %v", refused.Code, asked != "")
 	}
 }
 
-func TestReplyTheVoiceHarnessAbandonsIsStopped(t *testing.T) {
-	stopped := make(chan struct{})
-	h, _, sidecar, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+func TestReplyTheVoiceHarnessLeavesIsStopped(t *testing.T) {
+	var turns atomic.Int32
+	stopped := make(chan struct{}, 2)
+	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		// The first two replies are long ones; the third is whole at once.
+		if turns.Add(1) > 2 {
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Short.\"}}]}\n\ndata: [DONE]\n\n")
+			return
+		}
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"A long\"}}]}\n\n")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
-		close(stopped)
+		stopped <- struct{}{}
 	})
-	_, ticket := voiceTicket(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
-	if _, _, answer := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+ticket); answer.StatusCode != http.StatusSwitchingProtocols {
-		t.Fatalf("the connection was answered %d", answer.StatusCode)
-	}
-	asking, abandon := context.WithCancel(context.Background())
-	defer abandon()
-	request, _ := http.NewRequestWithContext(asking, "POST", "http://"+address+voiceReplyPath, bytes.NewReader(api.Raw(api.Object{"messages": heard("Tell me a story")})))
-	request.Header.Set("Authorization", sidecar.upgrade(t).Get("Authorization"))
-	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	// The reply is under way once its first words are here.
-	events := bufio.NewReader(response.Body)
-	for {
-		line, err := events.ReadString('\n')
+	session := openVoice(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	// begin asks for a reply and returns once its first words are here.
+	begin := func(ctx context.Context) *http.Response {
+		request, _ := http.NewRequestWithContext(ctx, "POST", "http://"+address+voiceReplyPath, bytes.NewReader(api.Raw(heard("Tell me a story"))))
+		request.Header.Set("Authorization", "Bearer "+session.Ticket)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := http.DefaultClient.Do(request)
 		if err != nil {
-			t.Fatalf("the reply ended before its first words: %v", err)
+			t.Fatal(err)
 		}
-		if strings.Contains(line, "A long") {
-			break
+		t.Cleanup(func() { response.Body.Close() })
+		for events := bufio.NewReader(response.Body); ; {
+			line, err := events.ReadString('\n')
+			if err != nil {
+				t.Fatalf("the reply ended before its first words: %v", err)
+			}
+			if strings.Contains(line, "A long") {
+				return response
+			}
 		}
 	}
+	ended := func(why string) {
+		t.Helper()
+		select {
+		case <-stopped:
+		case <-time.After(voiceWait):
+			t.Fatalf("the model went on writing a reply %s", why)
+		}
+	}
+	// The caller spoke on: the voice harness drops its request.
+	asking, abandon := context.WithCancel(context.Background())
+	begin(asking)
 	abandon()
-	select {
-	case <-stopped:
-	case <-time.After(voiceWait):
-		t.Fatal("the model went on writing a reply the voice harness had left")
+	ended("the voice harness had left")
+	// The voice harness asks for the next reply while one is still written.
+	begin(context.Background())
+	if text, _, w := spokenReply(h, session.Ticket, heard("Tell me a story", "A long", "A short one")); w.Code != http.StatusOK || text != "Short." {
+		t.Fatalf("the reply asked for over another: HTTP %d, %q", w.Code, text)
+	}
+	ended("another had taken the place of")
+}
+
+func TestFlaggedChatTakesNoSpokenTurn(t *testing.T) {
+	asked := false
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) { asked = true })
+	session := openVoice(t, h, api.Object{"threadId": spokenChat}, "alice")
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == controlplane.SafeguardFlagsPath {
+			io.WriteString(w, `{"flags":[{"conversation_id":"`+spokenChat+`"}]}`)
+		}
+	}))
+	t.Cleanup(cp.Close)
+	h.useAuth(testAuth(cp))
+	_, _, w := spokenReply(h, session.Ticket, heard("Go on"))
+	var refusal struct{ Error struct{ Code string } }
+	if json.Unmarshal(w.Body.Bytes(), &refusal); w.Code != http.StatusForbidden || refusal.Error.Code != "CHAT_FLAGGED" || asked {
+		t.Fatalf("a turn of a flagged chat: HTTP %d %s, the model asked: %v", w.Code, w.Body.String(), asked)
 	}
 }
 
@@ -362,10 +433,23 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 	if w := postRoute(with, "/v1/voice/session", api.Object{"thread": alien}, "alice"); w.Code != http.StatusBadRequest {
 		t.Fatalf("a chat with a message of another role was answered %d", w.Code)
 	}
+	// A chat no reply could go on from opens no session.
+	unread := api.Object{"recordVersion": 99, "messages": []any{}}
+	if w := postRoute(with, "/v1/voice/session", api.Object{"thread": unread}, "alice"); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RECORD_UNSUPPORTED") {
+		t.Fatalf("a chat in a format the harness cannot read was answered %d: %s", w.Code, w.Body.String())
+	}
 	// A spoken turn asks its client for nothing while it runs.
 	for _, options := range []api.Object{{"research": true}, {"connectors": true}} {
 		if w := postRoute(with, "/v1/voice/session", api.Object{"options": options}, "alice"); w.Code != http.StatusBadRequest {
 			t.Fatalf("a session with the options %v was answered %d", options, w.Code)
 		}
 	}
+	// A caller holds only so many sessions, whatever others hold.
+	for range engine.MaxVoiceSessionsPerCaller {
+		openVoice(t, with, api.Object{}, "alice")
+	}
+	if w := postRoute(with, "/v1/voice/session", api.Object{}, "alice"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("one session more than a caller may hold was answered %d", w.Code)
+	}
+	openVoice(t, with, api.Object{}, "bob")
 }

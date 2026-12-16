@@ -19,39 +19,46 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
 
 // A spoken conversation is carried by the voice harness, a sidecar of this
-// enclave. Its client opens a voice session here and is given a ticket, with
-// which it opens the voice harness's WebSocket through this harness. The
-// messages of that connection are sealed between the client and the voice
-// harness's process for the caller, and are relayed without being read. The
-// voice harness hears the caller, finds the turns and speaks the replies; it
-// asks this harness for each reply over the enclave's network, and the reply
-// is a device chat's turn like any other.
+// enclave. Its client opens a voice session here and is given a ticket, then
+// opens the voice harness's WebSocket through this harness, which relays it
+// without reading it: its messages are sealed between the client and the
+// voice harness's process for the caller. The client's first sealed message
+// carries the ticket, and the voice harness trades it here, over the
+// enclave's network, for what its model calls carry. It hears the caller,
+// finds the turns and speaks the replies; it asks this harness for each
+// reply, which is a device chat's turn like any other.
 
 const (
 	// VoiceProtocol is the WebSocket subprotocol of a voice harness session.
 	VoiceProtocol = "tinfoil-noise-v1"
-	// VoiceTicketProtocol starts the subprotocol a client offers beside
-	// VoiceProtocol to name its ticket: a browser sets no header on a
-	// WebSocket.
-	VoiceTicketProtocol = "tinfoil-voice-ticket."
 	// VoiceRealtimePath is the voice harness's session endpoint, here and on
 	// the sidecar.
 	VoiceRealtimePath = "/v1/voice/realtime"
-	// voiceTicketTTL is how long a ticket waits for its connection.
+	// voiceTicketTTL is how long a session waits for the voice harness to
+	// take up its ticket, and voiceLease how long it lasts after the voice
+	// harness last traded the ticket or asked for a reply.
 	voiceTicketTTL = time.Minute
-	// voiceSecretBytes is the size of a ticket and of a session's id.
+	voiceLease     = 10 * time.Minute
+	// voiceCredentialLife is how long what a ticket was traded for is good:
+	// under the time the router takes a signed usage context for.
+	voiceCredentialLife = 5 * time.Minute
+	// voiceRunWait is how long a client's question about a session's next
+	// reply is held open for one to start.
+	voiceRunWait = 20 * time.Second
+	// voiceTurnWait is how long a reply waits for the one before it, which
+	// it stops, to end.
+	voiceTurnWait = 5 * time.Second
+	// voiceSecretBytes is the size of a ticket.
 	voiceSecretBytes = 32
-	// maxVoiceTickets bounds the sessions that wait for their connection,
-	// maxVoiceSessions those whose connection is open, and
-	// MaxVoiceSessionsPerCaller those of one caller: each holds the chat it
-	// started from until it closes.
-	maxVoiceTickets  = 4096
+	// maxVoiceSessions bounds the sessions the harness holds, each with the
+	// chat it started from.
 	maxVoiceSessions = 1024
 	// MaxVoiceSessionsPerCaller is how many voice sessions one caller may
-	// have open.
+	// have.
 	MaxVoiceSessionsPerCaller = 4
 	// maxVoiceReplyBody bounds what the voice harness sends to ask for a
 	// reply: the conversation as it was heard.
@@ -62,33 +69,38 @@ const (
 	// voiceRetryAfter is the seconds after which a client tries again when
 	// the voice harness could not take it.
 	voiceRetryAfter = 5
+	// voiceUsageService is the service a session's audio reports its usage
+	// under, as a run's model turns do.
+	voiceUsageService = "harness"
 )
 
 var (
-	errVoiceOff      = api.Err(404, "VOICE_UNAVAILABLE", "This harness has no voice harness beside it")
-	errVoiceTicket   = api.Err(401, "UNAUTHENTICATED", "The voice ticket is unknown, used or expired")
-	errVoiceSession  = api.Err(401, "UNAUTHENTICATED", "No voice session is open with this credential")
-	errVoiceBusy     = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "Too many voice sessions are open or waiting to connect", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
-	errVoiceUpgrade  = api.Err(400, "BAD_REQUEST", "A voice session is a WebSocket that offers "+VoiceProtocol+" and its ticket")
-	errVoiceNoWords  = api.Err(400, "BAD_REQUEST", "The conversation ends with no words of the caller")
-	errVoiceTemplate = api.Err(400, "BAD_REQUEST", "A spoken turn neither researches nor calls the tools of connected apps")
+	errVoiceOff     = api.Err(404, "VOICE_UNAVAILABLE", "This harness has no voice harness beside it")
+	errVoiceSession = api.Err(401, "UNAUTHENTICATED", "The voice ticket is unknown or its session is over")
+	errVoiceBusy    = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "Too many voice sessions are open", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
+	errVoiceUpgrade = api.Err(400, "BAD_REQUEST", "A voice session is a WebSocket that offers "+VoiceProtocol)
+	errVoiceNoWords = api.Err(400, "BAD_REQUEST", "The conversation ends with no words of the caller")
+	errVoiceOptions = api.Err(400, "BAD_REQUEST", "A spoken turn neither researches nor calls the tools of connected apps")
+	errVoiceRunning = api.Err(409, "RUN_IN_FLIGHT", "The chat has a running reply")
 )
 
 // Voice is the voice harness beside this one.
 type Voice struct {
 	// URL is where the sidecar listens, on a network of the enclave.
 	URL *url.URL
+	// UsageSecret signs the usage a session's audio reports.
+	UsageSecret string
+	// TicketTTL, Lease and RunWait are voiceTicketTTL, voiceLease and
+	// voiceRunWait, unless a test shortens them.
+	TicketTTL, Lease, RunWait time.Duration
 
 	mu sync.Mutex
-	// tickets holds the sessions that wait for their connection, and
-	// connected those whose connection is open, by the hash of the
-	// credential the voice harness holds for them and then by their id.
-	tickets   map[string]*voiceSession
-	connected map[[sha256.Size]byte]map[string]*voiceSession
+	// sessions holds the open sessions by the hash of their ticket.
+	sessions map[[sha256.Size]byte]*voiceSession
 }
 
 // NewVoice returns the voice harness at address, or nil for no address.
-func NewVoice(address string) (*Voice, error) {
+func NewVoice(address, usageSecret string) (*Voice, error) {
 	if address == "" {
 		return nil, nil
 	}
@@ -96,30 +108,37 @@ func NewVoice(address string) (*Voice, error) {
 	if err != nil || at.Host == "" || at.Scheme != "http" && at.Scheme != "https" {
 		return nil, fmt.Errorf("VOICE_URL must be an http or https URL of a host: %q", address)
 	}
-	return &Voice{URL: at, tickets: map[string]*voiceSession{}, connected: map[[sha256.Size]byte]map[string]*voiceSession{}}, nil
+	return &Voice{URL: at, UsageSecret: usageSecret, TicketTTL: voiceTicketTTL, Lease: voiceLease, RunWait: voiceRunWait,
+		sessions: map[[sha256.Size]byte]*voiceSession{}}, nil
 }
 
-// voiceSession is one spoken conversation: who speaks, the credential their
-// model calls carry, and the turn every reply starts from. It is held from
-// its request until its connection closes, in memory only.
+// voiceSession is one spoken conversation: who speaks, the access their
+// model calls are made with, and the turn every reply starts from. It is
+// held in memory from its request until the voice harness has left it for
+// the length of its lease.
 type voiceSession struct {
-	id string
-	// owner is the caller's scope: a caller has one session waiting for its
-	// connection at a time.
-	owner      string
-	principal  *auth.Principal
+	// owner is the caller's scope.
+	owner     string
+	principal *auth.Principal
+	// credential is the caller's as the session opened, and access keeps it
+	// current for as long as the session lasts.
 	credential auth.Credential
-	turn       TurnRequest
-	expires    time.Time
-	// reply is the run of the reply being written, which ends with the
-	// connection.
-	reply *Run
+	access     *auth.Access
+	// usageID names the session in the usage its audio reports.
+	usageID string
+	turn    TurnRequest
+	expires time.Time
+	// reply is the run of the latest reply, and started is closed when a
+	// reply's run starts, and made anew.
+	reply   *Run
+	started chan struct{}
 }
 
 // VoiceSessionRequest opens a voice session with what each of its replies
-// starts from, as a device chat's turn sends them: the chat so far, the
+// starts from, as a device chat's turn sends them: the chat and its id, the
 // caller's profile, the chat's preset and the turns' options.
 type VoiceSessionRequest struct {
+	ThreadID string               `json:"threadId,omitempty"`
 	Thread   json.RawMessage      `json:"thread,omitempty"`
 	Profile  json.RawMessage      `json:"profile,omitempty"`
 	PresetID api.Nullable[string] `json:"presetId,omitzero"`
@@ -127,17 +146,52 @@ type VoiceSessionRequest struct {
 }
 
 type voiceSessionView struct {
-	// Session names the session to the voice harness, as its metadata, and
-	// Ticket opens its connection, once.
-	Session   string `json:"session"`
+	// Ticket is the credential of the session's client at the voice harness.
 	Ticket    string `json:"ticket"`
 	ExpiresAt string `json:"expiresAt"`
+	// ThreadID is the chat the session's replies are runs of, and Instance
+	// the harness instance that holds the session and those runs.
+	ThreadID string `json:"threadId"`
+	Instance string `json:"instance"`
 }
 
 func voiceSecret() string {
 	secret := make([]byte, voiceSecretBytes)
 	rand.Read(secret)
 	return hex.EncodeToString(secret)
+}
+
+// sweep drops the sessions whose time is over and returns the replies they
+// were being written, for the caller to stop. v.mu is held.
+func (v *Voice) sweep() []*Run {
+	var left []*Run
+	for ticket, session := range v.sessions {
+		if session.expires.After(api.Now()) {
+			continue
+		}
+		delete(v.sessions, ticket)
+		if session.reply != nil {
+			left = append(left, session.reply)
+		}
+	}
+	return left
+}
+
+// heldVoice returns the session a ticket names, and extends its lease: the
+// voice harness is still serving it.
+func (eng *Engine) heldVoice(ticket string) *voiceSession {
+	v := eng.Voice
+	v.mu.Lock()
+	left := v.sweep()
+	session := v.sessions[sha256.Sum256([]byte(ticket))]
+	if session != nil {
+		session.expires = api.Now().Add(v.Lease)
+	}
+	v.mu.Unlock()
+	for _, reply := range left {
+		eng.stopRun(reply)
+	}
+	return session
 }
 
 // HandleVoiceSession opens a voice session for its caller.
@@ -167,7 +221,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, err)
 		return
 	}
-	// A session holds its chat until it closes, so none opens while the
+	// A session holds its chat until it is over, so none opens while the
 	// enclave is low on memory, as no turn starts then.
 	if eng.lowOnMemory() {
 		api.Respond(w, nil, errBusy)
@@ -177,11 +231,14 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	// in: the harness stores nothing of them, and asks its client for
 	// nothing while one runs.
 	if in.Options.Research || in.Options.Connectors {
-		api.Respond(w, nil, errVoiceTemplate)
+		api.Respond(w, nil, errVoiceOptions)
 		return
 	}
-	turn := &TurnRequest{ClientRequestID: uuid.NewString(), ThreadID: domain.RowID(), Kind: "send", Local: true,
-		Thread: in.Thread, Profile: in.Profile, PresetID: in.PresetID, Options: in.Options}
+	turn := &TurnRequest{ClientRequestID: uuid.NewString(), ThreadID: in.ThreadID, Kind: "send", Local: true,
+		Thread: in.Thread, Profile: in.Profile, PresetID: in.PresetID, Options: in.Options, spoken: true}
+	if turn.ThreadID == "" {
+		turn.ThreadID = domain.RowID()
+	}
 	if turn.Options.Locale == "" {
 		turn.Options.Locale = r.Header.Get("Accept-Language")
 	}
@@ -199,100 +256,61 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	session := &voiceSession{id: voiceSecret(), owner: p.Scope(), principal: p, credential: credential, turn: *turn, expires: api.Now().Add(voiceTicketTTL)}
+	v := eng.Voice
+	session := &voiceSession{owner: p.Scope(), principal: p, credential: credential, access: eng.Store.ChatAccess(eng.Auth, p, credential),
+		usageID: "voice_" + api.Token(), turn: *turn, expires: api.Now().Add(v.TicketTTL), started: make(chan struct{})}
 	ticket := voiceSecret()
-	eng.Voice.mu.Lock()
-	for waiting, other := range eng.Voice.tickets {
-		if !other.expires.After(api.Now()) || other.owner == session.owner {
-			delete(eng.Voice.tickets, waiting)
+	v.mu.Lock()
+	left := v.sweep()
+	own := 0
+	for _, other := range v.sessions {
+		if other.owner == session.owner {
+			own++
 		}
 	}
-	full := len(eng.Voice.tickets) >= maxVoiceTickets
+	full := len(v.sessions) >= maxVoiceSessions || own >= MaxVoiceSessionsPerCaller
 	if !full {
-		eng.Voice.tickets[ticket] = session
+		v.sessions[sha256.Sum256([]byte(ticket))] = session
 	}
-	eng.Voice.mu.Unlock()
+	v.mu.Unlock()
+	for _, reply := range left {
+		eng.stopRun(reply)
+	}
 	if full {
 		api.Respond(w, nil, errVoiceBusy)
 		return
 	}
-	api.Respond(w, voiceSessionView{Session: session.id, Ticket: ticket, ExpiresAt: session.expires.UTC().Format(time.RFC3339)}, nil)
-}
-
-// redeem takes the session a ticket opens, once, and holds it as connected.
-// While as many sessions are open as may be, the ticket is refused and
-// kept, for its client to try again.
-func (v *Voice) redeem(ticket string) (*voiceSession, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	session := v.tickets[ticket]
-	if session == nil || !session.expires.After(api.Now()) {
-		delete(v.tickets, ticket)
-		return nil, errVoiceTicket
-	}
-	open, own := 0, 0
-	for _, sessions := range v.connected {
-		for _, other := range sessions {
-			open++
-			if other.owner == session.owner {
-				own++
-			}
-		}
-	}
-	if open >= maxVoiceSessions || own >= MaxVoiceSessionsPerCaller {
-		return nil, errVoiceBusy
-	}
-	delete(v.tickets, ticket)
-	holder := sha256.Sum256([]byte(session.credential.Key))
-	if v.connected[holder] == nil {
-		v.connected[holder] = map[string]*voiceSession{}
-	}
-	v.connected[holder][session.id] = session
-	return session, nil
+	api.Respond(w, voiceSessionView{Ticket: ticket, ExpiresAt: session.expires.UTC().Format(time.RFC3339), ThreadID: turn.ThreadID, Instance: InstanceID()}, nil)
 }
 
 // HandleVoiceRealtime relays a voice session's WebSocket to the voice
 // harness and back. What it relays is sealed between the client and the
-// voice harness; the credential the voice harness's model calls carry is
-// added here and never reaches the client.
+// voice harness, the client's ticket included, and nothing a browser
+// attached to its request goes with it.
 func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 	if eng.Voice == nil {
 		api.Respond(w, nil, errVoiceOff)
 		return
 	}
-	var ticket string
-	var offered []string
+	offered := false
 	for _, list := range r.Header.Values("Sec-WebSocket-Protocol") {
 		for name := range strings.SplitSeq(list, ",") {
-			name = strings.TrimSpace(name)
-			if secret, named := strings.CutPrefix(name, VoiceTicketProtocol); named {
-				ticket = secret
-			}
-			offered = append(offered, name)
+			offered = offered || strings.TrimSpace(name) == VoiceProtocol
 		}
 	}
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !slices.Contains(offered, VoiceProtocol) || ticket == "" {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !offered {
 		api.Respond(w, nil, errVoiceUpgrade)
 		return
 	}
-	session, err := eng.Voice.redeem(ticket)
-	if err != nil {
-		api.Respond(w, nil, err)
-		return
-	}
-	defer eng.closeVoice(session)
 	relay := &httputil.ReverseProxy{
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.SetURL(eng.Voice.URL)
 			out.Out.URL.Path, out.Out.URL.RawPath, out.Out.URL.RawQuery = VoiceRealtimePath, "", ""
-			// The voice harness is sent what the upgrade needs and the
-			// credential, and nothing else a browser attached.
 			upgrade := http.Header{}
 			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version"} {
 				upgrade[http.CanonicalHeaderKey(name)] = out.Out.Header.Values(name)
 			}
 			upgrade.Set("Sec-WebSocket-Protocol", VoiceProtocol)
-			upgrade.Set("Authorization", "Bearer "+string(session.credential.Key))
 			out.Out.Header = upgrade
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
@@ -302,20 +320,52 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 	relay.ServeHTTP(w, r)
 }
 
-// closeVoice forgets a session whose connection closed and stops the reply
-// it was being written.
-func (eng *Engine) closeVoice(session *voiceSession) {
-	holder := sha256.Sum256([]byte(session.credential.Key))
-	eng.Voice.mu.Lock()
-	delete(eng.Voice.connected[holder], session.id)
-	if len(eng.Voice.connected[holder]) == 0 {
-		delete(eng.Voice.connected, holder)
+// ticketOf is the ticket a request of the voice harness carries.
+func ticketOf(r *http.Request) string {
+	ticket, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ticket
+}
+
+// voiceCredentialView is what a ticket is traded for: what the voice
+// harness's model calls carry, and the seconds it is good for.
+type voiceCredentialView struct {
+	Authorization string            `json:"authorization"`
+	Headers       map[string]string `json:"headers"`
+	ExpiresIn     int               `json:"expires_in"`
+}
+
+// HandleVoiceCredential trades a session's ticket for what the voice
+// harness's model calls carry: the caller's credential as it is now, which
+// no client holds, and a usage context that has the session's audio report
+// its usage without billing a request of its own. The voice harness reaches
+// the route on the enclave's network; the shim forwards no request to it.
+func (eng *Engine) HandleVoiceCredential(w http.ResponseWriter, r *http.Request) {
+	if eng.Voice == nil {
+		api.Respond(w, nil, errVoiceOff)
+		return
 	}
-	reply := session.reply
-	eng.Voice.mu.Unlock()
-	if reply != nil {
-		eng.stopRun(reply)
+	session := eng.heldVoice(ticketOf(r))
+	if session == nil {
+		api.Respond(w, nil, errVoiceSession)
+		return
 	}
+	key, err := session.access.Key(r.Context())
+	if err != nil {
+		api.Respond(w, nil, auth.WithQuota(session.principal, session.credential.Limit, err))
+		return
+	}
+	signed := http.Header{}
+	usage := usagereporting.Context{ContextID: session.usageID, RootRequestID: session.usageID, ParentService: voiceUsageService,
+		APIKeyHash: usagereporting.HashAPIKey(string(key)), Depth: 1, IssuedAt: api.Now()}
+	if err := usagereporting.SetHeaders(signed, usage, eng.Voice.UsageSecret); err != nil {
+		api.Respond(w, nil, api.Err(503, "VOICE_UNAVAILABLE", "The session's usage could not be signed").WithAction(api.ActionRetry))
+		return
+	}
+	headers := map[string]string{}
+	for name := range signed {
+		headers[name] = signed.Get(name)
+	}
+	api.Respond(w, voiceCredentialView{Authorization: "Bearer " + string(key), Headers: headers, ExpiresIn: int(voiceCredentialLife.Seconds())}, nil)
 }
 
 // stopRun cancels a run that is still writing its reply.
@@ -330,13 +380,9 @@ func (eng *Engine) stopRun(r *Run) {
 }
 
 // voiceReplyRequest is how the voice harness asks for a reply: a chat
-// completions request whose messages are the conversation as it was heard,
-// and whose metadata names the session when its caller has several.
+// completions request whose messages are the conversation as it was heard.
 type voiceReplyRequest struct {
 	Messages []spokenMessage `json:"messages"`
-	Metadata struct {
-		Session string `json:"session"`
-	} `json:"metadata"`
 }
 
 // spokenMessage is a message of a chat completions request, as far as a
@@ -344,36 +390,6 @@ type voiceReplyRequest struct {
 type spokenMessage struct {
 	Role    string  `json:"role"`
 	Content *string `json:"content"`
-}
-
-// asked finds the connected session a request of the voice harness is for:
-// the one its credential opened, by its id when that credential opened
-// several.
-func (v *Voice) asked(credential, id string) *voiceSession {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	sessions := v.connected[sha256.Sum256([]byte(credential))]
-	if session := sessions[id]; session != nil {
-		return session
-	}
-	if id == "" && len(sessions) == 1 {
-		for _, session := range sessions {
-			return session
-		}
-	}
-	return nil
-}
-
-// writing notes the run of the reply a session is being written, which its
-// connection's end stops, and reports whether the session is still connected.
-func (v *Voice) writing(session *voiceSession, reply *Run) bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.connected[sha256.Sum256([]byte(session.credential.Key))][session.id] != session {
-		return false
-	}
-	session.reply = reply
-	return true
 }
 
 // spokenTurn is the turn that answers a conversation as it was heard: the
@@ -389,9 +405,7 @@ func (s *voiceSession) spokenTurn(in *voiceReplyRequest) (*TurnRequest, error) {
 		return nil, errVoiceNoWords
 	}
 	turn := s.turn
-	// Each reply is a run of a chat of its own, so that one that was
-	// interrupted holds no later one back.
-	turn.ThreadID, turn.ClientRequestID, turn.Kind = domain.RowID(), uuid.NewString(), "send"
+	turn.ClientRequestID = uuid.NewString()
 	turn.Content = said[len(said)-1].Content
 	thread := newThread(turn.ThreadID, nil, nil)
 	if s.turn.Thread != nil {
@@ -419,14 +433,19 @@ func (s *voiceSession) spokenTurn(in *voiceReplyRequest) (*TurnRequest, error) {
 
 // HandleVoiceReply writes the reply the voice harness asks for, as a chat
 // completions stream of its text. The voice harness reaches it on the
-// enclave's network with the credential of the session's connection; the
-// shim forwards no request to it.
+// enclave's network with the session's ticket; the shim forwards no request
+// to it. A session's replies are runs of one chat, one at a time: a reply
+// asked for while the one before it is still written stops that one.
 func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 	if eng.Voice == nil {
 		api.Respond(w, nil, errVoiceOff)
 		return
 	}
-	credential, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	session := eng.heldVoice(ticketOf(r))
+	if session == nil {
+		api.Respond(w, nil, errVoiceSession)
+		return
+	}
 	body, err := api.ReadBody(w, r, maxVoiceReplyBody)
 	defer clear(body)
 	if err != nil {
@@ -438,14 +457,6 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "Expected a chat completions request"))
 		return
 	}
-	var session *voiceSession
-	if bearer && credential != "" {
-		session = eng.Voice.asked(credential, in.Metadata.Session)
-	}
-	if session == nil {
-		api.Respond(w, nil, errVoiceSession)
-		return
-	}
 	turn, err := session.spokenTurn(in)
 	if err == nil {
 		// What was heard since is held to what a device chat may be.
@@ -455,21 +466,109 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, err)
 		return
 	}
+	eng.Voice.mu.Lock()
+	before := session.reply
+	eng.Voice.mu.Unlock()
+	if before != nil {
+		eng.stopRun(before)
+		select {
+		case <-before.Finished:
+		case <-time.After(voiceTurnWait):
+			api.Respond(w, nil, errBusy)
+			return
+		case <-r.Context().Done():
+			return
+		}
+	}
 	run, err := eng.AcceptTurn(r.Context(), session.principal, session.credential, auth.ContentKey{}, turn)
 	if err != nil {
 		api.Respond(w, nil, auth.WithQuota(session.principal, api.RateLimit{}, err))
 		return
 	}
 	defer run.Log.Frames.Detach()
-	// A session whose connection closed meanwhile has no reply to write.
-	if !eng.Voice.writing(session, run) {
+	// A turn that waits behind another reply of the chat, one its client
+	// asked for in writing, would go on from that reply and not from what
+	// was heard.
+	if run.Queued {
 		eng.stopRun(run)
-		api.Respond(w, nil, errVoiceSession)
+		api.Respond(w, nil, errVoiceRunning)
 		return
 	}
+	eng.Voice.mu.Lock()
+	session.reply = run
+	close(session.started)
+	session.started = make(chan struct{})
+	eng.Voice.mu.Unlock()
 	if !eng.streamReply(w, r, run) {
 		// The voice harness left: its caller spoke on, or is gone.
 		eng.stopRun(run)
+	}
+}
+
+// VoiceRunsRequest asks for the run of a session's latest reply, other than
+// the one its client knows.
+type VoiceRunsRequest struct {
+	Ticket string `json:"ticket"`
+	After  string `json:"after,omitempty"`
+}
+
+type voiceRunView struct {
+	// RunID is the run of the session's latest reply, which its client
+	// follows as any run of the chat; null when none started in time.
+	RunID *string `json:"runId"`
+}
+
+// HandleVoiceRuns tells a session's client the run of its latest reply, as
+// soon as it is another than the one the client names: the client follows
+// that run to show what the reply does besides being spoken.
+func (eng *Engine) HandleVoiceRuns(w http.ResponseWriter, r *http.Request) {
+	if eng.Voice == nil {
+		api.Respond(w, nil, errVoiceOff)
+		return
+	}
+	p, err := eng.Auth.Authenticate(r, true)
+	if err != nil {
+		api.Respond(w, nil, err)
+		return
+	}
+	body, err := api.ReadBody(w, r, api.MaxRequestBody)
+	defer clear(body)
+	if err != nil {
+		api.Respond(w, nil, err)
+		return
+	}
+	in := &VoiceRunsRequest{}
+	if err := api.DecodeBody(body, in); err != nil {
+		api.Respond(w, nil, err)
+		return
+	}
+	v := eng.Voice
+	waited := time.After(v.RunWait)
+	for {
+		v.mu.Lock()
+		session := v.sessions[sha256.Sum256([]byte(in.Ticket))]
+		var reply *Run
+		var started chan struct{}
+		if session != nil && session.owner == p.Scope() && session.expires.After(api.Now()) {
+			reply, started = session.reply, session.started
+		}
+		v.mu.Unlock()
+		switch {
+		case started == nil:
+			api.Respond(w, nil, errVoiceSession)
+			return
+		case reply != nil && reply.Log.ID != in.After:
+			api.Respond(w, voiceRunView{RunID: &reply.Log.ID}, nil)
+			return
+		}
+		select {
+		case <-started:
+		case <-waited:
+			api.Respond(w, voiceRunView{}, nil)
+			return
+		case <-r.Context().Done():
+			return
+		}
 	}
 }
 

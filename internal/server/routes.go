@@ -55,10 +55,14 @@ const (
 	appHeader = "X-Tinfoil-App"
 )
 
-// voiceReplyPath is where the voice harness asks for a reply, on a network
-// of the enclave: it is outside the paths the shim forwards in
-// tinfoil-config.yml, so no request from outside reaches it.
-const voiceReplyPath = "/internal/voice/chat/completions"
+// voiceCredentialPath and voiceReplyPath are where the voice harness trades a
+// session's ticket and asks for a reply, on a network of the enclave: they
+// are outside the paths the shim forwards in tinfoil-config.yml, so no
+// request from outside reaches them.
+const (
+	voiceCredentialPath = "/internal/voice/credential"
+	voiceReplyPath      = "/internal/voice/chat/completions"
+)
 
 func (h *harness) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -107,7 +111,9 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 		add(metricsPattern, h.metrics.ServeHTTP)
 	}
 	add("POST /v1/voice/session", h.engine.HandleVoiceSession)
+	add("POST /v1/voice/runs", h.engine.HandleVoiceRuns)
 	add("GET "+engine.VoiceRealtimePath, h.engine.HandleVoiceRealtime)
+	add("POST "+voiceCredentialPath, h.engine.HandleVoiceCredential)
 	add("POST "+voiceReplyPath, h.engine.HandleVoiceReply)
 	for _, spec := range h.apiRoutes() {
 		handler := h.jsonRoute(spec)

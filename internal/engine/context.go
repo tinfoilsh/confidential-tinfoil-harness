@@ -311,6 +311,11 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if in.Kind == "continue" {
 		req.instruction += "\n\n" + ContinueInstruction
 	}
+	// A spoken turn's instruction follows the history as well: the chat it
+	// goes on from may have been typed.
+	if in.spoken {
+		req.instruction += "\n\n" + SpokenInstruction
+	}
 	// An ask's instruction follows the history too, so its prompt starts as
 	// the chat it asks about does and reuses that chat's prompt cache.
 	if in.Kind == "ask" {
