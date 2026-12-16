@@ -22,7 +22,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 
 ## Deployment
 
-[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration and the only place the harness reads its hosts from, but for a Bunker's: that host comes from the control plane, and the harness trusts it only once the Bunker's attestation is verified. It provides:
+[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration, which the Tinfoil registry stores in its [canonical JSON form](https://github.com/tinfoilsh/tinfoil-config#json-configs), and the only place the harness reads its hosts from, but for a Bunker's: that host comes from the control plane, and the harness trusts it only once the Bunker's attestation is verified. It provides:
 
 - `USAGE_CONTEXT_SECRET`: required secret for usage accounting
 - `TINFOIL_API_KEY`: secret for the safeguards sidecar, and for embedding chats and search queries and writing chat titles, reasoning labels and compaction summaries through the inference service
