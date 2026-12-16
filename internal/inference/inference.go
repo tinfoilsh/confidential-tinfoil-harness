@@ -196,8 +196,8 @@ type UsageSink interface {
 
 func (inf *Models) Completion(ctx context.Context, m *Model, payload api.Object) (string, error) {
 	payload["stream"] = false
-	// Without a scope of its own, a request would share the process-wide
-	// cache secret with everyone holding the same credential.
+	// Without a scope of its own, a request would share the gateway
+	// client's process-wide cache secret with every other one.
 	if _, scoped := payload["user_cache_secret"]; !scoped {
 		payload["user_cache_secret"] = api.Token()
 	}
