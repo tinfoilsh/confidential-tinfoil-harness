@@ -26,6 +26,9 @@ type Models struct {
 	Offer        Offer
 	Services     map[string]*Service
 	Controlplane string
+	// Replicated are the services the harness dials at the hosts the router
+	// config lists for them.
+	Replicated []*Replicas
 
 	auto autoChoices
 }
@@ -66,6 +69,13 @@ func Attest(ctx context.Context, enclave, repo, usageSecret string) (*http.Clien
 // gatewayURLEnv names the gateway the harness sends through every request
 // that names its model.
 const gatewayURLEnv = "TINFOIL_GATEWAY_URL"
+
+// The document service converts uploads to text, as the router config names
+// it, and documentRepo is the repository each of its hosts must attest to.
+const (
+	documentService = "doc-upload"
+	documentRepo    = "tinfoilsh/confidential-doc-upload"
+)
 
 // NewGateway returns the client of the gateway that gatewayURLEnv names. It
 // seals each request to a replica of the request's model, which the gateway
@@ -109,26 +119,25 @@ type Service struct {
 	Client *http.Client
 }
 
-// Boot verifies the router, which converts documents, signs the requests
-// through gateway as it signs the router's, and reads the catalog of models
-// the harness serves and what Auto chooses between, which it keeps
-// refreshing.
+// Boot signs the requests through gateway with the caller's key and usage,
+// and reads the router config, for the hosts of the document service, the
+// catalog of models the harness serves and what Auto chooses between, which
+// it keeps refreshing.
 func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
-	host := os.Getenv("TINFOIL_ROUTER_ENCLAVE")
-	if host == "" {
-		return errors.New("TINFOIL_ROUTER_ENCLAVE is required")
-	}
-	client, err := Attest(ctx, host, "tinfoilsh/confidential-model-router", usageSecret)
-	if err != nil {
-		return fmt.Errorf("verify required router enclave %s: %w", host, err)
-	}
-	router := &Service{URL: "https://" + host, Client: client}
 	served := &Service{
 		URL:    strings.TrimRight(gateway.BaseURL(), "/"),
 		Client: &http.Client{Transport: &auth.CallerTransport{Inner: gateway.Transport, UsageSecret: usageSecret}},
 	}
-	inf.Services = map[string]*Service{"router": router, "gateway": served}
+	documents := NewReplicas(documentService, documentRepo, usageSecret)
+	inf.Replicated = []*Replicas{documents}
+	inf.Services = map[string]*Service{"gateway": served, "documents": documents.Service()}
 	inf.ChooseAuto(served)
+	// The control plane serves the router config only to the addresses of
+	// Tinfoil's hosts. A harness it refuses converts no document, which it
+	// says here and not at its first upload.
+	if err := inf.RefreshRouterConfig(ctx); err != nil {
+		return fmt.Errorf("read the router config: %w", err)
+	}
 	// Auto refuses its requests until the gateway has listed a model to
 	// choose, which a failed reading at boot leaves to the next.
 	if err := inf.RefreshAuto(ctx); err != nil {
@@ -153,6 +162,9 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 					if err := inf.RefreshCatalog(ctx); err != nil {
 						slog.Warn("catalog refresh refused", "error", err)
 					}
+				}
+				if err := inf.RefreshRouterConfig(ctx); err != nil {
+					slog.Warn("router config refresh refused", "error", err)
 				}
 				if err := inf.RefreshAuto(ctx); err != nil {
 					slog.Warn("auto models refresh refused", "error", err)

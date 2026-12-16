@@ -601,15 +601,15 @@ const convertedExt = ".jpg"
 var ConversionDeadline = 10 * time.Minute
 
 func (at *Service) Convert(ctx context.Context, filename string, data []byte) ([]byte, error) {
-	router := at.Models.Services["router"]
-	if router == nil {
+	documents := at.Models.Services["documents"]
+	if documents == nil {
 		return nil, api.Err(503, "TOOL_UNAVAILABLE", "Document conversion is unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, ConversionDeadline)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	for {
-		result, err := multipartCall(ctx, router, "/v1/convert/file?mode=images", "files", filename, data, nil)
+		result, err := multipartCall(ctx, documents, "/v1/convert/file?mode=images", "files", filename, data, nil)
 		delay := capacityDelay(err)
 		if delay == 0 || !time.Now().Add(delay).Before(deadline) {
 			return result, err

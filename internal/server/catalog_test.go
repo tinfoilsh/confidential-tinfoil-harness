@@ -50,7 +50,7 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 	}))
 	defer server.Close()
 	gateway := &http.Client{}
-	h := &harness{models: &inference.Models{Controlplane: server.URL, Services: map[string]*inference.Service{"router": {URL: "https://router.example", Client: &http.Client{}}, "gateway": {URL: "https://gateway.example", Client: gateway}}}}
+	h := &harness{models: &inference.Models{Controlplane: server.URL, Services: map[string]*inference.Service{"gateway": {URL: "https://gateway.example", Client: gateway}}}}
 	if err := h.models.RefreshCatalog(context.Background()); err != nil {
 		t.Fatal(err)
 	}
