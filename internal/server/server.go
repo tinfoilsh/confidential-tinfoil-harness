@@ -98,6 +98,12 @@ func Run() {
 		slog.Error("initialize Bunkers", "error", err)
 		os.Exit(1)
 	}
+	// Spoken conversations are carried by the voice harness beside this
+	// one, when the enclave runs it.
+	if h.engine.Voice, err = engine.NewVoice(os.Getenv("VOICE_URL")); err != nil {
+		slog.Error("reach the voice harness", "error", err)
+		os.Exit(1)
+	}
 	h.metrics = observability.New(h.engine.Live.Stats)
 	h.engine.Metrics = h.metrics
 	h.store.LegacyProbes = h.metrics

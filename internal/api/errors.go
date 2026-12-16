@@ -96,6 +96,7 @@ var Actions = map[string]string{
 	"TOOL_UNAVAILABLE":         ActionRetry,
 	"UNAUTHENTICATED":          ActionReauthenticate,
 	"UPSTREAM_REFUSED":         ActionRetry,
+	"VOICE_UNAVAILABLE":        ActionStop,
 }
 
 func (e *Error) Error() string { return e.Message }

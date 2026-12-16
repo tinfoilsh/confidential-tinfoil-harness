@@ -9,6 +9,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 )
 
 type jsonEndpoint func(context.Context, *auth.Principal, auth.ContentKey, json.RawMessage) (any, error)
@@ -53,6 +54,11 @@ const (
 	// name/version: ios/2.14.7.
 	appHeader = "X-Tinfoil-App"
 )
+
+// voiceReplyPath is where the voice harness asks for a reply, on a network
+// of the enclave: it is outside the paths the shim forwards in
+// tinfoil-config.yml, so no request from outside reaches it.
+const voiceReplyPath = "/internal/voice/chat/completions"
 
 func (h *harness) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -100,6 +106,9 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 	if h.metrics != nil {
 		add(metricsPattern, h.metrics.ServeHTTP)
 	}
+	add("POST /v1/voice/session", h.engine.HandleVoiceSession)
+	add("GET "+engine.VoiceRealtimePath, h.engine.HandleVoiceRealtime)
+	add("POST "+voiceReplyPath, h.engine.HandleVoiceReply)
 	for _, spec := range h.apiRoutes() {
 		handler := h.jsonRoute(spec)
 		if spec.path == sessionPath {
