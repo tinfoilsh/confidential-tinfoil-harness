@@ -203,21 +203,39 @@ func TestVoiceSessionIsRelayedWithTheCallersCredentialAndNothingOfThePage(t *tes
 
 func TestACallerHoldsOnlySoManyVoiceSessions(t *testing.T) {
 	h, _, _, address := voiceHarness(t, nil)
-	connect := func(user string) int {
-		_, ticket := voiceTicket(t, h, api.Object{}, user)
-		_, _, answer := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+ticket)
-		return answer.StatusCode
+	connect := func(ticket string) (net.Conn, int) {
+		conn, _, answer := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+ticket)
+		return conn, answer.StatusCode
 	}
+	var first net.Conn
 	for held := range engine.MaxVoiceSessionsPerCaller {
-		if status := connect("alice"); status != http.StatusSwitchingProtocols {
+		_, ticket := voiceTicket(t, h, api.Object{}, "alice")
+		conn, status := connect(ticket)
+		if status != http.StatusSwitchingProtocols {
 			t.Fatalf("with %d sessions open the next was answered %d", held, status)
 		}
+		if first == nil {
+			first = conn
+		}
 	}
-	if status := connect("alice"); status != http.StatusServiceUnavailable {
+	_, waiting := voiceTicket(t, h, api.Object{}, "alice")
+	if _, status := connect(waiting); status != http.StatusServiceUnavailable {
 		t.Fatalf("one session more than a caller may hold was answered %d", status)
 	}
-	if status := connect("bob"); status != http.StatusSwitchingProtocols {
+	_, other := voiceTicket(t, h, api.Object{}, "bob")
+	if _, status := connect(other); status != http.StatusSwitchingProtocols {
 		t.Fatalf("another caller was answered %d", status)
+	}
+	// The ticket that was told to try again connects once a session closed.
+	first.Close()
+	for deadline := time.Now().Add(voiceWait); ; time.Sleep(5 * time.Millisecond) {
+		_, status := connect(waiting)
+		if status == http.StatusSwitchingProtocols {
+			break
+		}
+		if status != http.StatusServiceUnavailable || time.Now().After(deadline) {
+			t.Fatalf("the ticket that waited for room was answered %d", status)
+		}
 	}
 }
 

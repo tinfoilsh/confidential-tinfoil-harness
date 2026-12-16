@@ -219,14 +219,15 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	api.Respond(w, voiceSessionView{Session: session.id, Ticket: ticket, ExpiresAt: session.expires.UTC().Format(time.RFC3339)}, nil)
 }
 
-// redeem takes the session a ticket opens, once, and holds it as connected,
-// unless as many sessions are open as may be.
+// redeem takes the session a ticket opens, once, and holds it as connected.
+// While as many sessions are open as may be, the ticket is refused and
+// kept, for its client to try again.
 func (v *Voice) redeem(ticket string) (*voiceSession, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	session := v.tickets[ticket]
-	delete(v.tickets, ticket)
 	if session == nil || !session.expires.After(api.Now()) {
+		delete(v.tickets, ticket)
 		return nil, errVoiceTicket
 	}
 	open, own := 0, 0
@@ -241,6 +242,7 @@ func (v *Voice) redeem(ticket string) (*voiceSession, error) {
 	if open >= maxVoiceSessions || own >= MaxVoiceSessionsPerCaller {
 		return nil, errVoiceBusy
 	}
+	delete(v.tickets, ticket)
 	holder := sha256.Sum256([]byte(session.credential.Key))
 	if v.connected[holder] == nil {
 		v.connected[holder] = map[string]*voiceSession{}
