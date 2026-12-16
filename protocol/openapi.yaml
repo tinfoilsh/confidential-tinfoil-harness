@@ -7,8 +7,8 @@ info:
     The protocol between Tinfoil Chat clients and the harness enclave.
 
     Every chat request is a POST through an attested, EHBP-sealed transport, so
-    bodies are private to the client and the enclave while headers are
-    visible to the gateway. Headers carry only what is not private:
+    bodies are end-to-end encrypted between the client and the enclave while
+    headers are visible to the gateway. Headers carry only what is not private:
     `Authorization` carries the caller's identity (a Clerk session token, a
     `free_` key for a signed-out caller, or a `tk_` API key, whose holder is
     served as a signed-out caller is and pays for the chat's web search as an
