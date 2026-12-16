@@ -14,9 +14,8 @@ import (
 
 const (
 	// routerConfigPath is where the control plane serves the model router's
-	// live config: the hosts of every model and service the routers reach,
-	// and the callers that hosts are reserved for. It answers only the
-	// addresses of Tinfoil's hosts.
+	// live config, with the hosts of every model and service the routers
+	// reach. It answers only the addresses of Tinfoil's hosts.
 	routerConfigPath = "/api/shim/router-config"
 	// routerConfigTimeout bounds one reading of the config, and
 	// maxRouterConfigBytes its size.
@@ -25,10 +24,9 @@ const (
 )
 
 // RefreshRouterConfig reads the router config and gives each replicated
-// service the hosts it lists for it. Nothing in it is trusted but which
-// callers a model's replicas are reserved for: a host serves only once it
-// attests. A reading that fails, or that the router's own parser refuses,
-// keeps the last.
+// service the hosts it lists for it. Nothing in it is trusted: a host serves
+// only once it attests. A reading that fails, or that the router's own
+// parser refuses, keeps the last.
 func (inf *Models) RefreshRouterConfig(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, routerConfigTimeout)
 	defer cancel()
@@ -55,7 +53,6 @@ func (inf *Models) RefreshRouterConfig(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	inf.routerConfig.Store(config)
 	for _, service := range inf.Replicated {
 		hosts := config.Models[service.name].Hostnames
 		if len(hosts) == 0 {

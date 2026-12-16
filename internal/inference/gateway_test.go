@@ -2,44 +2,33 @@ package inference
 
 import (
 	"context"
-	"encoding/base64"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 )
 
-// signedToken is a compact JWS typed as an access token with the claims
-// given. Nothing here verifies its signature.
-func signedToken(claims string) string {
-	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
-	return enc(`{"alg":"EdDSA","typ":"at+jwt"}`) + "." + enc(claims) + "." + enc("sig")
-}
-
-// A chat keeps its replica when its access token is renewed: the gateway
-// client routes a request on the token's subject and the scope the request
-// names, not on the token. The scope itself reaches the gateway in no form
-// it could read. The gateway here gives no replica, so nothing is sealed:
-// what the client asks it for a replica with is all that leaves.
-func TestAChatKeepsItsCacheRouteWhenItsTokenIsRenewed(t *testing.T) {
-	const scope, another = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-	var mu sync.Mutex
-	var prefix string
-	var leaked []string
+// The gateway's refusal to pick a replica for a request is that request's
+// answer: a completion on a model the gateway does not serve, or has no
+// replica for, fails with the gateway's status and delay, as a model's own
+// refusal does, and not as a failure to reach the model.
+func TestAGatewayRefusalIsTheRequestsAnswer(t *testing.T) {
+	const unserved, overloaded = "unserved", "overloaded"
 	gatewayServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		defer mu.Unlock()
-		prefix = r.Header.Get("X-Tinfoil-Cache-Prefix")
-		if sent := r.URL.String() + fmt.Sprint(r.Header) + string(body); strings.Contains(sent, scope) || strings.Contains(sent, another) {
-			leaked = append(leaked, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-Tinfoil-Model") == unserved {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, `{"error":{"message":"unknown model","type":"invalid_request_error"}}`)
+			return
 		}
+		w.Header().Set("Retry-After", "7")
 		w.WriteHeader(http.StatusServiceUnavailable)
+		io.WriteString(w, `{"error":{"message":"no replica has room","type":"server_error","code":"server_is_overloaded"}}`)
 	}))
 	defer gatewayServer.Close()
 	// The gateway client asks for a replica through the default client.
@@ -52,33 +41,20 @@ func TestAChatKeepsItsCacheRouteWhenItsTokenIsRenewed(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &http.Client{Transport: &auth.CallerTransport{Inner: gateway.Transport, UsageSecret: "test-usage-secret"}}
-	routeOf := func(credential, scope string) string {
+	refusal := func(model string) *api.Error {
 		t.Helper()
-		mu.Lock()
-		prefix = ""
-		mu.Unlock()
-		body := `{"model":"m","user_cache_secret":"` + scope + `","messages":[{"role":"system","content":"` + strings.Repeat("s", 3000) + `"},{"role":"user","content":"` + strings.Repeat("u", 3000) + `"}]}`
-		req, _ := http.NewRequestWithContext(auth.WithCallerKey(context.Background(), credential), http.MethodPost, strings.TrimRight(gateway.BaseURL(), "/")+chatCompletionsPath, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		if resp, err := client.Do(req); err == nil {
-			resp.Body.Close()
-			t.Fatalf("a request was answered %d by a gateway that gives no replica", resp.StatusCode)
+		m := &Model{Name: model, Client: client, Endpoint: strings.TrimRight(gateway.BaseURL(), "/") + chatCompletionsPath}
+		_, err := (&Models{}).Completion(auth.WithCallerKey(context.Background(), "tk_test"), m, api.Object{"model": model, "messages": []api.Object{{"role": "user", "content": "hello"}}})
+		var refused *api.Error
+		if !errors.As(err, &refused) {
+			t.Fatalf("a completion on %s failed with %v, want the gateway's answer", model, err)
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		if prefix == "" {
-			t.Fatal("the gateway was asked for a replica without a cache prefix")
-		}
-		return prefix
+		return refused
 	}
-	first := routeOf(signedToken(`{"sub":"user_42","exp":1}`), scope)
-	if renewed := routeOf(signedToken(`{"sub":"user_42","exp":2}`), scope); renewed != first {
-		t.Fatalf("a renewed token routes on %q, the one before it on %q", renewed, first)
+	if refused := refusal(unserved); refused.Status != http.StatusNotFound || refused.Message != "unknown model" {
+		t.Fatalf("a model the gateway does not serve was refused as %+v", refused)
 	}
-	if routeOf(signedToken(`{"sub":"user_43","exp":1}`), scope) == first || routeOf(signedToken(`{"sub":"user_42","exp":1}`), another) == first {
-		t.Fatal("another subject or another scope routes as the chat does")
-	}
-	if len(leaked) > 0 {
-		t.Fatalf("the scope reached the gateway in requests to %v", leaked)
+	if refused := refusal(overloaded); refused.Status != http.StatusServiceUnavailable || refused.RetryAfter != 7 {
+		t.Fatalf("a model without room was refused as %+v", refused)
 	}
 }

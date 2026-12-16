@@ -7,8 +7,8 @@ info:
     The protocol between Tinfoil Chat clients and the harness enclave.
 
     Every chat request is a POST through an attested, EHBP-sealed transport, so
-    bodies are private to the client and the enclave while headers are
-    visible to the gateway. Headers carry only what is not private:
+    bodies are end-to-end encrypted between the client and the enclave while
+    headers are visible to the gateway. Headers carry only what is not private:
     `Authorization` carries the caller's identity (a Clerk session token, a
     `free_` key for a signed-out caller, or a `tk_` API key, whose holder is
     served as a signed-out caller is and pays for the chat's web search as an
@@ -2452,7 +2452,7 @@ components:
         cacheSecret:
           type: string
           pattern: "^[0-9a-f]{64}$"
-          description: 256 random bits the client keeps, hex encoded, which scope the model enclaves' prompt cache to the client. Turns without one share a cache only within their chat. A signed-in client that reads the account's profile sends the profile's promptCacheSecret, which the account's other clients send too.
+          description: 256 random bits the client keeps, hex encoded, which scope the model enclaves' prompt cache to the client. Turns without one share a cache only within their chat, and only while one instance of the harness serves it. A signed-in client that reads the account's profile sends the profile's promptCacheSecret, which the account's other clients send too.
 
     SentAttachment:
       description: An upload's attachment as a turn sends it back, or the id alone of one the chat already holds.
