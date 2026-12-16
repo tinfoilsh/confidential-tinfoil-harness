@@ -205,7 +205,7 @@ func (c *contract) validator(path ...string) (*jsonschema.Resolved, error) {
 	}
 	root := c.closed(maps.Clone(target), true).(map[string]any)
 	root["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-	root["$defs"] = c.closed(map[string]any{"$defs": c.defs}, false).(map[string]any)["$defs"]
+	root["$defs"] = c.closed(map[string]any{"$defs": c.reached(target)}, false).(map[string]any)["$defs"]
 	encoded, err := json.Marshal(root)
 	if err != nil {
 		return nil, err
@@ -220,6 +220,40 @@ func (c *contract) validator(path ...string) (*jsonschema.Resolved, error) {
 	}
 	c.resolved[key] = resolved
 	return resolved, nil
+}
+
+// reached is the definitions schema refers to, directly or through others,
+// which are all a validator of it needs. A route's first check builds its
+// validators while the route's answer waits to be written, so building them
+// from every definition of the protocol would slow that answer past the
+// deadlines some routes set on it.
+func (c *contract) reached(schema any) map[string]any {
+	reached := map[string]any{}
+	var walk func(any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			if ref, ok := n["$ref"].(string); ok {
+				if name, ok := strings.CutPrefix(ref, "#/$defs/"); ok {
+					name, _, _ = strings.Cut(name, "/")
+					def, exists := c.defs[name]
+					if _, seen := reached[name]; exists && !seen {
+						reached[name] = def
+						walk(def)
+					}
+				}
+			}
+			for _, child := range n {
+				walk(child)
+			}
+		case []any:
+			for _, child := range n {
+				walk(child)
+			}
+		}
+	}
+	walk(schema)
+	return reached
 }
 
 func (c *contract) validate(data []byte, path ...string) error {
