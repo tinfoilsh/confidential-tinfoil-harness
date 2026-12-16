@@ -3,6 +3,8 @@ package engine
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -83,18 +85,39 @@ type Request struct {
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
 // client, told apart by the secret it sends, or one chat alone when it sends
-// none. The router, and the gateway client for a model a turn names, salt
-// the engine's prompt cache with this scope and the credential, so it
-// must hold something besides the credential: the client's secret, or the
-// chat id. Signed-out callers behind one address hold the same free key, so
-// neither is the key alone.
-func cacheScope(p *auth.Principal, threadID, clientSecret string) string {
-	scope := p.Scope() + "\x00client:" + clientSecret
+// none. For a model a turn names it is the secret of the gateway client,
+// which derives from it alone the engine's cache partition and the cache
+// hints the gateway reads, so it tells callers apart by itself and is a
+// value that nothing outside the enclaves can compute. A client's secret is
+// one, so every instance derives the same scope from it. An account and a
+// chat id are not, so a chat without a client secret is scoped under a key
+// that this instance alone holds, and only while it runs: when such a chat
+// moves to another instance, or this one restarts, its turns start another
+// cache.
+func (eng *Engine) cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 	if clientSecret == "" {
-		scope = p.Scope() + "\x00thread:" + threadID
+		mac := hmac.New(sha256.New, eng.scope.get())
+		mac.Write([]byte(cacheScopeContext + p.Scope() + "\x00thread:" + threadID))
+		return hex.EncodeToString(mac.Sum(nil))
 	}
-	sum := sha256.Sum256([]byte("confidential-tinfoil-harness cache scope\x00" + scope))
+	sum := sha256.Sum256([]byte(cacheScopeContext + p.Scope() + "\x00client:" + clientSecret))
 	return hex.EncodeToString(sum[:])
+}
+
+// cacheScopeContext separates cache scopes from every other use of their
+// inputs.
+const cacheScopeContext = "confidential-tinfoil-harness cache scope\x00"
+
+// scopeKey is the key an instance scopes the chats without a client secret
+// under, drawn once each time the instance starts and never sent or stored.
+type scopeKey struct {
+	once sync.Once
+	key  [sha256.Size]byte
+}
+
+func (k *scopeKey) get() []byte {
+	k.once.Do(func() { rand.Read(k.key[:]) })
+	return k.key[:]
 }
 
 // imageTokens is what one image costs; sizing its base64 as text fits nothing.

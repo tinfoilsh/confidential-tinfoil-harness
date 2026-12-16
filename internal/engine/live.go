@@ -34,6 +34,8 @@ type Engine struct {
 	// Connectors reaches the servers users connect; nil offers none of
 	// their tools.
 	Connectors *connectors.Client
+
+	scope scopeKey
 }
 
 // liveRuns holds what this instance is executing: each chat's running reply
