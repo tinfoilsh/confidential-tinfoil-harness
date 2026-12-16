@@ -569,14 +569,14 @@ func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n")
 		}
 	})
-	router := routerHarness(t, func(w http.ResponseWriter, r *http.Request) { refusing(w) })
+	gateway := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) { refusing(w) })
 	resets := api.Now().Add(5 * time.Hour).Format(time.RFC3339)
 	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(api.Object{"ok": true, "key": "free_enclave-key", "rate_limit": api.Object{"max_requests": 10, "remaining": 7, "max_input_tokens": 1000, "input_tokens_used": 100, "input_tokens_remaining": 900,
 			"max_output_tokens": 500, "output_tokens_used": 0, "output_tokens_remaining": 500, "resets_at": resets}})
 	}))
 	defer cp.Close()
-	for _, harness := range []*harness{h, router} {
+	for _, harness := range []*harness{h, gateway} {
 		harness.useAuth(testAuth(cp))
 	}
 	var session struct {
@@ -609,7 +609,7 @@ func TestASignedOutCallersQuotaComesFromItsKey(t *testing.T) {
 	h.models.Offer.Set(append(h.models.Offer.Get(), &inference.Model{Name: "gemma4-31b", Vision: true, Endpoint: h.models.Offer.Get()[0].Endpoint, Client: h.models.Offer.Get()[0].Client}))
 	described := localInput("", api.Object{})
 	described["attachments"] = []any{api.Object{"id": "att_photo", "kind": "image", "fileName": "photo.png", "mimeType": "image/png", "base64": base64.StdEncoding.EncodeToString(photo.Bytes())}}
-	for _, w := range []*httptest.ResponseRecorder{postRoute(h, "/v1/threads/turn", described, ""), uploadRoute(router, "/v1/transcriptions", "memo.mp3", []byte("ID3 audio"), nil, "")} {
+	for _, w := range []*httptest.ResponseRecorder{postRoute(h, "/v1/threads/turn", described, ""), uploadRoute(gateway, "/v1/transcriptions", "memo.mp3", []byte("ID3 audio"), nil, "")} {
 		var refused struct {
 			Error api.Error `json:"error"`
 		}

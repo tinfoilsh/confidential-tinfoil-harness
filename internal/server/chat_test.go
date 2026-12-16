@@ -734,7 +734,7 @@ func TestManagedTurnStoresV2AndKeepsKeyOutOfEvents(t *testing.T) {
 }
 func TestATurnCountsTheUsageItsStreamEndsWith(t *testing.T) {
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		// Every chunk carries the usage so far, as the router has vLLM send it.
+		// Every chunk carries the usage so far, as a turn asks the model to send it.
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1}}\n\n"+
 			"data: {\"choices\":[{\"delta\":{\"content\":\"swer\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2}}\n\n"+
 			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n")
@@ -750,6 +750,41 @@ func TestATurnCountsTheUsageItsStreamEndsWith(t *testing.T) {
 	}
 	if usage != (domain.MessageUsage{PromptTokens: 100, CompletionTokens: 3}) {
 		t.Fatalf("usage = %+v, want the totals the stream ended with", usage)
+	}
+}
+
+// A model reports its usage once, at the end of a stream, unless a request
+// asks for the usage so far with every chunk. A turn asks, so a reply whose
+// stream is cut short still counts what it spent.
+func TestACutStreamCountsTheUsageSoFar(t *testing.T) {
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var asked struct {
+			Options struct {
+				AtTheEnd bool `json:"include_usage"`
+				SoFar    bool `json:"continuous_usage_stats"`
+			} `json:"stream_options"`
+		}
+		json.NewDecoder(r.Body).Decode(&asked)
+		usage := ""
+		if asked.Options.AtTheEnd && asked.Options.SoFar {
+			usage = `,"usage":{"prompt_tokens":100,"completion_tokens":1}`
+		}
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]`+usage+"}\n\n")
+	})
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", sendInput(key), "alice"))
+	if last := events[len(events)-1]; last.Type != "RUN_ERROR" {
+		t.Fatalf("the cut stream ended the run with %s", last.Type)
+	}
+	row, err := rows.Load(context.Background(), &auth.Principal{ID: "alice"}, key, "chat", events[0].ThreadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var usage domain.MessageUsage
+	if err := json.Unmarshal(mustRead(domain.ReadThreadRow(row)).Messages[1].Usage, &usage); err != nil {
+		t.Fatal(err)
+	}
+	if usage != (domain.MessageUsage{PromptTokens: 100, CompletionTokens: 1}) {
+		t.Fatalf("usage = %+v, want what the reply spent before its stream was cut", usage)
 	}
 }
 

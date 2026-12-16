@@ -44,7 +44,7 @@ func (inf *Models) RefreshCatalog(ctx context.Context) error {
 	if err := fetchConfig(ctx, client, inf.Controlplane, "/api/config/models", &config); err != nil {
 		return err
 	}
-	c, models := buildCatalog(config, inf.Services["router"])
+	c, models := buildCatalog(config, inf.Services["gateway"])
 	// The first catalog may offer only Auto; a later one without models keeps the last.
 	if len(c.Models) == 0 && inf.Catalog.Get() != nil {
 		return errors.New("the catalog lists no chat model with a context window")
@@ -55,8 +55,8 @@ func (inf *Models) RefreshCatalog(ctx context.Context) error {
 }
 
 // buildCatalog lists the chat models the controlplane configures, each served
-// through the router.
-func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Model) {
+// through the gateway.
+func buildCatalog(config []api.Object, gateway *Service) (*domain.Catalog, []*Model) {
 	prompt := domain.BuiltInPrompt()
 	c := &domain.Catalog{Prompt: prompt.SystemPrompt, Rules: prompt.Rules, WidgetHeader: prompt.GenUI.Header, EnabledWidgets: slices.Clone(prompt.GenUI.EnabledWidgets), Models: []api.Object{}, Presets: domain.BuiltInPresets()}
 	var unsized []string
@@ -90,7 +90,7 @@ func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Mod
 		def := maps.Clone(definition)
 		def["budgetWindow"] = configured
 		c.Models = append(c.Models, def)
-		models = append(models, &Model{Name: name, Vision: api.Bool(definition["multimodal"], false), Endpoint: router.URL + chatCompletionsPath, Client: router.Client})
+		models = append(models, &Model{Name: name, Vision: api.Bool(definition["multimodal"], false), Endpoint: gateway.URL + chatCompletionsPath, Client: gateway.Client})
 	}
 	if len(unsized) > 0 {
 		slog.Warn("skipping controlplane chat models without a context window", "models", strings.Join(unsized, ", "))

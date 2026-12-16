@@ -32,14 +32,14 @@ type Embedder struct {
 	embeddings embeddingService
 }
 
-// NewEmbedder embeds text with model and apiKey through attested, the
-// verified router that NewRouter returns.
-func NewEmbedder(attested *tinfoil.RouterHTTPClient, apiKey, model string) (*Embedder, error) {
+// NewEmbedder embeds text with model and apiKey through gateway, the client
+// that NewGateway returns.
+func NewEmbedder(gateway *tinfoil.GatewayHTTPClient, apiKey, model string) (*Embedder, error) {
 	client := &Embedder{model: model}
 	if apiKey == "" || model == "" {
 		return client, nil
 	}
-	secureClient, err := tinfoil.NewOpenAIClient(attested,
+	secureClient, err := tinfoil.NewOpenAIClient(gateway,
 		option.WithAPIKey(apiKey),
 		option.WithRequestTimeout(defaultRequestTimeout),
 		option.WithMaxRetries(0),

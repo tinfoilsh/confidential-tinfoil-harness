@@ -36,7 +36,7 @@ const (
 	// times what an English character takes and twice a Chinese one.
 	speechBaseSeconds         = 5
 	speechSecondsPerCharacter = 0.25
-	// speechParentService is the service the router lets bill a reading's
+	// speechParentService is the service the gateway lets bill a reading's
 	// pieces once.
 	speechParentService = "harness"
 )
@@ -83,8 +83,8 @@ func (at *Service) HandleSpeech(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, api.Err(400, "NOTHING_TO_READ", "There is nothing to read aloud"))
 		return
 	}
-	router := at.Models.Services["router"]
-	if router == nil {
+	gateway := at.Models.Services["gateway"]
+	if gateway == nil {
 		api.Respond(w, nil, api.Err(503, "TOOL_UNAVAILABLE", "Speech is unavailable"))
 		return
 	}
@@ -95,7 +95,7 @@ func (at *Service) HandleSpeech(w http.ResponseWriter, r *http.Request) {
 	// usage under it, and only the first is billed.
 	reading := "speech_" + api.Token()
 	ctx = auth.WithUsage(ctx, usagereporting.Context{ContextID: reading, RootRequestID: reading, ParentService: speechParentService, APIKeyHash: usagereporting.HashAPIKey(string(credential.Key)), Depth: 1})
-	if err := streamSpeech(ctx, w, router, pieces, domain.ValueOr(in.Speed, domain.VoiceSpeed)); err != nil {
+	if err := streamSpeech(ctx, w, gateway, pieces, domain.ValueOr(in.Speed, domain.VoiceSpeed)); err != nil {
 		api.Respond(w, nil, auth.WithQuota(p, credential.Limit, err))
 	}
 }
@@ -170,7 +170,7 @@ func (a *speechAudio) from(offset int) ([]byte, bool, error, <-chan struct{}) {
 // piece is synthesized once a slot frees up, and its slot frees up once its
 // audio is written. A failure before any audio is returned; one after
 // aborts the response, so its client reads the audio as incomplete.
-func streamSpeech(ctx context.Context, w http.ResponseWriter, router *inference.Service, pieces []string, speed float64) error {
+func streamSpeech(ctx context.Context, w http.ResponseWriter, gateway *inference.Service, pieces []string, speed float64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	audio := make([]*speechAudio, len(pieces))
@@ -190,7 +190,7 @@ func streamSpeech(ctx context.Context, w http.ResponseWriter, router *inference.
 				usage.BillCustomerRequest = true
 				pieceCtx = auth.WithUsage(ctx, usage)
 			}
-			go synthesize(pieceCtx, router, piece, speed, audio[i])
+			go synthesize(pieceCtx, gateway, piece, speed, audio[i])
 		}
 	}()
 	started := false
@@ -235,10 +235,10 @@ func streamSpeech(ctx context.Context, w http.ResponseWriter, router *inference.
 	return nil
 }
 
-// synthesize reads the audio the router speaks one piece of text with. A
+// synthesize reads the audio the speech model speaks one piece of text with. A
 // piece the speech service failed before any of its audio arrived is asked
 // for again, up to speechAttempts times in all.
-func synthesize(ctx context.Context, router *inference.Service, text string, speed float64, out *speechAudio) {
+func synthesize(ctx context.Context, gateway *inference.Service, text string, speed float64, out *speechAudio) {
 	var err error
 	defer func() {
 		if failure := api.Rescued("speech synthesis", recover()); failure != nil {
@@ -248,27 +248,27 @@ func synthesize(ctx context.Context, router *inference.Service, text string, spe
 	}()
 	for attempt := 1; ; attempt++ {
 		var spoke, retry bool
-		spoke, retry, err = speak(ctx, router, text, speed, out)
+		spoke, retry, err = speak(ctx, gateway, text, speed, out)
 		if err == nil || spoke || !retry || attempt == speechAttempts || ctx.Err() != nil {
 			return
 		}
 	}
 }
 
-// speak asks the router once for a piece's audio, which it adds to out as it
+// speak asks the gateway once for a piece's audio, which it adds to out as it
 // arrives, at most what speechBudget allows, played at speed. It reports
 // whether it added any audio, and whether a failure is one the speech
 // service may not repeat.
-func speak(ctx context.Context, router *inference.Service, text string, speed float64, out *speechAudio) (spoke, retry bool, err error) {
+func speak(ctx context.Context, gateway *inference.Service, text string, speed float64, out *speechAudio) (spoke, retry bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, speechTimeout)
 	defer cancel()
 	speech := api.Raw(api.Object{"model": speechModel, "voice": SpeechVoice, "instructions": SpeechInstructions, "input": text, "response_format": "pcm", "stream_format": "audio"})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, router.URL+"/v1/audio/speech", bytes.NewReader(speech))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+"/v1/audio/speech", bytes.NewReader(speech))
 	if err != nil {
 		return false, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := router.Client.Do(req)
+	resp, err := gateway.Client.Do(req)
 	if err != nil {
 		return false, true, err
 	}

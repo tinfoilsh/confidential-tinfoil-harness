@@ -71,24 +71,24 @@ type modelAccount struct {
 	callers completionService
 }
 
-// NewAccount calls models with apiKey through attested, the verified router
-// that NewRouter returns, and those a caller pays for through router, whose
+// NewAccount calls models with apiKey through gateway, the client that
+// NewGateway returns, and those a caller pays for through callers, whose
 // client signs each request with the caller's key and usage.
-func NewAccount(attested *tinfoil.RouterHTTPClient, apiKey string, router *Service) (Account, error) {
-	secureClient, err := tinfoil.NewOpenAIClient(attested,
+func NewAccount(gateway *tinfoil.GatewayHTTPClient, apiKey string, callers *Service) (Account, error) {
+	secureClient, err := tinfoil.NewOpenAIClient(gateway,
 		option.WithAPIKey(apiKey),
 		option.WithMaxRetries(0),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("inference: initialize the attested account client: %w", err)
 	}
-	return &modelAccount{completions: &secureClient.Chat.Completions, callers: callerCompletions(router)}, nil
+	return &modelAccount{completions: &secureClient.Chat.Completions, callers: callerCompletions(callers)}, nil
 }
 
-// callerCompletions takes completions through router, whose client signs
+// callerCompletions takes completions through service, whose client signs
 // each with the caller's key and usage.
-func callerCompletions(router *Service) completionService {
-	client := openai.NewClient(option.WithBaseURL(router.URL+"/v1"), option.WithHTTPClient(router.Client), option.WithMaxRetries(0))
+func callerCompletions(service *Service) completionService {
+	client := openai.NewClient(option.WithBaseURL(service.URL+"/v1"), option.WithHTTPClient(service.Client), option.WithMaxRetries(0))
 	return &client.Chat.Completions
 }
 

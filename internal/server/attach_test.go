@@ -40,10 +40,22 @@ import (
 
 func routerHarness(t *testing.T, router http.HandlerFunc) *harness {
 	t.Helper()
+	return serviceHarness(t, "router", router)
+}
+
+func gatewayHarness(t *testing.T, gateway http.HandlerFunc) *harness {
+	t.Helper()
+	return serviceHarness(t, "gateway", gateway)
+}
+
+// serviceHarness is a harness whose service of the role is the handler, and
+// which has no other.
+func serviceHarness(t *testing.T, role string, service http.HandlerFunc) *harness {
+	t.Helper()
 	h, _, _ := testChatHarness(t, nil)
-	server := httptest.NewServer(router)
+	server := httptest.NewServer(service)
 	t.Cleanup(server.Close)
-	h.models.Services["router"] = &inference.Service{URL: server.URL, Client: &http.Client{Transport: &auth.CallerTransport{Inner: server.Client().Transport, UsageSecret: "test-usage-secret"}}}
+	h.models.Services[role] = &inference.Service{URL: server.URL, Client: &http.Client{Transport: &auth.CallerTransport{Inner: server.Client().Transport, UsageSecret: "test-usage-secret"}}}
 	return h
 }
 
@@ -208,12 +220,12 @@ func TestDocumentConversionStopsWaitingWithItsCaller(t *testing.T) {
 	}
 }
 
-func TestRecordingsTranscribeThroughTheRouter(t *testing.T) {
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+func TestRecordingsTranscribeThroughTheGateway(t *testing.T) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		file, header, err := r.FormFile("file")
 		data, _ := io.ReadAll(file)
 		if err != nil || r.URL.Path != "/v1/audio/transcriptions" || r.FormValue("model") != "voxtral-small-24b" || r.FormValue("response_format") != "text" || header.Filename != "memo.mp3" || string(data) != "ID3 audio" || r.Header.Get("Authorization") != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
-			t.Errorf("router got %s %s model %q auth %q", r.Method, r.URL.Path, r.FormValue("model"), r.Header.Get("Authorization"))
+			t.Errorf("gateway got %s %s model %q auth %q", r.Method, r.URL.Path, r.FormValue("model"), r.Header.Get("Authorization"))
 		}
 		io.WriteString(w, "the transcript\n")
 	})
@@ -230,7 +242,7 @@ func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 	attach.TranscriptionDeadline = 100 * time.Millisecond
 	t.Cleanup(func() { attach.TranscriptionDeadline = deadline })
 	stopped := make(chan struct{})
-	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+	h := gatewayHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():

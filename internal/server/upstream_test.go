@@ -59,13 +59,13 @@ func TestModelRefusalsReachTheRunWithTheirMeaning(t *testing.T) {
 
 func TestServiceRefusalsKeepTheirRetryDelay(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
-	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "30")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, `{"error":{"message":"The model 'voxtral-small-24b' is temporarily unavailable. Please try again later.","type":"service_unavailable_error","code":"model_unavailable"}}`)
 	}))
-	defer router.Close()
-	h.models.Services["router"] = &inference.Service{URL: router.URL, Client: router.Client()}
+	defer gateway.Close()
+	h.models.Services["gateway"] = &inference.Service{URL: gateway.URL, Client: gateway.Client()}
 	response := uploadRoute(h, "/v1/transcriptions", "memo.mp3", []byte("ID3 audio"), nil, "")
 	var body struct {
 		Error api.Error `json:"error"`

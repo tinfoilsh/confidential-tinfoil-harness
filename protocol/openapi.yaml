@@ -2452,7 +2452,7 @@ components:
         cacheSecret:
           type: string
           pattern: "^[0-9a-f]{64}$"
-          description: 256 random bits the client keeps, hex encoded, which scope the model enclaves' prompt cache to the client. Turns without one share a cache only within their chat. A signed-in client that reads the account's profile sends the profile's promptCacheSecret, which the account's other clients send too.
+          description: 256 random bits the client keeps, hex encoded, which scope the model enclaves' prompt cache to the client. Turns without one share a cache only within their chat, and only while one instance of the harness serves it. A signed-in client that reads the account's profile sends the profile's promptCacheSecret, which the account's other clients send too.
 
     SentAttachment:
       description: An upload's attachment as a turn sends it back, or the id alone of one the chat already holds.
