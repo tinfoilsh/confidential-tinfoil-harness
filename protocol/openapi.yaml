@@ -2196,8 +2196,8 @@ components:
             effort: {type: boolean}
             defaultEnabled: {type: boolean}
         deprecated: {type: boolean}
-        multimodal: {type: boolean, description: "The model reads images. Auto does: the router gives a turn that carries images to a model that reads them."}
-        auto: {type: boolean, description: "The entry that has the router choose a model for each turn."}
+        multimodal: {type: boolean, description: "The model reads images. Auto does: a turn that carries images is given to a model that reads them."}
+        auto: {type: boolean, description: "The entry that has the harness choose a model for each turn."}
 
     ModelBadgeKind:
       description: The kind of a model's badge. A client shows no badge of a kind it does not know.

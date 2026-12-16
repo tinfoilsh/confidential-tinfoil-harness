@@ -26,20 +26,22 @@ type Models struct {
 	Offer        Offer
 	Services     map[string]*Service
 	Controlplane string
+
+	auto autoChoices
 }
 
-// A model the harness serves: Auto through the router, which picks the model
-// and verifies the replica it relays each request to, and any other through
-// the gateway, each request sealed to a replica the harness verifies.
+// A model the harness serves through the gateway, each request sealed to a
+// replica the harness verifies. Auto is the one whose requests the harness
+// first chooses a model for.
 type Model struct {
 	Endpoint string
 	Name     string
 	Vision   bool
 
-	Client *http.Client // pinned to the attested router, or sealing to a verified replica
+	Client *http.Client // sealing to a verified replica
 }
 
-// chatCompletionsPath is where the router and the gateway take model turns.
+// chatCompletionsPath is where the gateway takes model turns.
 const chatCompletionsPath = "/v1/chat/completions"
 
 // attestedTLS pins the TLS connection to the key an enclave's attestation
@@ -107,9 +109,10 @@ type Service struct {
 	Client *http.Client
 }
 
-// Boot verifies the router, which serves Auto and converts documents, signs
-// the requests through gateway as it signs the router's, and reads the
-// catalog of models the harness serves, which it keeps refreshing.
+// Boot verifies the router, which converts documents, signs the requests
+// through gateway as it signs the router's, and reads the catalog of models
+// the harness serves and what Auto chooses between, which it keeps
+// refreshing.
 func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient, usageSecret string) error {
 	host := os.Getenv("TINFOIL_ROUTER_ENCLAVE")
 	if host == "" {
@@ -120,11 +123,17 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 		return fmt.Errorf("verify required router enclave %s: %w", host, err)
 	}
 	router := &Service{URL: "https://" + host, Client: client}
-	inf.Services = map[string]*Service{"router": router, "gateway": {
+	served := &Service{
 		URL:    strings.TrimRight(gateway.BaseURL(), "/"),
 		Client: &http.Client{Transport: &auth.CallerTransport{Inner: gateway.Transport, UsageSecret: usageSecret}},
-	}}
-	inf.Auto = &Model{Name: "auto", Client: router.Client, Endpoint: router.URL + chatCompletionsPath}
+	}
+	inf.Services = map[string]*Service{"router": router, "gateway": served}
+	inf.ChooseAuto(served)
+	// Auto refuses its requests until the gateway has listed a model to
+	// choose, which a failed reading at boot leaves to the next.
+	if err := inf.RefreshAuto(ctx); err != nil {
+		slog.Warn("auto models refresh refused", "error", err)
+	}
 	if err := inf.RefreshCatalog(ctx); err != nil {
 		return err
 	}
@@ -144,6 +153,9 @@ func (inf *Models) Boot(ctx context.Context, gateway *tinfoil.GatewayHTTPClient,
 					if err := inf.RefreshCatalog(ctx); err != nil {
 						slog.Warn("catalog refresh refused", "error", err)
 					}
+				}
+				if err := inf.RefreshAuto(ctx); err != nil {
+					slog.Warn("auto models refresh refused", "error", err)
 				}
 			}
 		}

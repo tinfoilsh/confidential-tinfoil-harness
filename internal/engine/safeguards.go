@@ -147,8 +147,7 @@ type screening struct {
 
 // screening captures the prompt and the chat's whole history a run was
 // asked, without tool results or the summaries that stand in for compacted
-// messages. Turns through auto are screened here too: the router is not
-// told their chat, so the control plane ignores the router's report of them.
+// messages. Turns through auto are screened here too.
 func (eng *Engine) screening(req *Request) *screening {
 	if eng.Safeguards == nil {
 		return nil
