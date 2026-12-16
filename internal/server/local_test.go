@@ -547,12 +547,11 @@ func TestChatsShareAPromptCacheOnlyThroughTheClientsSecret(t *testing.T) {
 	}
 }
 
-// A client's secret is known to no one outside the enclaves, so every
-// instance of the harness scopes that client's chats alike. An account and a
-// chat id are known outside them, so a chat sent without a secret is scoped
-// under a key of the instance that runs it: another instance scopes it
-// otherwise, and neither scope is the hash that the account and the chat
-// alone would give.
+// A client's secret is known to that client alone, so every instance of the
+// harness scopes that client's chats alike. An account and a chat id are
+// not, so a chat sent without a secret is scoped under a key of the instance
+// that runs it: another instance scopes it otherwise, and neither scope is
+// the hash that the account and the chat alone would give.
 func TestAChatWithoutAClientSecretIsScopedByItsInstance(t *testing.T) {
 	chat := domain.RowID()
 	scopeOn := func(secret string) string {

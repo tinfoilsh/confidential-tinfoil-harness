@@ -85,15 +85,14 @@ type Request struct {
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
 // client, told apart by the secret it sends, or one chat alone when it sends
-// none. For a model a turn names it is the secret of the gateway client,
-// which derives from it alone the engine's cache partition and the cache
-// hints the gateway reads, so it tells callers apart by itself and is a
-// value that nothing outside the enclaves can compute. A client's secret is
-// one, so every instance derives the same scope from it. An account and a
-// chat id are not, so a chat without a client secret is scoped under a key
-// that this instance alone holds, and only while it runs: when such a chat
-// moves to another instance, or this one restarts, its turns start another
-// cache.
+// none. It is the user_cache_secret of every turn. The gateway client
+// derives from it alone the engine's cache partition and the cache hints the
+// gateway reads, so it tells callers apart by itself and is not a value that
+// an account and a chat id give. A client's secret is known to that client
+// alone, so every instance derives the same scope from it. A chat without
+// one is scoped under a key that this instance draws when it starts and
+// alone holds: when such a chat moves to another instance, or this one
+// restarts, its turns start another cache.
 func (eng *Engine) cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 	if clientSecret == "" {
 		mac := hmac.New(sha256.New, eng.scope.get())
