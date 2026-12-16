@@ -502,4 +502,9 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 		t.Fatalf("one session more than a caller may hold was answered %d", w.Code)
 	}
 	openVoice(t, with, api.Object{}, "bob")
+	// And the harness holds only so many for all its callers.
+	with.engine.Voice.Sessions = engine.MaxVoiceSessionsPerCaller + 1
+	if w := postRoute(with, "/v1/voice/session", api.Object{}, "carol"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("one session more than the harness holds was answered %d", w.Code)
+	}
 }

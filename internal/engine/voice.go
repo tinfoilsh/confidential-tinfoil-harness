@@ -91,8 +91,10 @@ type Voice struct {
 	// UsageSecret signs the usage a session's audio reports.
 	UsageSecret string
 	// TicketTTL, Lease and RunWait are voiceTicketTTL, voiceLease and
-	// voiceRunWait, unless a test shortens them.
+	// voiceRunWait, and Sessions is maxVoiceSessions, unless a test lowers
+	// them.
 	TicketTTL, Lease, RunWait time.Duration
+	Sessions                  int
 
 	mu sync.Mutex
 	// sessions holds the open sessions by the hash of their ticket.
@@ -108,7 +110,7 @@ func NewVoice(address, usageSecret string) (*Voice, error) {
 	if err != nil || at.Host == "" || at.Scheme != "http" && at.Scheme != "https" {
 		return nil, fmt.Errorf("VOICE_URL must be an http or https URL of a host: %q", address)
 	}
-	return &Voice{URL: at, UsageSecret: usageSecret, TicketTTL: voiceTicketTTL, Lease: voiceLease, RunWait: voiceRunWait,
+	return &Voice{URL: at, UsageSecret: usageSecret, TicketTTL: voiceTicketTTL, Lease: voiceLease, RunWait: voiceRunWait, Sessions: maxVoiceSessions,
 		sessions: map[[sha256.Size]byte]*voiceSession{}}, nil
 }
 
@@ -262,7 +264,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 			own++
 		}
 	}
-	full := len(v.sessions) >= maxVoiceSessions || own >= MaxVoiceSessionsPerCaller
+	full := len(v.sessions) >= v.Sessions || own >= MaxVoiceSessionsPerCaller
 	if !full {
 		v.sessions[key] = session
 		session.timer = time.AfterFunc(v.TicketTTL, func() { eng.endVoice(v, key, session) })
