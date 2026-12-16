@@ -1,5 +1,5 @@
 # Release automation replaces the image digest before measuring this workload.
-cvm-version: 0.14.15
+cvm-version: 0.14.20
 # The harness seals rows, stores attachments, keeps the search index and
 # runs cloud imports itself, which take CPU beside the model turns.
 cpus: 8
@@ -96,7 +96,7 @@ containers:
   # The release workflow does not rewrite this digest; pin it by hand to a
   # published confidential-safeguards release.
   - name: "safeguards"
-    image: "ghcr.io/tinfoilsh/confidential-safeguards@sha256:0ba39de42640231d509f76b839186531c62d614b400d64f0c391565a9ea2f692" # v0.1.4
+    image: "ghcr.io/tinfoilsh/confidential-safeguards@sha256:a997c930958d657f9851fb08b250eb67788533983287b0ba2d20e64bee0c8b4d" # v0.1.4
     restart: always
     networks: [upstream]
     memory: "4g"
