@@ -343,6 +343,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if req.webSearch && webSearch.client == nil {
 		return nil, nil, api.Err(503, "TOOL_UNAVAILABLE", "webSearch is unavailable")
 	}
+	if in.spoken && req.webSearch {
+		req.instruction += " " + SpokenSourcesInstruction
+	}
 	widgets := c.SelectedWidgets(in.Widgets, domain.ValueOr(options.GenUI, domain.ValueOr(profile.GenUIEnabled, true)))
 	// A research offers no widget but the questions it may ask first and the
 	// artifact it writes its report in.

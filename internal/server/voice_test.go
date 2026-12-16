@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
@@ -311,6 +312,25 @@ func TestVoiceSessionNothingAsksForEndsWithItsReply(t *testing.T) {
 	}
 }
 
+func TestSpokenTurnThatSearchesNamesItsSourcesInWords(t *testing.T) {
+	var prompt []any
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt = lastRequest(r)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Reuters says so.\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) { return &mcp.CallToolResult{}, nil })
+	session := openVoice(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": true}}, "alice")
+	if text, _, w := spokenReply(h, session.Ticket, heard("What happened today?")); w.Code != http.StatusOK || text != "Reuters says so." {
+		t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+	}
+	// The system prompt asks a searching turn for a link to each source, and
+	// the prompt's last words take that back for a reply that is read aloud.
+	system, last := api.Str(api.Obj(prompt[0])["content"]), api.Str(api.Obj(prompt[len(prompt)-1])["content"])
+	if !strings.Contains(system, "clickable markdown link") || !strings.HasSuffix(last, engine.SpokenInstruction+" "+engine.SpokenSourcesInstruction) {
+		t.Fatalf("a spoken turn that searches was told %q after a system prompt that asks for links: %v", last, strings.Contains(system, "clickable markdown link"))
+	}
+}
+
 func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
 	var prompt []any
 	var asked string
@@ -343,7 +363,7 @@ func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
 	// harness's own prompt, which ends by saying the reply is read aloud.
 	want := []string{"user:first question", "assistant:first answer", "user:second question", "assistant:second answer", "user:third question"}
 	if len(contents) != 7 || !strings.Contains(contents[0], "<nickname>Sam</nickname>") || strings.Contains(strings.Join(contents, "|"), "You are in a spoken conversation") ||
-		strings.Join(contents[1:6], "|") != strings.Join(want, "|") || !strings.Contains(contents[6], engine.SpokenInstruction) {
+		strings.Join(contents[1:6], "|") != strings.Join(want, "|") || !strings.HasSuffix(contents[6], engine.SpokenInstruction) {
 		t.Fatalf("the model read %q", contents)
 	}
 	if rows.calls != 0 {
