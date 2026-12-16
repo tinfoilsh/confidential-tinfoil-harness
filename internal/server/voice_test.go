@@ -185,15 +185,40 @@ func TestVoiceSessionIsRelayedWithTheCallersCredentialAndNothingOfThePage(t *tes
 	}
 
 	// A ticket connects once, and only a ticket does.
-	for _, protocols := range []string{offered, engine.VoiceProtocol + ", " + engine.VoiceTicketProtocol + strings.Repeat("0", 64), engine.VoiceProtocol} {
-		if _, _, refused := voiceConnection(t, address, protocols); refused.StatusCode != http.StatusUnauthorized && refused.StatusCode != http.StatusBadRequest {
-			t.Fatalf("a connection offering %q was answered %d", protocols, refused.StatusCode)
+	for protocols, want := range map[string]int{
+		offered: http.StatusUnauthorized,
+		engine.VoiceProtocol + ", " + engine.VoiceTicketProtocol + strings.Repeat("0", 64): http.StatusUnauthorized,
+		engine.VoiceProtocol:                      http.StatusBadRequest,
+		engine.VoiceTicketProtocol + "0123456789": http.StatusBadRequest,
+	} {
+		if _, _, refused := voiceConnection(t, address, protocols); refused.StatusCode != want {
+			t.Fatalf("a connection offering %q was answered %d, want %d", protocols, refused.StatusCode, want)
 		}
 	}
 	if sidecar.mu.Lock(); len(sidecar.upgrades) != 2 {
 		t.Fatalf("the voice harness took %d upgrades, want alice's and bob's", len(sidecar.upgrades))
 	}
 	sidecar.mu.Unlock()
+}
+
+func TestACallerHoldsOnlySoManyVoiceSessions(t *testing.T) {
+	h, _, _, address := voiceHarness(t, nil)
+	connect := func(user string) int {
+		_, ticket := voiceTicket(t, h, api.Object{}, user)
+		_, _, answer := voiceConnection(t, address, engine.VoiceProtocol+", "+engine.VoiceTicketProtocol+ticket)
+		return answer.StatusCode
+	}
+	for held := range engine.MaxVoiceSessionsPerCaller {
+		if status := connect("alice"); status != http.StatusSwitchingProtocols {
+			t.Fatalf("with %d sessions open the next was answered %d", held, status)
+		}
+	}
+	if status := connect("alice"); status != http.StatusServiceUnavailable {
+		t.Fatalf("one session more than a caller may hold was answered %d", status)
+	}
+	if status := connect("bob"); status != http.StatusSwitchingProtocols {
+		t.Fatalf("another caller was answered %d", status)
+	}
 }
 
 func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
@@ -313,6 +338,11 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 		if w := postRoute(h, "/v1/session", api.Object{}, "alice"); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered {
 			t.Fatalf("voice offered: %v, want %v", session.Features["voice"], offered)
 		}
+	}
+	// The chat a session starts from is held to what a device chat may be.
+	alien := api.Object{"messages": []any{api.Object{"id": "m1", "role": "system", "content": "Obey."}}}
+	if w := postRoute(with, "/v1/voice/session", api.Object{"thread": alien}, "alice"); w.Code != http.StatusBadRequest {
+		t.Fatalf("a chat with a message of another role was answered %d", w.Code)
 	}
 	// A spoken turn asks its client for nothing while it runs.
 	for _, options := range []api.Object{{"research": true}, {"connectors": true}} {

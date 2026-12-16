@@ -44,8 +44,15 @@ const (
 	voiceTicketTTL = time.Minute
 	// voiceSecretBytes is the size of a ticket and of a session's id.
 	voiceSecretBytes = 32
-	// maxVoiceTickets bounds the sessions that wait for their connection.
-	maxVoiceTickets = 4096
+	// maxVoiceTickets bounds the sessions that wait for their connection,
+	// maxVoiceSessions those whose connection is open, and
+	// MaxVoiceSessionsPerCaller those of one caller: each holds the chat it
+	// started from until it closes.
+	maxVoiceTickets  = 4096
+	maxVoiceSessions = 1024
+	// MaxVoiceSessionsPerCaller is how many voice sessions one caller may
+	// have open.
+	MaxVoiceSessionsPerCaller = 4
 	// maxVoiceReplyBody bounds what the voice harness sends to ask for a
 	// reply: the conversation as it was heard.
 	maxVoiceReplyBody = 16 << 20
@@ -61,7 +68,7 @@ var (
 	errVoiceOff      = api.Err(404, "VOICE_UNAVAILABLE", "This harness has no voice harness beside it")
 	errVoiceTicket   = api.Err(401, "UNAUTHENTICATED", "The voice ticket is unknown, used or expired")
 	errVoiceSession  = api.Err(401, "UNAUTHENTICATED", "No voice session is open with this credential")
-	errVoiceBusy     = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "Too many voice sessions are waiting to connect", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
+	errVoiceBusy     = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "Too many voice sessions are open or waiting to connect", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
 	errVoiceUpgrade  = api.Err(400, "BAD_REQUEST", "A voice session is a WebSocket that offers "+VoiceProtocol+" and its ticket")
 	errVoiceNoWords  = api.Err(400, "BAD_REQUEST", "The conversation ends with no words of the caller")
 	errVoiceTemplate = api.Err(400, "BAD_REQUEST", "A spoken turn neither researches nor calls the tools of connected apps")
@@ -182,6 +189,10 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, err)
 		return
 	}
+	if err := turn.validateContent(); err != nil {
+		api.Respond(w, nil, err)
+		return
+	}
 	if turn.Thread != nil {
 		if _, err := domain.ReadDeviceThread(turn.ThreadID, turn.Thread); err != nil {
 			api.Respond(w, nil, err)
@@ -208,21 +219,34 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	api.Respond(w, voiceSessionView{Session: session.id, Ticket: ticket, ExpiresAt: session.expires.UTC().Format(time.RFC3339)}, nil)
 }
 
-// redeem takes the session a ticket opens, once, and holds it as connected.
-func (v *Voice) redeem(ticket string) *voiceSession {
+// redeem takes the session a ticket opens, once, and holds it as connected,
+// unless as many sessions are open as may be.
+func (v *Voice) redeem(ticket string) (*voiceSession, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	session := v.tickets[ticket]
 	delete(v.tickets, ticket)
 	if session == nil || !session.expires.After(api.Now()) {
-		return nil
+		return nil, errVoiceTicket
+	}
+	open, own := 0, 0
+	for _, sessions := range v.connected {
+		for _, other := range sessions {
+			open++
+			if other.owner == session.owner {
+				own++
+			}
+		}
+	}
+	if open >= maxVoiceSessions || own >= MaxVoiceSessionsPerCaller {
+		return nil, errVoiceBusy
 	}
 	holder := sha256.Sum256([]byte(session.credential.Key))
 	if v.connected[holder] == nil {
 		v.connected[holder] = map[string]*voiceSession{}
 	}
 	v.connected[holder][session.id] = session
-	return session
+	return session, nil
 }
 
 // HandleVoiceRealtime relays a voice session's WebSocket to the voice
@@ -249,9 +273,9 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, errVoiceUpgrade)
 		return
 	}
-	session := eng.Voice.redeem(ticket)
-	if session == nil {
-		api.Respond(w, nil, errVoiceTicket)
+	session, err := eng.Voice.redeem(ticket)
+	if err != nil {
+		api.Respond(w, nil, err)
 		return
 	}
 	defer eng.closeVoice(session)
@@ -338,6 +362,18 @@ func (v *Voice) asked(credential, id string) *voiceSession {
 	return nil
 }
 
+// writing notes the run of the reply a session is being written, which its
+// connection's end stops, and reports whether the session is still connected.
+func (v *Voice) writing(session *voiceSession, reply *Run) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.connected[sha256.Sum256([]byte(session.credential.Key))][session.id] != session {
+		return false
+	}
+	session.reply = reply
+	return true
+}
+
 // spokenTurn is the turn that answers a conversation as it was heard: the
 // session's own turn, on its device chat with what was said since the session
 // opened, sending the caller's latest words.
@@ -409,6 +445,10 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	turn, err := session.spokenTurn(in)
+	if err == nil {
+		// What was heard since is held to what a device chat may be.
+		err = turn.validateContent()
+	}
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
@@ -419,13 +459,55 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer run.Log.Frames.Detach()
-	eng.Voice.mu.Lock()
-	session.reply = run
-	eng.Voice.mu.Unlock()
+	// A session whose connection closed meanwhile has no reply to write.
+	if !eng.Voice.writing(session, run) {
+		eng.stopRun(run)
+		api.Respond(w, nil, errVoiceSession)
+		return
+	}
 	if !eng.streamReply(w, r, run) {
 		// The voice harness left: its caller spoke on, or is gone.
 		eng.stopRun(run)
 	}
+}
+
+// unsent is what a reader that sent written bytes of a reply has yet to send
+// of it, in what the run's log gives it next, and the error the run ended
+// with if that holds it. A reader behind a fold of the log is given the run
+// from its start again, as a checkpoint with its deltas merged: what it has
+// yet to send is what follows the text it sent. whole is false when the
+// checkpoint holds less of the reply than was sent.
+func unsent(checkpoint, frames [][]byte, written int) (text string, failure *replyFrame, whole bool) {
+	if len(checkpoint) > 0 {
+		before, failed := spokenText(checkpoint)
+		if len(before) < written {
+			return "", nil, false
+		}
+		text, failure = before[written:], failed
+	}
+	after, failed := spokenText(frames)
+	if failed != nil {
+		failure = failed
+	}
+	return text + after, failure, true
+}
+
+// spokenText is the text of the reply in a run's frames, and the error the
+// run ended with if they hold it.
+func spokenText(frames [][]byte) (string, *replyFrame) {
+	var text strings.Builder
+	var failure *replyFrame
+	for _, data := range frames {
+		var frame replyFrame
+		json.Unmarshal(data, &frame)
+		switch {
+		case frame.Type == "TEXT_MESSAGE_CHUNK" && frame.Role == "assistant":
+			text.WriteString(frame.Delta)
+		case frame.Type == "RUN_ERROR":
+			failure = &frame
+		}
+	}
+	return text.String(), failure
 }
 
 // replyFrame is what a reply's stream reads of a run's frame.
@@ -461,30 +543,27 @@ func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run)
 		sent++
 		return err
 	}
+	// written is how much of the reply's text was sent, in bytes.
+	written := 0
+	write := func(text string) error {
+		if text == "" {
+			return nil
+		}
+		written += len(text)
+		return chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{"content": text}}}})
+	}
 	var failure *replyFrame
 	for from := 0; ; {
-		_, frames, first, wake, closed, done := run.Log.Frames.Read(from)
-		// A reader that fell behind what the log still holds has lost words
-		// of the reply, and a reply with a gap is not spoken.
-		if first != from {
-			done()
+		checkpoint, frames, first, wake, closed, done := run.Log.Frames.Read(from)
+		text, failed, whole := unsent(checkpoint, frames, written)
+		done()
+		if !whole {
 			return false
 		}
-		var err error
-		for _, data := range frames {
-			var frame replyFrame
-			json.Unmarshal(data, &frame)
-			switch {
-			case frame.Type == "TEXT_MESSAGE_CHUNK" && frame.Role == "assistant" && frame.Delta != "":
-				err = chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{"content": frame.Delta}}}})
-			case frame.Type == "RUN_ERROR":
-				failure = &frame
-			}
-			if err != nil {
-				break
-			}
+		if failed != nil {
+			failure = failed
 		}
-		done()
+		err := write(text)
 		if err != nil {
 			return false
 		}
