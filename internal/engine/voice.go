@@ -127,7 +127,8 @@ type voiceSession struct {
 	// usageID names the session in the usage its audio reports.
 	usageID string
 	turn    TurnRequest
-	expires time.Time
+	// timer ends the session when its time is over.
+	timer *time.Timer
 	// reply is the run of the latest reply, and started is closed when a
 	// reply's run starts, and made anew.
 	reply   *Run
@@ -161,36 +162,29 @@ func voiceSecret() string {
 	return hex.EncodeToString(secret)
 }
 
-// sweep drops the sessions whose time is over and returns the replies they
-// were being written, for the caller to stop. v.mu is held.
-func (v *Voice) sweep() []*Run {
-	var left []*Run
-	for ticket, session := range v.sessions {
-		if session.expires.After(api.Now()) {
-			continue
-		}
-		delete(v.sessions, ticket)
-		if session.reply != nil {
-			left = append(left, session.reply)
-		}
-	}
-	return left
-}
-
-// heldVoice returns the session a ticket names, and extends its lease: the
-// voice harness is still serving it.
-func (eng *Engine) heldVoice(ticket string) *voiceSession {
-	v := eng.Voice
+// endVoice drops a session whose time is over, whether or not anything asks
+// for it again, and stops the reply it was being written.
+func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSession) {
 	v.mu.Lock()
-	left := v.sweep()
-	session := v.sessions[sha256.Sum256([]byte(ticket))]
-	if session != nil {
-		session.expires = api.Now().Add(v.Lease)
-	}
+	delete(v.sessions, key)
+	reply := session.reply
 	v.mu.Unlock()
-	for _, reply := range left {
+	if reply != nil {
 		eng.stopRun(reply)
 	}
+}
+
+// held returns the session a ticket names, and extends its lease: the voice
+// harness is still serving it.
+func (v *Voice) held(ticket string) *voiceSession {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	session := v.sessions[sha256.Sum256([]byte(ticket))]
+	// A session whose timer went off is over, though its end waits for v.mu.
+	if session == nil || !session.timer.Stop() {
+		return nil
+	}
+	session.timer.Reset(v.Lease)
 	return session
 }
 
@@ -258,10 +252,10 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	}
 	v := eng.Voice
 	session := &voiceSession{owner: p.Scope(), principal: p, credential: credential, access: eng.Store.ChatAccess(eng.Auth, p, credential),
-		usageID: "voice_" + api.Token(), turn: *turn, expires: api.Now().Add(v.TicketTTL), started: make(chan struct{})}
-	ticket := voiceSecret()
+		usageID: "voice_" + api.Token(), turn: *turn, started: make(chan struct{})}
+	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
+	key := sha256.Sum256([]byte(ticket))
 	v.mu.Lock()
-	left := v.sweep()
 	own := 0
 	for _, other := range v.sessions {
 		if other.owner == session.owner {
@@ -270,17 +264,15 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	}
 	full := len(v.sessions) >= maxVoiceSessions || own >= MaxVoiceSessionsPerCaller
 	if !full {
-		v.sessions[sha256.Sum256([]byte(ticket))] = session
+		v.sessions[key] = session
+		session.timer = time.AfterFunc(v.TicketTTL, func() { eng.endVoice(v, key, session) })
 	}
 	v.mu.Unlock()
-	for _, reply := range left {
-		eng.stopRun(reply)
-	}
 	if full {
 		api.Respond(w, nil, errVoiceBusy)
 		return
 	}
-	api.Respond(w, voiceSessionView{Ticket: ticket, ExpiresAt: session.expires.UTC().Format(time.RFC3339), ThreadID: turn.ThreadID, Instance: InstanceID()}, nil)
+	api.Respond(w, voiceSessionView{Ticket: ticket, ExpiresAt: expires.UTC().Format(time.RFC3339), ThreadID: turn.ThreadID, Instance: InstanceID()}, nil)
 }
 
 // HandleVoiceRealtime relays a voice session's WebSocket to the voice
@@ -344,7 +336,7 @@ func (eng *Engine) HandleVoiceCredential(w http.ResponseWriter, r *http.Request)
 		api.Respond(w, nil, errVoiceOff)
 		return
 	}
-	session := eng.heldVoice(ticketOf(r))
+	session := eng.Voice.held(ticketOf(r))
 	if session == nil {
 		api.Respond(w, nil, errVoiceSession)
 		return
@@ -441,7 +433,7 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, errVoiceOff)
 		return
 	}
-	session := eng.heldVoice(ticketOf(r))
+	session := eng.Voice.held(ticketOf(r))
 	if session == nil {
 		api.Respond(w, nil, errVoiceSession)
 		return
@@ -549,7 +541,7 @@ func (eng *Engine) HandleVoiceRuns(w http.ResponseWriter, r *http.Request) {
 		session := v.sessions[sha256.Sum256([]byte(in.Ticket))]
 		var reply *Run
 		var started chan struct{}
-		if session != nil && session.owner == p.Scope() && session.expires.After(api.Now()) {
+		if session != nil && session.owner == p.Scope() {
 			reply, started = session.reply, session.started
 		}
 		v.mu.Unlock()

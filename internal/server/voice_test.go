@@ -147,6 +147,29 @@ func spokenReply(h *harness, ticket string, in api.Object) (text, finish string,
 	return text, finish, w
 }
 
+// beginReply asks for a reply as the voice harness does and returns once its
+// first words are here, with the request still open.
+func beginReply(ctx context.Context, t *testing.T, address, ticket, first string, in api.Object) {
+	t.Helper()
+	request, _ := http.NewRequestWithContext(ctx, "POST", "http://"+address+voiceReplyPath, bytes.NewReader(api.Raw(in)))
+	request.Header.Set("Authorization", "Bearer "+ticket)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { response.Body.Close() })
+	for events := bufio.NewReader(response.Body); ; {
+		line, err := events.ReadString('\n')
+		if err != nil {
+			t.Fatalf("the reply ended before its first words: %v", err)
+		}
+		if strings.Contains(line, first) {
+			return
+		}
+	}
+}
+
 // heard is a conversation as the voice harness sends it: its own
 // instructions, then what the caller and the assistant said in turn.
 func heard(words ...string) api.Object {
@@ -243,7 +266,7 @@ func TestTicketIsTradedForTheCallersCredentialAndItsSignedUsage(t *testing.T) {
 
 func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	h, _, _, _ := voiceHarness(t, nil)
-	h.engine.Voice.TicketTTL, h.engine.Voice.Lease = 40*time.Millisecond, 150*time.Millisecond
+	h.engine.Voice.TicketTTL, h.engine.Voice.Lease = 50*time.Millisecond, 300*time.Millisecond
 	status := func(ticket string) int { return asVoiceHarness(h, voiceCredentialPath, ticket, api.Object{}).Code }
 	// A ticket nobody takes up is good for a moment only.
 	unused := openVoice(t, h, api.Object{}, "alice")
@@ -251,9 +274,10 @@ func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	if got := status(unused.Ticket); got != http.StatusUnauthorized {
 		t.Fatalf("a ticket nobody took up in time was traded: HTTP %d", got)
 	}
-	// A session lasts while the voice harness keeps trading its ticket.
+	// A session lasts while the voice harness keeps trading its ticket, at
+	// longer intervals than a ticket waits to be taken up.
 	kept := openVoice(t, h, api.Object{}, "alice")
-	for began := time.Now(); time.Since(began) < 2*h.engine.Voice.Lease; time.Sleep(h.engine.Voice.TicketTTL / 2) {
+	for began := time.Now(); time.Since(began) < 2*h.engine.Voice.Lease; time.Sleep(2 * h.engine.Voice.TicketTTL) {
 		if got := status(kept.Ticket); got != http.StatusOK {
 			t.Fatalf("a session the voice harness serves ended: HTTP %d", got)
 		}
@@ -261,6 +285,29 @@ func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	time.Sleep(2 * h.engine.Voice.Lease)
 	if got := status(kept.Ticket); got != http.StatusUnauthorized {
 		t.Fatalf("a session the voice harness left was still traded for: HTTP %d", got)
+	}
+}
+
+func TestVoiceSessionNothingAsksForEndsWithItsReply(t *testing.T) {
+	stopped := make(chan struct{}, 1)
+	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"A long\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		stopped <- struct{}{}
+	})
+	h.engine.Voice.Lease = 150 * time.Millisecond
+	session := openVoice(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	// The voice harness asks for a reply and for nothing after it, and no
+	// other session's request comes either.
+	beginReply(context.Background(), t, address, session.Ticket, "A long", heard("Tell me a story"))
+	select {
+	case <-stopped:
+	case <-time.After(voiceWait):
+		t.Fatal("the reply of a session whose lease is over was still written")
+	}
+	if got := asVoiceHarness(h, voiceCredentialPath, session.Ticket, api.Object{}).Code; got != http.StatusUnauthorized {
+		t.Fatalf("a session whose lease is over was traded for: HTTP %d", got)
 	}
 }
 
@@ -357,25 +404,8 @@ func TestReplyTheVoiceHarnessLeavesIsStopped(t *testing.T) {
 		stopped <- struct{}{}
 	})
 	session := openVoice(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
-	// begin asks for a reply and returns once its first words are here.
-	begin := func(ctx context.Context) *http.Response {
-		request, _ := http.NewRequestWithContext(ctx, "POST", "http://"+address+voiceReplyPath, bytes.NewReader(api.Raw(heard("Tell me a story"))))
-		request.Header.Set("Authorization", "Bearer "+session.Ticket)
-		request.Header.Set("Content-Type", "application/json")
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { response.Body.Close() })
-		for events := bufio.NewReader(response.Body); ; {
-			line, err := events.ReadString('\n')
-			if err != nil {
-				t.Fatalf("the reply ended before its first words: %v", err)
-			}
-			if strings.Contains(line, "A long") {
-				return response
-			}
-		}
+	begin := func(ctx context.Context) {
+		beginReply(ctx, t, address, session.Ticket, "A long", heard("Tell me a story"))
 	}
 	ended := func(why string) {
 		t.Helper()
