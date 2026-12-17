@@ -199,7 +199,7 @@ func TestALocalTurnReadsTheUploadItSends(t *testing.T) {
 	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		prompt = string(b)
-		io.WriteString(w, "data: [DONE]\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
 	})
 	uploader, _, _ := testChatHarness(t, nil)
 	w := uploadRoute(uploader, "/v1/attachments/upload", "notes.txt", []byte("remember the blue door"), nil, "alice")
