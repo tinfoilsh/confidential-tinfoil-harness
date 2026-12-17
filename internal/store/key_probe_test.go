@@ -7,11 +7,16 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 )
+
+// probeTestDeadline is how long a test lets a check run before its
+// deadline, far shorter than the check's own budget.
+const probeTestDeadline = 100 * time.Millisecond
 
 // probeLog keeps each check of a key against the rows from before the
 // registry as "outcome scope rows".
@@ -105,7 +110,7 @@ func TestAKeyThatOpensOnlyALaterRowIsRegistered(t *testing.T) {
 // A check that cannot try every row lets the key through: one over more
 // rows than a listing names, over a row in its cooldown, which no listing
 // names, over a row that could not be read, and over a row in no format a
-// key opens.
+// key opens. A refused credential ends it at once.
 func TestAKeyCheckThatCannotTryEveryRowLetsTheKeyThrough(t *testing.T) {
 	for name, tc := range map[string]struct {
 		rows  int
@@ -116,6 +121,11 @@ func TestAKeyCheckThatCannotTryEveryRowLetsTheKeyThrough(t *testing.T) {
 		"in a cooldown": {rows: 2, want: "incomplete chat 1", setUp: func(h *rowsHarness) {
 			h.cp.Mu.Lock()
 			h.cp.MigrationFailures["chat/c0001"] = 1
+			h.cp.Mu.Unlock()
+		}},
+		"refused": {rows: 2, want: "incomplete chat 1", setUp: func(h *rowsHarness) {
+			h.cp.Mu.Lock()
+			h.cp.GetBlobFailures["chat/c0000"] = []int{http.StatusUnauthorized}
 			h.cp.Mu.Unlock()
 		}},
 		"unread": {rows: 2, want: "incomplete chat 2", setUp: func(h *rowsHarness) {
@@ -144,5 +154,27 @@ func TestAKeyCheckThatCannotTryEveryRowLetsTheKeyThrough(t *testing.T) {
 				t.Fatalf("checks = %q, want %q", checks, tc.want)
 			}
 		})
+	}
+}
+
+// A check that runs out of time ends there, so its key is let through.
+func TestAKeyCheckEndsWhenItsTimeRunsOut(t *testing.T) {
+	h := newRowsHarness(t)
+	h.cp.SetBlob("chat", "c1", cpstub.Blob{ETag: 1, Body: sealLegacyV0(t, randomKey(), []byte(`{}`))})
+	stalled := make(chan struct{})
+	t.Cleanup(func() { close(stalled) })
+	h.cp.Mu.Lock()
+	h.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path != "/api/sync/needs-migration" {
+			<-stalled
+		}
+	}
+	h.cp.Mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), probeTestDeadline)
+	defer cancel()
+
+	outcome, scope, tried := h.store.probeLegacyRows(ctx, h.p, seal.Key{Bytes: h.key[:], KeyIDHex: h.kid})
+	if outcome != probeTimeLimit || scope != seal.ScopeChat || tried != 1 {
+		t.Fatalf("check = %s in %s after %d rows, want time_limit in chat after 1", outcome, scope, tried)
 	}
 }

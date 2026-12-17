@@ -89,7 +89,8 @@ func (s *Store) probeLegacyRows(ctx context.Context, p *auth.Principal, key seal
 			tried++
 			blob, err := s.Controlplane.GetBlob(ctx, string(scope), id, CallerOf(p))
 			if err != nil {
-				if ctx.Err() != nil {
+				// A refused credential would be refused for every other row.
+				if ctx.Err() != nil || credentialRefused(err) {
 					return stopped(), scope, tried
 				}
 				continue
