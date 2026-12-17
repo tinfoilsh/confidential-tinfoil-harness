@@ -113,6 +113,7 @@ func TestFreeTurnReservesForTheVerifiedCallerAndRefundsOnlyUnacceptedWork(t *tes
 	})
 	var traded []string
 	var reserved, returned []string
+	var interrupted string
 	rows.cp.Mu.Lock()
 	rows.cp.CaptureHeaders = func(r *http.Request) {
 		if r.URL.Path != controlplane.FreeKeyPath && r.URL.Path != controlplane.FreeChatTurnPath {
@@ -132,6 +133,10 @@ func TestFreeTurnReservesForTheVerifiedCallerAndRefundsOnlyUnacceptedWork(t *tes
 			t.Error("reservation did not carry the account and original client key")
 		}
 		if release {
+			if interrupted == "" {
+				interrupted = turn
+				return 0, &controlplane.Error{StatusCode: http.StatusServiceUnavailable}
+			}
 			returned = append(returned, turn)
 			return 0, nil
 		}
@@ -156,7 +161,7 @@ func TestFreeTurnReservesForTheVerifiedCallerAndRefundsOnlyUnacceptedWork(t *tes
 	}
 	rows.cp.Mu.Lock()
 	defer rows.cp.Mu.Unlock()
-	if !slices.Equal(traded, []string{"", "alice", "alice", "alice"}) || len(reserved) != 2 || reserved[0] == reserved[1] || !slices.Equal(returned, reserved[:1]) {
+	if !slices.Equal(traded, []string{"", "alice", "alice", "alice"}) || len(reserved) != 2 || reserved[0] == reserved[1] || interrupted != reserved[0] || !slices.Equal(returned, reserved[:1]) {
 		t.Fatalf("trades %v, reservations %v, releases %v", traded, reserved, returned)
 	}
 }

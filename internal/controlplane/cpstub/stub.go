@@ -307,8 +307,12 @@ func (s *Store) handleFreeChatTurn(w http.ResponseWriter, r *http.Request) {
 		Key    string `json:"key"`
 		TurnID string `json:"turn_id"`
 	}
-	if json.NewDecoder(r.Body).Decode(&in) != nil || in.Key == "" || in.TurnID == "" || s.FreeChatTurn == nil {
+	if json.NewDecoder(r.Body).Decode(&in) != nil || in.Key == "" || in.TurnID == "" {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if s.FreeChatTurn == nil {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	release := r.Method == http.MethodDelete

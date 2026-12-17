@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -38,10 +39,28 @@ func (eng *Engine) reserveFreeTurn(ctx context.Context, r *Run, p *auth.Principa
 	return nil
 }
 
+const (
+	freeTurnReleaseAttempts = 3
+	freeTurnReleaseTimeout  = 3 * time.Second
+	freeTurnReleaseBackoff  = 100 * time.Millisecond
+)
+
 func (eng *Engine) releaseFreeTurn(r *Run, userID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), CommitTimeout)
-	defer cancel()
-	if _, err := eng.Store.Controlplane.FreeChatTurn(ctx, userID, string(r.credential.FreeKey), r.usageID, true); err != nil {
-		slog.Warn("could not return unused free chat turn")
+	for attempt := range freeTurnReleaseAttempts {
+		if attempt > 0 {
+			time.Sleep(freeTurnReleaseBackoff << (attempt - 1))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), freeTurnReleaseTimeout)
+		_, err := eng.Store.Controlplane.FreeChatTurn(ctx, userID, string(r.credential.FreeKey), r.usageID, true)
+		cancel()
+		if err == nil {
+			return
+		}
+		var refused *controlplane.Error
+		if errors.As(err, &refused) && refused.StatusCode < http.StatusInternalServerError &&
+			refused.StatusCode != http.StatusRequestTimeout && refused.StatusCode != http.StatusTooManyRequests {
+			break
+		}
 	}
+	slog.Warn("could not return unused free chat turn")
 }

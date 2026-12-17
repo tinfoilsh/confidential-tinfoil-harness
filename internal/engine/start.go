@@ -228,6 +228,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	if err := eng.refuseFlagged(ctx, r, p); err != nil {
 		return err
 	}
+	handedOff := false
 	if r.credential.FreeKey != "" {
 		if err := eng.reserveFreeTurn(ctx, r, p); err != nil {
 			return err
@@ -235,7 +236,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		// A failure while preparing or saving the chat never reaches
 		// finishRun, which owns the reservation after launch.
 		defer func() {
-			if !r.running {
+			if !handedOff {
 				eng.releaseFreeTurn(r, p.ID)
 			}
 		}()
@@ -355,6 +356,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		}
 		runErr = endedWith(runCtx, runErr)
 	}()
+	handedOff = true
 	return nil
 }
 
