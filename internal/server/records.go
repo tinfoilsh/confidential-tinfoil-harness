@@ -20,7 +20,7 @@ import (
 
 func (h *harness) apiRoutes() []routeSpec {
 	routes := []routeSpec{
-		{"/v1/session", true, false, h.session},
+		{sessionPath, true, false, h.session},
 		{"/v1/changes", false, false, h.changes},
 		{"/v1/threads/list", false, true, decoded(h.listThreads)}, {"/v1/threads/get", false, true, decoded(h.getThread)},
 		{"/v1/threads/search", false, true, decoded(h.searchThreads)}, {"/v1/threads/share", false, false, decoded(h.archives.ShareThread)},

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -154,4 +155,60 @@ func TestMetricsTrackCanceledAndRetainedDeviceRuns(t *testing.T) {
 	expectMetric(t, scrapeMetrics(t, h), "harness_runs_active 0", "harness_runs_retained 1", `harness_run_duration_seconds_count{outcome="canceled"} 1`)
 	h.engine.StopDeviceThread(p, run.Thread.ID)
 	expectMetric(t, scrapeMetrics(t, h), "harness_runs_retained 0")
+}
+
+func TestSessionsAreCountedByTheAppAndVersionThatOpenThem(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	enableMetrics(h)
+	// open asks for a session as the app that names itself so does, signed
+	// in or not, and returns the answer's status.
+	open := func(named string, signedIn bool) int {
+		r := httptest.NewRequest("POST", "/v1/session", strings.NewReader("{}"))
+		r.RemoteAddr = "192.0.2.1:1234"
+		if signedIn {
+			signIn(r, "alice")
+		}
+		r.Header.Set("Content-Type", "application/json")
+		if named != "" {
+			r.Header.Set("X-Tinfoil-App", named)
+		}
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, named := range []string{
+		"ios/2.14.7", "ios/2.14.7", "ios/2.15.0-beta.1", "web/1.3.6", "extension/0.1.10.2",
+		// A client that names nothing, an app that is none of the chat apps,
+		// and versions that are not versions.
+		"", "desktop-sentinel/1.0.0", "ios/latest-sentinel", "ios", "ios/2.14.7/sentinel",
+	} {
+		if status := open(named, true); status != http.StatusOK {
+			t.Fatalf("a session of %q was answered %d", named, status)
+		}
+	}
+	// A session that was refused is none.
+	if status := open("web/9.9.9", false); status == http.StatusOK {
+		t.Fatal("a caller that named nobody was given a session")
+	}
+	// One app has only so many versions counted apart.
+	for number := range observability.MaxAppVersions + 1 {
+		open("android/1.0."+strconv.Itoa(number), true)
+	}
+	text := scrapeMetrics(t, h)
+	expectMetric(t, text,
+		`harness_sessions_total{app="ios",version="2.14.7"} 2`,
+		`harness_sessions_total{app="ios",version="2.15.0-beta.1"} 1`,
+		`harness_sessions_total{app="web",version="1.3.6"} 1`,
+		`harness_sessions_total{app="extension",version="0.1.10.2"} 1`,
+		`harness_sessions_total{app="none",version="none"} 1`,
+		`harness_sessions_total{app="other",version="other"} 1`,
+		`harness_sessions_total{app="ios",version="other"} 3`,
+		`harness_sessions_total{app="android",version="1.0.`+strconv.Itoa(observability.MaxAppVersions-1)+`"} 1`,
+		`harness_sessions_total{app="android",version="other"} 1`,
+	)
+	for _, unbounded := range []string{"sentinel", "9.9.9", `version="1.0.` + strconv.Itoa(observability.MaxAppVersions) + `"`} {
+		if strings.Contains(text, unbounded) {
+			t.Errorf("the metrics hold %q, which a caller sent", unbounded)
+		}
+	}
 }

@@ -47,6 +47,13 @@ type routeSpec struct {
 
 const metricsPattern = "GET /metrics"
 
+const (
+	sessionPath = "/v1/session"
+	// appHeader names the app a request comes from and its version, as
+	// name/version: ios/2.14.7.
+	appHeader = "X-Tinfoil-App"
+)
+
 func (h *harness) routes() http.Handler {
 	mux := http.NewServeMux()
 	for pattern, handler := range h.handlers() {
@@ -94,7 +101,11 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 		add(metricsPattern, h.metrics.ServeHTTP)
 	}
 	for _, spec := range h.apiRoutes() {
-		add("POST "+spec.path, h.jsonRoute(spec))
+		handler := h.jsonRoute(spec)
+		if spec.path == sessionPath {
+			handler = h.countingSessions(handler)
+		}
+		add("POST "+spec.path, handler)
 	}
 	for path, handler := range h.threadOperations() {
 		add("POST "+path, h.threadOperation(handler))
@@ -104,6 +115,31 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 	}
 	return handlers
 }
+
+// countingSessions counts each session next opens, by the app that asked
+// for it.
+func (h *harness) countingSessions(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		answer := &answered{ResponseWriter: w, status: http.StatusOK}
+		next(answer, r)
+		if answer.status == http.StatusOK {
+			h.metrics.OpenSession(r.Header.Get(appHeader))
+		}
+	}
+}
+
+// answered keeps the status a handler answered with.
+type answered struct {
+	http.ResponseWriter
+	status int
+}
+
+func (a *answered) WriteHeader(status int) {
+	a.status = status
+	a.ResponseWriter.WriteHeader(status)
+}
+
+func (a *answered) Unwrap() http.ResponseWriter { return a.ResponseWriter }
 
 // jsonRoute serves a route whose request is one JSON object, after it knows
 // the caller.
