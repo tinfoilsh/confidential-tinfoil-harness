@@ -161,8 +161,8 @@ func TestABundleIsRemovedOnlyWithItsRemovalSecret(t *testing.T) {
 	if !held.HasRemovalVerifier || held.AAGUID != "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4" || held.AuthenticatorAttachment != "platform" || !reflect.DeepEqual(held.Transports, []string{"internal", "hybrid"}) {
 		t.Fatalf("bundle = %+v, want its verifier and the password manager's facts", held)
 	}
-	remove := func(secret string) (int, api.Error) {
-		body := api.Object{"key": keyBase64(key), "key_id": keyIDOf(key), "credential_id": "AQID", "idempotency_key": "remove-" + secret}
+	remove := func(credential, secret string) (int, api.Error) {
+		body := api.Object{"key": keyBase64(key), "key_id": keyIDOf(key), "credential_id": credential, "idempotency_key": "remove-" + credential + "-" + secret}
 		if secret != "" {
 			body["removal_secret"] = secret
 		}
@@ -173,19 +173,26 @@ func TestABundleIsRemovedOnlyWithItsRemovalSecret(t *testing.T) {
 		json.Unmarshal(w.Body.Bytes(), &refused)
 		return w.Code, refused.Error
 	}
-	for _, secret := range []string{"", otherRemovalSecret} {
-		if status, e := remove(secret); status != http.StatusForbidden || e.Code != "BUNDLE_PROOF_FAILED" || e.Action != api.ActionStop {
-			t.Fatalf("remove with secret %q: HTTP %d %+v, want BUNDLE_PROOF_FAILED", secret, status, e)
+	// A bundle without a verifier cannot be removed until a client that
+	// opens it attaches one, whatever secret is sent.
+	unclaimed := testBundle("BAUG")
+	unclaimed["key"], unclaimed["key_id"], unclaimed["idempotency_key"] = keyBase64(key), keyIDOf(key), "add-1"
+	if w := postRoute(h, "/v1/keys/add-bundle", unclaimed, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("add a bundle without a verifier: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	for _, tc := range []struct{ credential, secret string }{{"AQID", ""}, {"AQID", otherRemovalSecret}, {"BAUG", ""}, {"BAUG", removalSecret}} {
+		if status, e := remove(tc.credential, tc.secret); status != http.StatusForbidden || e.Code != "BUNDLE_PROOF_FAILED" || e.Action != api.ActionStop {
+			t.Fatalf("remove %s with secret %q: HTTP %d %+v, want BUNDLE_PROOF_FAILED", tc.credential, tc.secret, status, e)
 		}
-		if _, ok := currentKeyOf(t, h, "alice").Bundles["AQID"]; !ok {
-			t.Fatalf("the bundle was removed with secret %q", secret)
+		if _, ok := currentKeyOf(t, h, "alice").Bundles[tc.credential]; !ok {
+			t.Fatalf("%s was removed with secret %q", tc.credential, tc.secret)
 		}
 	}
-	if status, e := remove(removalSecret); status != http.StatusOK {
+	if status, e := remove("AQID", removalSecret); status != http.StatusOK {
 		t.Fatalf("remove with the bundle's secret: HTTP %d %+v", status, e)
 	}
-	if bundles := currentKeyOf(t, h, "alice").Bundles; len(bundles) != 0 {
-		t.Fatalf("bundles after the removal = %v", bundles)
+	if bundles := currentKeyOf(t, h, "alice").Bundles; len(bundles) != 1 || bundles["BAUG"].CredentialID != "BAUG" {
+		t.Fatalf("bundles after the removal = %v, want only the one without a verifier", bundles)
 	}
 }
 
