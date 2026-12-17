@@ -142,6 +142,8 @@ const (
 	removalSecret      = "1111111111111111111111111111111111111111111111111111111111111111"
 	removalVerifier    = "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc"
 	otherRemovalSecret = "2222222222222222222222222222222222222222222222222222222222222222"
+	// otherRemovalVerifier is the SHA-256 of otherRemovalSecret.
+	otherRemovalVerifier = "9f72ea0cf49536e3c66c787f705186df9a4378083753ae9536d65b3ad7fcddc4"
 )
 
 // A bundle keeps the verifier of its removal secret and the facts about the
@@ -240,5 +242,21 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	}
 	if held := currentKeyOf(t, h, "alice").Bundles["BAUG"]; !reflect.DeepEqual(held.Transports, []string{"usb", "nfc"}) {
 		t.Fatalf("bundle = %+v, want the transports it was added with", held)
+	}
+	// The verifier kept is the one claimed: another is refused, and the
+	// claimed one's secret removes the bundle.
+	reclaimed := testBundle("AQID")
+	reclaimed["removal_verifier"] = otherRemovalVerifier
+	w = add(reclaimed, "add-4")
+	json.Unmarshal(w.Body.Bytes(), &refused)
+	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" {
+		t.Fatalf("another verifier for the claimed bundle: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	removal := api.Object{"key": keyBase64(key), "key_id": keyIDOf(key), "credential_id": "AQID", "idempotency_key": "remove-1", "removal_secret": removalSecret}
+	if w := postRoute(h, "/v1/keys/remove-bundle", removal, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("remove with the claimed verifier's secret: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if _, ok := currentKeyOf(t, h, "alice").Bundles["AQID"]; ok {
+		t.Fatal("the bundle is still there after a removal with its claimed verifier's secret")
 	}
 }
