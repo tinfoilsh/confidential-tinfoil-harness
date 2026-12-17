@@ -23,9 +23,9 @@ const (
 	// the harness does not count apart as other.
 	unnamed = "none"
 	other   = "other"
-	// MaxAppVersions bounds the versions counted apart for one app, and
-	// maxAppVersionLength the length of one: what a caller sends becomes a
-	// label only from a bounded set.
+	// MaxAppVersions bounds the versions counted apart for one app, the ones
+	// seen last, and maxAppVersionLength the length of one: what a caller
+	// sends becomes a label only from a bounded set.
 	MaxAppVersions      = 64
 	maxAppVersionLength = 32
 )
@@ -54,7 +54,8 @@ type Metrics struct {
 	sessions *prometheus.CounterVec
 
 	mu sync.Mutex
-	// versions holds the versions counted apart for each app.
+	// versions holds the versions counted apart for each app, the one seen
+	// last at the end.
 	versions map[string][]string
 }
 
@@ -68,7 +69,7 @@ func New(snapshot func() (active, queued, held int)) *Metrics {
 		admitted: prometheus.NewCounter(prometheus.CounterOpts{Namespace: namespace, Name: "runs_admitted_total", Help: "Unique admitted turns, including turns waiting in a chat's queue."}),
 		runs:     prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "run_duration_seconds", Help: "Admitted turns ending by outcome, timed from admission through queueing, generation and persistence.", Buckets: durationBuckets}, []string{"outcome"}),
 		probes:   prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "legacy_key_probe_rows", Help: "Checks that a key registered over rows from before the key registry opens one, by how each ended and the scope it ended in, observed as the rows tried.", Buckets: legacyKeyProbeRowBuckets}, []string{"outcome", "scope"}),
-		sessions: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "sessions_total", Help: "Sessions opened, by the chat app that opened them and its version as the app names them; none for a client that names no app, other for an app or a version that is not counted apart."}, []string{"app", "version"}),
+		sessions: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "sessions_total", Help: "Sessions opened, by the chat app that opened them and its version as the app names them, for the versions of an app seen last; none for a client that names no app, other for an app that is none of the chat apps or a version that does not read as one."}, []string{"app", "version"}),
 		versions: map[string][]string{},
 	}
 	m.registry.MustRegister(m.requests, m.duration, m.inFlight, m.admitted, m.runs, m.probes, m.sessions, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -103,11 +104,17 @@ func (m *Metrics) OpenSession(named string) {
 	if m == nil {
 		return
 	}
-	m.sessions.WithLabelValues(m.appLabels(named)).Inc()
+	app, version := appLabels(named)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if version != unnamed && version != other {
+		m.keep(app, version)
+	}
+	m.sessions.WithLabelValues(app, version).Inc()
 }
 
 // appLabels are the labels a session of the app named counts under.
-func (m *Metrics) appLabels(named string) (app, version string) {
+func appLabels(named string) (app, version string) {
 	if named == "" {
 		return unnamed, unnamed
 	}
@@ -118,15 +125,22 @@ func (m *Metrics) appLabels(named string) (app, version string) {
 	if len(version) > maxAppVersionLength || !appVersion.MatchString(version) {
 		return app, other
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !slices.Contains(m.versions[app], version) {
-		if len(m.versions[app]) == MaxAppVersions {
-			return app, other
-		}
-		m.versions[app] = append(m.versions[app], version)
-	}
 	return app, version
+}
+
+// keep notes version as the one of app seen last. An app that already has
+// as many versions counted apart as it may loses the one seen longest ago,
+// with its count: versions nobody runs any more, or that nobody ever ran,
+// give way to the ones in use. m.mu is held.
+func (m *Metrics) keep(app, version string) {
+	kept := m.versions[app]
+	if at := slices.Index(kept, version); at >= 0 {
+		kept = slices.Delete(kept, at, at+1)
+	} else if len(kept) == MaxAppVersions {
+		m.sessions.DeleteLabelValues(app, kept[0])
+		kept = slices.Delete(kept, 0, 1)
+	}
+	m.versions[app] = append(kept, version)
 }
 
 func (m *Metrics) AdmitRun() {

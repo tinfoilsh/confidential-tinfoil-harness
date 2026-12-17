@@ -186,14 +186,18 @@ func TestSessionsAreCountedByTheAppAndVersionThatOpenThem(t *testing.T) {
 			t.Fatalf("a session of %q was answered %d", named, status)
 		}
 	}
-	// A session that was refused is none.
+	// A session that was refused is not counted.
 	if status := open("web/9.9.9", false); status == http.StatusOK {
 		t.Fatal("a caller that named nobody was given a session")
 	}
-	// One app has only so many versions counted apart.
-	for number := range observability.MaxAppVersions + 1 {
+	// One app has only so many versions counted apart: the ones seen last.
+	// The first of these is seen again before one too many comes, so the
+	// second is the one that gives way.
+	for number := range observability.MaxAppVersions {
 		open("android/1.0."+strconv.Itoa(number), true)
 	}
+	open("android/1.0.0", true)
+	open("android/1.0."+strconv.Itoa(observability.MaxAppVersions), true)
 	text := scrapeMetrics(t, h)
 	expectMetric(t, text,
 		`harness_sessions_total{app="ios",version="2.14.7"} 2`,
@@ -203,12 +207,15 @@ func TestSessionsAreCountedByTheAppAndVersionThatOpenThem(t *testing.T) {
 		`harness_sessions_total{app="none",version="none"} 1`,
 		`harness_sessions_total{app="other",version="other"} 1`,
 		`harness_sessions_total{app="ios",version="other"} 3`,
-		`harness_sessions_total{app="android",version="1.0.`+strconv.Itoa(observability.MaxAppVersions-1)+`"} 1`,
-		`harness_sessions_total{app="android",version="other"} 1`,
+		`harness_sessions_total{app="android",version="1.0.0"} 2`,
+		`harness_sessions_total{app="android",version="1.0.`+strconv.Itoa(observability.MaxAppVersions)+`"} 1`,
 	)
-	for _, unbounded := range []string{"sentinel", "9.9.9", `version="1.0.` + strconv.Itoa(observability.MaxAppVersions) + `"`} {
+	for _, unbounded := range []string{"sentinel", "9.9.9", `version="1.0.1"`, `app="android",version="other"`} {
 		if strings.Contains(text, unbounded) {
-			t.Errorf("the metrics hold %q, which a caller sent", unbounded)
+			t.Errorf("the metrics hold %q, which a caller sent or which gave way", unbounded)
 		}
+	}
+	if counted := strings.Count(text, `harness_sessions_total{app="android"`); counted != observability.MaxAppVersions {
+		t.Errorf("%d versions of one app are counted apart", counted)
 	}
 }
