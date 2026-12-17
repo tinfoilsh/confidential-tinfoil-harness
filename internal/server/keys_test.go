@@ -199,6 +199,7 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 		bundle["key"], bundle["key_id"], bundle["idempotency_key"] = keyBase64(key), keyIDOf(key), nonce
 		return postRoute(h, "/v1/keys/add-bundle", bundle, "alice")
 	}
+	stored := currentKeyOf(t, h, "alice").Bundles["AQID"]
 	other := testBundle("AQID")
 	other["encrypted_keys"] = strings.Repeat("b", 96)
 	w := add(other, "add-1")
@@ -209,12 +210,16 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" {
 		t.Fatalf("a different bundle for the credential: HTTP %d: %s", w.Code, w.Body.String())
 	}
+	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; held != stored {
+		t.Fatalf("bundle after the refusal = %+v, want it as stored, %+v", held, stored)
+	}
 	claimed := testBundle("AQID")
 	claimed["removal_verifier"] = removalVerifier
 	if w := add(claimed, "add-2"); w.Code != http.StatusOK {
 		t.Fatalf("the stored bundle with a verifier: HTTP %d: %s", w.Code, w.Body.String())
 	}
-	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !held.HasRemovalVerifier || held.EncryptedKeys != strings.Repeat("a", 96) {
-		t.Fatalf("bundle = %+v, want the stored one with its verifier", held)
+	stored.HasRemovalVerifier = true
+	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; held != stored {
+		t.Fatalf("bundle = %+v, want the stored one, made when it was, with its verifier", held)
 	}
 }
