@@ -224,6 +224,12 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !reflect.DeepEqual(held, stored) {
 		t.Fatalf("bundle after the refusal = %+v, want it as stored, %+v", held, stored)
 	}
+	if w := add(testBundle("AQID"), "add-resend"); w.Code != http.StatusOK {
+		t.Fatalf("the stored bundle sent again: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !reflect.DeepEqual(held, stored) {
+		t.Fatalf("bundle after it was sent again = %+v, want it as stored, %+v", held, stored)
+	}
 	// Only attach_verifier_only attaches a verifier to a stored bundle. Transports are those a
 	// bundle was made with: sending it again adds none.
 	claimed := testBundle("AQID")
