@@ -159,6 +159,7 @@ type Store struct {
 	// the key the enclaves accept in its place, or with the status and code
 	// the control plane refuses it by. Unset, every free key is unknown.
 	TradeFreeKey func(key string) (inner string, refused *controlplane.Error)
+	FreeChatTurn func(user, key, turn string, release bool) (remaining int, refused *controlplane.Error)
 	// answered are the changes made under an idempotency key, by the
 	// caller and the key. The control plane keeps them for a day, the
 	// stub for its life.
@@ -296,7 +297,31 @@ func New() *Store {
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
 	s.mux.HandleFunc("POST "+controlplane.FreeKeyPath, s.handleTradeFreeKey)
+	s.mux.HandleFunc("POST "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
+	s.mux.HandleFunc("DELETE "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
 	return s
+}
+
+func (s *Store) handleFreeChatTurn(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Key    string `json:"key"`
+		TurnID string `json:"turn_id"`
+	}
+	if json.NewDecoder(r.Body).Decode(&in) != nil || in.Key == "" || in.TurnID == "" || s.FreeChatTurn == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	release := r.Method == http.MethodDelete
+	left, refused := s.FreeChatTurn(r.Header.Get(controlplane.HeaderClerkUserID), in.Key, in.TurnID, release)
+	if refused != nil {
+		writeJSON(w, refused.StatusCode, map[string]string{"code": refused.Code})
+		return
+	}
+	if release {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"remaining": left})
 }
 
 func (s *Store) handleTradeFreeKey(w http.ResponseWriter, r *http.Request) {
@@ -399,6 +424,7 @@ var beforeTheGate = []string{
 	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath, controlplane.NotifyReplyOutcomePath,
 	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
 	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath, controlplane.FreeKeyPath,
+	controlplane.FreeChatTurnPath,
 }
 
 // gated is whether the control plane serves path for the workspace a request

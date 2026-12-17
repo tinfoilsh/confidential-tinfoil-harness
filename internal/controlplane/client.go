@@ -1783,7 +1783,7 @@ const FreeKeyPath = "/api/sync/free-key"
 // answer is returned whole, to be read as a key's validation is read: the
 // control plane refuses a key it knows as the enclaves would, and answers 404
 // for one it does not.
-func (c *Client) TradeFreeKey(ctx context.Context, key string) (*http.Response, error) {
+func (c *Client) TradeFreeKey(ctx context.Context, userID, key string) (*http.Response, error) {
 	body, err := json.Marshal(struct {
 		Key string `json:"key"`
 	}{key})
@@ -1794,8 +1794,55 @@ func (c *Client) TradeFreeKey(ctx context.Context, key string) (*http.Response, 
 	if err != nil {
 		return nil, err
 	}
+	c.addAuth(httpReq, Caller{UserID: userID})
 	httpReq.Header.Set(HeaderContentType, "application/json")
 	return c.doRequest(httpReq)
+}
+
+const FreeChatTurnPath = FreeKeyPath + "/turn"
+
+// FreeChatTurn reserves a message or returns it if no model accepted it.
+// Both requests use the same server-generated turn ID, never a client nonce.
+func (c *Client) FreeChatTurn(ctx context.Context, userID, key, turnID string, release bool) (int, error) {
+	method := http.MethodPost
+	if release {
+		method = http.MethodDelete
+	}
+	body, err := json.Marshal(struct {
+		Key    string `json:"key"`
+		TurnID string `json:"turn_id"`
+	}{key, turnID})
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+FreeChatTurnPath, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	c.addAuth(req, Caller{UserID: userID})
+	req.Header.Set(HeaderContentType, "application/json")
+	resp, err := c.doRequest(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if release && (resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound) {
+		return 0, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChatTokenResponseBytes))
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, parseError(resp.StatusCode, raw)
+	}
+	var out struct {
+		Remaining *int `json:"remaining"`
+	}
+	if json.Unmarshal(raw, &out) != nil || out.Remaining == nil || *out.Remaining < 0 {
+		return 0, errors.New("controlplane: invalid free chat reservation")
+	}
+	return *out.Remaining, nil
 }
 
 // SafeguardFlagsPath lists the chats the safeguards flagged for a user.

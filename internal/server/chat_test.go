@@ -344,6 +344,10 @@ func testChatHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memory
 		return key, nil
 	}
 	storage.RenewChatToken = renewChatToken
+	storage.FreeChatTurn = func(user, key, turn string, release bool) (int, *controlplane.Error) {
+		const available = 10
+		return available, nil
+	}
 	cp := httptest.NewServer(unflagged(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/sync/") || strings.HasPrefix(r.URL.Path, "/api/storage/") {
 			storage.ServeHTTP(w, r)

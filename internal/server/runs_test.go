@@ -19,6 +19,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 )
@@ -58,6 +59,58 @@ func TestManyChatsRunWithoutARegistryLimit(t *testing.T) {
 	}
 	if threads, runs, requests := liveCount(h); threads+runs+requests != 0 {
 		t.Fatalf("finished runs left %d chats, %d runs and %d requests behind", threads, runs, requests)
+	}
+}
+
+func TestFreeTurnRetryFollowsTheLastReplyButAQueuedTurnNeedsItsOwnAllowance(t *testing.T) {
+	model, release := heldModel()
+	h, rows, _ := testChatHarness(t, model)
+	t.Cleanup(release)
+	const key = "free_anonymous-key"
+	var attempts atomic.Int32
+	rows.cp.Mu.Lock()
+	rows.cp.FreeChatTurn = func(user, held, turn string, refund bool) (int, *controlplane.Error) {
+		if user != "" || held != key || refund {
+			t.Error("unexpected account, key or refund for an anonymous reply")
+		}
+		if attempts.Add(1) > 1 {
+			return 0, &controlplane.Error{StatusCode: http.StatusTooManyRequests}
+		}
+		return 0, nil
+	}
+	rows.cp.Mu.Unlock()
+	p := &auth.Principal{Anonymous: true, AnonymousID: api.HashHex([]byte(key)), InferenceKey: key}
+	credential, err := h.auth.Inference(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(in api.Object) *engine.Run {
+		t.Helper()
+		run, err := h.engine.AcceptTurn(t.Context(), p, credential, auth.ContentKey{}, requestOf[engine.TurnRequest](in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	in := localInput("", nil)
+	first := start(in)
+	awaitFrame(t, first.Log, "TEXT_MESSAGE_CHUNK")
+	if retry := start(in); retry != first {
+		t.Fatal("a retry did not follow its live run")
+	}
+	queued := start(localInput(first.Thread.ID, nil))
+	if !queued.Queued || attempts.Load() != 1 {
+		t.Fatalf("admission spent %d requests before the queued reply started", attempts.Load())
+	}
+	release()
+	awaitFrame(t, first.Log, "RUN_FINISHED")
+	awaitFrame(t, queued.Log, "RUN_ERROR")
+	<-queued.Finished
+	_, frames, _, _, _, done := queued.Log.Frames.Read(0)
+	defer done()
+	var last event
+	if json.Unmarshal(frames[len(frames)-1], &last) != nil || last.Code != "QUOTA_EXHAUSTED" || attempts.Load() != 2 {
+		t.Fatalf("queued turn ended with %+v after %d reservations", last, attempts.Load())
 	}
 }
 

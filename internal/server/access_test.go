@@ -101,6 +101,66 @@ func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 	}
 }
 
+func TestFreeTurnReservesForTheVerifiedCallerAndRefundsOnlyUnacceptedWork(t *testing.T) {
+	const key = "free_anonymous-key"
+	var calls atomic.Int32
+	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	var traded []string
+	var reserved, returned []string
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path != controlplane.FreeKeyPath && r.URL.Path != controlplane.FreeChatTurnPath {
+			return
+		}
+		if r.Header.Get(controlplane.HeaderServiceSecret) != testStorageSecret || r.Header.Get("Authorization") != "" {
+			t.Error("quota request must use the service identity alone")
+		}
+		if r.URL.Path == controlplane.FreeKeyPath {
+			rows.cp.Mu.Lock()
+			traded = append(traded, r.Header.Get(controlplane.HeaderClerkUserID))
+			rows.cp.Mu.Unlock()
+		}
+	}
+	rows.cp.FreeChatTurn = func(user, held, turn string, release bool) (int, *controlplane.Error) {
+		if user != "alice" || held != key {
+			t.Error("reservation did not carry the account and original client key")
+		}
+		if release {
+			returned = append(returned, turn)
+			return 0, nil
+		}
+		if len(reserved) > len(returned) {
+			return 0, &controlplane.Error{StatusCode: http.StatusTooManyRequests}
+		}
+		reserved = append(reserved, turn)
+		return 0, nil
+	}
+	rows.cp.Mu.Unlock()
+
+	postRoute(h, "/v1/session", api.Object{}, "")
+	ask := func() *httptest.ResponseRecorder { return turnWith(h, localInput("", nil), key) }
+	failed := eventsIn(t, ask())
+	done := eventsIn(t, ask())
+	refused := ask()
+	if failed[len(failed)-1].Type != "RUN_ERROR" || done[len(done)-1].Type != "RUN_FINISHED" {
+		t.Fatal("a refused model attempt must leave the last request available")
+	}
+	if e := refusalOf(refused); refused.Code != http.StatusTooManyRequests || e.Code != "QUOTA_EXHAUSTED" || e.Kind != "free_daily" || calls.Load() != 2 {
+		t.Fatalf("the next turn reached %d model calls, HTTP %d: %+v", calls.Load(), refused.Code, e)
+	}
+	rows.cp.Mu.Lock()
+	defer rows.cp.Mu.Unlock()
+	if !slices.Equal(traded, []string{"", "alice", "alice", "alice"}) || len(reserved) != 2 || reserved[0] == reserved[1] || !slices.Equal(returned, reserved[:1]) {
+		t.Fatalf("trades %v, reservations %v, releases %v", traded, reserved, returned)
+	}
+}
+
 // A spent free key's dictation and reading aloud are refused before any
 // model is asked, with its quota, as its turns are. All a refused trade
 // leaves is the app's own key, which the enclaves would refuse as unknown.
