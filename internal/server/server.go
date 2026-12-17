@@ -92,6 +92,7 @@ func Run() {
 	h.engine = &engine.Engine{Safeguards: engine.NewSubmitter(os.Getenv("SAFEGUARDS_URL")), Store: h.store, Models: h.models, Attachments: h.attachments, Auth: h.auth, Summaries: h.summaries, Memory: engine.SystemMemory, Connectors: h.connectors}
 	h.metrics = observability.New(h.engine.Live.Stats)
 	h.engine.Metrics = h.metrics
+	h.store.LegacyProbes = h.metrics
 	if available, total, err := engine.SystemMemory(); err != nil {
 		slog.Error("read the enclave's memory; turns are admitted without a memory reserve", "error", err)
 		h.engine.Memory = nil

@@ -1458,6 +1458,13 @@ paths:
       operationId: keysRegister
       summary: Register a content key
       tags: [keys]
+      description: |
+        Registers the account's content key. On an account with no key and
+        data stored before the key registry, a key that does not start fresh
+        must open some of that data: the harness tries it on the stored rows
+        and refuses it with KEY_MISMATCH, naming no key, once it has tried
+        them all and none opened. A check that cannot try every row lets the
+        key through.
       requestBody:
         required: true
         content:

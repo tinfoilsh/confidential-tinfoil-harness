@@ -7,6 +7,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 )
 
 // The key registry: the caller's current content key as the control plane
@@ -120,6 +121,8 @@ func (s *Store) CheckKeyNotReplaced(ctx context.Context, p *auth.Principal, key 
 // "*" for an account that must have none. The control plane refuses a
 // key that would strand rows another key sealed, unless the key starts
 // fresh, which wipes them; the attachments it wiped leave buckets here.
+// A key that does not start fresh, over rows from before the registry,
+// is refused first when it opens none of them.
 func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.ContentKey, ifMatch, createdVia, nonce string, bundle *KeyBundleInput) (string, error) {
 	defer clear(key[:])
 	switch createdVia {
@@ -144,6 +147,11 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 		initial = &controlplane.RegisterKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys}
 	}
 	kidHex := keyID(key)
+	if createdVia != "start_fresh" {
+		if err := s.checkKeyOpensLegacyRows(ctx, p, seal.Key{Bytes: key[:], KeyIDHex: kidHex}); err != nil {
+			return "", err
+		}
+	}
 	req := controlplane.RegisterKeyRequest{
 		Caller:         CallerOf(p),
 		KeyIDHex:       kidHex,

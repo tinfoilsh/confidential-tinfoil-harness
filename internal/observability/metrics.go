@@ -19,6 +19,10 @@ const (
 
 var durationBuckets = []float64{0.005, 0.025, 0.1, 0.5, 1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600}
 
+// legacyKeyProbeRowBuckets reach the most rows a check of a key against an
+// account's rows from before the key registry tries.
+var legacyKeyProbeRowBuckets = []float64{1, 10, 100, 250, 500, 1000}
+
 type Metrics struct {
 	registry *prometheus.Registry
 	requests *prometheus.CounterVec
@@ -26,6 +30,7 @@ type Metrics struct {
 	inFlight *prometheus.GaugeVec
 	admitted prometheus.Counter
 	runs     *prometheus.HistogramVec
+	probes   *prometheus.HistogramVec
 }
 
 // New owns an independent registry. snapshot reads only aggregate run counts.
@@ -37,8 +42,9 @@ func New(snapshot func() (active, queued, held int)) *Metrics {
 		inFlight: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "http_requests_in_flight", Help: "HTTP handlers currently serving a registered application route."}, []string{"route"}),
 		admitted: prometheus.NewCounter(prometheus.CounterOpts{Namespace: namespace, Name: "runs_admitted_total", Help: "Unique admitted turns, including turns waiting in a chat's queue."}),
 		runs:     prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "run_duration_seconds", Help: "Admitted turns ending by outcome, timed from admission through queueing, generation and persistence.", Buckets: durationBuckets}, []string{"outcome"}),
+		probes:   prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "legacy_key_probe_rows", Help: "Checks that a key registered over rows from before the key registry opens one, by how each ended and the scope it ended in, observed as the rows tried.", Buckets: legacyKeyProbeRowBuckets}, []string{"outcome", "scope"}),
 	}
-	m.registry.MustRegister(m.requests, m.duration, m.inFlight, m.admitted, m.runs, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	m.registry.MustRegister(m.requests, m.duration, m.inFlight, m.admitted, m.runs, m.probes, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	for _, outcome := range []string{completed, canceled, failed} {
 		m.runs.WithLabelValues(outcome)
 	}
@@ -81,4 +87,13 @@ func (m *Metrics) FinishRun(admittedAt time.Time, wasCanceled, wasFailed bool) {
 		outcome = failed
 	}
 	m.runs.WithLabelValues(outcome).Observe(time.Since(admittedAt).Seconds())
+}
+
+// ObserveLegacyKeyProbe counts a check of a key against an account's rows
+// from before the key registry: how it ended, the scope it ended in, and
+// the rows it tried.
+func (m *Metrics) ObserveLegacyKeyProbe(outcome, scope string, rows int) {
+	if m != nil {
+		m.probes.WithLabelValues(outcome, scope).Observe(float64(rows))
+	}
 }
