@@ -51,6 +51,7 @@ type removeKeyBundleRequest struct {
 	api.KeyRequest
 	KeyID          string `json:"key_id"`
 	CredentialID   string `json:"credential_id"`
+	RemovalSecret  string `json:"removal_secret"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
@@ -134,7 +135,7 @@ func (h *harness) removeKeyBundle(ctx context.Context, p *auth.Principal, _ auth
 		return nil, err
 	}
 	defer clear(key[:])
-	if err := h.store.RemoveKeyBundle(ctx, p, key, in.KeyID, in.CredentialID, in.IdempotencyKey); err != nil {
+	if err := h.store.RemoveKeyBundle(ctx, p, key, in.KeyID, in.CredentialID, in.RemovalSecret, in.IdempotencyKey); err != nil {
 		return nil, err
 	}
 	return okResponse{OK: true}, nil

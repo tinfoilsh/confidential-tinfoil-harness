@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -55,7 +56,7 @@ func TestRegisteringAKeyShowsItAsTheCurrentOne(t *testing.T) {
 	if before := currentKeyOf(t, h, "alice"); before.KeyID != nil || before.Bundles == nil || len(before.Bundles) != 0 || before.HasData {
 		t.Fatalf("a new account's key = %+v, want none", before)
 	}
-	w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "passkey", "idempotency_key": "reg-1", "initial_bundle": testBundle("cred-1")}, "alice")
+	w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "passkey", "idempotency_key": "reg-1", "initial_bundle": testBundle("AQID")}, "alice")
 	var registered struct {
 		OK    bool   `json:"ok"`
 		KeyID string `json:"key_id"`
@@ -68,7 +69,7 @@ func TestRegisteringAKeyShowsItAsTheCurrentOne(t *testing.T) {
 	if current.KeyID == nil || *current.KeyID != keyIDOf(key) || current.ETag != "1" || current.CreatedVia != "passkey" || current.HasData {
 		t.Fatalf("current key after register = %+v", current)
 	}
-	if bundle, ok := current.Bundles["cred-1"]; !ok || bundle.EncryptedKeys != strings.Repeat("a", 96) || bundle.CreatedAt == "" {
+	if bundle, ok := current.Bundles["AQID"]; !ok || bundle.EncryptedKeys != strings.Repeat("a", 96) || bundle.CreatedAt == "" {
 		t.Fatalf("bundle = %+v (present=%v)", bundle, ok)
 	}
 	// Another key over the registered one is refused, naming it.
@@ -131,5 +132,89 @@ func TestMigrateAllResealsStoredRowsUnderTheRegisteredKey(t *testing.T) {
 	}
 	if current := currentKeyOf(t, h, "alice"); current.HasData {
 		t.Fatal("rows remain under another key after the reseal")
+	}
+}
+
+// A removal secret of 32 0x11 bytes, its verifier (its SHA-256), and
+// another passkey's secret.
+const (
+	removalSecret      = "1111111111111111111111111111111111111111111111111111111111111111"
+	removalVerifier    = "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc"
+	otherRemovalSecret = "2222222222222222222222222222222222222222222222222222222222222222"
+)
+
+// A bundle keeps the verifier of its removal secret and the facts about the
+// password manager it was registered with, and only a caller with the
+// secret removes it: without one, or with another passkey's, it stays.
+func TestABundleIsRemovedOnlyWithItsRemovalSecret(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	bundle := testBundle("AQID")
+	bundle["removal_verifier"] = removalVerifier
+	bundle["aaguid"] = "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4"
+	bundle["authenticator_attachment"] = "platform"
+	if w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "passkey", "idempotency_key": "reg-1", "initial_bundle": bundle}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("register: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	held := currentKeyOf(t, h, "alice").Bundles["AQID"]
+	if !held.HasRemovalVerifier || held.AAGUID != "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4" || held.AuthenticatorAttachment != "platform" {
+		t.Fatalf("bundle = %+v, want its verifier and the password manager's facts", held)
+	}
+	remove := func(secret string) (int, api.Error) {
+		body := api.Object{"key": keyBase64(key), "key_id": keyIDOf(key), "credential_id": "AQID", "idempotency_key": "remove-" + secret}
+		if secret != "" {
+			body["removal_secret"] = secret
+		}
+		w := postRoute(h, "/v1/keys/remove-bundle", body, "alice")
+		var refused struct {
+			Error api.Error `json:"error"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &refused)
+		return w.Code, refused.Error
+	}
+	for _, secret := range []string{"", otherRemovalSecret} {
+		if status, e := remove(secret); status != http.StatusForbidden || e.Code != "BUNDLE_PROOF_FAILED" || e.Action != api.ActionStop {
+			t.Fatalf("remove with secret %q: HTTP %d %+v, want BUNDLE_PROOF_FAILED", secret, status, e)
+		}
+		if _, ok := currentKeyOf(t, h, "alice").Bundles["AQID"]; !ok {
+			t.Fatalf("the bundle was removed with secret %q", secret)
+		}
+	}
+	if status, e := remove(removalSecret); status != http.StatusOK {
+		t.Fatalf("remove with the bundle's secret: HTTP %d %+v", status, e)
+	}
+	if bundles := currentKeyOf(t, h, "alice").Bundles; len(bundles) != 0 {
+		t.Fatalf("bundles after the removal = %v", bundles)
+	}
+}
+
+// A credential's bundle is never replaced: a different one is refused. The
+// stored one sent again with a verifier gets that verifier, as a client that
+// opened it sends it.
+func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	if w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "passkey", "idempotency_key": "reg-1", "initial_bundle": testBundle("AQID")}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("register: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	add := func(bundle api.Object, nonce string) *httptest.ResponseRecorder {
+		bundle["key"], bundle["key_id"], bundle["idempotency_key"] = keyBase64(key), keyIDOf(key), nonce
+		return postRoute(h, "/v1/keys/add-bundle", bundle, "alice")
+	}
+	other := testBundle("AQID")
+	other["encrypted_keys"] = strings.Repeat("b", 96)
+	w := add(other, "add-1")
+	var refused struct {
+		Error api.Error `json:"error"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &refused)
+	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" {
+		t.Fatalf("a different bundle for the credential: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	claimed := testBundle("AQID")
+	claimed["removal_verifier"] = removalVerifier
+	if w := add(claimed, "add-2"); w.Code != http.StatusOK {
+		t.Fatalf("the stored bundle with a verifier: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !held.HasRemovalVerifier || held.EncryptedKeys != strings.Repeat("a", 96) {
+		t.Fatalf("bundle = %+v, want the stored one with its verifier", held)
 	}
 }

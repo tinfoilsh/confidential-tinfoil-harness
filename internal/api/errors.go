@@ -46,6 +46,8 @@ var Actions = map[string]string{
 	"ATTACHMENTS_UNAVAILABLE":  ActionRetry,
 	"BAD_REQUEST":              ActionStop,
 	"BROWSER_TIMEOUT":          ActionStop,
+	"BUNDLE_EXISTS":            ActionStop,
+	"BUNDLE_PROOF_FAILED":      ActionStop,
 	"CHAT_FLAGGED":             ActionStop,
 	"COMPACTION_FAILED":        ActionRetry,
 	"CONNECTOR_LIMIT":          ActionStop,
