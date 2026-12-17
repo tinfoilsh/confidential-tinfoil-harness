@@ -1511,6 +1511,7 @@ paths:
                 removal_verifier: {$ref: "#/components/schemas/RemovalVerifier"}
                 aaguid: {$ref: "#/components/schemas/Aaguid"}
                 authenticator_attachment: {$ref: "#/components/schemas/AuthenticatorAttachment"}
+                transports: {$ref: "#/components/schemas/PasskeyTransports"}
                 key_id: {type: string}
                 key: {type: string, description: "The content key, base64."}
                 idempotency_key: {type: string}
@@ -3740,6 +3741,7 @@ components:
         removal_verifier: {$ref: "#/components/schemas/RemovalVerifier"}
         aaguid: {$ref: "#/components/schemas/Aaguid"}
         authenticator_attachment: {$ref: "#/components/schemas/AuthenticatorAttachment"}
+        transports: {$ref: "#/components/schemas/PasskeyTransports"}
 
     RemovalVerifier:
       type: string
@@ -3753,6 +3755,18 @@ components:
       description: "How the passkey's authenticator was attached when it was created: platform, built into the device, or cross-platform, a security key or a phone used across devices. For display only. A client treats one it does not know as unknown."
       anyOf:
         - {type: string, enum: [platform, cross-platform]}
+        - {type: string}
+
+    PasskeyTransports:
+      description: "The WebAuthn transports the passkey reported when it was created, distinct. Kept only with a new bundle, so a bundle sent again adds none. Clients tell a security key by transports that are not empty and include neither hybrid nor internal. A bundle sent with a name WebAuthn does not define is refused."
+      type: array
+      uniqueItems: true
+      items: {$ref: "#/components/schemas/AuthenticatorTransport"}
+
+    AuthenticatorTransport:
+      description: "A WebAuthn transport. A client treats one it does not know as unknown."
+      anyOf:
+        - {type: string, enum: [usb, nfc, ble, smart-card, hybrid, internal]}
         - {type: string}
 
     KeyCurrent:
@@ -3777,6 +3791,7 @@ components:
               has_removal_verifier: {type: boolean, description: "The bundle has a removal verifier, so its passkey's holder can remove it. One without is removable only once a client that opens it sends its verifier."}
               aaguid: {$ref: "#/components/schemas/Aaguid"}
               authenticator_attachment: {$ref: "#/components/schemas/AuthenticatorAttachment"}
+              transports: {$ref: "#/components/schemas/PasskeyTransports"}
         created_via: {$ref: "#/components/schemas/KeyOrigin"}
         created_at: {type: string}
         has_data: {type: boolean, description: "The account has rows not sealed under this key."}

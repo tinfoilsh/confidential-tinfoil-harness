@@ -198,6 +198,8 @@ func TestMalformedBundleFieldsAreRefusedBeforeTheControlPlane(t *testing.T) {
 		"an uppercase removal verifier":       func(b *KeyBundleInput) { b.RemovalVerifier = strings.ToUpper(testRemovalVerifier) },
 		"an aaguid that is not a UUID":        func(b *KeyBundleInput) { b.AAGUID = "ea9b8d664d011d213ce4b6b48cb575d4" },
 		"an unknown attachment":               func(b *KeyBundleInput) { b.AuthenticatorAttachment = "hybrid" },
+		"an unknown transport":                func(b *KeyBundleInput) { b.Transports = []string{"usb", "cable"} },
+		"a repeated transport":                func(b *KeyBundleInput) { b.Transports = []string{"usb", "usb"} },
 	} {
 		bundle := testBundle("AQID")
 		change(&bundle)

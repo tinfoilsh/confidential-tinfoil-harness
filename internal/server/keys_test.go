@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -152,11 +153,12 @@ func TestABundleIsRemovedOnlyWithItsRemovalSecret(t *testing.T) {
 	bundle["removal_verifier"] = removalVerifier
 	bundle["aaguid"] = "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4"
 	bundle["authenticator_attachment"] = "platform"
+	bundle["transports"] = []string{"internal", "hybrid"}
 	if w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "passkey", "idempotency_key": "reg-1", "initial_bundle": bundle}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("register: HTTP %d: %s", w.Code, w.Body.String())
 	}
 	held := currentKeyOf(t, h, "alice").Bundles["AQID"]
-	if !held.HasRemovalVerifier || held.AAGUID != "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4" || held.AuthenticatorAttachment != "platform" {
+	if !held.HasRemovalVerifier || held.AAGUID != "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4" || held.AuthenticatorAttachment != "platform" || !reflect.DeepEqual(held.Transports, []string{"internal", "hybrid"}) {
 		t.Fatalf("bundle = %+v, want its verifier and the password manager's facts", held)
 	}
 	remove := func(secret string) (int, api.Error) {
@@ -210,16 +212,26 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" || refused.Error.Action != api.ActionStop {
 		t.Fatalf("a different bundle for the credential: HTTP %d: %s", w.Code, w.Body.String())
 	}
-	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; held != stored {
+	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !reflect.DeepEqual(held, stored) {
 		t.Fatalf("bundle after the refusal = %+v, want it as stored, %+v", held, stored)
 	}
+	// Transports are those a bundle was made with: sending it again adds none.
 	claimed := testBundle("AQID")
 	claimed["removal_verifier"] = removalVerifier
+	claimed["transports"] = []string{"usb"}
 	if w := add(claimed, "add-2"); w.Code != http.StatusOK {
 		t.Fatalf("the stored bundle with a verifier: HTTP %d: %s", w.Code, w.Body.String())
 	}
 	stored.HasRemovalVerifier = true
-	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; held != stored {
+	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !reflect.DeepEqual(held, stored) {
 		t.Fatalf("bundle = %+v, want the stored one, made when it was, with its verifier", held)
+	}
+	added := testBundle("BAUG")
+	added["transports"] = []string{"usb", "nfc"}
+	if w := add(added, "add-3"); w.Code != http.StatusOK {
+		t.Fatalf("a new bundle with its transports: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if held := currentKeyOf(t, h, "alice").Bundles["BAUG"]; !reflect.DeepEqual(held.Transports, []string{"usb", "nfc"}) {
+		t.Fatalf("bundle = %+v, want the transports it was added with", held)
 	}
 }

@@ -38,21 +38,25 @@ type KeyBundle struct {
 	UpdatedAt     string `json:"updated_at,omitempty"`
 	// HasRemovalVerifier says whether the bundle's passkey's holder can
 	// remove it yet; the verifier itself is never returned.
-	HasRemovalVerifier      bool   `json:"has_removal_verifier"`
-	AAGUID                  string `json:"aaguid,omitempty"`
-	AuthenticatorAttachment string `json:"authenticator_attachment,omitempty"`
+	HasRemovalVerifier      bool     `json:"has_removal_verifier"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 // KeyBundleInput is a bundle as a client registers it: the wrap, the
-// verifier of its removal secret, and the password manager's AAGUID and
-// attachment, which are for display only.
+// verifier of its removal secret, the password manager's AAGUID and
+// attachment, which are for display only, and the WebAuthn transports the
+// passkey reported when it was created, by which clients tell a security
+// key.
 type KeyBundleInput struct {
-	CredentialID            string `json:"credential_id"`
-	KEKIV                   string `json:"kek_iv"`
-	EncryptedKeys           string `json:"encrypted_keys"`
-	RemovalVerifier         string `json:"removal_verifier,omitempty"`
-	AAGUID                  string `json:"aaguid,omitempty"`
-	AuthenticatorAttachment string `json:"authenticator_attachment,omitempty"`
+	CredentialID            string   `json:"credential_id"`
+	KEKIV                   string   `json:"kek_iv"`
+	EncryptedKeys           string   `json:"encrypted_keys"`
+	RemovalVerifier         string   `json:"removal_verifier,omitempty"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 const (
@@ -70,6 +74,10 @@ const (
 	// does.
 	maxCredentialIDBytes = 1023
 )
+
+// webAuthnTransports are the transport names WebAuthn defines for a
+// credential.
+var webAuthnTransports = map[string]bool{"usb": true, "nfc": true, "ble": true, "smart-card": true, "hybrid": true, "internal": true}
 
 var aaguidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -95,7 +103,7 @@ func (s *Store) CurrentKey(ctx context.Context, p *auth.Principal) (*KeyState, e
 	for cid, b := range current.Bundles {
 		state.Bundles[cid] = KeyBundle{
 			CredentialID: b.CredentialID, KEKIV: b.KEKIV, EncryptedKeys: b.EncryptedKeys, CreatedAt: b.RegisteredAt, UpdatedAt: b.RegisteredAt,
-			HasRemovalVerifier: b.HasRemovalVerifier, AAGUID: b.AAGUID, AuthenticatorAttachment: b.AuthenticatorAttachment,
+			HasRemovalVerifier: b.HasRemovalVerifier, AAGUID: b.AAGUID, AuthenticatorAttachment: b.AuthenticatorAttachment, Transports: b.Transports,
 		}
 	}
 	return state, nil
@@ -166,7 +174,7 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 		}
 		initial = &controlplane.RegisterKeyBundle{
 			CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys,
-			RemovalVerifier: bundle.RemovalVerifier, AAGUID: bundle.AAGUID, AuthenticatorAttachment: bundle.AuthenticatorAttachment,
+			RemovalVerifier: bundle.RemovalVerifier, AAGUID: bundle.AAGUID, AuthenticatorAttachment: bundle.AuthenticatorAttachment, Transports: bundle.Transports,
 		}
 	}
 	kidHex := keyID(key)
@@ -231,6 +239,7 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 		RemovalVerifier:         bundle.RemovalVerifier,
 		AAGUID:                  bundle.AAGUID,
 		AuthenticatorAttachment: bundle.AuthenticatorAttachment,
+		Transports:              bundle.Transports,
 		IdempotencyKey:          nonce,
 	}
 	body, err := controlplane.AddBundleBody(req)
@@ -313,6 +322,13 @@ func validateBundle(bundle KeyBundleInput) error {
 	case "", "platform", "cross-platform":
 	default:
 		return api.Err(400, "BAD_REQUEST", "authenticator_attachment must be platform or cross-platform")
+	}
+	seen := make(map[string]bool, len(bundle.Transports))
+	for _, transport := range bundle.Transports {
+		if !webAuthnTransports[transport] || seen[transport] {
+			return api.Err(400, "BAD_REQUEST", "transports must be distinct WebAuthn transport names")
+		}
+		seen[transport] = true
 	}
 	return nil
 }

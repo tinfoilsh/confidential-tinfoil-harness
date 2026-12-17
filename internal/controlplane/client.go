@@ -1160,13 +1160,14 @@ type CurrentKeyResponse struct {
 }
 
 type CurrentKeyBundle struct {
-	CredentialID            string `json:"credential_id"`
-	KEKIV                   string `json:"kek_iv"`
-	EncryptedKeys           string `json:"encrypted_keys"`
-	RegisteredAt            string `json:"registered_at"`
-	HasRemovalVerifier      bool   `json:"has_removal_verifier"`
-	AAGUID                  string `json:"aaguid,omitempty"`
-	AuthenticatorAttachment string `json:"authenticator_attachment,omitempty"`
+	CredentialID            string   `json:"credential_id"`
+	KEKIV                   string   `json:"kek_iv"`
+	EncryptedKeys           string   `json:"encrypted_keys"`
+	RegisteredAt            string   `json:"registered_at"`
+	HasRemovalVerifier      bool     `json:"has_removal_verifier"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 func (c *Client) GetCurrentKey(ctx context.Context, caller Caller) (*CurrentKeyResponse, error) {
@@ -1206,12 +1207,13 @@ type RegisterKeyRequest struct {
 }
 
 type RegisterKeyBundle struct {
-	CredentialID            string `json:"credential_id"`
-	KEKIV                   string `json:"kek_iv"`
-	EncryptedKeys           string `json:"encrypted_keys"`
-	RemovalVerifier         string `json:"removal_verifier,omitempty"`
-	AAGUID                  string `json:"aaguid,omitempty"`
-	AuthenticatorAttachment string `json:"authenticator_attachment,omitempty"`
+	CredentialID            string   `json:"credential_id"`
+	KEKIV                   string   `json:"kek_iv"`
+	EncryptedKeys           string   `json:"encrypted_keys"`
+	RemovalVerifier         string   `json:"removal_verifier,omitempty"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 // RegisterKeyBody returns the JSON body bytes that will be sent for the
@@ -1292,6 +1294,7 @@ type AddBundleRequest struct {
 	RemovalVerifier         string
 	AAGUID                  string
 	AuthenticatorAttachment string
+	Transports              []string
 	IdempotencyKey          string
 	OperationHash           string
 }
@@ -1300,10 +1303,13 @@ type AddBundleRequest struct {
 // the enclave can hash exactly what will hit the wire when computing
 // X-Operation-Hash.
 func AddBundleBody(req AddBundleRequest) ([]byte, error) {
-	body := map[string]string{
+	body := map[string]any{
 		"credential_id":  req.CredentialID,
 		"kek_iv":         req.KEKIV,
 		"encrypted_keys": req.EncryptedKeys,
+	}
+	if len(req.Transports) > 0 {
+		body["transports"] = req.Transports
 	}
 	for name, value := range map[string]string{
 		"removal_verifier":         req.RemovalVerifier,

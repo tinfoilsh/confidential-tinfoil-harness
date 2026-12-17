@@ -1391,7 +1391,7 @@ func (s *Store) addBundle(kid string, bundle *controlplane.RegisterKeyBundle) {
 	}
 	stored, ok := s.Bundles[kid][bundle.CredentialID]
 	if !ok {
-		stored = controlplane.CurrentKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys, RegisteredAt: keyTimestamp(time.Now()), AuthenticatorAttachment: bundle.AuthenticatorAttachment}
+		stored = controlplane.CurrentKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys, RegisteredAt: keyTimestamp(time.Now()), AuthenticatorAttachment: bundle.AuthenticatorAttachment, Transports: bundle.Transports}
 		if bundle.AAGUID != undisclosedAAGUID {
 			stored.AAGUID = bundle.AAGUID
 		}
