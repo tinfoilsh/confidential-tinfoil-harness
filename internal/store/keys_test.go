@@ -137,7 +137,7 @@ func TestAddThenRemoveABundle(t *testing.T) {
 	if _, err := h.store.RegisterKey(ctx, h.p, h.key, "*", "passkey", "reg-1", &first); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, testBundle("BAUG"), "add-1"); err != nil {
+	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, testBundle("BAUG"), false, "add-1"); err != nil {
 		t.Fatalf("add bundle: %v", err)
 	}
 	if got := h.bundles(h.kid); !slices.Equal(got, []string{"AQID", "BAUG"}) {
@@ -150,7 +150,7 @@ func TestAddThenRemoveABundle(t *testing.T) {
 		t.Fatalf("bundles after remove = %v", got)
 	}
 	other := randomKey()
-	if err := h.store.AddKeyBundle(ctx, h.p, other, keyID(other), testBundle("BwgJ"), "add-2"); codeOf(err) != "KEY_MISMATCH" {
+	if err := h.store.AddKeyBundle(ctx, h.p, other, keyID(other), testBundle("BwgJ"), false, "add-2"); codeOf(err) != "KEY_MISMATCH" {
 		t.Fatalf("add under a key that is not the current one: %v, want KEY_MISMATCH", err)
 	}
 }
@@ -165,7 +165,7 @@ func TestABundleWhoseKeyDoesNotMatchItsIdIsRefusedBeforeTheControlPlane(t *testi
 	h.cp.Mu.Lock()
 	h.cp.CaptureHeaders = func(*http.Request) { calls++ }
 	h.cp.Mu.Unlock()
-	if err := h.store.AddKeyBundle(ctx, h.p, randomKey(), h.kid, testBundle("DQ4P"), "add-1"); codeOf(err) != "BAD_REQUEST" {
+	if err := h.store.AddKeyBundle(ctx, h.p, randomKey(), h.kid, testBundle("DQ4P"), false, "add-1"); codeOf(err) != "BAD_REQUEST" {
 		t.Fatalf("add with another key: %v, want BAD_REQUEST", err)
 	}
 	if err := h.store.RemoveKeyBundle(ctx, h.p, randomKey(), h.kid, "DQ4P", testRemovalSecret, "remove-1"); codeOf(err) != "BAD_REQUEST" {
@@ -173,7 +173,7 @@ func TestABundleWhoseKeyDoesNotMatchItsIdIsRefusedBeforeTheControlPlane(t *testi
 	}
 	upper := testBundle("EBES")
 	upper.KEKIV = strings.Repeat("A", bundleIVHexLen)
-	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, upper, "add-2"); codeOf(err) != "BAD_REQUEST" {
+	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, upper, false, "add-2"); codeOf(err) != "BAD_REQUEST" {
 		t.Fatalf("add a bundle outside the stored shape: %v, want BAD_REQUEST", err)
 	}
 	if calls != 0 || len(h.bundles(h.kid)) != 0 {
@@ -203,7 +203,7 @@ func TestMalformedBundleFieldsAreRefusedBeforeTheControlPlane(t *testing.T) {
 	} {
 		bundle := testBundle("AQID")
 		change(&bundle)
-		if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, bundle, "add-"+name); codeOf(err) != "BAD_REQUEST" {
+		if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, bundle, false, "add-"+name); codeOf(err) != "BAD_REQUEST" {
 			t.Errorf("add %s: %v, want BAD_REQUEST", name, err)
 		}
 	}

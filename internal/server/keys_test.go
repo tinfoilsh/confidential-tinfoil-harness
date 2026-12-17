@@ -224,10 +224,18 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; !reflect.DeepEqual(held, stored) {
 		t.Fatalf("bundle after the refusal = %+v, want it as stored, %+v", held, stored)
 	}
-	// Transports are those a bundle was made with: sending it again adds none.
+	// Only attach_verifier_only attaches a verifier to a stored bundle. Transports are those a
+	// bundle was made with: sending it again adds none.
 	claimed := testBundle("AQID")
 	claimed["removal_verifier"] = removalVerifier
 	claimed["transports"] = []string{"usb"}
+	if w := add(claimed, "add-plain-claim"); w.Code != http.StatusConflict {
+		t.Fatalf("the stored bundle with a verifier, without attach_verifier_only: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	claimed = testBundle("AQID")
+	claimed["removal_verifier"] = removalVerifier
+	claimed["transports"] = []string{"usb"}
+	claimed["attach_verifier_only"] = true
 	if w := add(claimed, "add-2"); w.Code != http.StatusOK {
 		t.Fatalf("the stored bundle with a verifier: HTTP %d: %s", w.Code, w.Body.String())
 	}
@@ -247,6 +255,7 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	// claimed one's secret removes the bundle.
 	reclaimed := testBundle("AQID")
 	reclaimed["removal_verifier"] = otherRemovalVerifier
+	reclaimed["attach_verifier_only"] = true
 	w = add(reclaimed, "add-4")
 	json.Unmarshal(w.Body.Bytes(), &refused)
 	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" {
@@ -258,5 +267,47 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 	}
 	if _, ok := currentKeyOf(t, h, "alice").Bundles["AQID"]; ok {
 		t.Fatal("the bundle is still there after a removal with its claimed verifier's secret")
+	}
+}
+
+// A verifier backfill only attaches a verifier to the stored bundle. Once
+// another device has removed the bundle, a backfill from a client that read
+// it before stores nothing and tells the client to stop, so a removed
+// passkey never comes back.
+func TestAVerifierBackfillAfterARemovalStoresNothing(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	if w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "passkey", "idempotency_key": "reg-1", "initial_bundle": testBundle("AQID")}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("register: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	backfill := func(verifier, nonce string) *httptest.ResponseRecorder {
+		bundle := testBundle("AQID")
+		bundle["removal_verifier"], bundle["attach_verifier_only"] = verifier, true
+		bundle["key"], bundle["key_id"], bundle["idempotency_key"] = keyBase64(key), keyIDOf(key), nonce
+		return postRoute(h, "/v1/keys/add-bundle", bundle, "alice")
+	}
+	if w := backfill(removalVerifier, "backfill-1"); w.Code != http.StatusOK {
+		t.Fatalf("the other device's backfill: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	removal := api.Object{"key": keyBase64(key), "key_id": keyIDOf(key), "credential_id": "AQID", "idempotency_key": "remove-1", "removal_secret": removalSecret}
+	if w := postRoute(h, "/v1/keys/remove-bundle", removal, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("remove: HTTP %d: %s", w.Code, w.Body.String())
+	}
+
+	w := backfill(otherRemovalVerifier, "backfill-2")
+	var refused struct {
+		Error api.Error `json:"error"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &refused)
+	if w.Code != http.StatusNotFound || refused.Error.Code != "BUNDLE_NOT_FOUND" || refused.Error.Action != api.ActionStop {
+		t.Fatalf("a backfill after the removal: HTTP %d: %s, want BUNDLE_NOT_FOUND with stop", w.Code, w.Body.String())
+	}
+	if bundles := currentKeyOf(t, h, "alice").Bundles; len(bundles) != 0 {
+		t.Fatalf("bundles after the backfill = %v, want the removed one still gone", bundles)
+	}
+	unverified := testBundle("AQID")
+	unverified["attach_verifier_only"] = true
+	unverified["key"], unverified["key_id"], unverified["idempotency_key"] = keyBase64(key), keyIDOf(key), "backfill-3"
+	if w := postRoute(h, "/v1/keys/add-bundle", unverified, "alice"); w.Code != http.StatusBadRequest {
+		t.Fatalf("a backfill without a verifier: HTTP %d: %s", w.Code, w.Body.String())
 	}
 }

@@ -212,8 +212,10 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 }
 
 // AddKeyBundle wraps the current key, named by keyID, under one more
-// passkey.
-func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.ContentKey, kid string, bundle KeyBundleInput, nonce string) error {
+// passkey. With attachVerifierOnly it only attaches the bundle's removal
+// verifier to the one stored, and never stores a bundle: one another
+// device removed stays removed.
+func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.ContentKey, kid string, bundle KeyBundleInput, attachVerifierOnly bool, nonce string) error {
 	defer clear(key[:])
 	if err := validateKeyID(kid); err != nil {
 		return err
@@ -223,6 +225,9 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 	}
 	if err := validateBundle(bundle); err != nil {
 		return err
+	}
+	if attachVerifierOnly && bundle.RemovalVerifier == "" {
+		return api.Err(400, "BAD_REQUEST", "attach_verifier_only needs removal_verifier")
 	}
 	if nonce == "" {
 		return api.Err(400, "BAD_REQUEST", "idempotency_key is required")
@@ -240,6 +245,7 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 		AAGUID:                  bundle.AAGUID,
 		AuthenticatorAttachment: bundle.AuthenticatorAttachment,
 		Transports:              bundle.Transports,
+		AttachVerifierOnly:      attachVerifierOnly,
 		IdempotencyKey:          nonce,
 	}
 	body, err := controlplane.AddBundleBody(req)

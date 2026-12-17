@@ -96,6 +96,8 @@ func FromControlplane(err error) *api.Error {
 		return api.Err(409, "REVISION_CONFLICT", "The stored row changed")
 	case controlplane.StatusBundleExists:
 		return api.Err(409, "BUNDLE_EXISTS", "The passkey has a different bundle, which is never replaced")
+	case controlplane.StatusBundleNotFound:
+		return api.Err(404, "BUNDLE_NOT_FOUND", "The passkey has no bundle to attach a verifier to")
 	case controlplane.StatusBundleProofFailed:
 		return api.Err(403, "BUNDLE_PROOF_FAILED", "Removing the bundle takes the removal secret of its passkey")
 	case controlplane.StatusMissingAttachment:

@@ -126,6 +126,9 @@ const (
 	// StatusBundleExists refuses a passkey bundle for a credential that has
 	// a different one under the key, which is never replaced.
 	StatusBundleExists = "BUNDLE_EXISTS"
+	// StatusBundleNotFound refuses to attach a removal verifier to a
+	// bundle the key no longer has.
+	StatusBundleNotFound = "BUNDLE_NOT_FOUND"
 	// StatusBundleProofFailed refuses to remove a passkey bundle without
 	// the removal secret its verifier checks.
 	StatusBundleProofFailed = "BUNDLE_PROOF_FAILED"
@@ -1295,8 +1298,11 @@ type AddBundleRequest struct {
 	AAGUID                  string
 	AuthenticatorAttachment string
 	Transports              []string
-	IdempotencyKey          string
-	OperationHash           string
+	// AttachVerifierOnly only attaches RemovalVerifier to the stored
+	// bundle, and never stores one.
+	AttachVerifierOnly bool
+	IdempotencyKey     string
+	OperationHash      string
 }
 
 // AddBundleBody marshals the body of an add-bundle request. Exposed so
@@ -1310,6 +1316,9 @@ func AddBundleBody(req AddBundleRequest) ([]byte, error) {
 	}
 	if len(req.Transports) > 0 {
 		body["transports"] = req.Transports
+	}
+	if req.AttachVerifierOnly {
+		body["attach_verifier_only"] = true
 	}
 	for name, value := range map[string]string{
 		"removal_verifier":         req.RemovalVerifier,
