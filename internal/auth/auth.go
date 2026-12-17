@@ -63,6 +63,9 @@ type Credential struct {
 	Key     Secret
 	Expires time.Time
 	Limit   api.RateLimit
+	// FreeKey is the client key that selected the network at admission.
+	// A reconnect can carry a different key while the run is still live.
+	FreeKey Secret
 	// firstParty marks a Tinfoil Chat access token, which only a subscriber
 	// holds and whose conversations are screened.
 	FirstParty bool
@@ -155,7 +158,7 @@ type Config struct {
 	Flags func(ctx context.Context, userID string) ([]string, error)
 	// FreeKeys trades the free key a chat app holds for the key the enclaves
 	// accept in its place, answering as key validation answers.
-	FreeKeys func(ctx context.Context, key string) (*http.Response, error)
+	FreeKeys func(ctx context.Context, userID, key string) (*http.Response, error)
 	// ForInference trades a chat token addressed to this service, which
 	// userID's client holds, for one addressed to inference.
 	ForInference func(ctx context.Context, userID, token string) (string, error)
@@ -177,7 +180,7 @@ type Authenticator struct {
 	flagsOnce    sync.Once
 	flags        *expirable.LRU[string, ChatFlags]
 	readFlags    func(ctx context.Context, userID string) ([]string, error)
-	tradeFreeKey func(ctx context.Context, key string) (*http.Response, error)
+	tradeFreeKey func(ctx context.Context, userID, key string) (*http.Response, error)
 	forInference func(ctx context.Context, userID, token string) (string, error)
 	tradedOnce   sync.Once
 	traded       *expirable.LRU[string, Credential]
@@ -194,7 +197,7 @@ func (a *Authenticator) tradedTokens() *expirable.LRU[string, Credential] {
 	return a.traded
 }
 
-func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, key string) (*http.Response, error), forInference func(ctx context.Context, userID, token string) (string, error)) (*Authenticator, error) {
+func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, userID, key string) (*http.Response, error), forInference func(ctx context.Context, userID, token string) (string, error)) (*Authenticator, error) {
 	if !strings.HasPrefix(issuer, "https://") {
 		return nil, errors.New("CLERK_ISSUER must be an HTTPS issuer URL")
 	}
@@ -390,7 +393,7 @@ func (a *Authenticator) validateIssuedKey(ctx context.Context, p *Principal) (Cr
 		if a.tradeFreeKey == nil {
 			return Credential{}, errFreeKeyUnknown
 		}
-		resp, err := a.tradeFreeKey(ctx, string(p.InferenceKey))
+		resp, err := a.tradeFreeKey(ctx, p.ID, string(p.InferenceKey))
 		if err != nil {
 			return Credential{}, err
 		}
@@ -427,6 +430,7 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 	if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &validated) == nil && validated.OK && (!traded || validated.Key != "") {
 		credential := Credential{Key: p.InferenceKey}
 		if traded {
+			credential.FreeKey = p.InferenceKey
 			credential.Key = validated.Key
 		}
 		if validated.RateLimit != nil {

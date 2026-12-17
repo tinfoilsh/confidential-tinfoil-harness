@@ -264,7 +264,7 @@ func (r *Run) release() {
 	r.input, r.turn, r.retryTarget, r.assembler, r.screening, r.profile = nil, nil, nil, nil, nil, nil
 	r.replacement = domain.ReplacedWidget{}
 	r.Principal = &auth.Principal{ID: r.Principal.ID, Org: r.Principal.Org, AnonymousID: r.Principal.AnonymousID, Anonymous: r.Principal.Anonymous}
-	r.credential.Key, r.access = "", nil
+	r.credential.Key, r.credential.FreeKey, r.access = "", "", nil
 }
 
 func (eng *Engine) authorizedRun(p *auth.Principal, key auth.ContentKey, id, runID string) (*Run, error) {

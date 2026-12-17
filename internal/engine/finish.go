@@ -42,6 +42,9 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.thoughts = nil
 	}
 	r.out.mu.Unlock()
+	if r.credential.FreeKey != "" && !r.out.modelAccepted {
+		eng.releaseFreeTurn(r, p.ID)
+	}
 	// A chat that makes committing the run panic fails the run, which ends
 	// as one that could not start, so the chat goes on.
 	committing := true
