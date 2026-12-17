@@ -207,7 +207,7 @@ func TestABundleIsNeverReplacedButTakesItsVerifier(t *testing.T) {
 		Error api.Error `json:"error"`
 	}
 	json.Unmarshal(w.Body.Bytes(), &refused)
-	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" {
+	if w.Code != http.StatusConflict || refused.Error.Code != "BUNDLE_EXISTS" || refused.Error.Action != api.ActionStop {
 		t.Fatalf("a different bundle for the credential: HTTP %d: %s", w.Code, w.Body.String())
 	}
 	if held := currentKeyOf(t, h, "alice").Bundles["AQID"]; held != stored {
