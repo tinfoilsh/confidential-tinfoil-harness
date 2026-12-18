@@ -567,7 +567,7 @@ func TestRunCommandRunsTheScriptInTheChatsSandbox(t *testing.T) {
 		"--ro-bind-try", "/nix/var/nix/profiles", "/nix/var/nix/profiles", "--ro-bind-try", "/tinfoil/models/nix", "/tinfoil/models/nix",
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1, "--chdir", "/workspace/chats/" + chat1,
+		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1, "--remount-ro", "/", "--chdir", "/workspace/chats/" + chat1,
 		"--", "/usr/bin/timeout", "-s", "KILL", "310", "/bin/bash", "-s",
 	}
 	if len(sandboxes) != 1 || !slices.Equal(sandboxes[0], want) {
