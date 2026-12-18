@@ -89,6 +89,7 @@ func TestFetchReencodesImagesAndStripsRedirectMetadata(t *testing.T) {
 func TestFetchPreservesGIFAnimationOnlyWhenRequested(t *testing.T) {
 	palette := color.Palette{color.Black, color.White}
 	first := image.NewPaletted(image.Rect(0, 0, 3, 2), palette)
+	first.SetColorIndex(0, 0, 1)
 	second := image.NewPaletted(image.Rect(1, 0, 3, 2), color.Palette{color.Transparent, color.White})
 	second.SetColorIndex(2, 1, 1)
 	animation := &gif.GIF{
@@ -113,6 +114,13 @@ func TestFetchPreservesGIFAnimationOnlyWhenRequested(t *testing.T) {
 	preview, err := png.Decode(bytes.NewReader(still.Bytes))
 	if err != nil || still.ContentType != "image/png" || preview.Bounds() != first.Bounds() {
 		t.Fatalf("still image: %s, %v", still.ContentType, err)
+	}
+	for y := range first.Bounds().Dy() {
+		for x := range first.Bounds().Dx() {
+			if color.NRGBAModel.Convert(preview.At(x, y)) != color.NRGBAModel.Convert(first.At(x, y)) {
+				t.Fatalf("still image differs from the first frame at (%d, %d)", x, y)
+			}
+		}
 	}
 	result, err := client.Fetch(t.Context(), testImageURL, true)
 	if err != nil {
