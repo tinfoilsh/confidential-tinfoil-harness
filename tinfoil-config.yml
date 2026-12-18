@@ -26,11 +26,27 @@ networks:
     egress: closed
   buckets-egress:
     egress: open
+  # The harness and the voice harness reach each other over one network, and
+  # the voice harness reaches the model router, and nothing else, over its own.
+  voice:
+    egress: closed
+  voice-egress:
+    egress: allowlist
+    allow:
+      - inference.tinfoil.sh
+
+# The key the voice harness ends its callers' sealed channels with, made as
+# the enclave boots and endorsed by its attestation, where a client reads it.
+attested-keys:
+  - id: voice-session
+    key: x25519
+    uid: 65532
+    gid: 65532
 
 containers:
   - name: harness
     image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-    networks: [upstream, storage]
+    networks: [upstream, storage, voice]
     env:
       - TINFOIL_CONTROLPLANE_URL: https://api.tinfoil.sh
       - CLERK_ISSUER: https://clerk.tinfoil.sh
@@ -57,6 +73,7 @@ containers:
       # does, that it runs a release of confidential-agent-sandbox, which
       # it checks against GitHub over the upstream network.
       - BUNKER_ENABLED: "true"
+      - VOICE_URL: "http://voice:8443"
     secrets:
       - USAGE_CONTEXT_SECRET
       # The control plane's service secret for its storage API, which the
@@ -143,3 +160,29 @@ containers:
           Many conversations will cross NONE of these lines. A mere mention, a refusal, or the user asking without the assistant helping does not count. Only flag clear matches.
     secrets:
       - TINFOIL_API_KEY
+
+  # Carries spoken conversations: it hears a caller, finds their turns and
+  # speaks the replies. It asks the harness for each reply and for the
+  # credential its own model calls carry. Reachable only from the harness,
+  # over the voice network. Each caller is served by a confined process of
+  # its own; all of them run as one user, since this image line cannot give
+  # a container the capabilities a user id per caller takes. No healthcheck,
+  # as for safeguards: while it is down the harness answers a voice
+  # connection as unavailable.
+  # The release workflow does not rewrite this digest; pin it by hand to a
+  # published voice-harness release.
+  - name: "voice"
+    image: "ghcr.io/tinfoilsh/voice-harness@sha256:d2852c3a98dabf260e5460920f403b4c8442b74e897d195f5418b6262838821f" # v0.0.21
+    restart: always
+    networks: [voice, voice-egress]
+    user: "65532:65532"
+    read_only: true
+    keys: [voice-session]
+    memory: "4g"
+    # A session takes about nine threads.
+    pids_limit: 2048
+    env:
+      - TINFOIL_ROUTER_ENCLAVE: inference.tinfoil.sh
+      - VOICE_RESPONDER_URL: "http://harness:8081/internal/voice/chat/completions"
+      - VOICE_CREDENTIAL_URL: "http://harness:8081/internal/voice/credential"
+      - VOICE_MAX_SESSIONS: "128"
