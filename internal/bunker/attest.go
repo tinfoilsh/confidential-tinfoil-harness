@@ -1,13 +1,16 @@
 package bunker
 
 import (
+	"cmp"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"time"
 
+	configendorsement "github.com/tinfoilsh/tinfoil-go/endorsement/config"
 	"github.com/tinfoilsh/tinfoil-go/verify"
 	"github.com/tinfoilsh/tinfoil-go/verify/document"
 	"golang.org/x/crypto/ssh"
@@ -59,13 +62,20 @@ type TinfoilVerifier struct{}
 var errUnverified = errors.New("bunker: the attestation established nothing")
 
 // Verify is the CLI's RelayEvidence for a pinned workload: the verifier
-// connection.Verification{Pin: pin}.Options builds, with no embedded
-// config, no additional registries and no register pins.
+// connection.Verification{Pin: pin, RegistryIDs: ...}.Options builds, with
+// no embedded config and no register pins. A Bunker's config is endorsed
+// by its user's private config registry, which the CLI enrolls from the
+// control plane; the harness accepts the registry the document names
+// (endorsingRegistry).
 func (TinfoilVerifier) Verify(doc, nonce []byte, pin verify.Pin) (*Attested, error) {
 	if pin == (verify.Pin{}) {
 		return nil, errors.New("bunker: v3 verification requires an expected workload")
 	}
-	v, err := verify.NewVerifier(nil, verify.Policy{})
+	registry, err := endorsingRegistry(doc, nonce)
+	if err != nil {
+		return nil, fmt.Errorf("bunker: read the attestation's config registry: %w", err)
+	}
+	v, err := verify.NewVerifier(verify.Registries{IDs: []string{registry}}, verify.Policy{})
 	if err != nil {
 		return nil, fmt.Errorf("bunker: build the attestation verifier: %w", err)
 	}
@@ -82,6 +92,36 @@ func (TinfoilVerifier) Verify(doc, nonce []byte, pin verify.Pin) (*Attested, err
 		return nil, err
 	}
 	return &Attested{HostKey: key, Expires: facts.FreshnessExpiresAt()}, nil
+}
+
+// endorsingRegistry is the config registry that doc says endorses its
+// config. Nothing is verified here, and which registry it is carries no
+// trust: the verifier still requires the registry's certificate to chain to
+// Tinfoil's registry root and its endorsement to be of the pinned config,
+// whose digest the hardware measured and whose content resolveWorkload
+// checked against the release.
+func endorsingRegistry(doc, nonce []byte) (string, error) {
+	parsed, err := document.Parse(doc, nonce)
+	if err != nil {
+		return "", err
+	}
+	endorsement, err := parsed.ConfigEndorsement()
+	if err != nil {
+		return "", err
+	}
+	var bundle struct {
+		Envelope struct {
+			Payload []byte `json:"payload"`
+		} `json:"dsseEnvelope"`
+	}
+	if err := json.Unmarshal(endorsement.Bundle, &bundle); err != nil {
+		return "", err
+	}
+	statement, err := configendorsement.ParseStatement(bundle.Envelope.Payload)
+	if err != nil {
+		return "", err
+	}
+	return cmp.Or(statement.Predicate.RegistryID, verify.PublicRegistryID), nil
 }
 
 // Evidence is what a verified attestation endorses (the CLI's

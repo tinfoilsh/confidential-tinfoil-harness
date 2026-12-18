@@ -21,19 +21,17 @@ const maxDrained = 8 << 20
 // after the SSH connection is lost.
 const sandboxGrace = 10 * time.Second
 
-// bwrapPath is where the Bunker image's Nix toolchain pack provides
-// bubblewrap. workspace-prepare links the pack's default profile at
-// /nix/var/nix/profiles/default before sshd starts; only login shells put
-// its bin directory on PATH (/etc/profile.d/nix.sh), and an SSH exec session
-// is not one, so the wrapper names it by path and falls back to PATH.
+// bwrapPaths are where the Bunker image's Nix toolchain pack may hold
+// bubblewrap, as shell patterns. workspace-prepare links the pack's default
+// profile at /nix/var/nix/profiles/default before sshd starts; only login
+// shells put its bin directory on PATH (/etc/profile.d/nix.sh), and an SSH
+// exec session is not one. Release v0.1.61's pack has bubblewrap in its
+// store only, as a dependency of its tools, and not in the profile, so the
+// wrapper looks in the profile, then the store, then PATH.
 //
-// Assumed, not yet checked against a real pack: that the profile's bin holds
-// bwrap under that name, and that the VM's kernel lets an unprivileged user
-// create user namespaces, without which bubblewrap cannot run at all. Either
-// one wrong fails closed: the wrapper finds no bubblewrap, or bubblewrap
-// refuses to start, and every command fails rather than running outside the
-// sandbox.
-const bwrapPath = "/nix/var/nix/profiles/default/bin/bwrap"
+// Finding none fails closed: every command fails rather than running
+// outside the sandbox.
+const bwrapPaths = "/nix/var/nix/profiles/default/bin/bwrap /nix/store/*-bubblewrap-*/bin/bwrap"
 
 // sandboxPath is PATH within the sandbox, which starts with an empty
 // environment: the pack's tools first, then the image's.
@@ -58,7 +56,8 @@ var sandboxRoot = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", 
 // holding only sandboxRoot, read-only, a fresh /proc and /dev, empty tmpfs
 // /tmp, /var (with /var/tmp), /run and /home, and the chat's own directory,
 // the only place it writes that outlives it, unless writable is false,
-// which binds it read-only. HOME is the sandbox's /tmp, so programs'
+// which binds it read-only. The root itself is remounted read-only, so the
+// paths between, such as /workspace, take no files either. HOME is the sandbox's /tmp, so programs'
 // dotfiles do not land among the chat's files. The command after "--" ends
 // the script, read from stdin, at timeout.
 func SandboxArgs(chatID string, timeout time.Duration, writable bool) ([]string, error) {
@@ -84,13 +83,13 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool) ([]string,
 	return append(args,
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		bind, dir, dir, "--chdir", dir,
+		bind, dir, dir, "--remount-ro", "/", "--chdir", dir,
 		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-s",
 	), nil
 }
 
 // sandboxCommand is the command line an SSH exec session runs for a command
-// in the chat's sandbox: bubblewrap found as bwrapPath says, then exec'd
+// in the chat's sandbox: bubblewrap found as bwrapPaths says, then exec'd
 // with SandboxArgs, so that a signal the session sends reaches it and the
 // sandbox dies with it, ending the script at CommandTimeout and
 // sandboxGrace. The script is never on it; it goes on stdin.
@@ -104,7 +103,7 @@ func sandboxCommand(chatID string, writable bool) (string, error) {
 
 // sandboxPrelude finds bubblewrap, or ends the session with 127 as a shell
 // does for a missing command.
-const sandboxPrelude = `b=` + bwrapPath + `; [ -x "$b" ] || b=$(command -v bwrap) || { echo "bunker: bubblewrap is not installed" >&2; exit 127; }; `
+const sandboxPrelude = `b=; for c in ` + bwrapPaths + `; do [ -x "$c" ] && { b=$c; break; }; done; [ -n "$b" ] || b=$(command -v bwrap) || { echo "bunker: bubblewrap is not installed" >&2; exit 127; }; `
 
 // shellQuote quotes each word for a POSIX shell, in single quotes.
 func shellQuote(words ...string) string {
