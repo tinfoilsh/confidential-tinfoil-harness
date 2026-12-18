@@ -16,10 +16,12 @@ import (
 // its attestation. It stops and decommissions Bunkers itself.
 const ChatBunkerPath = "/api/sync/bunker/chat"
 
-// HeaderChatToken carries, on every chat Bunker call, the chat token the
+// HeaderChatToken carries, on a chat Bunker call, the chat token the
 // user's request or run holds, expired or not, which proves the user is
-// behind the call as the body of a chat token renewal does. The control
-// plane names it contract.HeldChatTokenHeader.
+// behind the call as the body of a chat token renewal does. Ensure, renew
+// and attestation need it; status goes without it when the caller holds
+// none, so an account without chat access still learns whether it has a
+// Bunker. The control plane names it contract.HeldChatTokenHeader.
 const HeaderChatToken = "X-Chat-Token"
 
 // StatusOwnerKeyMismatch refuses to ensure a chat account's Bunker under
@@ -39,8 +41,10 @@ type ChatBunker struct {
 	ID string `json:"id"`
 	// Status is starting, running, stopping, stopped or failed.
 	Status string `json:"status"`
-	// Domain is the host the harness opens SSH to.
-	Domain string `json:"domain"`
+	// Domain is the host the harness opens SSH to, on SSHPort, the port
+	// the Bunker's deployment publishes; 0 while it has none.
+	Domain  string `json:"domain"`
+	SSHPort int    `json:"ssh_port"`
 	// InstanceID is the instance the Bunker's launch measured, which its
 	// attested configuration must name.
 	InstanceID string `json:"instance_id"`
@@ -79,7 +83,7 @@ func (c *Client) EnsureChatBunker(ctx context.Context, caller Caller, chatToken 
 }
 
 // ChatBunkerStatus reports the caller's chat account's Bunker; a 404 Error
-// when it has none.
+// when it has none. chatToken may be empty.
 func (c *Client) ChatBunkerStatus(ctx context.Context, caller Caller, chatToken string) (*ChatBunker, error) {
 	var out ChatBunker
 	if err := c.chatBunkerCall(ctx, http.MethodGet, "/status", nil, nil, caller, chatToken, &out); err != nil {
@@ -134,7 +138,7 @@ func (c *Client) chatBunkerRequest(ctx context.Context, method, sub string, quer
 	if caller.UserID == "" {
 		return nil, fmt.Errorf("controlplane: clerk user id is required")
 	}
-	if chatToken == "" {
+	if chatToken == "" && sub != "/status" {
 		return nil, fmt.Errorf("controlplane: a chat Bunker call needs the user's chat token")
 	}
 	target := c.baseURL + ChatBunkerPath + sub
@@ -153,7 +157,9 @@ func (c *Client) chatBunkerRequest(ctx context.Context, method, sub string, quer
 		req.Header.Set(HeaderContentType, "application/json")
 	}
 	c.addAuth(req, caller)
-	req.Header.Set(HeaderChatToken, chatToken)
+	if chatToken != "" {
+		req.Header.Set(HeaderChatToken, chatToken)
+	}
 	return req, nil
 }
 

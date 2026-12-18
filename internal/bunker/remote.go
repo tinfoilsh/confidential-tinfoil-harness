@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -49,8 +50,6 @@ const (
 	defaultStartWait     = 40 * time.Second
 	defaultPoll          = 2 * time.Second
 	defaultReconnectWait = time.Minute
-	// sshPort is where a Bunker without a Perimeter serves SSH.
-	sshPort = "22"
 )
 
 // Remote is the bunker.Client that reaches real Bunkers: through the
@@ -180,11 +179,11 @@ func (r *Remote) Renew(ctx context.Context, caller Caller) error {
 }
 
 func (r *Remote) Exists(ctx context.Context, caller Caller) (bool, error) {
-	token, err := chatToken(ctx, caller)
-	if err != nil {
-		return false, err
-	}
-	_, err = r.cfg.Controlplane.ChatBunkerStatus(ctx, caller.Account, token)
+	// An account without chat access may still have a Bunker, and its
+	// deletes must find it, so the status goes without a token the caller
+	// does not hold.
+	token, _ := chatToken(ctx, caller)
+	_, err := r.cfg.Controlplane.ChatBunkerStatus(ctx, caller.Account, token)
 	if refused := (*controlplane.Error)(nil); errors.As(err, &refused) && refused.StatusCode == http.StatusNotFound {
 		return false, nil
 	}
@@ -215,7 +214,10 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 		return nil, err
 	}
 	verified := Attestation{ConfigDigest: digest, VerifiedAt: r.now().UTC()}
-	conn, err := r.open(ctx, net.JoinHostPort(b.Domain, sshPort), attested.HostKey, keys)
+	// The port, like the domain, is the untrusted control plane's routing:
+	// whatever answers there must sign in with the host key the
+	// attestation named, or the connection is refused.
+	conn, err := r.open(ctx, net.JoinHostPort(b.Domain, strconv.Itoa(b.SSHPort)), attested.HostKey, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -227,8 +229,11 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 	return &sshSession{conn: conn, attestation: verified}, nil
 }
 
-// waitRunning ensures the Bunker and waits for it to run, until StartWait
-// passes or ctx is about to end, then answers ErrStarting.
+// waitRunning ensures the Bunker and waits for it to run with its SSH port
+// published, until StartWait passes or ctx is about to end, then answers
+// ErrStarting. A running Bunker reported without a port is one whose
+// deployment has not settled, and is waited for as a starting one; a port
+// no TCP port can be is refused.
 func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, ensure controlplane.EnsureChatBunkerRequest) (*controlplane.ChatBunker, error) {
 	deadline := r.now().Add(r.cfg.StartWait)
 	if d, ok := ctx.Deadline(); ok && d.Add(-time.Second).Before(deadline) {
@@ -243,10 +248,12 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 		if err != nil {
 			return nil, err
 		}
-		switch status {
-		case StatusRunning:
+		switch {
+		case status == StatusRunning && b.SSHPort > 0 && b.SSHPort <= 65535:
 			return b, nil
-		case StatusFailed:
+		case status == StatusRunning && b.SSHPort != 0:
+			return nil, unavailable(fmt.Errorf("bunker: the control plane reported SSH port %d", b.SSHPort))
+		case status == StatusFailed:
 			return nil, unavailable(errors.New("bunker: the Bunker failed to start"))
 		}
 		if !r.now().Add(r.cfg.Poll).Before(deadline) {

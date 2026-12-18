@@ -1,6 +1,7 @@
 package cpstub
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -14,6 +15,8 @@ import (
 // ChatBunker is a chat account's Bunker as the stub keeps it.
 type ChatBunker struct {
 	ID, Status, Domain, InstanceID string
+	// SSHPort is the port its deployment publishes SSH on; 0 reports none.
+	SSHPort int
 	// OwnerPublicKey is the key the Bunker was created with, which every
 	// later ensure must name; SealedKeys and KeyID are what the ensure that
 	// created it sent.
@@ -42,8 +45,10 @@ type ChatBunkers struct {
 	Mu sync.Mutex
 	// Bunkers by chat account: the user's id, or the workspace's account.
 	Bunkers map[string]*ChatBunker
-	// Domain is the host a created Bunker reports.
-	Domain string
+	// Domain is the host a created Bunker reports, and SSHPort its SSH
+	// port, defaultSSHPort when zero.
+	Domain  string
+	SSHPort int
 	// StartAs is the status a created or started Bunker reports; empty is
 	// running. A test moves it on with Bunkers[account].Status.
 	StartAs string
@@ -59,21 +64,26 @@ type ChatBunkers struct {
 	Fail int
 }
 
+// defaultSSHPort is the SSH port a created Bunker reports unless a test
+// names one: not 22, as a real Bunker's published port is not.
+const defaultSSHPort = 30022
+
 var chatBunkerNonce = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // maxSealedKeys bounds the sealed keys an ensure sends.
 const maxSealedKeys = 16 << 10
 
 func (s *Store) registerChatBunkerRoutes() {
-	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/ensure", s.chatBunker(s.handleEnsureChatBunker))
-	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/status", s.chatBunker(s.handleChatBunkerStatus))
-	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/renew", s.chatBunker(s.handleRenewChatBunker))
-	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/attestation", s.chatBunker(s.handleChatBunkerAttestation))
+	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/ensure", s.chatBunker(true, s.handleEnsureChatBunker))
+	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/status", s.chatBunker(false, s.handleChatBunkerStatus))
+	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/renew", s.chatBunker(true, s.handleRenewChatBunker))
+	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/attestation", s.chatBunker(true, s.handleChatBunkerAttestation))
 }
 
-// chatBunker refuses a call without the held chat token, or with one Token
-// refuses, and answers Fail when set, before serving it.
-func (s *Store) chatBunker(serve func(w http.ResponseWriter, r *http.Request, cb *ChatBunkers)) http.HandlerFunc {
+// chatBunker refuses a call with a held chat token Token refuses, or
+// without one when the route needs one, as every route but status does,
+// and answers Fail when set, before serving it.
+func (s *Store) chatBunker(needsToken bool, serve func(w http.ResponseWriter, r *http.Request, cb *ChatBunkers)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cb := s.ChatBunkers
 		token := r.Header.Get(controlplane.HeaderChatToken)
@@ -82,7 +92,7 @@ func (s *Store) chatBunker(serve func(w http.ResponseWriter, r *http.Request, cb
 		check, fail := cb.Token, cb.Fail
 		cb.Mu.Unlock()
 		switch {
-		case user == "" || token == "" || check != nil && !check(user, org, token):
+		case user == "" || token == "" && needsToken || token != "" && check != nil && !check(user, org, token):
 			chatBunkerError(w, http.StatusUnauthorized, "", "the held chat token is required")
 		case fail != 0:
 			chatBunkerError(w, fail, "", "the chat Bunker call failed")
@@ -101,7 +111,7 @@ func chatBunkerError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func chatBunkerView(b *ChatBunker) controlplane.ChatBunker {
-	return controlplane.ChatBunker{ID: b.ID, Status: b.Status, Domain: b.Domain, InstanceID: b.InstanceID, LeaseExpiresAt: b.LeaseExpiresAt, SealedKeys: b.SealedKeys}
+	return controlplane.ChatBunker{ID: b.ID, Status: b.Status, Domain: b.Domain, SSHPort: b.SSHPort, InstanceID: b.InstanceID, LeaseExpiresAt: b.LeaseExpiresAt, SealedKeys: b.SealedKeys}
 }
 
 func (cb *ChatBunkers) renew(b *ChatBunker) {
@@ -131,7 +141,7 @@ func (s *Store) handleEnsureChatBunker(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	if b == nil {
-		b = &ChatBunker{ID: uuid.NewString(), Status: "stopped", Domain: cb.Domain, InstanceID: uuid.NewString(), OwnerPublicKey: in.OwnerPublicKey, SealedKeys: in.SealedKeys, KeyID: in.KeyID}
+		b = &ChatBunker{ID: uuid.NewString(), Status: "stopped", Domain: cb.Domain, SSHPort: cmp.Or(cb.SSHPort, defaultSSHPort), InstanceID: uuid.NewString(), OwnerPublicKey: in.OwnerPublicKey, SealedKeys: in.SealedKeys, KeyID: in.KeyID}
 		cb.Bunkers[account] = b
 	}
 	if b.TornDown {

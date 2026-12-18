@@ -704,7 +704,7 @@ func TestConnectMapsTheBunkersState(t *testing.T) {
 	}
 
 	r = newRig(t, nil)
-	r.cp.ChatBunkers.StartAs = "starting"
+	r.cp.ChatBunkers.StartAs, r.cp.ChatBunkers.SSHPort = "starting", 2222
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		r.cp.ChatBunkers.Mu.Lock()
@@ -714,8 +714,22 @@ func TestConnectMapsTheBunkersState(t *testing.T) {
 		r.cp.ChatBunkers.Mu.Unlock()
 	}()
 	r.connect(context.Background())
-	if r.dialed[0] != "bunker.test:22" {
+	if r.dialed[0] != "bunker.test:2222" {
 		t.Fatalf("dialed %q", r.dialed[0])
+	}
+
+	// A running Bunker without a published SSH port is waited for as a
+	// starting one, and never dialed on another port; one reported on a
+	// port no TCP port can be is refused.
+	for port, want := range map[int]string{0: "BUNKER_STARTING", 70000: "BUNKER_UNAVAILABLE", -1: "BUNKER_UNAVAILABLE"} {
+		r = newRig(t, func(c *Config) { c.StartWait = 200 * time.Millisecond })
+		r.remote.Ensure(context.Background(), r.caller, r.keys, testSealed)
+		r.cp.ChatBunkers.Mu.Lock()
+		r.cp.ChatBunkers.Bunkers[r.caller.AccountID()].SSHPort = port
+		r.cp.ChatBunkers.Mu.Unlock()
+		if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != want || len(r.dialed) != 0 {
+			t.Fatalf("port %d: %v, dialed %v", port, err, r.dialed)
+		}
 	}
 
 	r = newRig(t, nil)
@@ -740,6 +754,25 @@ func TestConnectMapsTheBunkersState(t *testing.T) {
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, nil, testSealed); err == nil {
 		t.Fatalf("no keys: %v", err)
+	}
+}
+
+// Whether an account has a Bunker is asked without a chat token when the
+// caller holds none, so an account without chat access can still delete
+// its chats; reaching the Bunker still needs one.
+func TestExistsNeedsNoChatToken(t *testing.T) {
+	r := newRig(t, nil)
+	tokenless := r.caller
+	tokenless.ChatToken = nil
+	if exists, err := r.remote.Exists(context.Background(), tokenless); err != nil || exists {
+		t.Fatalf("an account without a Bunker: %v, %v", exists, err)
+	}
+	r.connect(context.Background())
+	if exists, err := r.remote.Exists(context.Background(), tokenless); err != nil || !exists {
+		t.Fatalf("an account with a Bunker: %v, %v", exists, err)
+	}
+	if _, err := r.remote.Connect(context.Background(), tokenless, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("connect without a chat token: %v", err)
 	}
 }
 

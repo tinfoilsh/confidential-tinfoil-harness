@@ -361,6 +361,48 @@ func TestTheFirstEnsuredBunkerKeysAreTheOnesEveryDeviceGets(t *testing.T) {
 	}
 }
 
+// An account without chat access, whose requests carry no chat token,
+// still learns whether it has a Bunker and its keys, and deletes a chat
+// when it has none; reaching the Bunker still needs the token.
+func TestACallerWithoutAChatTokenLearnsWhetherItHasABunker(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	useControlplaneBunker(t, h)
+	tokenless := func(path string, in api.Object) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", path, bytes.NewReader(api.Raw(in)))
+		r.RemoteAddr = "192.0.2.1:1234"
+		signIn(r, "alice")
+		r.Header.Del(auth.InferenceKeyHeader)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w
+	}
+	keys := testBunkerKeys(12)
+	if w := tokenless("/v1/bunker/keys/current", api.Object{"key": keyBase64(key)}); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"bunkerKeys":null`) {
+		t.Fatalf("keys without a Bunker: HTTP %d %s", w.Code, w.Body.String())
+	}
+	id := chatIDs(1)[0]
+	storedThread(rows, "alice", id)
+	if w := tokenless("/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "bunkerKeys": bunkerKeysOf(keys)}); w.Code != http.StatusOK || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 0 {
+		t.Fatalf("a delete without a Bunker: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if chatBunkerOf(rows.cp, "alice") != nil {
+		t.Fatal("a delete created a Bunker")
+	}
+	if w := tokenless("/v1/bunker/ensure", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}); w.Code == http.StatusOK {
+		t.Fatalf("ensure without a chat token: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := postRoute(h, "/v1/bunker/ensure", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("ensure: HTTP %d %s", w.Code, w.Body.String())
+	}
+	w := tokenless("/v1/bunker/keys/current", api.Object{"key": keyBase64(key)})
+	var sent api.BunkerKeysRequest
+	json.Unmarshal(w.Body.Bytes(), &sent)
+	if got, _ := bunker.FromRequest(&sent); w.Code != http.StatusOK || !got.Equal(&keys) {
+		t.Fatalf("keys of a Bunker without a chat token: HTTP %d %s", w.Code, w.Body.String())
+	}
+}
+
 // The keys keys/current answers are cleared once the answer is written.
 func TestAnsweredBunkerKeysAreClearedOnceWritten(t *testing.T) {
 	h, _, key := testChatHarness(t, nil)
