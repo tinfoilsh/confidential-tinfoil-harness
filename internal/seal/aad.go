@@ -98,6 +98,9 @@ func CanonicalPayloadAAD(a AAD) ([]byte, error) {
 	if a.Scope == ScopeProfile && a.ID != ProfileSingletonID {
 		return nil, ErrAADInvalid
 	}
+	if a.Scope == ScopeBunker && a.ID != BunkerKeysID {
+		return nil, ErrAADInvalid
+	}
 	if a.ID == "" {
 		return nil, ErrAADInvalid
 	}
@@ -130,6 +133,9 @@ func CanonicalDEKWrapAAD(a AAD) ([]byte, error) {
 		return nil, ErrAADInvalid
 	}
 	if a.Scope == ScopeProfile && a.ID != ProfileSingletonID {
+		return nil, ErrAADInvalid
+	}
+	if a.Scope == ScopeBunker && a.ID != BunkerKeysID {
 		return nil, ErrAADInvalid
 	}
 	if a.ID == "" {

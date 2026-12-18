@@ -333,15 +333,21 @@ func (r *Remote) open(ctx context.Context, addr string, hostKey ssh.PublicKey, k
 			return nil, unavailable(errWrongWorkspaceKey)
 		case err == nil && locked:
 			err = r.cfg.Unlocker.Unlock(ctx, conn, &keys.Workspace)
-			conn.Close()
-			if err != nil && !errors.Is(err, ErrConnectionLost) {
+			if err == nil {
+				conn.Close()
+				unlocked = true
+				continue
+			}
+			if !errors.Is(err, ErrConnectionLost) {
+				conn.Close()
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 				return nil, unavailable(err)
 			}
-			unlocked, err = true, nil
-			continue
+			// A dropped connection may be the unlock switching to the
+			// full system or the unlock never having run; the next
+			// sign-in finds which, and unlocks again if it did not.
 		case err == nil:
 			if ready, err = r.cfg.Unlocker.Ready(ctx, conn); err == nil && ready {
 				return conn, nil

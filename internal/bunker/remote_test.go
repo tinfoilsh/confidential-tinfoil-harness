@@ -356,6 +356,15 @@ func TestConnectUnlocksALockedWorkspaceAndSignsInAgain(t *testing.T) {
 		t.Fatalf("%d handshakes through a Bunker not yet ready, want 3", r.fake.count())
 	}
 
+	// An unlock whose connection drops before it ran is tried again, not
+	// taken for a workspace the key does not open.
+	r = newRig(t, nil)
+	r.fake.locked, r.fake.dropUnlocks = true, 1
+	r.connect(context.Background())
+	if locked, _ := r.fake.state(); locked {
+		t.Fatal("an unlock cut off before it ran was not tried again")
+	}
+
 	// A workspace formatted under that key opens with it again.
 	r = newRig(t, nil)
 	r.fake.locked, r.fake.volume = true, append([]byte(nil), r.keys.Workspace[:]...)

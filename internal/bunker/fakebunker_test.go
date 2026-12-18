@@ -51,6 +51,9 @@ type fakeBunker struct {
 	// dropBeforeStatus has an unlock drop its connection before sending
 	// the command's exit status, as a real Bunker may.
 	dropBeforeStatus bool
+	// dropUnlocks is how many unlocks drop their connection before they
+	// unlock anything, as a connection lost on the way may.
+	dropUnlocks int
 	// notReady is how many readiness checks of an unlocked Bunker answer
 	// not ready yet, as while workspace-prepare and systemd start.
 	notReady int
@@ -337,6 +340,12 @@ func (f *fakeBunker) run(ch ssh.Channel, cmd *exec.Cmd, dir string, signals <-ch
 func (f *fakeBunker) unlock(conn ssh.Conn, ch ssh.Channel) {
 	key, _ := io.ReadAll(ch)
 	f.mu.Lock()
+	if f.dropUnlocks > 0 {
+		f.dropUnlocks--
+		f.mu.Unlock()
+		f.dropAll()
+		return
+	}
 	switch {
 	case !f.locked:
 	case len(key) != 32:

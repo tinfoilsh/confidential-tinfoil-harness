@@ -116,13 +116,11 @@ func (c *Client) ChatBunkerAttestation(ctx context.Context, caller Caller, chatT
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAttestationBytes+1))
 	if resp.StatusCode/100 != 2 {
-		if len(raw) > maxChatBunkerResponseBytes {
-			raw = raw[:maxChatBunkerResponseBytes]
-		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxChatBunkerResponseBytes))
 		return nil, parseError(resp.StatusCode, raw)
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAttestationBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("controlplane: read %s/attestation: %w", ChatBunkerPath, err)
 	}

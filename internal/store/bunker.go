@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -37,14 +38,20 @@ func (s *Store) SealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bun
 }
 
 // OpenBunkerKeys opens the sealed keys the account's Bunker keeps. Keys
-// sealed under another content key, or for another account, are refused
-// as a row sealed so is (KEY_MISMATCH). The caller zeroes the keys.
+// sealed under another content key are refused as a row sealed so is
+// (KEY_MISMATCH), and keys that otherwise do not open as unreadable. The
+// caller zeroes the keys.
 func (s *Store) OpenBunkerKeys(p *auth.Principal, key auth.ContentKey, sealed []byte) (*bunker.Keys, error) {
 	defer clear(key[:])
 	kid := keyID(key)
 	opened, err := seal.DecryptV2(sealed, []seal.Key{{Bytes: key[:], KeyIDHex: kid}}, seal.AAD{Scope: seal.ScopeBunker, ID: seal.BunkerKeysID, ClerkUserID: p.Account()})
+	if errors.Is(err, seal.ErrNoMatchingKey) {
+		e := api.Err(409, "KEY_MISMATCH", "The Bunker keys are sealed under another content key")
+		e.KeyID = opened.KeyIDHex
+		return nil, e
+	}
 	if err != nil {
-		return nil, api.Err(409, "KEY_MISMATCH", "The Bunker keys are sealed under another content key")
+		return nil, errBunkerKeysUnsupported
 	}
 	defer seal.Zero(opened.Plaintext)
 	return readBunkerKeys(opened.Plaintext)
