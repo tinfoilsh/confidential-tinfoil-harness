@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
 	"math/rand/v2"
 	"os"
@@ -113,6 +114,27 @@ func TestAMemoryBombEndsAtTheLimit(t *testing.T) {
 	_, took, state := converted(t, convert.ModeCopies, converttest.ExtentsBomb(4096))
 	if held := state.SysUsage().(*syscall.Rusage).Maxrss << 10; state.Success() || held >= 2*hardMemoryBytes {
 		t.Fatalf("a memory bomb: %v after %v, holding %d MiB", state, took, held>>20)
+	}
+}
+
+func TestRemoteGIFLimitsFramesAndCompositedPixels(t *testing.T) {
+	frame := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.White, color.Black})
+	for _, tc := range []struct{ side, count int }{
+		{1, maxGIFFrames + 1},
+		{4000, maxGIFPixels/(4000*4000) + 1},
+	} {
+		animation := &gif.GIF{Config: image.Config{Width: tc.side, Height: tc.side}}
+		for range tc.count {
+			animation.Image = append(animation.Image, frame)
+			animation.Delay = append(animation.Delay, 5)
+		}
+		var input bytes.Buffer
+		if err := gif.EncodeAll(&input, animation); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remoteGIF(input.Bytes()); err == nil {
+			t.Errorf("accepted %d frames on a %dx%d canvas", tc.count, tc.side, tc.side)
+		}
 	}
 }
 

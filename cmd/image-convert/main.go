@@ -42,10 +42,11 @@ var modes = map[string]struct {
 	maxInput int
 	convert  func([]byte) ([]byte, error)
 }{
-	convert.ModeSize:   {convert.MaxImageBytes, size},
-	convert.ModeCopies: {convert.MaxImageBytes, copies},
-	convert.ModeTiles:  {convert.MaxImageBytes, tiles},
-	convert.ModeRemote: {convert.MaxRemoteBytes, remote},
+	convert.ModeSize:      {convert.MaxImageBytes, size},
+	convert.ModeCopies:    {convert.MaxImageBytes, copies},
+	convert.ModeTiles:     {convert.MaxImageBytes, tiles},
+	convert.ModeRemote:    {convert.MaxRemoteBytes, remote},
+	convert.ModeRemoteGIF: {convert.MaxRemoteBytes, remoteGIF},
 }
 
 func main() {

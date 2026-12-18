@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -89,10 +90,11 @@ const (
 // read from its header; the copies an upload keeps of an image; the images
 // models read of one; and a fetched image as an upright PNG.
 const (
-	ModeSize   = "size"
-	ModeCopies = "copies"
-	ModeTiles  = "tiles"
-	ModeRemote = "remote"
+	ModeSize      = "size"
+	ModeCopies    = "copies"
+	ModeTiles     = "tiles"
+	ModeRemote    = "remote"
+	ModeRemoteGIF = "remote-gif"
 )
 
 // Program is the converter's file name, beside the harness's executable.
@@ -238,13 +240,21 @@ func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
 
 // Remote converts a fetched image to an upright PNG.
 func Remote(ctx context.Context, img []byte) ([]byte, error) {
+	return remote(ctx, img, ModeRemote, png.DecodeConfig)
+}
+
+func RemoteGIF(ctx context.Context, img []byte) ([]byte, error) {
+	return remote(ctx, img, ModeRemoteGIF, gif.DecodeConfig)
+}
+
+func remote(ctx context.Context, img []byte, mode string, config func(io.Reader) (image.Config, error)) ([]byte, error) {
 	wait, stop := context.WithTimeout(ctx, remoteWait)
 	defer stop()
-	out, err := runIn(ctx, wait, ModeRemote, img, MaxRemoteBytes, remoteConverters, converters)
+	out, err := runIn(ctx, wait, mode, img, MaxRemoteBytes, remoteConverters, converters)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(out))
+	cfg, err := config(bytes.NewReader(out))
 	if err != nil || !within(cfg, MaxRemoteSide, MaxRemotePixels) {
 		return nil, ErrUnconvertible
 	}

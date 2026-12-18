@@ -1935,12 +1935,12 @@ paths:
       operationId: remoteImage
       summary: Load a public image inside the enclave
       tags: [metadata]
-      description: Fetches an HTTPS image without caller headers or cookies and returns a PNG copy. Private destinations, nonstandard ports, excessive redirects, oversized downloads and images over the pixel limit are refused. Animation is reduced to its first frame. Clients never fall back to downloading the URL directly. A caller loads a bounded number of images at once. An image past them, or one that finds every converter for fetched images busy, waits briefly, then is told to retry with UPSTREAM_REFUSED and Retry-After. A request whose body does not arrive within seconds ends with REQUEST_TIMEOUT.
+      description: Fetches an HTTPS image without caller headers or cookies and returns a PNG copy by default. With animated set, GIF sources return a re-encoded GIF preserving animation. Private destinations, nonstandard ports, excessive redirects, oversized downloads and images over the pixel or frame limits are refused. Clients never fall back to downloading the URL directly. A caller loads a bounded number of images at once. An image past them, or one that finds every converter for fetched images busy, waits briefly, then is told to retry with UPSTREAM_REFUSED and Retry-After. A request whose body does not arrive within seconds ends with REQUEST_TIMEOUT.
       requestBody:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/PageRequest"}
+            schema: {$ref: "#/components/schemas/RemoteImageRequest"}
       responses:
         "200":
           description: Image bytes for local display.
@@ -2145,12 +2145,23 @@ components:
       properties:
         url: {type: string}
 
+    RemoteImageRequest:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string}
+        animated: {type: boolean, description: "Accept GIF animation. Omit for a PNG of the first frame."}
+
     RemoteImage:
       type: object
       required: [image_bytes, image_content_type]
       properties:
-        image_bytes: {type: string, description: "Base64-encoded PNG, no more than 8 MiB before base64 encoding."}
-        image_content_type: {type: string, const: "image/png"}
+        image_bytes: {type: string, description: "Base64-encoded image, no more than 8 MiB before base64 encoding."}
+        image_content_type:
+          description: Clients display only recognized image types and discard other responses.
+          anyOf:
+            - {type: string, enum: ["image/png", "image/gif"]}
+            - {type: string}
 
     # --- Errors ---------------------------------------------------------------
 
