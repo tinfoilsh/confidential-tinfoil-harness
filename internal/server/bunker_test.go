@@ -35,7 +35,7 @@ func useBunker(h *harness) *bunkerstub.Stub {
 // account's Bunker row, for the routes that reach no further.
 func useControlplaneBunker(t *testing.T, h *harness) {
 	t.Helper()
-	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane, Policy: bunker.ConfigPolicy{TemplateDigests: []string{strings.Repeat("0", 64)}}})
+	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,21 +530,16 @@ func TestEnsureUnderAStaleContentKeyCreatesNoBunker(t *testing.T) {
 }
 
 // The harness boots with Bunkers off unless BUNKER_ENABLED says true, and
-// refuses to boot with a value it cannot read, or with Bunkers on and no
-// configuration it could accept a Bunker under, rather than serve a
-// feature it cannot.
+// refuses to boot with a value it cannot read, rather than guess.
 func TestBootBunkerReadsItsConfiguration(t *testing.T) {
-	digest := strings.Repeat("a", 64)
 	for name, tc := range map[string]struct {
 		env    map[string]string
 		ok, on bool
 	}{
 		"unset":                          {map[string]string{}, true, false},
-		"false":                          {map[string]string{"BUNKER_ENABLED": "false", "BUNKER_CONFIG_DIGESTS": digest}, true, false},
-		"true with a digest":             {map[string]string{"BUNKER_ENABLED": "true", "BUNKER_CONFIG_DIGESTS": digest}, true, true},
-		"a value neither true nor false": {map[string]string{"BUNKER_ENABLED": "yes", "BUNKER_CONFIG_DIGESTS": digest}, false, false},
-		"true without digests":           {map[string]string{"BUNKER_ENABLED": "true"}, false, false},
-		"true with a malformed digest":   {map[string]string{"BUNKER_ENABLED": "true", "BUNKER_CONFIG_DIGESTS": "abc"}, false, false},
+		"false":                          {map[string]string{"BUNKER_ENABLED": "false"}, true, false},
+		"true":                           {map[string]string{"BUNKER_ENABLED": "1"}, true, true},
+		"a value neither true nor false": {map[string]string{"BUNKER_ENABLED": "yes"}, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, _, _ := testChatHarness(t, nil)

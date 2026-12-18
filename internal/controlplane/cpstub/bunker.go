@@ -34,6 +34,9 @@ type ChatBunker struct {
 	// the other routes answer 404, until a test deletes it as the reaper
 	// would.
 	TornDown bool
+	// Config, ConfigName, Repo and Tag are the deployment the routes
+	// report, as Deploy filled them in.
+	Config, ConfigName, Repo, Tag string
 }
 
 // ChatBunkers are the chat Bunkers the stub's control plane keeps, one per
@@ -62,6 +65,9 @@ type ChatBunkers struct {
 	// Fail, when not zero, is the status every chat Bunker call is answered
 	// with.
 	Fail int
+	// Deploy fills in a created Bunker's deployment, as the control plane
+	// renders its release's template for it; nil leaves it empty.
+	Deploy func(b *ChatBunker)
 }
 
 // defaultSSHPort is the SSH port a created Bunker reports unless a test
@@ -111,7 +117,8 @@ func chatBunkerError(w http.ResponseWriter, status int, code, message string) {
 }
 
 func chatBunkerView(b *ChatBunker) controlplane.ChatBunker {
-	return controlplane.ChatBunker{ID: b.ID, Status: b.Status, Domain: b.Domain, SSHPort: b.SSHPort, InstanceID: b.InstanceID, LeaseExpiresAt: b.LeaseExpiresAt, SealedKeys: b.SealedKeys}
+	return controlplane.ChatBunker{ID: b.ID, Status: b.Status, Domain: b.Domain, SSHPort: b.SSHPort, InstanceID: b.InstanceID, LeaseExpiresAt: b.LeaseExpiresAt, SealedKeys: b.SealedKeys,
+		Config: b.Config, ConfigName: b.ConfigName, Repo: b.Repo, Tag: b.Tag}
 }
 
 func (cb *ChatBunkers) renew(b *ChatBunker) {
@@ -142,6 +149,9 @@ func (s *Store) handleEnsureChatBunker(w http.ResponseWriter, r *http.Request, c
 	}
 	if b == nil {
 		b = &ChatBunker{ID: uuid.NewString(), Status: "stopped", Domain: cb.Domain, SSHPort: cmp.Or(cb.SSHPort, defaultSSHPort), InstanceID: uuid.NewString(), OwnerPublicKey: in.OwnerPublicKey, SealedKeys: in.SealedKeys, KeyID: in.KeyID}
+		if cb.Deploy != nil {
+			cb.Deploy(b)
+		}
 		cb.Bunkers[account] = b
 	}
 	if b.TornDown {

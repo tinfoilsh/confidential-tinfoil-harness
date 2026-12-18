@@ -536,11 +536,12 @@ func (x *session) Files(ctx context.Context, chatID string) (map[string]int64, e
 // The attestation every stub session reports.
 var (
 	ConfigDigest = strings.Repeat("5d", 32)
+	Release      = "v0.1.61"
 	VerifiedAt   = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 )
 
 func (x *session) Attestation() bunker.Attestation {
-	return bunker.Attestation{ConfigDigest: ConfigDigest, VerifiedAt: VerifiedAt}
+	return bunker.Attestation{ConfigDigest: ConfigDigest, Release: Release, VerifiedAt: VerifiedAt}
 }
 
 func (x *session) Close() error {

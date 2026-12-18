@@ -20,8 +20,8 @@ import (
 // bootBunker offers Bunkers when BUNKER_ENABLED is true. Unset or false,
 // the harness offers none, and serves every other route as it did before
 // Bunkers. On, it reaches Bunkers through the control plane it stores rows
-// through, accepting only Bunkers whose attested configuration's template
-// is one its measured configuration names (BUNKER_CONFIG_DIGESTS).
+// through, accepting only Bunkers that run a release of the sandbox,
+// verified as tinfoil-cli verifies one.
 func (h *harness) bootBunker(getenv func(string) string) error {
 	on := false
 	if enabled := getenv("BUNKER_ENABLED"); enabled != "" {
@@ -34,11 +34,7 @@ func (h *harness) bootBunker(getenv func(string) string) error {
 		slog.Warn("Bunkers are off: BUNKER_ENABLED is not true")
 		return nil
 	}
-	policy, err := bunker.ParseConfigPolicy(getenv("BUNKER_CONFIG_DIGESTS"))
-	if err != nil {
-		return fmt.Errorf("BUNKER_CONFIG_DIGESTS: %w", err)
-	}
-	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane, Policy: policy})
+	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane})
 	if err != nil {
 		return err
 	}

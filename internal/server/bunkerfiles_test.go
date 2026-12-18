@@ -450,13 +450,14 @@ func TestABunkerCallsResultNamesTheVerifiedConfiguration(t *testing.T) {
 	type verified struct {
 		Bunker struct {
 			ConfigDigest string `json:"configDigest"`
+			Release      string `json:"release"`
 			VerifiedAt   string `json:"verifiedAt"`
 		} `json:"bunker"`
 		Attachment *domain.AttachmentView `json:"attachment"`
 	}
 	want := func(raw json.RawMessage, export bool) bool {
 		var m verified
-		return json.Unmarshal(raw, &m) == nil && m.Bunker.ConfigDigest == bunkerstub.ConfigDigest && m.Bunker.VerifiedAt == "2026-12-17T12:00:00Z" && (m.Attachment != nil) == export
+		return json.Unmarshal(raw, &m) == nil && m.Bunker.ConfigDigest == bunkerstub.ConfigDigest && m.Bunker.Release == bunkerstub.Release && m.Bunker.VerifiedAt == "2026-12-17T12:00:00Z" && (m.Attachment != nil) == export
 	}
 	sent := map[string]json.RawMessage{}
 	for _, e := range events {

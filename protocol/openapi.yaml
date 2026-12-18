@@ -3693,18 +3693,20 @@ components:
         The metadata of a remote_bash or bunker_export call's
         TOOL_CALL_RESULT, kept as the block's metadata, which the model never
         reads. bunker is present once the call's run reached a Bunker it
-        verified: configDigest is the template digest, lowercase hex SHA-256,
-        of the attested configuration the harness accepted, one
-        BUNKER_CONFIG_DIGESTS names, and verifiedAt when the run's connection
-        verified the attestation. An export's also carries its attachment, as
+        verified: configDigest is the lowercase hex SHA-256 of the Bunker's
+        whole configuration, which the harness verified as a sandbox
+        release's and its attestation proved, release the tag of that
+        sandbox release, and verifiedAt when the run's connection verified
+        it. An export's also carries its attachment, as
         BunkerExportResult describes.
       type: object
       properties:
         bunker:
           type: object
-          required: [configDigest, verifiedAt]
+          required: [configDigest, release, verifiedAt]
           properties:
             configDigest: {type: string, pattern: "^[0-9a-f]{64}$"}
+            release: {type: string, minLength: 1}
             verifiedAt: {type: string, format: date-time}
         attachment: {$ref: "#/components/schemas/AttachmentView"}
 

@@ -130,10 +130,12 @@ type Session interface {
 	Close() error
 }
 
-// Attestation is what a connection verified of its Bunker: the accepted
-// template digest of its configuration, lowercase hex, and when.
+// Attestation is what a connection verified of its Bunker: the SHA-256 of
+// its configuration, lowercase hex, the sandbox release it verified that
+// configuration as, and when.
 type Attestation struct {
 	ConfigDigest string
+	Release      string
 	VerifiedAt   time.Time
 }
 

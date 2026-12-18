@@ -54,6 +54,17 @@ type ChatBunker struct {
 	// SealedKeys are the sealed Bunker keys the Bunker was created with,
 	// opaque to the control plane.
 	SealedKeys []byte `json:"sealed_keys"`
+	// Config is the exact configuration the Bunker was deployed with, as
+	// JSON text, and ConfigName the name the config registry endorses it
+	// under, ending in "/" and its SHA-256. Repo and Tag are the release it
+	// was rendered from. They come with SSHPort, once the deployment has
+	// settled, and are empty until then. The harness trusts none of them:
+	// it checks Config against the release, and the attestation against
+	// Config's digest.
+	Config     string `json:"config"`
+	ConfigName string `json:"config_name"`
+	Repo       string `json:"repo"`
+	Tag        string `json:"tag"`
 }
 
 // EnsureChatBunkerRequest creates a chat account's Bunker under

@@ -3,10 +3,14 @@ package bunker
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -15,6 +19,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +30,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
+	"github.com/tinfoilsh/tinfoil-go/verify"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -40,20 +46,28 @@ const (
 // client passes through without reading.
 var testSealed = SealedKeys{Sealed: []byte("sealed keys"), KeyID: "0123456789abcdef0123456789abcdef"}
 
-// testDocument stands in for an attestation document: what the hardware
-// would attest, the nonce it is bound to, its launch configuration and its
-// host key. fakeVerifier accepts it as tinfoil-go accepts a real one, with
-// the same contract: check judges the configuration, and nothing passes
-// without it.
+// testDocument stands in for an attestation document: the nonce it is
+// bound to, the config the hardware launched and the name the registry
+// endorses it under, and its host key. fakeVerifier accepts it as
+// tinfoil-go accepts a real one for a pin: only when the pin names that
+// config's registry project and digest.
 type testDocument struct {
 	Nonce   string `json:"nonce"`
 	Config  []byte `json:"config"`
+	Name    string `json:"name"`
 	HostKey string `json:"host_key"`
 }
 
 type fakeVerifier struct{}
 
-func (fakeVerifier) Verify(doc, nonce []byte, check func([]byte) error) (*Attested, error) {
+// spkiEvidence endorses one host key, as a verified attestation does.
+type spkiEvidence string
+
+func (e spkiEvidence) CryptoMaterialData(id, format string) (string, bool) {
+	return string(e), id == HostKeyID && e != ""
+}
+
+func (fakeVerifier) Verify(doc, nonce []byte, pin verify.Pin) (*Attested, error) {
 	var d testDocument
 	if err := json.Unmarshal(doc, &d); err != nil {
 		return nil, err
@@ -61,38 +75,120 @@ func (fakeVerifier) Verify(doc, nonce []byte, check func([]byte) error) (*Attest
 	if d.Nonce != hex.EncodeToString(nonce) {
 		return nil, errors.New("the document is bound to another nonce")
 	}
-	if err := check(d.Config); err != nil {
-		return nil, err
+	launched, err := registryPin(d.Name, storageHash(d.Config))
+	if err != nil || pin != launched {
+		return nil, fmt.Errorf("the document's config is not the pinned %q", pin.Project)
 	}
-	key, err := HostKeyFromSPKI(d.HostKey)
+	key, err := EndorsedHostKey(spkiEvidence(d.HostKey))
 	if err != nil {
 		return nil, err
 	}
 	return &Attested{HostKey: key}, nil
 }
 
-// launchConfig is a chat Bunker's launch configuration as the control plane
-// renders it, measuring owner and instance.
-func launchConfig(owner, instance string) map[string]any {
-	return map[string]any{
-		"cvm-version": "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4",
-		"models":      []any{map[string]any{"name": "nix", "mwp": testPack}},
-		"containers": []any{map[string]any{
-			"name":  "workspace",
-			"image": "ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:" + testImage,
-			"env":   []any{map[string]any{envOwnerKey: owner}, map[string]any{envInstance: instance}, map[string]any{envNoMonitor: "1"}},
-		}},
-	}
-}
+// The sandbox release the tests' Bunkers run: v0.1.61's template, and the
+// config the control plane rendered from it for one Bunker (owner key,
+// instance, NO_MONITOR=1, a 32GB workspace and inbound port 22 bound,
+// normalized to JSON), whose owner key and instance launchConfig replaces.
+const (
+	testTag          = "v0.1.61"
+	renderedOwner    = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwner1"
+	renderedInstance = "11111111-1111-4111-8111-111111111111"
+	releaseImage     = "e023c7961fea9ee1d1118008b152dba5b6687ec0a16dc7e6f41ba189bdcef767"
+	testConfigIdent  = "/acme-org/chat-bunker"
+)
 
-// testTemplate is the template digest of launchConfig.
-func testTemplate(t *testing.T) string {
+func readTestdata(t *testing.T, name string) []byte {
 	t.Helper()
-	digest, _, err := TemplateDigest(marshal(t, launchConfig("owner", instanceA)))
+	data, err := os.ReadFile(filepath.Join("testdata", "release-v0.1.61", name))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return digest
+	return data
+}
+
+// launchConfig is the config the control plane renders for a Bunker of the
+// release that measures owner and instance.
+func launchConfig(t *testing.T, owner, instance string) string {
+	t.Helper()
+	config := string(readTestdata(t, "rendered.json"))
+	for _, bound := range []string{renderedOwner, renderedInstance} {
+		if strings.Count(config, bound) != 1 {
+			t.Fatalf("the rendered config binds %q %d times", bound, strings.Count(config, bound))
+		}
+	}
+	return strings.NewReplacer(renderedOwner, owner, renderedInstance, instance).Replace(config)
+}
+
+// changed is config, read as JSON, changed and written back in its one
+// canonical form, so only the change can make the harness refuse it.
+func changed(t *testing.T, config string, change func(cfg map[string]any)) string {
+	t.Helper()
+	var cfg map[string]any
+	if err := jsonv2.Unmarshal([]byte(config), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	change(cfg)
+	out, err := jsonv2.Marshal(cfg, jsonv2.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := jsontext.Value(out)
+	if err := value.Canonicalize(); err != nil {
+		t.Fatal(err)
+	}
+	return string(value)
+}
+
+// fakeGitHub serves release templates and accepts provenance only for
+// the subjects it lists, by workflow, ref pattern and digest, counting the
+// calls of each.
+type fakeGitHub struct {
+	mu        sync.Mutex
+	templates map[string][]byte
+	attested  map[string]bool
+	fail      error
+	fetches   int
+	verified  int
+}
+
+func provenanceKey(repo, workflow, ref string, digest [32]byte) string {
+	return repo + " " + workflow + " " + ref + " " + hex.EncodeToString(digest[:])
+}
+
+func (g *fakeGitHub) FetchReleaseAsset(ctx context.Context, repo, tag, name string, limit int64) ([]byte, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.fetches++
+	if g.fail != nil {
+		return nil, g.fail
+	}
+	data, ok := g.templates[repo+"@"+tag+"/"+name]
+	if !ok || int64(len(data)) > limit {
+		return nil, errors.New("unexpected HTTP status 404")
+	}
+	return data, nil
+}
+
+func (g *fakeGitHub) VerifyProvenance(ctx context.Context, repo, workflow, ref string, digest [32]byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.verified++
+	if !g.attested[provenanceKey(repo, workflow, ref, digest)] {
+		return errors.New("release has no attestations")
+	}
+	return nil
+}
+
+// publish has g serve template as repo's release tag, built by its release
+// workflow at that tag, and attest image as built on main.
+func (g *fakeGitHub) publish(repo, tag string, template []byte, image string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.templates[repo+"@"+tag+"/tinfoil-config.yml"] = template
+	g.attested[provenanceKey(repo, "tinfoil-release-publish.yml", "refs/tags/"+regexp.QuoteMeta(tag), sha256.Sum256(template))] = true
+	digest, _ := hex.DecodeString(image)
+	g.attested[provenanceKey(repo, "tinfoil-release.yml", "refs/heads/main", [32]byte(digest))] = true
 }
 
 func marshal(t *testing.T, v any) []byte {
@@ -104,11 +200,13 @@ func marshal(t *testing.T, v any) []byte {
 	return b
 }
 
-// rig is a Remote wired to cpstub over HTTP and to a fakeBunker over SSH,
-// with the account's keys and its caller.
+// rig is a Remote wired to cpstub over HTTP, to a fakeGitHub that
+// publishes the sandbox release, and to a fakeBunker over SSH, with the
+// account's keys and its caller.
 type rig struct {
 	t      *testing.T
 	cp     *cpstub.Store
+	github *fakeGitHub
 	fake   *fakeBunker
 	remote *Remote
 	keys   *Keys
@@ -116,9 +214,11 @@ type rig struct {
 	// dialed are the addresses the harness dialed.
 	mu     sync.Mutex
 	dialed []string
-	// configFor renders the configuration the Bunker attests; launchConfig
-	// when nil.
-	configFor func(b cpstub.ChatBunker) []byte
+	// deploy changes the deployment the control plane reports for a
+	// created Bunker, and attest the config its attestation proves; both
+	// leave the release's rendered config when nil.
+	deploy func(b *cpstub.ChatBunker)
+	attest func(b cpstub.ChatBunker) (config, name string)
 }
 
 func testKeys(owner, workspace byte) *Keys {
@@ -137,24 +237,37 @@ func ownerKeyOf(t *testing.T, k *Keys) ssh.PublicKey {
 	return key
 }
 
+// configName is the registry name the control plane publishes config
+// under.
+func configName(config string) string { return testConfigIdent + "/" + storageHash([]byte(config)) }
+
 func newRig(t *testing.T, configure func(*Config)) *rig {
 	t.Helper()
-	r := &rig{t: t, cp: cpstub.New(), keys: testKeys(1, 101)}
+	r := &rig{t: t, cp: cpstub.New(), keys: testKeys(1, 101), github: &fakeGitHub{templates: map[string][]byte{}, attested: map[string]bool{}}}
+	r.github.publish(sandboxRepo, testTag, readTestdata(t, "tinfoil-config.yml"), releaseImage)
 	r.fake = newFakeBunker(t, ownerKeyOf(t, r.keys))
 	server := httptest.NewServer(r.cp)
 	t.Cleanup(server.Close)
 	r.cp.ChatBunkers.Domain = "bunker.test"
 	r.cp.ChatBunkers.Token = func(user, org, token string) bool { return token == testToken }
-	r.cp.ChatBunkers.Attest = func(b cpstub.ChatBunker, nonce string) (int, []byte) {
-		config := marshal(t, launchConfig(b.OwnerPublicKey, b.InstanceID))
-		if r.configFor != nil {
-			config = r.configFor(b)
+	r.cp.ChatBunkers.Deploy = func(b *cpstub.ChatBunker) {
+		b.Config = launchConfig(t, b.OwnerPublicKey, b.InstanceID)
+		b.ConfigName, b.Repo, b.Tag = configName(b.Config), sandboxRepo, testTag
+		if r.deploy != nil {
+			r.deploy(b)
 		}
-		return http.StatusOK, marshal(t, testDocument{Nonce: nonce, Config: config, HostKey: r.fake.spki()})
+	}
+	r.cp.ChatBunkers.Attest = func(b cpstub.ChatBunker, nonce string) (int, []byte) {
+		config, name := b.Config, b.ConfigName
+		if r.attest != nil {
+			config, name = r.attest(b)
+		}
+		return http.StatusOK, marshal(t, testDocument{Nonce: nonce, Config: []byte(config), Name: name, HostKey: r.fake.spki()})
 	}
 	cfg := Config{
 		Controlplane: controlplane.NewClient(server.URL, nil, controlplane.WithServiceSecret("enclave")),
-		Policy:       ConfigPolicy{TemplateDigests: []string{testTemplate(t)}},
+		Releases:     r.github,
+		Provenance:   r.github,
 		Verifier:     fakeVerifier{},
 		Dial: func(ctx context.Context, addr string) (net.Conn, error) {
 			r.mu.Lock()
@@ -204,66 +317,82 @@ func code(err error) string {
 	return api.AsError(err).Code
 }
 
-// A Bunker opens only once its attestation names this account's owner key,
-// the instance the control plane reported, an image and toolchain pack the
-// harness accepts, and no Perimeter; and the harness dials nothing before.
-// A verifier that skipped the configuration, or compared the wrong field,
-// would let the control plane hand a session to another account's Bunker
-// or to one running code the harness never accepted.
-func TestConnectRefusesAnAttestationThatIsNotThisBunkers(t *testing.T) {
+func container(cfg map[string]any) map[string]any {
+	return cfg["containers"].([]any)[0].(map[string]any)
+}
+
+// A Bunker opens only once the config the control plane reports is its
+// release's template with only its parameters bound, its template and
+// image were built by the release's workflows, the config measures this
+// account's owner key, the instance the control plane reported and direct
+// SSH, and the attestation proves that config; the harness dials nothing
+// before. Each case would let the control plane hand a session to a Bunker
+// running something the release never shipped, or to another account's.
+func TestConnectRefusesABunkerThatIsNotItsRelease(t *testing.T) {
 	other := testKeys(9, 99).OwnerPublicKey()
-	cases := map[string]func(cfg map[string]any, b cpstub.ChatBunker){
-		"another owner key": func(cfg map[string]any, b cpstub.ChatBunker) {
-			env(cfg)[0] = map[string]any{envOwnerKey: other}
-		},
-		"another instance": func(cfg map[string]any, b cpstub.ChatBunker) {
-			env(cfg)[1] = map[string]any{envInstance: "00000000-0000-0000-0000-000000000000"}
-		},
-		"the owner key twice": func(cfg map[string]any, b cpstub.ChatBunker) {
-			container(cfg)["env"] = append(env(cfg), envOwnerKey+"="+other)
-		},
-		"a Perimeter": func(cfg map[string]any, b cpstub.ChatBunker) {
-			env(cfg)[2] = map[string]any{envNoMonitor: ""}
-		},
-		"an image the harness does not accept": func(cfg map[string]any, b cpstub.ChatBunker) {
-			container(cfg)["image"] = "ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:" + strings.Repeat("3", 64)
-		},
-		"a toolchain pack the harness does not accept": func(cfg map[string]any, b cpstub.ChatBunker) {
-			cfg["models"] = []any{map[string]any{"name": "nix", "mwp": strings.Replace(testPack, "2", "4", 1)}}
-		},
-		"a second container": func(cfg map[string]any, b cpstub.ChatBunker) {
-			cfg["containers"] = append(cfg["containers"].([]any), container(cfg))
-		},
-		"an entrypoint of its own": func(cfg map[string]any, b cpstub.ChatBunker) {
-			container(cfg)["entrypoint"] = []any{"/bin/bash", "-c", "cat /mnt/disk/key"}
-		},
-		"another env variable": func(cfg map[string]any, b cpstub.ChatBunker) {
-			container(cfg)["env"] = append(env(cfg), map[string]any{"LD_PRELOAD": "/tmp/x.so"})
-		},
-		"an env name without a value": func(cfg map[string]any, b cpstub.ChatBunker) {
-			container(cfg)["env"] = append(env(cfg), "LD_PRELOAD")
-		},
-		"a member the template does not have": func(cfg map[string]any, b cpstub.ChatBunker) {
-			cfg["keyserver-url"] = "https://keys.example"
-		},
-		"another cvm-version": func(cfg map[string]any, b cpstub.ChatBunker) {
-			cfg["cvm-version"] = "0.15.9@sha256:" + strings.Repeat("1", 64)
-		},
+	redeploy := func(change func(cfg map[string]any)) func(b *cpstub.ChatBunker) {
+		return func(b *cpstub.ChatBunker) {
+			b.Config = changed(t, b.Config, change)
+			b.ConfigName = configName(b.Config)
+		}
 	}
-	for name, change := range cases {
+	cases := map[string]struct {
+		deploy  func(b *cpstub.ChatBunker)
+		attest  func(b cpstub.ChatBunker) (string, string)
+		publish func(g *fakeGitHub)
+		want    string
+	}{
+		"an entrypoint of its own": {deploy: redeploy(func(cfg map[string]any) {
+			container(cfg)["entrypoint"] = []any{"/bin/bash", "-c", "cat /mnt/disk/key"}
+		}), want: "differs from the release template"},
+		"a member the template does not have": {deploy: redeploy(func(cfg map[string]any) {
+			cfg["keyserver-url"] = "https://keys.example"
+		}), want: "differs from the release template"},
+		"another env variable": {deploy: redeploy(func(cfg map[string]any) {
+			container(cfg)["env"] = append(container(cfg)["env"].([]any), map[string]any{"LD_PRELOAD": "/tmp/x.so"})
+		}), want: "differs from the release template"},
+		"another image": {deploy: redeploy(func(cfg map[string]any) {
+			container(cfg)["image"] = "ghcr.io/" + sandboxRepo + "@sha256:" + strings.Repeat("3", 64)
+		}), want: "differs from the release template"},
+		"an image the release workflow did not build": {publish: func(g *fakeGitHub) {
+			g.attested = map[string]bool{}
+			g.publish(sandboxRepo, testTag, readTestdata(t, "tinfoil-config.yml"), strings.Repeat("3", 64))
+		}, want: "image ghcr.io/"},
+		"a template its release did not publish": {publish: func(g *fakeGitHub) {
+			g.attested = map[string]bool{}
+		}, want: "no attestations"},
+		"another repository": {deploy: func(b *cpstub.ChatBunker) { b.Repo = "acme/sandbox" }, publish: func(g *fakeGitHub) {
+			g.publish("acme/sandbox", testTag, readTestdata(t, "tinfoil-config.yml"), releaseImage)
+		}, want: "unexpected workload configuration"},
+		"a config name that is not its digest": {deploy: func(b *cpstub.ChatBunker) {
+			b.ConfigName = configName(launchConfig(t, other, b.InstanceID))
+		}, want: "does not match its digest"},
+		"another owner key": {deploy: func(b *cpstub.ChatBunker) {
+			b.Config = launchConfig(t, other, b.InstanceID)
+			b.ConfigName = configName(b.Config)
+		}, want: "another owner key"},
+		"another instance": {deploy: func(b *cpstub.ChatBunker) {
+			b.Config = launchConfig(t, b.OwnerPublicKey, "00000000-0000-4000-8000-000000000000")
+			b.ConfigName = configName(b.Config)
+		}, want: "measures instance"},
+		"an attestation of another config": {attest: func(b cpstub.ChatBunker) (string, string) {
+			config := launchConfig(t, other, b.InstanceID)
+			return config, configName(config)
+		}, want: "is not the pinned"},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t, nil)
-			r.configFor = func(b cpstub.ChatBunker) []byte {
-				cfg := launchConfig(b.OwnerPublicKey, b.InstanceID)
-				change(cfg, b)
-				return marshal(t, cfg)
+			r.deploy, r.attest = tc.deploy, tc.attest
+			if tc.publish != nil {
+				tc.publish(r.github)
 			}
 			_, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed)
-			if code(err) != "BUNKER_UNAVAILABLE" {
-				t.Fatalf("connect: %v, want BUNKER_UNAVAILABLE", err)
+			if code(err) != "BUNKER_UNAVAILABLE" || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("connect: %v, want BUNKER_UNAVAILABLE for %q", err, tc.want)
 			}
 			if len(r.dialed) != 0 || r.fake.count() != 0 {
-				t.Fatalf("dialed %v before the attestation passed", r.dialed)
+				t.Fatalf("dialed %v before the Bunker was verified", r.dialed)
 			}
 		})
 	}
@@ -271,33 +400,46 @@ func TestConnectRefusesAnAttestationThatIsNotThisBunkers(t *testing.T) {
 	// A document bound to another nonce is a replay.
 	r := newRig(t, nil)
 	r.cp.ChatBunkers.Attest = func(b cpstub.ChatBunker, nonce string) (int, []byte) {
-		return http.StatusOK, marshal(t, testDocument{Nonce: strings.Repeat("0", 64), Config: marshal(t, launchConfig(b.OwnerPublicKey, b.InstanceID)), HostKey: r.fake.spki()})
+		return http.StatusOK, marshal(t, testDocument{Nonce: strings.Repeat("0", 64), Config: []byte(b.Config), Name: b.ConfigName, HostKey: r.fake.spki()})
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" || r.fake.count() != 0 {
 		t.Fatalf("a replayed document: %v, %d handshakes", err, r.fake.count())
 	}
 }
 
-func container(cfg map[string]any) map[string]any {
-	return cfg["containers"].([]any)[0].(map[string]any)
+// A release's template and image provenance are fetched once and kept for
+// later connects; a fetch that fails answers BUNKER_UNAVAILABLE and is not
+// kept, so the next connect fetches again. Without the cache every connect
+// would wait on GitHub; caching a failure would lock the account out.
+func TestConnectVerifiesAReleaseOnce(t *testing.T) {
+	r := newRig(t, nil)
+	r.github.fail = errors.New("unexpected HTTP status 503")
+	if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" || r.fake.count() != 0 {
+		t.Fatalf("a failed fetch: %v, %d handshakes", err, r.fake.count())
+	}
+	r.github.fail = nil
+	r.connect(context.Background())
+	r.connect(context.Background())
+	if r.github.fetches != 2 || r.github.verified != 2 {
+		t.Fatalf("%d fetches and %d provenance checks for a failed and two good connects", r.github.fetches, r.github.verified)
+	}
 }
 
-func env(cfg map[string]any) []any { return container(cfg)["env"].([]any) }
-
-// The real verifier refuses a document it cannot verify and never asks
-// the configuration check to pass it: an attestation path that returned no
-// error on a document it did not understand would pin whatever host key
-// the control plane chose.
+// The real verifier refuses a document it cannot verify, and a call
+// without a pin: an attestation path that returned no error on a document
+// it did not understand would pin whatever host key the control plane
+// chose.
 func TestTheTinfoilVerifierFailsClosed(t *testing.T) {
-	checked := false
-	for _, doc := range [][]byte{nil, []byte("{}"), marshal(t, testDocument{Nonce: strings.Repeat("0", 64)})} {
-		got, err := TinfoilVerifier{}.Verify(doc, make([]byte, 32), func([]byte) error { checked = true; return nil })
-		if err == nil || got != nil {
-			t.Fatalf("verified %q: %v, %v", doc, got, err)
-		}
+	pin, err := registryPin(testConfigIdent+"/"+releaseImage, releaseImage)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if checked {
-		t.Fatal("the configuration was checked for a document that did not verify")
+	for _, doc := range [][]byte{nil, []byte("{}"), marshal(t, testDocument{Nonce: strings.Repeat("0", 64)})} {
+		for _, pin := range []verify.Pin{pin, {}} {
+			if got, err := (TinfoilVerifier{}).Verify(doc, make([]byte, 32), pin); err == nil || got != nil {
+				t.Fatalf("verified %q for %v: %v, %v", doc, pin, got, err)
+			}
+		}
 	}
 }
 
@@ -308,7 +450,7 @@ func TestConnectRefusesAHostKeyOtherThanTheAttested(t *testing.T) {
 	r := newRig(t, nil)
 	impostor := newFakeBunker(t, ownerKeyOf(t, r.keys))
 	r.cp.ChatBunkers.Attest = func(b cpstub.ChatBunker, nonce string) (int, []byte) {
-		return http.StatusOK, marshal(t, testDocument{Nonce: nonce, Config: marshal(t, launchConfig(b.OwnerPublicKey, b.InstanceID)), HostKey: impostor.spki()})
+		return http.StatusOK, marshal(t, testDocument{Nonce: nonce, Config: []byte(b.Config), Name: b.ConfigName, HostKey: impostor.spki()})
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" {
 		t.Fatalf("connect: %v, want BUNKER_UNAVAILABLE", err)
@@ -657,7 +799,7 @@ func TestEachConnectOpensItsOwnConnection(t *testing.T) {
 	r := newRig(t, nil)
 	before := time.Now().UTC().Truncate(time.Second)
 	first := r.connect(context.Background())
-	if a := first.Attestation(); a.ConfigDigest != testTemplate(t) || a.VerifiedAt.Before(before) || a.VerifiedAt.After(time.Now()) {
+	if a := first.Attestation(); a.ConfigDigest != storageHash([]byte(r.bunker().Config)) || a.Release != testTag || a.VerifiedAt.Before(before) || a.VerifiedAt.After(time.Now()) {
 		t.Fatalf("the session verified %+v", a)
 	}
 	renewed := r.bunker().Renewals
@@ -718,17 +860,26 @@ func TestConnectMapsTheBunkersState(t *testing.T) {
 		t.Fatalf("dialed %q", r.dialed[0])
 	}
 
-	// A running Bunker without a published SSH port is waited for as a
-	// starting one, and never dialed on another port; one reported on a
-	// port no TCP port can be is refused.
-	for port, want := range map[int]string{0: "BUNKER_STARTING", 70000: "BUNKER_UNAVAILABLE", -1: "BUNKER_UNAVAILABLE"} {
+	// A running Bunker without a published SSH port or a config, which the
+	// control plane reports only once its deployment settles, is waited for
+	// as a starting one, and never dialed on another port; one reported on
+	// a port no TCP port can be is refused.
+	for name, tc := range map[string]struct {
+		settle func(b *cpstub.ChatBunker)
+		want   string
+	}{
+		"no port":        {func(b *cpstub.ChatBunker) { b.SSHPort = 0 }, "BUNKER_STARTING"},
+		"no config":      {func(b *cpstub.ChatBunker) { b.Config = "" }, "BUNKER_STARTING"},
+		"port 70000":     {func(b *cpstub.ChatBunker) { b.SSHPort = 70000 }, "BUNKER_UNAVAILABLE"},
+		"a negative one": {func(b *cpstub.ChatBunker) { b.SSHPort = -1 }, "BUNKER_UNAVAILABLE"},
+	} {
 		r = newRig(t, func(c *Config) { c.StartWait = 200 * time.Millisecond })
 		r.remote.Ensure(context.Background(), r.caller, r.keys, testSealed)
 		r.cp.ChatBunkers.Mu.Lock()
-		r.cp.ChatBunkers.Bunkers[r.caller.AccountID()].SSHPort = port
+		tc.settle(r.cp.ChatBunkers.Bunkers[r.caller.AccountID()])
 		r.cp.ChatBunkers.Mu.Unlock()
-		if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != want || len(r.dialed) != 0 {
-			t.Fatalf("port %d: %v, dialed %v", port, err, r.dialed)
+		if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != tc.want || len(r.dialed) != 0 {
+			t.Fatalf("%s: %v, dialed %v", name, err, r.dialed)
 		}
 	}
 
@@ -806,70 +957,6 @@ func TestEnsureAndRenew(t *testing.T) {
 	}
 }
 
-// Instances a configuration may bind.
-const (
-	instanceA = "11111111-1111-4111-8111-111111111111"
-	instanceB = "22222222-2222-4222-8222-222222222222"
-)
-
-// Two Bunkers of one release share a template digest whatever owner and
-// instance they bind, and the digest changes with anything else. Only the
-// configuration's one canonical form is accepted, so the digest never
-// depends on the Bunker's parser refusing a spelling this one reads
-// otherwise.
-func TestTheTemplateDigestBlanksOnlyWhatEachInstanceBinds(t *testing.T) {
-	a, boundA, err := TemplateDigest(marshal(t, launchConfig("owner-a", instanceA)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, boundB, err := TemplateDigest(marshal(t, launchConfig("owner-b", instanceB)))
-	if err != nil || a != b {
-		t.Fatalf("two instances' digests: %s, %s, %v", a, b, err)
-	}
-	if boundA[envOwnerKey] != "owner-a" || boundB[envInstance] != instanceB || boundA[envNoMonitor] != "1" {
-		t.Fatalf("bound %v and %v", boundA, boundB)
-	}
-	canonical := `{"containers":[{"env":[{"SANDBOX_OWNER_PUBLIC_KEY":"x"},{"SANDBOX_INSTANCE_ID":"` + instanceA + `"},{"NO_MONITOR":"1"}],"image":"i","name":"workspace"}],"cvm-version":"0.15.8"}`
-	if _, _, err := TemplateDigest([]byte(canonical)); err != nil {
-		t.Fatalf("a canonical config: %v", err)
-	}
-	for name, config := range map[string]string{
-		"reordered members":      strings.Replace(canonical, `"image":"i","name":"workspace"`, `"name":"workspace","image":"i"`, 1),
-		"spacing":                strings.Replace(canonical, `,"cvm-version"`, `, "cvm-version"`, 1),
-		"an escaped letter":      strings.Replace(canonical, `"name":"workspace"`, `"name":"w\u006frkspace"`, 1),
-		"a fraction":             strings.Replace(canonical, `"name":"workspace"`, `"name":"workspace","port":22.0`, 1),
-		"an exponent":            strings.Replace(canonical, `"name":"workspace"`, `"name":"workspace","port":22e0`, 1),
-		"a huge integer":         strings.Replace(canonical, `"name":"workspace"`, `"name":"workspace","port":9007199254740993`, 1),
-		"null":                   strings.Replace(canonical, `"name":"workspace"`, `"name":"workspace","port":null`, 1),
-		"an instance not a UUID": strings.Replace(canonical, instanceA, "instance-a", 1),
-	} {
-		if _, _, err := TemplateDigest([]byte(config)); err == nil {
-			t.Errorf("%s: accepted", name)
-		}
-	}
-	other := launchConfig("owner-a", instanceA)
-	container(other)["name"] = "other"
-	if d, _, _ := TemplateDigest(marshal(t, other)); d == a {
-		t.Fatal("a changed container name kept the digest")
-	}
-	for name, config := range map[string]string{
-		"duplicate members": `{"containers":[],"containers":[]}`,
-		"no owner key":      `{"containers":[{"env":[{"SANDBOX_INSTANCE_ID":"` + instanceA + `"},{"NO_MONITOR":"1"}]}]}`,
-		"a bare name":       `{"containers":[{"env":[{"SANDBOX_OWNER_PUBLIC_KEY":"x"},{"SANDBOX_INSTANCE_ID":"` + instanceA + `"},{"NO_MONITOR":"1"},"PATH"]}]}`,
-		"a two-name entry":  `{"containers":[{"env":[{"SANDBOX_INSTANCE_ID":"` + instanceA + `","SANDBOX_OWNER_PUBLIC_KEY":"x"},{"NO_MONITOR":"1"}]}]}`,
-	} {
-		if _, _, err := TemplateDigest([]byte(config)); err == nil {
-			t.Errorf("%s: accepted", name)
-		}
-	}
-	if _, err := ParseConfigPolicy(" , "); err == nil {
-		t.Error("an empty policy was accepted")
-	}
-	if p, err := ParseConfigPolicy("sha256:" + a); err != nil || len(p.TemplateDigests) != 1 || p.TemplateDigests[0] != a {
-		t.Errorf("policy %v, %v", p, err)
-	}
-}
-
 // A Bunker a start fresh is tearing down is ensured until the reaper has
 // deleted it and an ensure creates the account's new one, which then opens.
 func TestConnectWaitsOutATornDownBunker(t *testing.T) {
@@ -893,21 +980,5 @@ func TestConnectWaitsOutATornDownBunker(t *testing.T) {
 	defer r.cp.ChatBunkers.Mu.Unlock()
 	if b := r.cp.ChatBunkers.Bunkers[account]; b == nil || b.ID == "old" || b.OwnerPublicKey != r.keys.OwnerPublicKey() {
 		t.Fatalf("the account's Bunker is %+v", b)
-	}
-}
-
-// The configuration the control plane renders for a chat Bunker of sandbox
-// release v0.1.61 (its tinfoil-config.yml with the owner key, an instance,
-// NO_MONITOR=1, a 32GB workspace and inbound port 22 bound, normalized as
-// the control plane normalizes it) has the template digest the README
-// gives for that release.
-func TestTheTemplateDigestOfRelease0161(t *testing.T) {
-	config, err := os.ReadFile("testdata/chat-bunker-v0.1.61.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	digest, bound, err := TemplateDigest(config)
-	if err != nil || digest != "1be5f605d30972a15bb54cbf583cf556364e81d944939b79cb6cf411fc15f4a3" || bound[envNoMonitor] != "1" {
-		t.Fatalf("digest %s, %v, %v", digest, bound, err)
 	}
 }

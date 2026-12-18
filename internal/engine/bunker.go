@@ -191,7 +191,7 @@ func (b *runBunker) metadata(extra api.Object) json.RawMessage {
 		if extra == nil {
 			extra = api.Object{}
 		}
-		extra["bunker"] = api.Object{"configDigest": verified.ConfigDigest, "verifiedAt": verified.VerifiedAt.UTC().Format(time.RFC3339)}
+		extra["bunker"] = api.Object{"configDigest": verified.ConfigDigest, "release": verified.Release, "verifiedAt": verified.VerifiedAt.UTC().Format(time.RFC3339)}
 	}
 	if extra == nil {
 		return nil

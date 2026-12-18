@@ -23,9 +23,11 @@ type Config struct {
 	// Controlplane creates, starts and renews Bunkers, and relays their
 	// attestation. Required.
 	Controlplane *controlplane.Client
-	// Policy is the configurations this harness accepts a Bunker to run.
-	// Required.
-	Policy ConfigPolicy
+	// Releases fetches the release templates a Bunker's config is checked
+	// against, and Provenance verifies who built them and the images they
+	// run; GitHub when nil.
+	Releases   ReleaseSource
+	Provenance ProvenanceVerifier
 	// Verifier verifies a Bunker's attestation; TinfoilVerifier when nil.
 	Verifier Verifier
 	// Unlocker unlocks a Bunker's workspace; WorkspaceUnlock when nil.
@@ -56,8 +58,9 @@ const (
 // control plane, which starts them and relays their attestation, and over
 // SSH, to the address and host key the attestation proved.
 type Remote struct {
-	cfg Config
-	now func() time.Time
+	cfg      Config
+	releases *releases
+	now      func() time.Time
 }
 
 var _ Client = (*Remote)(nil)
@@ -67,8 +70,12 @@ func NewRemote(cfg Config) (*Remote, error) {
 	if cfg.Controlplane == nil {
 		return nil, errors.New("bunker: a control plane client is required")
 	}
-	if len(cfg.Policy.TemplateDigests) == 0 {
-		return nil, errors.New("bunker: a configuration policy naming config digests is required")
+	github := NewGitHub()
+	if cfg.Releases == nil {
+		cfg.Releases = github
+	}
+	if cfg.Provenance == nil {
+		cfg.Provenance = github
 	}
 	if cfg.Verifier == nil {
 		cfg.Verifier = TinfoilVerifier{}
@@ -82,7 +89,7 @@ func NewRemote(cfg Config) (*Remote, error) {
 	cfg.StartWait = cmp.Or(cfg.StartWait, defaultStartWait)
 	cfg.Poll = cmp.Or(cfg.Poll, defaultPoll)
 	cfg.ReconnectWait = cmp.Or(cfg.ReconnectWait, defaultReconnectWait)
-	return &Remote{cfg: cfg, now: time.Now}, nil
+	return &Remote{cfg: cfg, releases: newReleases(cfg.Releases, cfg.Provenance), now: time.Now}, nil
 }
 
 // unavailable wraps why a Bunker could not be reached as ErrUnavailable,
@@ -196,7 +203,8 @@ func (r *Remote) Exists(ctx context.Context, caller Caller) (bool, error) {
 // Connect returns a session on the caller's Bunker over a new connection:
 // it ensures the Bunker, waits for it to run, verifies its attestation,
 // signs in to the attested host key, unlocks the workspace and renews the
-// lease.
+// lease. Nothing is sent to the Bunker before its release and attestation
+// are verified.
 func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed SealedKeys) (Session, error) {
 	if keys.IsZero() {
 		return nil, errNoKeys
@@ -209,11 +217,11 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 	if err != nil {
 		return nil, err
 	}
-	attested, digest, err := r.attest(ctx, caller, token, b, keys.OwnerPublicKey())
+	attested, w, err := r.attest(ctx, caller, token, b, keys.OwnerPublicKey())
 	if err != nil {
 		return nil, err
 	}
-	verified := Attestation{ConfigDigest: digest, VerifiedAt: r.now().UTC()}
+	verified := Attestation{ConfigDigest: w.digest, Release: b.Tag, VerifiedAt: r.now().UTC()}
 	// The port, like the domain, is the untrusted control plane's routing:
 	// whatever answers there must sign in with the host key the
 	// attestation named, or the connection is refused.
@@ -231,9 +239,9 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 
 // waitRunning ensures the Bunker and waits for it to run with its SSH port
 // published, until StartWait passes or ctx is about to end, then answers
-// ErrStarting. A running Bunker reported without a port is one whose
-// deployment has not settled, and is waited for as a starting one; a port
-// no TCP port can be is refused.
+// ErrStarting. A running Bunker reported without a port or a config is one
+// whose deployment has not settled, and is waited for as a starting one; a
+// port no TCP port can be is refused.
 func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, ensure controlplane.EnsureChatBunkerRequest) (*controlplane.ChatBunker, error) {
 	deadline := r.now().Add(r.cfg.StartWait)
 	if d, ok := ctx.Deadline(); ok && d.Add(-time.Second).Before(deadline) {
@@ -249,9 +257,9 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 			return nil, err
 		}
 		switch {
-		case status == StatusRunning && b.SSHPort > 0 && b.SSHPort <= 65535:
+		case status == StatusRunning && b.SSHPort > 0 && b.SSHPort <= 65535 && b.Config != "":
 			return b, nil
-		case status == StatusRunning && b.SSHPort != 0:
+		case status == StatusRunning && (b.SSHPort < 0 || b.SSHPort > 65535):
 			return nil, unavailable(fmt.Errorf("bunker: the control plane reported SSH port %d", b.SSHPort))
 		case status == StatusFailed:
 			return nil, unavailable(errors.New("bunker: the Bunker failed to start"))
@@ -282,29 +290,37 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 // port, a path or anything a URL would add.
 var domainPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 
-// attest fetches the Bunker's attestation for a fresh nonce and verifies it
-// names this account's owner key and the instance the control plane
-// reported, under the harness's configuration policy. It returns the
-// template digest of the configuration it accepted.
-func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *controlplane.ChatBunker, owner string) (*Attested, string, error) {
+// attest verifies the Bunker before anything is sent to it, as the CLI
+// does a bunker it reaches directly: its config is its release's
+// (resolveWorkload), it measures this account's owner key, the instance the
+// control plane reported and direct SSH (binding), and its attestation for
+// a fresh nonce matches the config (attestDirect). Every refusal is logged
+// and answered ErrUnavailable.
+func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *controlplane.ChatBunker, owner string) (*Attested, *workload, error) {
+	refuse := func(err error) (*Attested, *workload, error) {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		slog.Warn("a Bunker was refused", "bunker", b.ID, "repo", b.Repo, "tag", b.Tag, "config_name", b.ConfigName, "error", err)
+		return nil, nil, unavailable(err)
+	}
 	if !domainPattern.MatchString(b.Domain) {
-		return nil, "", unavailable(fmt.Errorf("bunker: the control plane reported domain %q", b.Domain))
+		return refuse(fmt.Errorf("bunker: the control plane reported domain %q", b.Domain))
+	}
+	w, err := r.releases.resolveWorkload(ctx, b)
+	if err != nil {
+		return refuse(err)
+	}
+	if err := binding(w.env, b, owner); err != nil {
+		return refuse(err)
 	}
 	nonce := make([]byte, 32)
 	rand.Read(nonce)
 	doc, err := r.cfg.Controlplane.ChatBunkerAttestation(ctx, caller.Account, token, nonce)
 	if err != nil {
-		return nil, "", controlplaneError(err)
+		return nil, nil, controlplaneError(err)
 	}
-	expect := Expectation{OwnerPublicKey: owner, InstanceID: b.InstanceID}
-	var digest string
-	attested, err := r.cfg.Verifier.Verify(doc, nonce, func(config []byte) error {
-		if err := r.cfg.Policy.Check(config, expect); err != nil {
-			return err
-		}
-		digest, _, _ = TemplateDigest(config)
-		return nil
-	})
+	attested, err := r.cfg.Verifier.Verify(doc, nonce, w.pin)
 	if err == nil && (attested == nil || attested.HostKey == nil) {
 		err = errUnverified
 	}
@@ -312,10 +328,30 @@ func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *con
 		err = errors.New("bunker: the attestation is no longer fresh")
 	}
 	if err != nil {
-		slog.Warn("a Bunker's attestation was refused", "bunker", b.ID, "error", err)
-		return nil, "", unavailable(err)
+		return refuse(err)
 	}
-	return attested, digest, nil
+	return attested, w, nil
+}
+
+// binding is the CLI's SandboxBinding for a chat Bunker, with the owner key
+// check the CLI makes when it opens the Bunker's keys: the measured
+// environment names this account's owner key, the instance the control
+// plane reported, and NO_MONITOR "1", so SSH goes to the Bunker directly.
+// The CLI's ValidateSandboxNetwork is left out: it reads the row's network
+// policy, which the control plane reports and no attestation covers.
+func binding(env map[string]string, b *controlplane.ChatBunker, owner string) error {
+	instance := env[envInstance]
+	switch {
+	case !instancePattern.MatchString(instance):
+		return errors.New("bunker release lacks a measured instance ID")
+	case instance != b.InstanceID:
+		return fmt.Errorf("bunker: the Bunker measures instance %s, not the reported %s", instance, b.InstanceID)
+	case env[envNoMonitor] != "1":
+		return errors.New("bunker: the Bunker does not take SSH directly (NO_MONITOR)")
+	case env[envOwnerKey] != owner:
+		return errors.New("bunker: the Bunker measures another owner key")
+	}
+	return nil
 }
 
 // open signs in to the Bunker at addr, unlocking its workspace if it is
