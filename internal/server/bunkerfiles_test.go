@@ -1,0 +1,552 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"image"
+	"image/png"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+)
+
+// fileHarness is a harness offering Bunkers whose model answers the turns
+// a test queues, and whose router converts every document to "# Report".
+func fileHarness(t *testing.T) (*harness, *memoryRows, auth.ContentKey, *bunkerstub.Stub, *modelTurns) {
+	t.Helper()
+	model := scripted(contentChunk("ok"))
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().Definition("kimi-k3")["multimodal"] = true
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"document":{"md_content":"# Report","pages":null},"status":"success"}`)
+	}))
+	t.Cleanup(router.Close)
+	h.models.Services["router"] = &inference.Service{URL: router.URL, Client: &http.Client{Transport: &auth.CallerTransport{Inner: router.Client().Transport, UsageSecret: "test-usage-secret"}}}
+	stub := useBunker(h)
+	return h, rows, key, stub, model
+}
+
+// next has the model answer its next turns with these, then "done".
+func (m *modelTurns) next(turns ...string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.turns = make([]string, len(m.bodies), len(m.bodies)+len(turns)+1)
+	for i := range m.turns {
+		m.turns[i] = contentChunk("ok")
+	}
+	m.turns = append(append(m.turns, turns...), contentChunk("done"))
+}
+
+// bunkerChatWith is a new chat, whose first turn sends the Bunker keys and
+// whose first message attaches files, and the attachments it stored, by
+// file name, in the order sent.
+func bunkerChatWith(t *testing.T, h *harness, rows *memoryRows, key auth.ContentKey, keys bunker.Keys, files ...any) (string, []domain.Attachment) {
+	t.Helper()
+	in := bunkerTurn(key, keys)
+	if len(files) > 0 {
+		in["attachments"] = files
+	}
+	finishedRun(t, h, "/v1/threads/turn", in)
+	id := api.Str(in["threadId"])
+	return id, storedChat(t, rows, key, id).Messages[0].Attachments
+}
+
+// bunkerTurnOf is a later turn of a chat that sends the Bunker keys.
+func bunkerTurnOf(key auth.ContentKey, keys bunker.Keys, chat string) api.Object {
+	in := bunkerTurn(key, keys)
+	in["threadId"] = chat
+	return in
+}
+
+func exportCall(index int, id, path string) string {
+	return toolCallChunk(index, id, "bunker_export", string(api.Raw(api.Object{"path": path, "summary": "Sharing the file"})))
+}
+
+func pngFile() []byte {
+	var b bytes.Buffer
+	png.Encode(&b, image.NewGray(image.Rect(0, 0, 8, 8)))
+	return b.Bytes()
+}
+
+// putPaths are the names the stub's PutFile calls wrote, from the nth on.
+func putPaths(stub *bunkerstub.Stub, n int) []string {
+	var paths []string
+	for _, c := range stub.CallsOf("PutFile")[n:] {
+		paths = append(paths, c.Path)
+	}
+	slices.Sort(paths)
+	return paths
+}
+
+// The run's first Bunker call copies the chat's files into its directory
+// before the command runs: a document as it was uploaded with its text
+// beside it, a text file as itself, and an image as it was uploaded. A
+// later run finds them there and copies nothing again; a file attached in
+// a later turn arrives at that run's first call; and a file the model
+// exported is never copied back in.
+func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(20)
+	pdf, notes, photo := []byte("%PDF-1.7 report"), []byte("buy milk\n"), pngFile()
+	chat, stored := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "report.pdf", pdf, nil), uploaded(t, h, key, "notes.txt", notes, nil), uploaded(t, h, key, "photo.png", photo, nil))
+	if calls := stub.Calls(); len(calls) != 0 {
+		t.Fatalf("a turn without a Bunker call reached the Bunker: %v", opsOf(stub))
+	}
+	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+
+	files := stub.Files("alice", chat)
+	original := attachmentBytes(t, rows, domain.Attachment{ID: stored[2].Original.ID, EncryptionKey: stored[2].Original.EncryptionKey})
+	if string(files["report.pdf"]) != string(pdf) || string(files["report.pdf.md"]) != "# Report" || string(files["notes.txt"]) != string(notes) || !bytes.Equal(files["photo.png"], original) || len(files) != 4 {
+		t.Fatalf("the chat's directory holds %v", slices.Sorted(maps.Keys(files)))
+	}
+	ops := opsOf(stub)
+	if i := slices.Index(ops, "RunCommand"); i < 0 || slices.Index(ops, "Files") > i || slices.Index(ops[i:], "PutFile") >= 0 {
+		t.Fatalf("the files were not copied before the command ran: %v", ops)
+	}
+	if read := readBy(t, model, "ls"); read.ExitCode == nil || len(read.NotCopied) != 0 {
+		t.Fatalf("the model read %+v", read)
+	}
+
+	stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), nil)
+	puts := len(stub.CallsOf("PutFile"))
+	model.next(remoteBashCall(0, "again", "ls", "Listing the files"), exportCall(0, "out", "summary.csv"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	if got := putPaths(stub, puts); len(got) != 0 {
+		t.Fatalf("a later run copied %v again", got)
+	}
+
+	// The model replaces the export's file, which a copy back would undo.
+	stub.Put("alice", chat, "summary.csv", []byte("changed\n"), nil)
+	later := bunkerTurnOf(key, keys, chat)
+	later["attachments"] = []any{uploaded(t, h, key, "later.txt", []byte("one more\n"), nil)}
+	model.next(remoteBashCall(0, "later", "ls", "Listing the files"))
+	finishedRun(t, h, "/v1/threads/turn", later)
+	if got := putPaths(stub, puts); !slices.Equal(got, []string{"later.txt"}) {
+		t.Fatalf("the run with a new file copied %v", got)
+	}
+	if files := stub.Files("alice", chat); string(files["later.txt"]) != "one more\n" || string(files["summary.csv"]) != "changed\n" {
+		t.Fatalf("the chat's directory holds %q", files)
+	}
+}
+
+// Files that share a name are copied in under names of their own, which
+// the note gives the model as the copy has them: the first keeps the name,
+// and a later one is named for its attachment id too. A name that would
+// leave the directory or hide is made plain. A file the model wrote under
+// a file's name is not replaced.
+func TestFilesThatShareANameAreCopiedInUnderTheNamesTheNoteGives(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(22)
+	chat, stored := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "data.csv", []byte("a,b\n"), nil), uploaded(t, h, key, "data.csv", []byte("c,d\n"), nil), uploaded(t, h, key, ".env", []byte("X=1\n"), nil), uploaded(t, h, key, "mine.txt", []byte("theirs\n"), nil))
+	stub.Put("alice", chat, "mine.txt", []byte("the model's own\n"), &keys)
+	second := stored[1].ID[:8] + "-data.csv"
+	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	files := stub.Files("alice", chat)
+	if string(files["data.csv"]) != "a,b\n" || string(files[second]) != "c,d\n" || string(files["_env"]) != "X=1\n" || string(files["mine.txt"]) != "the model's own\n" || len(files) != 4 {
+		t.Fatalf("the chat's directory holds %q", files)
+	}
+	if read := readBy(t, model, "ls"); !slices.Equal(read.NotCopied, []string{"mine.txt"}) {
+		t.Fatalf("the model was told %v was not copied", read.NotCopied)
+	}
+	prompt := string(api.Raw(model.sent()[len(model.sent())-1]["messages"]))
+	for _, name := range []string{"data.csv", second, "_env", "mine.txt"} {
+		if !strings.Contains(prompt, `In the working directory as: `+name+`\n`) {
+			t.Errorf("the note does not name %s:\n%s", name, prompt)
+		}
+	}
+}
+
+// A file that cannot be read from storage is not copied, and the model is
+// told which; the command still runs, and the other files are copied.
+func TestAFileThatCannotBeCopiedIsNamedAndTheCommandRuns(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(21)
+	chat, stored := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "report.pdf", []byte("%PDF-1.7 report"), nil), uploaded(t, h, key, "notes.txt", []byte("hi\n"), nil))
+	// The uploaded file opens with another key; the text read from it, which
+	// the prompt shows, is kept apart and still opens.
+	item, _ := rows.bk.Item(stored[0].Original.ID)
+	item.EncryptionKeys = [][]byte{bytes.Repeat([]byte{7}, 32)}
+	rows.bk.Put(stored[0].Original.ID, item)
+	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"), remoteBashCall(0, "again", "ls", "Listing the files"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	if read := readBy(t, model, "ls"); read.ExitCode == nil || !slices.Equal(read.NotCopied, []string{"report.pdf"}) {
+		t.Fatalf("the model read %+v", read)
+	}
+	if read := readBy(t, model, "again"); read.ExitCode == nil || len(read.NotCopied) != 0 {
+		t.Fatalf("the next command read %+v", read)
+	}
+	if files := stub.Files("alice", chat); string(files["notes.txt"]) != "hi\n" || len(files) != 1 {
+		t.Fatalf("the chat's directory holds %q", files)
+	}
+}
+
+// A file the model exports is an attachment of its reply, which the client
+// is sent as the call's result arrives and as the run finishes, and which
+// the reply's view lists whenever the chat is loaded. It downloads through
+// the attachment route with the content key alone, while the Bunker is
+// down, as the file it was and as its text; a fork carries it, and deleting
+// the chat removes it.
+func TestAnExportedFileIsAttachedToTheReplyAndDownloads(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	// Rows kept as the store keeps them, so the control plane keeps the
+	// attachments the chat names and drops them with it.
+	keptAtControlplane(h)
+	loaded := func(id string) domain.Thread {
+		t.Helper()
+		row, err := h.store.LoadThread(context.Background(), &auth.Principal{ID: "alice"}, key, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row.Thread
+	}
+	keys := testBunkerKeys(23)
+	first := bunkerTurn(key, keys)
+	finishedRun(t, h, "/v1/threads/turn", first)
+	chat := api.Str(first["threadId"])
+	chart, table := pngFile(), []byte("region,total\nnorth,12\n")
+	stub.Put("alice", chat, "out/chart.png", chart, &keys)
+	stub.Put("alice", chat, "summary.csv", table, &keys)
+	blob := []byte{0, 1, 2, 0xff}
+	stub.Put("alice", chat, "model.bin", blob, &keys)
+	dir, _ := bunker.ChatDir(chat)
+	model.next(exportCall(0, "chart", "out/chart.png") + exportCall(1, "table", dir+"/summary.csv") + exportCall(2, "blob", "model.bin"))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	stub.Set(bunkerstub.Unavailable)
+
+	kept := loaded(chat)
+	reply := kept.Messages[len(kept.Messages)-1]
+	if reply.Role != "assistant" || len(reply.Attachments) != 3 {
+		t.Fatalf("the reply carries %+v", reply.Attachments)
+	}
+	var window struct {
+		Messages []domain.MessageView `json:"messages"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": chat}, "alice").Body.Bytes(), &window)
+	if len(window.Messages) == 0 {
+		t.Fatal("the chat could not be loaded")
+	}
+	shown := window.Messages[len(window.Messages)-1]
+	var finished struct {
+		Messages []domain.CommittedReply `json:"messages"`
+	}
+	json.Unmarshal(events[len(events)-1].Metadata, &finished)
+	if len(finished.Messages) != 1 || finished.Messages[0].ID != shown.ID {
+		t.Fatalf("the run finished with %s", events[len(events)-1].Metadata)
+	}
+	// An image's content is its copy for display, a JPEG, as an upload's
+	// is; a text file's is its text.
+	for _, tc := range []struct {
+		call, name, kind, mimeType string
+		data                       []byte
+		content                    func([]byte) bool
+	}{
+		{"chart", "chart.png", "image", "image/png", chart, func(b []byte) bool { return bytes.HasPrefix(b, []byte{0xff, 0xd8}) }},
+		{"table", "summary.csv", "document", "text/csv; charset=utf-8", table, func(b []byte) bool { return bytes.Equal(b, table) }},
+		// A file that is not text reads as a note that it is a file.
+		{"blob", "model.bin", "document", "application/octet-stream", blob, func(b []byte) bool {
+			return string(b) == "[model.bin, a file from the chat's Tinfoil Bunker. Download the original file to open it.]"
+		}},
+	} {
+		read := readBy(t, model, tc.call)
+		if read.FileName != tc.name || read.Size == nil || *read.Size != int64(len(tc.data)) || read.AttachmentID == "" {
+			t.Fatalf("the model read %s's export as %+v", tc.name, read)
+		}
+		var live struct {
+			Attachment domain.AttachmentView `json:"attachment"`
+		}
+		for _, e := range events {
+			if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == tc.call {
+				json.Unmarshal(e.Metadata, &live)
+			}
+		}
+		if sent := sentTo(t, events, tc.call); sent.AttachmentID != read.AttachmentID || live.Attachment.ID != read.AttachmentID || live.Attachment.FileName != tc.name || live.Attachment.MimeType != tc.mimeType || live.Attachment.Kind != tc.kind || !live.Attachment.HasOriginal || (tc.kind == "image") != (live.Attachment.Thumbnail != "") {
+			t.Fatalf("the client was sent %s's export as %+v with %+v", tc.name, sent, live.Attachment)
+		}
+		listed := func(views []domain.AttachmentView) bool {
+			return slices.ContainsFunc(views, func(a domain.AttachmentView) bool {
+				return a.ID == read.AttachmentID && a.Kind == tc.kind && a.FileName == tc.name && a.MimeType == tc.mimeType && a.Size != nil && *a.Size == int64(len(tc.data)) && a.HasOriginal
+			})
+		}
+		if !listed(shown.Attachments) || shown.Role != "assistant" {
+			t.Fatalf("the loaded reply lists %+v", shown.Attachments)
+		}
+		if !listed(finished.Messages[0].Attachments) {
+			t.Fatalf("the finished run lists %+v", finished.Messages[0].Attachments)
+		}
+		w := postRoute(h, "/v1/attachments/get", api.Object{"key": keyBase64(key), "id": read.AttachmentID, "threadId": chat, "original": true}, "alice")
+		if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), tc.data) {
+			t.Fatalf("%s downloads as HTTP %d %q", tc.name, w.Code, w.Body.String())
+		}
+		w = postRoute(h, "/v1/attachments/get", api.Object{"key": keyBase64(key), "id": read.AttachmentID, "threadId": chat}, "alice")
+		if w.Code != http.StatusOK || !tc.content(w.Body.Bytes()) {
+			t.Fatalf("%s's content downloads as HTTP %d %.40q", tc.name, w.Code, w.Body.String())
+		}
+	}
+
+	w := postRoute(h, "/v1/threads/fork", api.Object{"key": keyBase64(key), "threadId": chat, "messageId": reply.ID}, "alice")
+	fork := api.Str(api.Obj(api.Parsed(w.Body.Bytes()))["id"])
+	if w.Code != http.StatusOK || fork == "" {
+		t.Fatalf("fork: HTTP %d %s", w.Code, w.Body.String())
+	}
+	forked := loaded(fork)
+	copied := forked.Messages[len(forked.Messages)-1].Attachments
+	if len(copied) != 3 || copied[0].Original == nil || copied[0].Original.StorageThreadID != fork {
+		t.Fatalf("the fork's reply carries %+v", copied)
+	}
+	if w := postRoute(h, "/v1/attachments/get", api.Object{"key": keyBase64(key), "id": copied[0].ID, "threadId": fork, "original": true}, "alice"); w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), chart) {
+		t.Fatalf("the fork's copy downloads as HTTP %d %q", w.Code, w.Body.String())
+	}
+
+	stub.Set(bunkerstub.Ready)
+	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": chat}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("delete: HTTP %d %s", w.Code, w.Body.String())
+	}
+	for _, a := range reply.Attachments {
+		if under := rows.indexedUnder(a.Original.ID); under != "" {
+			t.Errorf("the deleted chat's export %s is still kept under %s", a.FileName, under)
+		}
+	}
+	// A later turn of the fork reads the chat as before, but not the
+	// reply's files, which the model made and read when it exported them.
+	model.next()
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, fork))
+	sent := model.sent()
+	later := string(api.Raw(sent[len(sent)-1]["messages"]))
+	if strings.Contains(later, "north,12") || strings.Contains(later, "image_url") || strings.Contains(later, "In the working directory as") {
+		t.Fatalf("a later turn read the reply's exported files: %s", later)
+	}
+}
+
+// Only a regular file inside the chat's directory, and no larger than an
+// upload may be, is exported; a path that leaves the directory, names no
+// file, or names a directory is refused, and nothing is stored. The
+// refusals are the model's to act on, not a Bunker that failed: the run
+// keeps its session.
+func TestOnlyAFileOfTheChatsDirectoryWithinTheLimitIsExported(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(24)
+	chat, _ := bunkerChatWith(t, h, rows, key, keys)
+	stub.Put("alice", chat, "huge.bin", make([]byte, engine.MaxBunkerExport+1), &keys)
+	stub.Put("alice", chat, "out/chart.png", pngFile(), &keys)
+	stored := attachmentsStored(rows)
+	model.next(exportCall(0, "up", "../other/secret.txt") + exportCall(1, "abs", "/etc/passwd") + exportCall(2, "huge", "huge.bin") + exportCall(3, "none", "missing.txt") + exportCall(4, "dir", "out"))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	if connects := stub.CallsOf("Connect"); len(connects) != 1 {
+		t.Errorf("refused exports connected %d times", len(connects))
+	}
+	for call, says := range map[string]string{"up": "inside the working directory", "abs": "inside the working directory", "huge": "larger than 33 MB", "none": "no file", "dir": `"out" is not a regular file in the working directory`} {
+		if read := readBy(t, model, call); read.AttachmentID != "" || !strings.Contains(read.Error, says) {
+			t.Errorf("%s: the model read %+v", call, read)
+		}
+		if sent := sentTo(t, events, call); sent.Error == "" {
+			t.Errorf("%s: the client was sent %+v", call, sent)
+		}
+	}
+	for _, c := range stub.CallsOf("GetFile") {
+		if strings.Contains(c.Path, "..") || strings.HasPrefix(c.Path, "/") {
+			t.Errorf("a path outside the chat's directory reached the Bunker: %q", c.Path)
+		}
+	}
+	if attachmentsStored(rows) != stored {
+		t.Error("a refused export stored an attachment")
+	}
+	kept := storedChat(t, rows, key, chat)
+	if n := len(kept.Messages[len(kept.Messages)-1].Attachments); n != 0 {
+		t.Errorf("the reply carries %d refused exports", n)
+	}
+}
+
+// A Bunker that is starting or cannot be reached fails a command or an
+// export, and the reply goes on.
+func TestFileCallsForABunkerThatIsNotReadyTellTheModelWhy(t *testing.T) {
+	for _, tc := range []struct {
+		condition bunkerstub.Condition
+		code      string
+	}{{bunkerstub.Starting, "BUNKER_STARTING"}, {bunkerstub.Unavailable, "BUNKER_UNAVAILABLE"}} {
+		t.Run(tc.code, func(t *testing.T) {
+			h, rows, key, stub, model := fileHarness(t)
+			keys := testBunkerKeys(25)
+			chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "notes.txt", []byte("hi"), nil))
+			stub.Set(tc.condition)
+			model.next(remoteBashCall(0, "in", "cat notes.txt", "Reading the notes") + exportCall(1, "out", "notes.txt"))
+			finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+			for _, call := range []string{"in", "out"} {
+				if read := readBy(t, model, call); read.Code != tc.code || read.ExitCode != nil || read.AttachmentID != "" {
+					t.Errorf("%s: the model read %+v", call, read)
+				}
+			}
+		})
+	}
+}
+
+// A reply that works on an attached file and gives the user the result,
+// recorded for clients to replay.
+func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(26)
+	chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "sales.csv", []byte("region,total\nnorth,12\nsouth,7\n"), nil))
+	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		stub.Put(c.Account, c.ChatID, "totals.csv", []byte("total\n19\n"), nil)
+		return bunker.Result{ExitCode: 0, Stdout: []byte("19\n"), Stderr: []byte{}}, nil
+	}
+	model.next(remoteBashCall(0, "sum", "awk -F, 'NR>1{s+=$2}END{print s}' sales.csv | tee totals.csv", "Adding up the totals"), exportCall(0, "out", "totals.csv"))
+	w := postRoute(h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat), "alice")
+	events := eventsIn(t, w)
+	if last := events[len(events)-1].Type; last != "RUN_FINISHED" {
+		t.Fatalf("the run ended with %s", last)
+	}
+	kept := storedChat(t, rows, key, chat)
+	// What the prompt fills varies by a token or so from run to run.
+	frames := framesOf(t, w.Body.Bytes())
+	for i := range frames {
+		frames[i].Event = contextFilled.ReplaceAll(frames[i].Event, []byte(`"contextUsage":{"usedTokens":250,"limitTokens":6553,"percentage":3.8150465435678317}`))
+	}
+	conformance(t, "bunker-files", "A turn that sends the Bunker keys, whose reply runs a command with remote_bash on a file the user attached, which the harness copied into the chat's directory in the Bunker, and gives the user the result with bunker_export, which attaches it to the reply.", frames, &kept)
+}
+
+// Each Bunker call's result tells the client which accepted configuration
+// the Bunker attested and when the run verified it, beside an export's
+// attachment, and the chat keeps it with the call; the model never reads
+// it. A call that reached no Bunker carries none.
+func TestABunkerCallsResultNamesTheVerifiedConfiguration(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(27)
+	chat, _ := bunkerChatWith(t, h, rows, key, keys)
+	stub.Put("alice", chat, "notes.txt", []byte("hi\n"), &keys)
+	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"), exportCall(0, "out", "notes.txt"))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	type verified struct {
+		Bunker struct {
+			ConfigDigest string `json:"configDigest"`
+			VerifiedAt   string `json:"verifiedAt"`
+		} `json:"bunker"`
+		Attachment *domain.AttachmentView `json:"attachment"`
+	}
+	want := func(raw json.RawMessage, export bool) bool {
+		var m verified
+		return json.Unmarshal(raw, &m) == nil && m.Bunker.ConfigDigest == bunkerstub.ConfigDigest && m.Bunker.VerifiedAt == "2026-12-17T12:00:00Z" && (m.Attachment != nil) == export
+	}
+	sent := map[string]json.RawMessage{}
+	for _, e := range events {
+		if e.Type == "TOOL_CALL_RESULT" {
+			sent[e.ToolCallID] = e.Metadata
+		}
+	}
+	if !want(sent["ls"], false) || !want(sent["out"], true) {
+		t.Fatalf("the client was sent %s and %s", sent["ls"], sent["out"])
+	}
+	kept := storedChat(t, rows, key, chat)
+	for _, b := range kept.Messages[len(kept.Messages)-1].Timeline {
+		if b.ToolCallID != "" && !want(b.Metadata, b.ToolCallID == "out") {
+			t.Errorf("the chat keeps call %s with %s", b.ToolCallID, b.Metadata)
+		}
+	}
+	for _, body := range model.sent() {
+		if strings.Contains(string(api.Raw(body)), bunkerstub.ConfigDigest) {
+			t.Fatal("the model read the configuration's digest")
+		}
+	}
+
+	stub.Set(bunkerstub.Unavailable)
+	model.next(remoteBashCall(0, "down", "ls", "Listing the files"))
+	for _, e := range finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat)) {
+		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "down" && len(e.Metadata) != 0 {
+			t.Errorf("a call that reached no Bunker was sent %s", e.Metadata)
+		}
+	}
+}
+
+// contextFilled is a chat's context usage as a frame carries it.
+var contextFilled = regexp.MustCompile(`"contextUsage":\{"usedTokens":\d+,"limitTokens":6553,"percentage":[0-9.]+\}`)
+
+// A file the model exported stays an attachment of its reply when the run
+// then stops or fails, as the client was shown it as it was exported; the
+// blob is not left for the control plane to sweep.
+func TestAnExportOutlivesTheRunStoppingOrFailing(t *testing.T) {
+	exported := func(t *testing.T, rows *memoryRows, key auth.ContentKey, chat string) domain.Message {
+		t.Helper()
+		kept := storedChat(t, rows, key, chat)
+		reply := kept.Messages[len(kept.Messages)-1]
+		if reply.Role != "assistant" || len(reply.Attachments) != 1 || reply.Attachments[0].FileName != "summary.csv" {
+			t.Fatalf("the reply carries %+v", reply.Attachments)
+		}
+		return reply
+	}
+	t.Run("stopped", func(t *testing.T) {
+		h, rows, key, stub, model := fileHarness(t)
+		keys := testBunkerKeys(27)
+		chat, _ := bunkerChatWith(t, h, rows, key, keys)
+		stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), &keys)
+		running := make(chan struct{})
+		stub.Answer = func(ctx context.Context, _ bunkerstub.Command) (bunker.Result, error) {
+			close(running)
+			<-ctx.Done()
+			return bunker.Result{}, ctx.Err()
+		}
+		model.next(exportCall(0, "out", "summary.csv"), remoteBashCall(0, "hang", "sleep 600", "Waiting"))
+		p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+		r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurnOf(key, keys, chat)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Log.Frames.Detach()
+		<-running
+		if w := postRoute(h, "/v1/threads/cancel", api.Object{"key": keyBase64(key), "threadId": chat, "runId": r.Log.ID}, "alice"); w.Code != http.StatusOK {
+			t.Fatalf("cancel: HTTP %d %s", w.Code, w.Body.String())
+		}
+		<-r.Finished
+		reply := exported(t, rows, key, chat)
+		if reply.IsInterrupted == nil || !*reply.IsInterrupted {
+			t.Fatalf("the stopped reply was kept as %+v", reply)
+		}
+		// The call the stop abandoned is kept as stopped, which a client
+		// tells from a failure by its code.
+		hang := slices.IndexFunc(reply.Timeline, func(b domain.Block) bool { return b.ToolCallID == "hang" })
+		if hang < 0 {
+			t.Fatal("the reply does not keep the stopped call")
+		}
+		if stopped := readCommandResult(t, string(reply.Timeline[hang].Result)); stopped.Code != "BUNKER_CALL_STOPPED" || stopped.ExitCode != nil {
+			t.Fatalf("the stopped call was kept as %s", reply.Timeline[hang].Result)
+		}
+	})
+	t.Run("failed", func(t *testing.T) {
+		var turns atomic.Int32
+		h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			if turns.Add(1) == 1 {
+				io.WriteString(w, exportCall(0, "out", "summary.csv")+"data: [DONE]\n\n")
+				return
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"error":{"message":"refused"}}`)
+		})
+		stub := useBunker(h)
+		keys := testBunkerKeys(28)
+		in := bunkerTurn(key, keys)
+		chat := api.Str(in["threadId"])
+		stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), &keys)
+		events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+		if last := events[len(events)-1]; last.Type != "RUN_ERROR" {
+			t.Fatalf("the run ended with %+v", last)
+		}
+		if reply := exported(t, rows, key, chat); reply.IsError == nil || !*reply.IsError {
+			t.Fatalf("the failed reply was kept as %+v", reply)
+		}
+	})
+}

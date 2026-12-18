@@ -1,0 +1,552 @@
+// Package bunkerstub is an in-memory bunker.Client for the harness's tests:
+// it keeps each chat's files, answers commands as a test scripts them,
+// records every call, and can be told to report a Bunker starting,
+// unavailable, or stopped after its lease lapsed.
+package bunkerstub
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+)
+
+// Condition is how the stub's Bunkers answer.
+type Condition int
+
+const (
+	// Ready Bunkers start at once and answer every call.
+	Ready Condition = iota
+	// Starting Bunkers report starting: Ensure starts one and reports
+	// bunker.StatusStarting, and Connect refuses with bunker.ErrStarting.
+	// Sessions already open still answer.
+	Starting
+	// Unavailable Bunkers cannot be reached: every call, and every call of
+	// a session already open, fails with bunker.ErrUnavailable.
+	Unavailable
+)
+
+// Call is one call the stub was made, as a test reads it back.
+type Call struct {
+	// Op is the method called: Ensure, Connect, Renew, Exists,
+	// CreateChat, DeleteChat, DeleteAllChats, RunCommand, PutFile, GetFile,
+	// Files or Close.
+	Op string
+	// Account is the chat account the call reached.
+	Account string
+	// ChatID is the chat named.
+	ChatID string
+	// Path is PutFile's name or GetFile's path.
+	Path string
+	// Script is RunCommand's script.
+	Script string
+}
+
+// Command is a RunCommand as the stub's Command answers it.
+type Command struct {
+	Account, ChatID, Script string
+}
+
+// Stub is a bunker.Client whose Bunkers live in memory, one per chat
+// account. It keeps no key: only the owner public key each Bunker was
+// created with and a digest of the workspace key that unlocks it, which
+// later calls must match, and the sealed keys it was created with.
+type Stub struct {
+	// Answer answers each RunCommand; nil answers every command with exit
+	// code 0 and no output. It is called without the stub's lock held, so
+	// it may read and write the chat's files with Files and Put.
+	Answer func(ctx context.Context, c Command) (bunker.Result, error)
+
+	mu        sync.Mutex
+	condition Condition
+	bunkers   map[string]*fakeBunker
+	calls     []Call
+}
+
+type fakeBunker struct {
+	owner     string
+	workspace [32]byte
+	status    bunker.Status
+	// generation advances each time the Bunker stops, which ends the
+	// sessions opened before.
+	generation int
+	starts     int
+	renewals   int
+	sealed     []byte
+	chats      map[string]map[string][]byte
+}
+
+var _ bunker.Client = (*Stub)(nil)
+
+// New is a stub whose Bunkers are Ready.
+func New() *Stub { return &Stub{bunkers: map[string]*fakeBunker{}} }
+
+// Set has the stub's Bunkers answer as c says from now on.
+func (s *Stub) Set(c Condition) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.condition = c
+}
+
+// Lapse stops the account's Bunker as the control plane's reaper does once
+// its lease lapses: the sessions open on it fail with bunker.ErrUnavailable,
+// Renew fails until a call starts it again, and Ensure or Connect starts it.
+func (s *Stub) Lapse(account string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		b.status = bunker.StatusStopped
+		b.generation++
+	}
+}
+
+// Calls are every call the stub was made, in order.
+func (s *Stub) Calls() []Call {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.calls)
+}
+
+// CallsOf are the calls of one method, in order.
+func (s *Stub) CallsOf(op string) []Call {
+	var of []Call
+	for _, c := range s.Calls() {
+		if c.Op == op {
+			of = append(of, c)
+		}
+	}
+	return of
+}
+
+// Status is the account's Bunker's status, and whether it has one.
+func (s *Stub) Status(account string) (bunker.Status, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		return b.status, true
+	}
+	return "", false
+}
+
+// Starts is how many times the account's Bunker was created or started.
+func (s *Stub) Starts(account string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		return b.starts
+	}
+	return 0
+}
+
+// Renewals is how many times the account's Bunker's lease was renewed, by
+// Renew, Ensure or Connect.
+func (s *Stub) Renewals(account string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		return b.renewals
+	}
+	return 0
+}
+
+// OwnerKey is the owner public key the account's Bunker was created with.
+func (s *Stub) OwnerKey(account string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		return b.owner
+	}
+	return ""
+}
+
+// Chats are the chats with a directory in the account's Bunker, sorted.
+func (s *Stub) Chats(account string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		return slices.Sorted(maps.Keys(b.chats))
+	}
+	return nil
+}
+
+// Files are a copy of a chat's files by path, or nil when the chat has no
+// directory.
+func (s *Stub) Files(account, chatID string) map[string][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.bunkers[account]
+	if b == nil || b.chats[chatID] == nil {
+		return nil
+	}
+	files := map[string][]byte{}
+	for name, data := range b.chats[chatID] {
+		files[name] = slices.Clone(data)
+	}
+	return files
+}
+
+// Sealed is the sealed keys the account's Bunker was created with.
+func (s *Stub) Sealed(account string) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.bunkers[account]; b != nil {
+		return slices.Clone(b.sealed)
+	}
+	return nil
+}
+
+// Put writes a file into a chat's directory, making the directory and,
+// with keys, the Bunker, as a test seeds them.
+func (s *Stub) Put(account, chatID, name string, data []byte, keys *bunker.Keys) error {
+	clean, err := bunker.CleanPath(name)
+	if err != nil {
+		return err
+	}
+	if err := bunker.CheckChatID(chatID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.bunkers[account]
+	if b == nil {
+		if keys.IsZero() {
+			return errors.New("bunkerstub: the account has no Bunker; seed one with its keys")
+		}
+		b = s.create(account, keys, nil)
+	}
+	if b.chats[chatID] == nil {
+		b.chats[chatID] = map[string][]byte{}
+	}
+	b.chats[chatID][clean] = slices.Clone(data)
+	return nil
+}
+
+// create makes the account's Bunker with keys, keeping sealed; s.mu is
+// held.
+func (s *Stub) create(account string, keys *bunker.Keys, sealed []byte) *fakeBunker {
+	b := &fakeBunker{owner: keys.OwnerPublicKey(), workspace: sha256.Sum256(keys.Workspace[:]), status: bunker.StatusStopped, sealed: slices.Clone(sealed),
+		chats: map[string]map[string][]byte{}}
+	s.bunkers[account] = b
+	return b
+}
+
+func (s *Stub) record(c Call) { s.calls = append(s.calls, c) }
+
+// start creates or starts the account's Bunker under keys, which must be
+// the ones it was created with, and renews its lease; s.mu is held.
+func (s *Stub) start(op string, caller bunker.Caller, keys *bunker.Keys, sealed bunker.SealedKeys) (*fakeBunker, error) {
+	account := caller.AccountID()
+	if keys.IsZero() {
+		return nil, fmt.Errorf("bunkerstub: %s without keys", op)
+	}
+	if len(sealed.Sealed) == 0 || sealed.KeyID == "" {
+		return nil, fmt.Errorf("bunkerstub: %s without sealed keys", op)
+	}
+	if s.condition == Unavailable {
+		return nil, bunker.ErrUnavailable
+	}
+	b := s.bunkers[account]
+	if b == nil {
+		b = s.create(account, keys, sealed.Sealed)
+	}
+	if b.owner != keys.OwnerPublicKey() {
+		return nil, fmt.Errorf("bunkerstub: the Bunker was created with another owner key: %w", bunker.ErrKeyMismatch)
+	}
+	// Only a session unlocks the volume, so only it checks the workspace
+	// key, as a real Bunker's does.
+	if op == "Connect" && b.workspace != sha256.Sum256(keys.Workspace[:]) {
+		return nil, fmt.Errorf("bunkerstub: the workspace key does not unlock the Bunker: %w", bunker.ErrUnavailable)
+	}
+	if b.status != bunker.StatusRunning && b.status != bunker.StatusStarting {
+		b.starts++
+	}
+	b.status = bunker.StatusRunning
+	if s.condition == Starting {
+		b.status = bunker.StatusStarting
+	}
+	b.renewals++
+	return b, nil
+}
+
+func (s *Stub) Ensure(ctx context.Context, caller bunker.Caller, keys *bunker.Keys, sealed bunker.SealedKeys) (bunker.Status, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.record(Call{Op: "Ensure", Account: caller.AccountID()})
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	b, err := s.start("Ensure", caller, keys, sealed)
+	if err != nil {
+		return "", nil, err
+	}
+	return b.status, slices.Clone(b.sealed), nil
+}
+
+func (s *Stub) Connect(ctx context.Context, caller bunker.Caller, keys *bunker.Keys, sealed bunker.SealedKeys) (bunker.Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account := caller.AccountID()
+	s.record(Call{Op: "Connect", Account: account})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b, err := s.start("Connect", caller, keys, sealed)
+	if err != nil {
+		return nil, err
+	}
+	if b.status != bunker.StatusRunning {
+		return nil, bunker.ErrStarting
+	}
+	return &session{stub: s, account: account, generation: b.generation}, nil
+}
+
+func (s *Stub) Exists(ctx context.Context, caller bunker.Caller) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account := caller.AccountID()
+	s.record(Call{Op: "Exists", Account: account})
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.condition == Unavailable {
+		return false, bunker.ErrUnavailable
+	}
+	return s.bunkers[account] != nil, nil
+}
+
+func (s *Stub) Renew(ctx context.Context, caller bunker.Caller) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account := caller.AccountID()
+	s.record(Call{Op: "Renew", Account: account})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b := s.bunkers[account]
+	switch {
+	case s.condition == Unavailable:
+		return bunker.ErrUnavailable
+	case b == nil:
+		return fmt.Errorf("bunkerstub: the account has no Bunker: %w", bunker.ErrUnavailable)
+	case b.status == bunker.StatusStopped:
+		return fmt.Errorf("bunkerstub: the Bunker stopped: %w", bunker.ErrUnavailable)
+	}
+	b.renewals++
+	return nil
+}
+
+// session is a connection to one account's Bunker, which ends when the
+// Bunker stops.
+type session struct {
+	stub       *Stub
+	account    string
+	generation int
+	closed     bool
+}
+
+var errClosed = errors.New("bunkerstub: the session is closed")
+
+// open is the session's Bunker once the call is recorded and may go ahead;
+// stub.mu is held.
+func (x *session) open(ctx context.Context, c Call) (*fakeBunker, error) {
+	s := x.stub
+	c.Account = x.account
+	s.record(c)
+	if x.closed {
+		return nil, errClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b := s.bunkers[x.account]
+	if s.condition == Unavailable || b == nil || b.generation != x.generation {
+		return nil, bunker.ErrUnavailable
+	}
+	return b, nil
+}
+
+// chat is a chat's directory, which must have been made.
+func chat(b *fakeBunker, chatID string) (map[string][]byte, error) {
+	if err := bunker.CheckChatID(chatID); err != nil {
+		return nil, err
+	}
+	files := b.chats[chatID]
+	if files == nil {
+		return nil, fmt.Errorf("bunkerstub: chat %s has no directory: %w", chatID, fs.ErrNotExist)
+	}
+	return files, nil
+}
+
+func (x *session) CreateChat(ctx context.Context, chatID string) error {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "CreateChat", ChatID: chatID})
+	if err != nil {
+		return err
+	}
+	if err := bunker.CheckChatID(chatID); err != nil {
+		return err
+	}
+	if b.chats[chatID] == nil {
+		b.chats[chatID] = map[string][]byte{}
+	}
+	return nil
+}
+
+func (x *session) DeleteChat(ctx context.Context, chatID string) error {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "DeleteChat", ChatID: chatID})
+	if err != nil {
+		return err
+	}
+	if err := bunker.CheckChatID(chatID); err != nil {
+		return err
+	}
+	delete(b.chats, chatID)
+	return nil
+}
+
+func (x *session) DeleteAllChats(ctx context.Context) error {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "DeleteAllChats"})
+	if err != nil {
+		return err
+	}
+	clear(b.chats)
+	return nil
+}
+
+func (x *session) RunCommand(ctx context.Context, chatID, script string) (bunker.Result, error) {
+	x.stub.mu.Lock()
+	b, err := x.open(ctx, Call{Op: "RunCommand", ChatID: chatID, Script: script})
+	if err == nil {
+		_, err = chat(b, chatID)
+	}
+	answer := x.stub.Answer
+	x.stub.mu.Unlock()
+	if err != nil {
+		return bunker.Result{}, err
+	}
+	if answer == nil {
+		return bunker.Result{Stdout: []byte{}, Stderr: []byte{}}, nil
+	}
+	result, err := answer(ctx, Command{Account: x.account, ChatID: chatID, Script: script})
+	// A Bunker that stopped while the command ran lost it partway, as a
+	// real one's connection does.
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	if b := x.stub.bunkers[x.account]; err == nil && (b == nil || b.generation != x.generation) {
+		return bunker.Result{}, fmt.Errorf("bunkerstub: the Bunker stopped while the command ran: %w: %w", bunker.ErrUnavailable, bunker.ErrInterrupted)
+	}
+	return result, err
+}
+
+func (x *session) PutFile(ctx context.Context, chatID, name string, r io.Reader) error {
+	clean, err := bunker.CleanPath(name)
+	if err == nil && strings.Contains(clean, "/") {
+		err = fmt.Errorf("bunkerstub: PutFile writes only at the top of the chat's directory: %q", name)
+	}
+	if err != nil {
+		x.stub.mu.Lock()
+		x.stub.record(Call{Op: "PutFile", Account: x.account, ChatID: chatID, Path: name})
+		x.stub.mu.Unlock()
+		return err
+	}
+	// The file is read before the lock is taken, as a transfer is.
+	data, readErr := io.ReadAll(r)
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "PutFile", ChatID: chatID, Path: name})
+	if err != nil {
+		return err
+	}
+	if readErr != nil {
+		return readErr
+	}
+	files, err := chat(b, chatID)
+	if err != nil {
+		return err
+	}
+	files[clean] = data
+	return nil
+}
+
+func (x *session) GetFile(ctx context.Context, chatID, path string) (io.ReadCloser, error) {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "GetFile", ChatID: chatID, Path: path})
+	if err != nil {
+		return nil, err
+	}
+	clean, err := bunker.CleanPath(path)
+	if err != nil {
+		return nil, err
+	}
+	files, err := chat(b, chatID)
+	if err != nil {
+		return nil, err
+	}
+	data, ok := files[clean]
+	if !ok {
+		// A path some file is below is a directory.
+		for name := range files {
+			if strings.HasPrefix(name, clean+"/") {
+				return nil, fmt.Errorf("bunkerstub: %s is a directory: %w", clean, bunker.ErrNotFile)
+			}
+		}
+		return nil, fmt.Errorf("bunkerstub: %s: %w", clean, fs.ErrNotExist)
+	}
+	return io.NopCloser(bytes.NewReader(slices.Clone(data))), nil
+}
+
+func (x *session) Files(ctx context.Context, chatID string) (map[string]int64, error) {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "Files", ChatID: chatID})
+	if err != nil {
+		return nil, err
+	}
+	files, err := chat(b, chatID)
+	if err != nil {
+		return nil, err
+	}
+	listed := map[string]int64{}
+	for name, data := range files {
+		if top, _, nested := strings.Cut(name, "/"); nested {
+			listed[top] = -1
+		} else {
+			listed[name] = int64(len(data))
+		}
+	}
+	return listed, nil
+}
+
+// The attestation every stub session reports.
+var (
+	ConfigDigest = strings.Repeat("5d", 32)
+	VerifiedAt   = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+)
+
+func (x *session) Attestation() bunker.Attestation {
+	return bunker.Attestation{ConfigDigest: ConfigDigest, VerifiedAt: VerifiedAt}
+}
+
+func (x *session) Close() error {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	x.stub.record(Call{Op: "Close", Account: x.account})
+	x.closed = true
+	return nil
+}

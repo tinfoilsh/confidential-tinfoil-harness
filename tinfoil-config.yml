@@ -52,6 +52,12 @@ containers:
       # metadata document names, and come back to the web app's callback.
       - CONNECTOR_CLIENT_ID: "https://chat.tinfoil.sh/oauth/client-metadata.json"
       - CONNECTOR_REDIRECT_URL: "https://chat.tinfoil.sh/connectors/callback"
+      # Offers Bunkers to turns that send the account's Bunker keys. The
+      # harness uses a Bunker only when its whole attested configuration
+      # has one of these template digests: one entry per sandbox release
+      # the control plane launches Bunkers from. This one is v0.1.61.
+      - BUNKER_ENABLED: "true"
+      - BUNKER_CONFIG_DIGESTS: "1be5f605d30972a15bb54cbf583cf556364e81d944939b79cb6cf411fc15f4a3"
     secrets:
       - USAGE_CONTEXT_SECRET
       # The control plane's service secret for its storage API, which the

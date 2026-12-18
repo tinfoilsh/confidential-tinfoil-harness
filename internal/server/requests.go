@@ -125,7 +125,15 @@ type searchRequest struct {
 	Limit int    `json:"limit"`
 }
 
+// threadDeleteRequest deletes a chat, and with the account's Bunker keys,
+// its directory in the account's Bunker.
+type threadDeleteRequest struct {
+	api.DeleteRequest
+	api.BunkerKeysRequest
+}
+
 type deleteAllRequest struct {
+	api.BunkerKeysRequest
 	ProjectID  *string  `json:"projectId"`
 	Local      bool     `json:"local"`
 	KeepPinned bool     `json:"keepPinned"`

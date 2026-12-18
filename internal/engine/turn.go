@@ -27,6 +27,7 @@ func (eng *Engine) HandleTurn(w http.ResponseWriter, r *http.Request) {
 	}
 	in := &TurnRequest{}
 	defer in.ClearKey()
+	defer in.ClearBunkerKeys()
 	if err := api.DecodeBody(body, in); err != nil {
 		api.Respond(w, nil, err)
 		return

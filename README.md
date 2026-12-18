@@ -22,7 +22,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 
 ## Deployment
 
-[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration and the only place the harness reads its hosts from. It provides:
+[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration and the only place the harness reads its hosts from, but for a Bunker's: that host comes from the control plane, and the harness trusts it only once the Bunker's attestation is verified. It provides:
 
 - `USAGE_CONTEXT_SECRET`: required secret for usage accounting
 - `TINFOIL_API_KEY`: secret for the safeguards sidecar, and for embedding chats and search queries and writing chat titles, reasoning labels and compaction summaries through the inference service
@@ -34,6 +34,8 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 - `LONG_SUMMARY_MODEL`: required; the model that summarizes a chat's older messages when its prompt outgrows the chat model's window
 - `CONTEXT_DEV_API_KEY`: required secret for reading link previews through [context.dev](https://docs.context.dev), which needs zero data retention enabled for its organization; site favicons come from DuckDuckGo by host
 - `CONNECTOR_CLIENT_ID` and `CONNECTOR_REDIRECT_URL`: the client metadata document the harness registers with users' connectors under, and the web app page users come back to after signing in to one; connectors are off without both
+- `BUNKER_ENABLED`: `true` offers Bunkers, the confidential machines where the replies of stored chats run commands, to turns that send the account's Bunker keys; unset or `false`, the harness offers none and serves every route as before. Any other value, or `true` without valid `BUNKER_CONFIG_DIGESTS`, stops the harness at boot. With it `true`, the harness creates and starts Bunkers through the control plane and verifies each one's attestation before it signs in over SSH, and needs:
+  - `BUNKER_CONFIG_DIGESTS`: required; the comma-separated template digests of the Bunker configurations it accepts. A template digest is the SHA-256 of a Bunker's whole attested configuration, in canonical JSON, with only its owner key and instance id blanked, so every Bunker of one sandbox release shares it and any other difference changes it. `go run ./cmd/bunker-config-digest <config.json>` prints a configuration's digest. These are trust decisions, so they belong in the measured env, not in secrets: list the releases the control plane launches Bunkers from, and add a release's digest before the control plane moves to it.
 - `SAFEGUARDS_URL`: the [safeguards](https://github.com/tinfoilsh/confidential-safeguards) sidecar that classifies completed first-party and API-key chats
 
 A chat model is offered when Tinfoil's model catalog lists it with a context window, and the system prompt names it as the catalog does. Turns reach it through the router, which verifies the replica serving it.

@@ -149,6 +149,15 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
+	// A run that reaches the caller's Bunker copies the chat's files into
+	// it, lists them in notes under the names they are copied in by, and
+	// shows only small documents' text, which the model reads from the
+	// files otherwise.
+	reached := eng.bunkerFor(r, p, t, turn)
+	if reached != nil {
+		reached.files = bunkerFiles(t)
+		noteBunkerFiles(&working, reached.files)
+	}
 	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID)
 	if err != nil {
 		return nil, err
@@ -159,6 +168,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.artifacts = eng.Store.RunArtifacts(p, r.key, s.ID)
 		request.noteArtifacts(ctx, &working)
 	}
+	request.bunker = reached
 	if turn.Kind == "compact" {
 		if !compactable(request.messages, turn.CompactLatest) {
 			return nil, errNothingToCompactNow()

@@ -23,6 +23,10 @@ const (
 	// blobs MUST pass this value — the AAD builder no longer
 	// substitutes it silently.
 	ProfileSingletonID = "profile"
+
+	// BunkerKeysID is the id a chat account's Bunker keys are sealed under,
+	// in ScopeBunker.
+	BunkerKeysID = "keys"
 )
 
 type Scope string
@@ -40,6 +44,9 @@ const (
 	ScopeChatCard     Scope = "chat_card"
 	ScopeArtifactCard Scope = "artifact_card"
 	ScopeArtifact     Scope = "artifact"
+	// A chat account's Bunker keys are sealed for the control plane to
+	// keep on its Bunker's row, as BunkerKeysID, and are not a row either.
+	ScopeBunker Scope = "bunker"
 )
 
 // Valid is whether s names a kind of row the control plane stores.
@@ -51,11 +58,11 @@ func (s Scope) Valid() bool {
 	return false
 }
 
-// sealable is whether an envelope may be bound to s: a row, or what the
-// control plane keeps beside a chat.
+// sealable is whether an envelope may be bound to s: a row, what the
+// control plane keeps beside a chat, or a chat account's Bunker keys.
 func (s Scope) sealable() bool {
 	switch s {
-	case ScopeChatCard, ScopeArtifactCard, ScopeArtifact:
+	case ScopeChatCard, ScopeArtifactCard, ScopeArtifact, ScopeBunker:
 		return true
 	}
 	return s.Valid()

@@ -1,0 +1,86 @@
+package store
+
+import (
+	"encoding/base64"
+	"encoding/json"
+
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
+)
+
+// A chat account's Bunker keys are sealed under its content key, in seal
+// scope bunker, for the control plane to keep on the row of the account's
+// Bunker, which stores them when it creates the Bunker. The keys are
+// handled as the content key is: the plaintext is cleared once sealed or
+// opened, and nothing here keeps them.
+
+// bunkerKeysVersion is the version of the sealed keys this harness writes;
+// it opens none newer.
+const bunkerKeysVersion = 1
+
+var errBunkerKeysUnsupported = api.Err(422, "RECORD_UNSUPPORTED", "The Bunker keys cannot be read")
+
+// SealBunkerKeys seals keys under the content key, for the account's
+// Bunker to keep.
+func (s *Store) SealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bunker.Keys) (bunker.SealedKeys, error) {
+	defer clear(key[:])
+	plaintext := bunkerKeysPlaintext(keys)
+	defer seal.Zero(plaintext)
+	kid := keyID(key)
+	sealed, err := seal.Encrypt(key[:], plaintext, seal.AAD{KeyIDHex: kid, Scope: seal.ScopeBunker, ID: seal.BunkerKeysID, ClerkUserID: p.Account()})
+	if err != nil {
+		return bunker.SealedKeys{}, err
+	}
+	return bunker.SealedKeys{Sealed: sealed, KeyID: kid}, nil
+}
+
+// OpenBunkerKeys opens the sealed keys the account's Bunker keeps. Keys
+// sealed under another content key, or for another account, are refused
+// as a row sealed so is (KEY_MISMATCH). The caller zeroes the keys.
+func (s *Store) OpenBunkerKeys(p *auth.Principal, key auth.ContentKey, sealed []byte) (*bunker.Keys, error) {
+	defer clear(key[:])
+	kid := keyID(key)
+	opened, err := seal.DecryptV2(sealed, []seal.Key{{Bytes: key[:], KeyIDHex: kid}}, seal.AAD{Scope: seal.ScopeBunker, ID: seal.BunkerKeysID, ClerkUserID: p.Account()})
+	if err != nil {
+		return nil, api.Err(409, "KEY_MISMATCH", "The Bunker keys are sealed under another content key")
+	}
+	defer seal.Zero(opened.Plaintext)
+	return readBunkerKeys(opened.Plaintext)
+}
+
+// bunkerKeysPlaintext is the keys as they are sealed, written by hand so
+// that no buffer but the one returned, which the caller clears, holds
+// them.
+func bunkerKeysPlaintext(keys *bunker.Keys) []byte {
+	encoded := base64.StdEncoding.EncodedLen(len(keys.Owner))
+	data := make([]byte, 0, 64+2*encoded)
+	data = append(data, `{"recordVersion":1,"owner":"`...)
+	data = base64.StdEncoding.AppendEncode(data, keys.Owner[:])
+	data = append(data, `","workspace":"`...)
+	data = base64.StdEncoding.AppendEncode(data, keys.Workspace[:])
+	return append(data, `"}`...)
+}
+
+// readBunkerKeys reads the keys as they were sealed. The caller clears
+// data.
+func readBunkerKeys(data []byte) (*bunker.Keys, error) {
+	var stored struct {
+		RecordVersion int    `json:"recordVersion"`
+		Owner         []byte `json:"owner"`
+		Workspace     []byte `json:"workspace"`
+	}
+	err := json.Unmarshal(data, &stored)
+	defer func() { clear(stored.Owner); clear(stored.Workspace) }()
+	if err != nil || stored.RecordVersion < 1 || stored.RecordVersion > bunkerKeysVersion {
+		return nil, errBunkerKeysUnsupported
+	}
+	keys := new(bunker.Keys)
+	if len(stored.Owner) != len(keys.Owner) || len(stored.Workspace) != len(keys.Workspace) {
+		return nil, errBunkerKeysUnsupported
+	}
+	copy(keys.Owner[:], stored.Owner)
+	copy(keys.Workspace[:], stored.Workspace)
+	return keys, nil
+}

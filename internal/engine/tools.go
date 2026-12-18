@@ -96,6 +96,10 @@ type Toolset struct {
 	artifacts     *store.RunArtifacts
 	artifactTools bool
 	refused       map[string]bool // artifact drawings refused, by call id
+
+	// bunker is the caller's Bunker, which remote_bash runs commands in;
+	// nil unless the run's request reaches one.
+	bunker *runBunker
 }
 
 // retry counts a widget call whose arguments failed validation, reporting
@@ -111,6 +115,12 @@ func (t *Toolset) retry(name string) bool {
 	}
 	t.rejected[name]++
 	return true
+}
+
+// usesBunker reports whether a call is to one of the Bunker tools of a run
+// that offers them.
+func (t *Toolset) usesBunker(call ToolCall) bool {
+	return t.bunker != nil && (call.Name == remoteBashTool || call.Name == bunkerExportTool)
 }
 
 // asks reports whether a call shows the user questions: the questions
@@ -330,6 +340,7 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 }
 
 func (t *Toolset) close() {
+	t.bunker.close()
 	if t.search != nil {
 		t.search.mcp.Close()
 	}

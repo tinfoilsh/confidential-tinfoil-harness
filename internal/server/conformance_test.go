@@ -258,7 +258,7 @@ func projectedMessage(m domain.MessageView) api.Object {
 }
 
 var (
-	volatileIDs    = regexp.MustCompile(`\d{13}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}`)
+	volatileIDs    = regexp.MustCompile(`\d{13}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{36}|[0-9a-f]{32}`)
 	moments        = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z`)
 	eventTimestamp = regexp.MustCompile(`^(\{"type":"[A-Z_]+","timestamp":")[^"]*"`)
 	epochMillis    = regexp.MustCompile(`("(?:startedAt|endedAt)":)\d+(?:\.\d+)?`)
@@ -305,8 +305,11 @@ func stableValues(data []byte) []byte {
 		switch {
 		case len(id) == 50:
 			stable = fmt.Sprintf("%013d_00000000-0000-4000-8000-%012d", n, n)
-		case len(id) == 36:
+		case len(id) == 36 && id[8] == '-':
 			stable = fmt.Sprintf("00000000-0000-4000-8000-%012d", n)
+		case len(id) == 36:
+			// A stored attachment's id.
+			stable = fmt.Sprintf("%036x", n)
 		}
 		ids[string(id)] = stable
 		return []byte(stable)

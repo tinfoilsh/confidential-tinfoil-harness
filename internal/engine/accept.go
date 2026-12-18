@@ -6,6 +6,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
@@ -23,6 +24,11 @@ var errQueueFull = api.Err(429, "QUEUE_FULL", "The turn queue is full")
 func (eng *Engine) AcceptTurn(ctx context.Context, p *auth.Principal, credential auth.Credential, key auth.ContentKey, in *TurnRequest) (*Run, error) {
 	defer clear(key[:])
 	in.ClearKey()
+	bunkerKeys, keysErr := eng.turnBunkerKeys(p, in)
+	defer bunkerKeys.Zero()
+	if keysErr != nil {
+		return nil, keysErr
+	}
 	nonce, digest := in.ClientRequestID, in.digest()
 	low := eng.lowOnMemory()
 	var r *Run
@@ -83,8 +89,9 @@ func (eng *Engine) AcceptTurn(ctx context.Context, p *auth.Principal, credential
 			}
 		}
 	}
-	if err := eng.admit(ctx, p, credential, key, in, r); err != nil {
+	if err := eng.admit(ctx, p, credential, key, bunkerKeys, in, r); err != nil {
 		clear(r.key[:])
+		r.bunkerKeys.Zero()
 		eng.Live.mu.Lock()
 		if eng.Live.requests[liveKey(p, nonce)] == r {
 			delete(eng.Live.requests, liveKey(p, nonce))
@@ -131,7 +138,7 @@ func askThread(id string, source *domain.Thread) *domain.ThreadRow {
 
 // admit gives a turn its chat: it starts now if the chat has no running
 // reply, or waits in the chat's queue.
-func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth.Credential, key auth.ContentKey, in *TurnRequest, r *Run) error {
+func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth.Credential, key auth.ContentKey, bunkerKeys *bunker.Keys, in *TurnRequest, r *Run) error {
 	defer clear(key[:])
 	if credential.Limit.Exhausted() {
 		return api.QuotaExhausted(credential.Limit)
@@ -199,7 +206,7 @@ func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth
 	clean := *in
 	// The transcript seeds the row; holding it again per run would double a
 	// local thread's memory while it waits in the queue.
-	clean.Key, clean.Thread, clean.Profile = nil, nil, nil
+	clean.Key, clean.BunkerKeys, clean.Thread, clean.Profile = nil, nil, nil, nil
 	stopped, stop := context.WithCancel(context.Background())
 	r.Log, r.usageID = NewLog(api.Token()), api.Token()
 	r.Log.stop = stop
@@ -209,6 +216,11 @@ func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth
 	r.browser = newBrowserSession(in.Browser)
 	if keyless {
 		clear(r.key[:])
+	} else if bunkerKeys != nil {
+		// The run holds its own copy, which it zeroes as it ends; the
+		// request's is zeroed as it returns.
+		held := *bunkerKeys
+		r.bunkerKeys = &held
 	}
 	r.out = &Stream{Run: r.Log}
 

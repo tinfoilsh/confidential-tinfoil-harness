@@ -34,6 +34,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	r.out.mu.Lock()
 	r.out.framePending()
 	messages := r.assembler.Messages()
+	attachExports(messages, r.out.exports)
 	spend, sources, reply, truncated := r.out.spend, r.out.sources, r.out.replyID, r.out.truncated
 	appUsage := r.out.appUsage
 	r.out.Observe, r.out.folding, r.out.activities, r.out.sources = nil, false, nil, nil
@@ -84,7 +85,11 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		// client that stores the thread itself stores the same messages. A
 		// widget retry commits only its call, so its reply keeps its own.
 		if r.retryTarget == nil {
-			committed = append(committed, domain.CommittedReply{ID: m.ID, Model: m.Model, ModelDisplayName: m.ModelDisplayName, Usage: m.Usage, IsError: m.IsError, IsInterrupted: m.IsInterrupted, Annotations: m.Annotations, Research: m.Research})
+			reply := domain.CommittedReply{ID: m.ID, Model: m.Model, ModelDisplayName: m.ModelDisplayName, Usage: m.Usage, IsError: m.IsError, IsInterrupted: m.IsInterrupted, Annotations: m.Annotations, Research: m.Research}
+			for j := range m.Attachments {
+				reply.Attachments = append(reply.Attachments, domain.ViewAttachment(&m.Attachments[j]))
+			}
+			committed = append(committed, reply)
 		}
 	}
 	compacted := r.compacted
@@ -150,6 +155,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		}
 	}
 	clear(r.key[:])
+	r.bunkerKeys.Zero()
 	limit := held
 	if r.out.modelAccepted {
 		limit = held.Debited(spend)
