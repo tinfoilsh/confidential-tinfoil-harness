@@ -12,6 +12,12 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 )
 
+// A removal secret of 32 0x11 bytes and its verifier, its SHA-256.
+const (
+	testRemovalSecret   = "1111111111111111111111111111111111111111111111111111111111111111"
+	testRemovalVerifier = "02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc"
+)
+
 // testBundle is a bundle of the shape the registry stores, under a
 // credential.
 func testBundle(credential string) KeyBundleInput {
@@ -32,7 +38,7 @@ func TestRegisterKeyThenCurrentShowsTheKeyWithItsBundle(t *testing.T) {
 	if err != nil || before.KeyID != nil || before.Bundles == nil || len(before.Bundles) != 0 || before.HasData {
 		t.Fatalf("current key of a new account = %+v (%v), want no key, no bundles and no data", before, err)
 	}
-	bundle := testBundle("cred-1")
+	bundle := testBundle("AQID")
 	id, err := h.store.RegisterKey(ctx, h.p, h.key, "*", "passkey", "reg-1", &bundle)
 	if err != nil || id != h.kid {
 		t.Fatalf("register: id=%s err=%v, want %s", id, err, h.kid)
@@ -41,8 +47,8 @@ func TestRegisterKeyThenCurrentShowsTheKeyWithItsBundle(t *testing.T) {
 	if err != nil || current.KeyID == nil || *current.KeyID != h.kid || current.ETag != "1" || current.CreatedVia != "passkey" || current.CreatedAt == "" || current.HasData {
 		t.Fatalf("current key after register = %+v (%v), want %s at etag 1 made by a passkey", current, err, h.kid)
 	}
-	held, ok := current.Bundles["cred-1"]
-	if !ok || held.CredentialID != "cred-1" || held.KEKIV != bundle.KEKIV || held.EncryptedKeys != bundle.EncryptedKeys || held.CreatedAt == "" || held.UpdatedAt != held.CreatedAt {
+	held, ok := current.Bundles["AQID"]
+	if !ok || held.CredentialID != "AQID" || held.KEKIV != bundle.KEKIV || held.EncryptedKeys != bundle.EncryptedKeys || held.CreatedAt == "" || held.UpdatedAt != held.CreatedAt {
 		t.Fatalf("bundle = %+v (present=%v), want the registered one with when it was made", held, ok)
 	}
 	// Rows the key did not seal show as data the caller must deal with.
@@ -108,7 +114,7 @@ func TestStartFreshWipesRowsAndTheirAttachmentsLeaveBuckets(t *testing.T) {
 	if _, err := h.store.RegisterKey(ctx, h.p, fresh, "*", "passkey", "reg-1", nil); codeOf(err) != "KEY_MISMATCH" {
 		t.Fatalf("a new key over rows under another: %v, want KEY_MISMATCH", err)
 	}
-	bundle := testBundle("cred-fresh")
+	bundle := testBundle("CgsM")
 	if _, err := h.store.RegisterKey(ctx, h.p, fresh, "*", "start_fresh", "reg-2", &bundle); err != nil {
 		t.Fatalf("start fresh: %v", err)
 	}
@@ -126,24 +132,25 @@ func TestStartFreshWipesRowsAndTheirAttachmentsLeaveBuckets(t *testing.T) {
 func TestAddThenRemoveABundle(t *testing.T) {
 	h := newRowsHarness(t)
 	ctx := context.Background()
-	first := testBundle("cred-1")
+	first := testBundle("AQID")
+	first.RemovalVerifier = testRemovalVerifier
 	if _, err := h.store.RegisterKey(ctx, h.p, h.key, "*", "passkey", "reg-1", &first); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, testBundle("cred-2"), "add-1"); err != nil {
+	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, testBundle("BAUG"), false, "add-1"); err != nil {
 		t.Fatalf("add bundle: %v", err)
 	}
-	if got := h.bundles(h.kid); !slices.Equal(got, []string{"cred-1", "cred-2"}) {
+	if got := h.bundles(h.kid); !slices.Equal(got, []string{"AQID", "BAUG"}) {
 		t.Fatalf("bundles after add = %v", got)
 	}
-	if err := h.store.RemoveKeyBundle(ctx, h.p, h.key, h.kid, "cred-1", "remove-1"); err != nil {
+	if err := h.store.RemoveKeyBundle(ctx, h.p, h.key, h.kid, "AQID", testRemovalSecret, "remove-1"); err != nil {
 		t.Fatalf("remove bundle: %v", err)
 	}
-	if got := h.bundles(h.kid); !slices.Equal(got, []string{"cred-2"}) {
+	if got := h.bundles(h.kid); !slices.Equal(got, []string{"BAUG"}) {
 		t.Fatalf("bundles after remove = %v", got)
 	}
 	other := randomKey()
-	if err := h.store.AddKeyBundle(ctx, h.p, other, keyID(other), testBundle("cred-3"), "add-2"); codeOf(err) != "KEY_MISMATCH" {
+	if err := h.store.AddKeyBundle(ctx, h.p, other, keyID(other), testBundle("BwgJ"), false, "add-2"); codeOf(err) != "KEY_MISMATCH" {
 		t.Fatalf("add under a key that is not the current one: %v, want KEY_MISMATCH", err)
 	}
 }
@@ -158,18 +165,52 @@ func TestABundleWhoseKeyDoesNotMatchItsIdIsRefusedBeforeTheControlPlane(t *testi
 	h.cp.Mu.Lock()
 	h.cp.CaptureHeaders = func(*http.Request) { calls++ }
 	h.cp.Mu.Unlock()
-	if err := h.store.AddKeyBundle(ctx, h.p, randomKey(), h.kid, testBundle("cred-x"), "add-1"); codeOf(err) != "BAD_REQUEST" {
+	if err := h.store.AddKeyBundle(ctx, h.p, randomKey(), h.kid, testBundle("DQ4P"), false, "add-1"); codeOf(err) != "BAD_REQUEST" {
 		t.Fatalf("add with another key: %v, want BAD_REQUEST", err)
 	}
-	if err := h.store.RemoveKeyBundle(ctx, h.p, randomKey(), h.kid, "cred-x", "remove-1"); codeOf(err) != "BAD_REQUEST" {
+	if err := h.store.RemoveKeyBundle(ctx, h.p, randomKey(), h.kid, "DQ4P", testRemovalSecret, "remove-1"); codeOf(err) != "BAD_REQUEST" {
 		t.Fatalf("remove with another key: %v, want BAD_REQUEST", err)
 	}
-	upper := testBundle("cred-y")
+	upper := testBundle("EBES")
 	upper.KEKIV = strings.Repeat("A", bundleIVHexLen)
-	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, upper, "add-2"); codeOf(err) != "BAD_REQUEST" {
+	if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, upper, false, "add-2"); codeOf(err) != "BAD_REQUEST" {
 		t.Fatalf("add a bundle outside the stored shape: %v, want BAD_REQUEST", err)
 	}
 	if calls != 0 || len(h.bundles(h.kid)) != 0 {
 		t.Fatalf("the control plane was called %d times and holds %v", calls, h.bundles(h.kid))
+	}
+}
+
+// A bundle field another client could not use, or a removal secret of the
+// wrong form, is refused before the control plane is asked.
+func TestMalformedBundleFieldsAreRefusedBeforeTheControlPlane(t *testing.T) {
+	h := newRowsHarness(t)
+	ctx := context.Background()
+	if _, err := h.store.RegisterKey(ctx, h.p, h.key, "*", "passkey", "reg-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	h.cp.Mu.Lock()
+	h.cp.CaptureHeaders = func(*http.Request) { calls++ }
+	h.cp.Mu.Unlock()
+	for name, change := range map[string]func(*KeyBundleInput){
+		"a credential id with stray low bits": func(b *KeyBundleInput) { b.CredentialID = "AB" },
+		"an uppercase removal verifier":       func(b *KeyBundleInput) { b.RemovalVerifier = strings.ToUpper(testRemovalVerifier) },
+		"an aaguid that is not a UUID":        func(b *KeyBundleInput) { b.AAGUID = "ea9b8d664d011d213ce4b6b48cb575d4" },
+		"an unknown attachment":               func(b *KeyBundleInput) { b.AuthenticatorAttachment = "hybrid" },
+		"an unknown transport":                func(b *KeyBundleInput) { b.Transports = []string{"usb", "cable"} },
+		"a repeated transport":                func(b *KeyBundleInput) { b.Transports = []string{"usb", "usb"} },
+	} {
+		bundle := testBundle("AQID")
+		change(&bundle)
+		if err := h.store.AddKeyBundle(ctx, h.p, h.key, h.kid, bundle, false, "add-"+name); codeOf(err) != "BAD_REQUEST" {
+			t.Errorf("add %s: %v, want BAD_REQUEST", name, err)
+		}
+	}
+	if err := h.store.RemoveKeyBundle(ctx, h.p, h.key, h.kid, "AQID", "not-hex", "remove-1"); codeOf(err) != "BAD_REQUEST" {
+		t.Errorf("remove with a malformed secret: %v, want BAD_REQUEST", err)
+	}
+	if calls != 0 {
+		t.Fatalf("the control plane was called %d times", calls)
 	}
 }

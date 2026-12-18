@@ -98,11 +98,14 @@ type Store struct {
 	// The registered current key: its id, the revision a register names
 	// to replace it, how and when it was made, and the passkey bundles by
 	// key id and credential id.
-	CurrentKeyID      string
-	KeyETag           int64
-	KeyCreatedVia     string
-	KeyRegisteredAt   time.Time
-	Bundles           map[string]map[string]controlplane.CurrentKeyBundle
+	CurrentKeyID    string
+	KeyETag         int64
+	KeyCreatedVia   string
+	KeyRegisteredAt time.Time
+	Bundles         map[string]map[string]controlplane.CurrentKeyBundle
+	// RemovalVerifiers are the bundles' removal verifiers, by "kid/cid",
+	// which the registry checks a removal against and never returns.
+	RemovalVerifiers  map[string]string
 	LegacyAttachments map[string][]byte // attachment id to ciphertext
 	GoneAttachments   map[string]bool   // attachment ids already moved to buckets
 	AttachmentIndex   map[string]string // attachment id to chat id
@@ -221,6 +224,7 @@ func New() *Store {
 	s := &Store{
 		Blobs:                           map[string]*Blob{},
 		Bundles:                         map[string]map[string]controlplane.CurrentKeyBundle{},
+		RemovalVerifiers:                map[string]string{},
 		AttachmentIndex:                 map[string]string{},
 		AttachmentOwners:                map[string]string{},
 		DocumentFiles:                   map[string]DocumentFile{},
@@ -1313,6 +1317,10 @@ func (s *Store) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		}
 	case ifMatch == controlplane.IfMatchAnyKey:
 		if s.CurrentKeyID == body.KeyID && body.CreatedVia != "start_fresh" {
+			if s.bundleConflicts(body.KeyID, body.InitialBundle) {
+				keyConflict(w, controlplane.StatusBundleExists, nil)
+				return
+			}
 			s.addBundle(body.KeyID, body.InitialBundle)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key_id": s.CurrentKeyID, "etag": FormatETag(s.KeyETag), "wiped_v2_attachments": wiped})
 			return
@@ -1333,6 +1341,10 @@ func (s *Store) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	changed := s.CurrentKeyID != body.KeyID
+	if !changed && s.bundleConflicts(body.KeyID, body.InitialBundle) {
+		keyConflict(w, controlplane.StatusBundleExists, nil)
+		return
+	}
 	// A search index sealed under the key that was registered, or built
 	// over rows a fresh start wipes, is fenced off: a key registered over
 	// none fences only when it starts fresh, since no index could have
@@ -1347,6 +1359,11 @@ func (s *Store) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		for kid := range s.Bundles {
 			if kid != body.KeyID {
 				delete(s.Bundles, kid)
+			}
+		}
+		for at := range s.RemovalVerifiers {
+			if !strings.HasPrefix(at, body.KeyID+"/") {
+				delete(s.RemovalVerifiers, at)
 			}
 		}
 		clear(s.MigrationFailures)
@@ -1380,6 +1397,27 @@ func (s *Store) wipeAll() []string {
 	return wiped
 }
 
+// bundleConflicts is whether the control plane refuses bundle under kid:
+// its credential has a different bundle, or the same one with another
+// removal verifier.
+func (s *Store) bundleConflicts(kid string, bundle *controlplane.RegisterKeyBundle) bool {
+	if bundle == nil {
+		return false
+	}
+	stored, ok := s.Bundles[kid][bundle.CredentialID]
+	if !ok {
+		return false
+	}
+	if stored.KEKIV != bundle.KEKIV || stored.EncryptedKeys != bundle.EncryptedKeys {
+		return true
+	}
+	// Only attach_verifier_only attaches a verifier to a stored bundle.
+	held, ok := s.RemovalVerifiers[kid+"/"+bundle.CredentialID]
+	return bundle.RemovalVerifier != "" && (!ok || held != bundle.RemovalVerifier)
+}
+
+// addBundle stores a new bundle bundleConflicts accepts, with what was sent
+// with it; a stored one is left as it is.
 func (s *Store) addBundle(kid string, bundle *controlplane.RegisterKeyBundle) {
 	if bundle == nil {
 		return
@@ -1387,8 +1425,23 @@ func (s *Store) addBundle(kid string, bundle *controlplane.RegisterKeyBundle) {
 	if s.Bundles[kid] == nil {
 		s.Bundles[kid] = map[string]controlplane.CurrentKeyBundle{}
 	}
-	s.Bundles[kid][bundle.CredentialID] = controlplane.CurrentKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys, RegisteredAt: keyTimestamp(time.Now())}
+	if _, ok := s.Bundles[kid][bundle.CredentialID]; ok {
+		return
+	}
+	stored := controlplane.CurrentKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys, RegisteredAt: keyTimestamp(time.Now()), AuthenticatorAttachment: bundle.AuthenticatorAttachment, Transports: bundle.Transports}
+	if bundle.AAGUID != undisclosedAAGUID {
+		stored.AAGUID = bundle.AAGUID
+	}
+	if bundle.RemovalVerifier != "" {
+		s.RemovalVerifiers[kid+"/"+bundle.CredentialID] = bundle.RemovalVerifier
+		stored.HasRemovalVerifier = true
+	}
+	s.Bundles[kid][bundle.CredentialID] = stored
 }
+
+// undisclosedAAGUID is the AAGUID of an authenticator that does not say
+// which it is, which the control plane keeps as none.
+const undisclosedAAGUID = "00000000-0000-0000-0000-000000000000"
 
 // bundleKey is the key a bundle request names, once it is the current
 // one: without a key the request is not found, and with another it is
@@ -1411,27 +1464,86 @@ func (s *Store) bundleKey(w http.ResponseWriter, r *http.Request) (string, bool)
 }
 
 func (s *Store) handleAddBundle(w http.ResponseWriter, r *http.Request) {
-	var bundle controlplane.RegisterKeyBundle
-	if err := json.NewDecoder(r.Body).Decode(&bundle); err != nil || bundle.CredentialID == "" || bundle.KEKIV == "" || bundle.EncryptedKeys == "" {
+	var body struct {
+		controlplane.RegisterKeyBundle
+		AttachVerifierOnly bool `json:"attach_verifier_only"`
+	}
+	bundle := &body.RegisterKeyBundle
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || bundle.CredentialID == "" || bundle.KEKIV == "" || bundle.EncryptedKeys == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "credential_id, kek_iv, encrypted_keys are required"})
 		return
 	}
+	if body.AttachVerifierOnly && bundle.RemovalVerifier == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "attach_verifier_only needs removal_verifier"})
+		return
+	}
 	kid, ok := s.bundleKey(w, r)
 	if !ok {
 		return
 	}
-	s.addBundle(kid, &bundle)
+	if body.AttachVerifierOnly {
+		s.attachVerifier(w, kid, bundle)
+		return
+	}
+	if s.bundleConflicts(kid, bundle) {
+		keyConflict(w, controlplane.StatusBundleExists, nil)
+		return
+	}
+	s.addBundle(kid, bundle)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// handleRemoveBundle drops a credential's bundle; one the key does not
+// attachVerifier gives the stored bundle, sent again byte for byte, the
+// removal verifier sent with it, as the registry does for
+// attach_verifier_only. It never stores a bundle: one the key no longer
+// has is refused with BUNDLE_NOT_FOUND, and one that differs, or keeps
+// another verifier, with BUNDLE_EXISTS.
+func (s *Store) attachVerifier(w http.ResponseWriter, kid string, bundle *controlplane.RegisterKeyBundle) {
+	stored, ok := s.Bundles[kid][bundle.CredentialID]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": controlplane.StatusBundleNotFound, "error": "bundle not found"})
+		return
+	}
+	held, verified := s.RemovalVerifiers[kid+"/"+bundle.CredentialID]
+	if stored.KEKIV != bundle.KEKIV || stored.EncryptedKeys != bundle.EncryptedKeys || verified && held != bundle.RemovalVerifier {
+		keyConflict(w, controlplane.StatusBundleExists, nil)
+		return
+	}
+	s.RemovalVerifiers[kid+"/"+bundle.CredentialID] = bundle.RemovalVerifier
+	stored.HasRemovalVerifier = true
+	s.Bundles[kid][bundle.CredentialID] = stored
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleRemoveBundle drops a credential's bundle for a caller whose
+// removal secret hashes to the bundle's verifier; one the key does not
 // have is already gone.
 func (s *Store) handleRemoveBundle(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RemovalSecret string `json:"removal_secret"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "invalid request body"})
+			return
+		}
+	}
 	kid, ok := s.bundleKey(w, r)
 	if !ok {
 		return
 	}
-	delete(s.Bundles[kid], r.PathValue("cid"))
+	cid := r.PathValue("cid")
+	if _, held := s.Bundles[kid][cid]; held {
+		verifier := s.RemovalVerifiers[kid+"/"+cid]
+		secret, err := hex.DecodeString(body.RemovalSecret)
+		digest := sha256.Sum256(secret)
+		if verifier == "" || body.RemovalSecret == "" || err != nil || hex.EncodeToString(digest[:]) != verifier {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": controlplane.StatusBundleProofFailed, "error": "removal proof failed"})
+			return
+		}
+	}
+	delete(s.Bundles[kid], cid)
+	delete(s.RemovalVerifiers, kid+"/"+cid)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

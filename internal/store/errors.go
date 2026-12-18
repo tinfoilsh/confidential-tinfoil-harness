@@ -94,6 +94,12 @@ func FromControlplane(err error) *api.Error {
 		return e
 	case controlplane.StatusStaleBlob:
 		return api.Err(409, "REVISION_CONFLICT", "The stored row changed")
+	case controlplane.StatusBundleExists:
+		return api.Err(409, "BUNDLE_EXISTS", "The passkey's stored bundle differs, or has another removal verifier, and is never replaced")
+	case controlplane.StatusBundleNotFound:
+		return api.Err(404, "BUNDLE_NOT_FOUND", "The passkey has no bundle to attach a verifier to")
+	case controlplane.StatusBundleProofFailed:
+		return api.Err(403, "BUNDLE_PROOF_FAILED", "Removing the bundle takes the removal secret of its passkey")
 	case controlplane.StatusMissingAttachment:
 		e := api.Err(409, "MISSING_ATTACHMENT", "The chat references attachments that are not stored with it")
 		e.Missing = cpe.MissingAttachments

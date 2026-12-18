@@ -100,6 +100,7 @@ func Run() {
 	}
 	h.metrics = observability.New(h.engine.Live.Stats)
 	h.engine.Metrics = h.metrics
+	h.store.LegacyProbes = h.metrics
 	if available, total, err := engine.SystemMemory(); err != nil {
 		slog.Error("read the enclave's memory; turns are admitted without a memory reserve", "error", err)
 		h.engine.Memory = nil
