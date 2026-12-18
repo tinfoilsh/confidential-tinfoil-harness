@@ -39,8 +39,9 @@ func (in *keyRegisterRequest) Validate() error {
 type addKeyBundleRequest struct {
 	api.KeyRequest
 	store.KeyBundleInput
-	KeyID          string `json:"key_id"`
-	IdempotencyKey string `json:"idempotency_key"`
+	KeyID              string `json:"key_id"`
+	IdempotencyKey     string `json:"idempotency_key"`
+	AttachVerifierOnly bool   `json:"attach_verifier_only"`
 }
 
 func (in *addKeyBundleRequest) Validate() error {
@@ -51,6 +52,7 @@ type removeKeyBundleRequest struct {
 	api.KeyRequest
 	KeyID          string `json:"key_id"`
 	CredentialID   string `json:"credential_id"`
+	RemovalSecret  string `json:"removal_secret"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
@@ -121,7 +123,7 @@ func (h *harness) addKeyBundle(ctx context.Context, p *auth.Principal, _ auth.Co
 		return nil, err
 	}
 	defer clear(key[:])
-	if err := h.store.AddKeyBundle(ctx, p, key, in.KeyID, in.KeyBundleInput, in.IdempotencyKey); err != nil {
+	if err := h.store.AddKeyBundle(ctx, p, key, in.KeyID, in.KeyBundleInput, in.AttachVerifierOnly, in.IdempotencyKey); err != nil {
 		return nil, err
 	}
 	return okResponse{OK: true}, nil
@@ -134,7 +136,7 @@ func (h *harness) removeKeyBundle(ctx context.Context, p *auth.Principal, _ auth
 		return nil, err
 	}
 	defer clear(key[:])
-	if err := h.store.RemoveKeyBundle(ctx, p, key, in.KeyID, in.CredentialID, in.IdempotencyKey); err != nil {
+	if err := h.store.RemoveKeyBundle(ctx, p, key, in.KeyID, in.CredentialID, in.RemovalSecret, in.IdempotencyKey); err != nil {
 		return nil, err
 	}
 	return okResponse{OK: true}, nil

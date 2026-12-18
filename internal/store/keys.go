@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
+	"regexp"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -34,13 +36,27 @@ type KeyBundle struct {
 	EncryptedKeys string `json:"encrypted_keys"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
+	// HasRemovalVerifier says whether the bundle's passkey's holder can
+	// remove it yet; the verifier itself is never returned.
+	HasRemovalVerifier      bool     `json:"has_removal_verifier"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
-// KeyBundleInput is a bundle as a client registers it.
+// KeyBundleInput is a bundle as a client registers it: the wrap, the
+// verifier of its removal secret, the password manager's AAGUID and
+// attachment, which are for display only, and the WebAuthn transports the
+// passkey reported when it was created, by which clients tell a security
+// key.
 type KeyBundleInput struct {
-	CredentialID  string `json:"credential_id"`
-	KEKIV         string `json:"kek_iv"`
-	EncryptedKeys string `json:"encrypted_keys"`
+	CredentialID            string   `json:"credential_id"`
+	KEKIV                   string   `json:"kek_iv"`
+	EncryptedKeys           string   `json:"encrypted_keys"`
+	RemovalVerifier         string   `json:"removal_verifier,omitempty"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 const (
@@ -51,7 +67,19 @@ const (
 	bundleWrappedKeyHexLen = 96
 	// keyIDHexLen is a key id's length as the registry names it.
 	keyIDHexLen = 32
+	// removalHexLen is the length of a removal secret and of its verifier,
+	// each 32 bytes in hex.
+	removalHexLen = 64
+	// maxCredentialIDBytes bounds a credential id once decoded, as WebAuthn
+	// does.
+	maxCredentialIDBytes = 1023
 )
+
+// webAuthnTransports are the transport names WebAuthn defines for a
+// credential.
+var webAuthnTransports = map[string]bool{"usb": true, "nfc": true, "ble": true, "smart-card": true, "hybrid": true, "internal": true}
+
+var aaguidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 var errKeyNotItsID = api.Err(400, "BAD_REQUEST", "The key does not match its id")
 
@@ -73,7 +101,10 @@ func (s *Store) CurrentKey(ctx context.Context, p *auth.Principal) (*KeyState, e
 	id := current.KeyID
 	state.KeyID, state.ETag, state.CreatedVia, state.CreatedAt, state.HasData = &id, current.ETag, current.CreatedVia, current.CreatedAt, current.HasData
 	for cid, b := range current.Bundles {
-		state.Bundles[cid] = KeyBundle{CredentialID: b.CredentialID, KEKIV: b.KEKIV, EncryptedKeys: b.EncryptedKeys, CreatedAt: b.RegisteredAt, UpdatedAt: b.RegisteredAt}
+		state.Bundles[cid] = KeyBundle{
+			CredentialID: b.CredentialID, KEKIV: b.KEKIV, EncryptedKeys: b.EncryptedKeys, CreatedAt: b.RegisteredAt, UpdatedAt: b.RegisteredAt,
+			HasRemovalVerifier: b.HasRemovalVerifier, AAGUID: b.AAGUID, AuthenticatorAttachment: b.AuthenticatorAttachment, Transports: b.Transports,
+		}
 	}
 	return state, nil
 }
@@ -138,10 +169,13 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 		if bundle.CredentialID == "" {
 			return "", api.Err(400, "BAD_REQUEST", "initial_bundle.credential_id is required")
 		}
-		if err := validateBundleShape(bundle.KEKIV, bundle.EncryptedKeys); err != nil {
+		if err := validateBundle(*bundle); err != nil {
 			return "", err
 		}
-		initial = &controlplane.RegisterKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys}
+		initial = &controlplane.RegisterKeyBundle{
+			CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys,
+			RemovalVerifier: bundle.RemovalVerifier, AAGUID: bundle.AAGUID, AuthenticatorAttachment: bundle.AuthenticatorAttachment, Transports: bundle.Transports,
+		}
 	}
 	kidHex := keyID(key)
 	req := controlplane.RegisterKeyRequest{
@@ -178,8 +212,10 @@ func (s *Store) RegisterKey(ctx context.Context, p *auth.Principal, key auth.Con
 }
 
 // AddKeyBundle wraps the current key, named by keyID, under one more
-// passkey.
-func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.ContentKey, kid string, bundle KeyBundleInput, nonce string) error {
+// passkey. With attachVerifierOnly it only attaches the bundle's removal
+// verifier to the one stored, and never stores a bundle: one another
+// device removed stays removed.
+func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.ContentKey, kid string, bundle KeyBundleInput, attachVerifierOnly bool, nonce string) error {
 	defer clear(key[:])
 	if err := validateKeyID(kid); err != nil {
 		return err
@@ -187,8 +223,11 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 	if bundle.CredentialID == "" || bundle.KEKIV == "" || bundle.EncryptedKeys == "" {
 		return api.Err(400, "BAD_REQUEST", "credential_id, kek_iv and encrypted_keys are required")
 	}
-	if err := validateBundleShape(bundle.KEKIV, bundle.EncryptedKeys); err != nil {
+	if err := validateBundle(bundle); err != nil {
 		return err
+	}
+	if attachVerifierOnly && bundle.RemovalVerifier == "" {
+		return api.Err(400, "BAD_REQUEST", "attach_verifier_only needs removal_verifier")
 	}
 	if nonce == "" {
 		return api.Err(400, "BAD_REQUEST", "idempotency_key is required")
@@ -197,12 +236,17 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 		return errKeyNotItsID
 	}
 	req := controlplane.AddBundleRequest{
-		Caller:         CallerOf(p),
-		KeyIDHex:       kid,
-		CredentialID:   bundle.CredentialID,
-		KEKIV:          bundle.KEKIV,
-		EncryptedKeys:  bundle.EncryptedKeys,
-		IdempotencyKey: nonce,
+		Caller:                  CallerOf(p),
+		KeyIDHex:                kid,
+		CredentialID:            bundle.CredentialID,
+		KEKIV:                   bundle.KEKIV,
+		EncryptedKeys:           bundle.EncryptedKeys,
+		RemovalVerifier:         bundle.RemovalVerifier,
+		AAGUID:                  bundle.AAGUID,
+		AuthenticatorAttachment: bundle.AuthenticatorAttachment,
+		Transports:              bundle.Transports,
+		AttachVerifierOnly:      attachVerifierOnly,
+		IdempotencyKey:          nonce,
 	}
 	body, err := controlplane.AddBundleBody(req)
 	if err != nil {
@@ -216,14 +260,18 @@ func (s *Store) AddKeyBundle(ctx context.Context, p *auth.Principal, key auth.Co
 }
 
 // RemoveKeyBundle drops one passkey's bundle from the current key, named
-// by keyID.
-func (s *Store) RemoveKeyBundle(ctx context.Context, p *auth.Principal, key auth.ContentKey, kid, credentialID, nonce string) error {
+// by keyID, for a caller that proves it has the passkey with the bundle's
+// removal secret.
+func (s *Store) RemoveKeyBundle(ctx context.Context, p *auth.Principal, key auth.ContentKey, kid, credentialID, removalSecret, nonce string) error {
 	defer clear(key[:])
 	if err := validateKeyID(kid); err != nil {
 		return err
 	}
 	if credentialID == "" {
 		return api.Err(400, "BAD_REQUEST", "credential_id is required")
+	}
+	if removalSecret != "" && !isLowerHexOfLen(removalSecret, removalHexLen) {
+		return api.Err(400, "BAD_REQUEST", "removal_secret must be 64 lowercase hex characters")
 	}
 	if nonce == "" {
 		return api.Err(400, "BAD_REQUEST", "idempotency_key is required")
@@ -235,9 +283,14 @@ func (s *Store) RemoveKeyBundle(ctx context.Context, p *auth.Principal, key auth
 		Caller:         CallerOf(p),
 		KeyIDHex:       kid,
 		CredentialID:   credentialID,
+		RemovalSecret:  removalSecret,
 		IdempotencyKey: nonce,
-		OperationHash:  operationHash(key, http.MethodDelete, controlplane.RemoveBundlePath(kid, credentialID), kid, "", nonce, 0, nil, nil),
 	}
+	body, err := controlplane.RemoveBundleBody(req)
+	if err != nil {
+		return FromControlplane(err)
+	}
+	req.OperationHash = operationHash(key, http.MethodDelete, controlplane.RemoveBundlePath(kid, credentialID), kid, "", nonce, 0, nil, body)
 	if err := s.Controlplane.RemoveBundle(ctx, req); err != nil {
 		return FromControlplane(err)
 	}
@@ -251,16 +304,51 @@ func validateKeyID(id string) error {
 	return nil
 }
 
-// validateBundleShape holds a bundle to the one shape the registry
-// stores, so no client can register a bundle another cannot open.
-func validateBundleShape(kekIV, encryptedKeys string) error {
-	if len(kekIV) != bundleIVHexLen || !isLowerHex(kekIV) {
+// validateBundle holds a bundle to the one shape the registry stores, so
+// no client can register a bundle another cannot open, under a credential
+// id every client can decode: a client keeps a new passkey from replacing
+// the one a bundle names only by excluding that id when it creates one.
+func validateBundle(bundle KeyBundleInput) error {
+	if !canonicalCredentialID(bundle.CredentialID) {
+		return api.Err(400, "BAD_REQUEST", "credential_id must be canonical unpadded base64url of at most 1023 bytes")
+	}
+	if !isLowerHexOfLen(bundle.KEKIV, bundleIVHexLen) {
 		return api.Err(400, "BAD_REQUEST", "kek_iv must be 24 lowercase hex characters")
 	}
-	if len(encryptedKeys) != bundleWrappedKeyHexLen || !isLowerHex(encryptedKeys) {
+	if !isLowerHexOfLen(bundle.EncryptedKeys, bundleWrappedKeyHexLen) {
 		return api.Err(400, "BAD_REQUEST", "encrypted_keys must be 96 lowercase hex characters")
 	}
+	if bundle.RemovalVerifier != "" && !isLowerHexOfLen(bundle.RemovalVerifier, removalHexLen) {
+		return api.Err(400, "BAD_REQUEST", "removal_verifier must be 64 lowercase hex characters")
+	}
+	if bundle.AAGUID != "" && !aaguidPattern.MatchString(bundle.AAGUID) {
+		return api.Err(400, "BAD_REQUEST", "aaguid must be a lowercase UUID")
+	}
+	switch bundle.AuthenticatorAttachment {
+	case "", "platform", "cross-platform":
+	default:
+		return api.Err(400, "BAD_REQUEST", "authenticator_attachment must be platform or cross-platform")
+	}
+	seen := make(map[string]bool, len(bundle.Transports))
+	for _, transport := range bundle.Transports {
+		if !webAuthnTransports[transport] || seen[transport] {
+			return api.Err(400, "BAD_REQUEST", "transports must be distinct WebAuthn transport names")
+		}
+		seen[transport] = true
+	}
 	return nil
+}
+
+// canonicalCredentialID reports whether id is canonical unpadded base64url
+// of at most maxCredentialIDBytes.
+func canonicalCredentialID(id string) bool {
+	decoded, err := base64.RawURLEncoding.DecodeString(id)
+	return err == nil && len(decoded) > 0 && len(decoded) <= maxCredentialIDBytes &&
+		base64.RawURLEncoding.EncodeToString(decoded) == id
+}
+
+func isLowerHexOfLen(s string, n int) bool {
+	return len(s) == n && isLowerHex(s)
 }
 
 func isLowerHex(s string) bool {

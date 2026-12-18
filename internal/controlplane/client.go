@@ -123,6 +123,15 @@ const (
 	StatusSearchIndexConflict        = "SEARCH_INDEX_CONFLICT"
 	StatusProfileSyncUpgradeRequired = "PROFILE_SYNC_UPGRADE_REQUIRED"
 	StatusDeepResearchLimitReached   = "DEEP_RESEARCH_LIMIT_REACHED"
+	// StatusBundleExists refuses a passkey bundle for a credential that has
+	// a different one under the key, which is never replaced.
+	StatusBundleExists = "BUNDLE_EXISTS"
+	// StatusBundleNotFound refuses to attach a removal verifier to a
+	// bundle the key no longer has.
+	StatusBundleNotFound = "BUNDLE_NOT_FOUND"
+	// StatusBundleProofFailed refuses to remove a passkey bundle without
+	// the removal secret its verifier checks.
+	StatusBundleProofFailed = "BUNDLE_PROOF_FAILED"
 	// StatusStaleArtifact refuses an artifact's write once its chat no
 	// longer shows it, or shows it changed since.
 	StatusStaleArtifact = "STALE_ARTIFACT"
@@ -1154,10 +1163,14 @@ type CurrentKeyResponse struct {
 }
 
 type CurrentKeyBundle struct {
-	CredentialID  string `json:"credential_id"`
-	KEKIV         string `json:"kek_iv"`
-	EncryptedKeys string `json:"encrypted_keys"`
-	RegisteredAt  string `json:"registered_at"`
+	CredentialID            string   `json:"credential_id"`
+	KEKIV                   string   `json:"kek_iv"`
+	EncryptedKeys           string   `json:"encrypted_keys"`
+	RegisteredAt            string   `json:"registered_at"`
+	HasRemovalVerifier      bool     `json:"has_removal_verifier"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 func (c *Client) GetCurrentKey(ctx context.Context, caller Caller) (*CurrentKeyResponse, error) {
@@ -1197,9 +1210,13 @@ type RegisterKeyRequest struct {
 }
 
 type RegisterKeyBundle struct {
-	CredentialID  string `json:"credential_id"`
-	KEKIV         string `json:"kek_iv"`
-	EncryptedKeys string `json:"encrypted_keys"`
+	CredentialID            string   `json:"credential_id"`
+	KEKIV                   string   `json:"kek_iv"`
+	EncryptedKeys           string   `json:"encrypted_keys"`
+	RemovalVerifier         string   `json:"removal_verifier,omitempty"`
+	AAGUID                  string   `json:"aaguid,omitempty"`
+	AuthenticatorAttachment string   `json:"authenticator_attachment,omitempty"`
+	Transports              []string `json:"transports,omitempty"`
 }
 
 // RegisterKeyBody returns the JSON body bytes that will be sent for the
@@ -1272,24 +1289,47 @@ func (c *Client) RegisterKey(ctx context.Context, req RegisterKeyRequest) (*Regi
 }
 
 type AddBundleRequest struct {
-	Caller         Caller
-	KeyIDHex       string
-	CredentialID   string
-	KEKIV          string
-	EncryptedKeys  string
-	IdempotencyKey string
-	OperationHash  string
+	Caller                  Caller
+	KeyIDHex                string
+	CredentialID            string
+	KEKIV                   string
+	EncryptedKeys           string
+	RemovalVerifier         string
+	AAGUID                  string
+	AuthenticatorAttachment string
+	Transports              []string
+	// AttachVerifierOnly only attaches RemovalVerifier to the stored
+	// bundle, and never stores one.
+	AttachVerifierOnly bool
+	IdempotencyKey     string
+	OperationHash      string
 }
 
 // AddBundleBody marshals the body of an add-bundle request. Exposed so
 // the enclave can hash exactly what will hit the wire when computing
 // X-Operation-Hash.
 func AddBundleBody(req AddBundleRequest) ([]byte, error) {
-	return json.Marshal(map[string]string{
+	body := map[string]any{
 		"credential_id":  req.CredentialID,
 		"kek_iv":         req.KEKIV,
 		"encrypted_keys": req.EncryptedKeys,
-	})
+	}
+	if len(req.Transports) > 0 {
+		body["transports"] = req.Transports
+	}
+	if req.AttachVerifierOnly {
+		body["attach_verifier_only"] = true
+	}
+	for name, value := range map[string]string{
+		"removal_verifier":         req.RemovalVerifier,
+		"aaguid":                   req.AAGUID,
+		"authenticator_attachment": req.AuthenticatorAttachment,
+	} {
+		if value != "" {
+			body[name] = value
+		}
+	}
+	return json.Marshal(body)
 }
 
 // AddBundlePath is the controlplane path for the add-bundle endpoint.
@@ -1333,8 +1373,19 @@ type RemoveBundleRequest struct {
 	Caller         Caller
 	KeyIDHex       string
 	CredentialID   string
+	RemovalSecret  string
 	IdempotencyKey string
 	OperationHash  string
+}
+
+// RemoveBundleBody marshals the body of a remove-bundle request: the
+// removal secret, or nothing without one. Exposed so the enclave hashes
+// exactly what will hit the wire when computing X-Operation-Hash.
+func RemoveBundleBody(req RemoveBundleRequest) ([]byte, error) {
+	if req.RemovalSecret == "" {
+		return nil, nil
+	}
+	return json.Marshal(map[string]string{"removal_secret": req.RemovalSecret})
 }
 
 // RemoveBundlePath returns the canonical wire path for a remove-bundle
@@ -1345,11 +1396,18 @@ func RemoveBundlePath(keyIDHex, credentialID string) string {
 
 func (c *Client) RemoveBundle(ctx context.Context, req RemoveBundleRequest) error {
 	endpoint := c.baseURL + RemoveBundlePath(req.KeyIDHex, req.CredentialID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	body, err := RemoveBundleBody(req)
+	if err != nil {
+		return err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	c.addAuth(httpReq, req.Caller)
+	if body != nil {
+		httpReq.Header.Set(HeaderContentType, "application/json")
+	}
 	if req.IdempotencyKey != "" {
 		httpReq.Header.Set(HeaderIdempotency, req.IdempotencyKey)
 	}
