@@ -120,8 +120,9 @@ const (
 	// bareURLTrailers end the sentence or markup around a URL written into
 	// prose, not the URL.
 	bareURLTrailers = ".,;:!?'*_~]}"
-	// labelEmphasis is the markup around a link label that is not its text.
-	labelEmphasis = "*_~` \t"
+	// maxEmbeddedLabel is the longest link label read as a title. Longer text
+	// is not a title, and the bound keeps reading labels linear in the page.
+	maxEmbeddedLabel = 300
 )
 
 // embeddedSources extracts HTTP(S) links that appeared inside retrieved tool
@@ -142,13 +143,35 @@ func embeddedSources(content string) []citationSource {
 			}
 			continue
 		}
-		title := strings.Trim(string(util.UnescapePunctuations([]byte(content[match[2]:match[3]]))), labelEmphasis)
+		title := ""
+		if label := content[match[2]:match[3]]; len(label) <= maxEmbeddedLabel {
+			title = labelText(label)
+		}
 		if title == dest {
 			title = ""
 		}
 		out = append(out, citationSource{url: dest, title: title, embedded: true})
 	}
 	return out
+}
+
+// labelText is a link label's text without its markdown.
+func labelText(label string) string {
+	data := []byte(strings.TrimSpace(label))
+	var b strings.Builder
+	ast.Walk(citationMarkdown.Parse(text.NewReader(data)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch node := n.(type) {
+		case *ast.Text:
+			b.Write(util.UnescapePunctuations(node.Segment.Value(data)))
+		case *ast.AutoLink:
+			b.Write(node.Label(data))
+		}
+		return ast.WalkContinue, nil
+	})
+	return strings.TrimSpace(b.String())
 }
 
 func isHTTPURL(raw string) bool {

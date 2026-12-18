@@ -59,7 +59,7 @@ func TestEmbeddedSourcesReadLinksAsPagesWriteThem(t *testing.T) {
 	for content, want := range map[string][]citationSource{
 		`Titled [The Verge](<https://verge.test/a> "Verge").`:                     {{url: "https://verge.test/a", title: "The Verge", embedded: true}},
 		`Planet [Mercury](https://wiki.test/Mercury_(planet)).`:                   {{url: "https://wiki.test/Mercury_(planet)", title: "Mercury", embedded: true}},
-		`4. [**vals.ai/deepseek\_flash**](https://vals.test/deepseek_flash)`:      {{url: "https://vals.test/deepseek_flash", title: "vals.ai/deepseek_flash", embedded: true}},
+		`4. [vals.ai **deepseek\_flash** ~~beta~~](https://vals.test/flash)`:      {{url: "https://vals.test/flash", title: "vals.ai deepseek_flash beta", embedded: true}},
 		`[![Logo](https://cdn.test/logo.png)](https://decoder.test/a)`:            {{url: "https://cdn.test/logo.png", title: "Logo", embedded: true}, {url: "https://decoder.test/a", embedded: true}},
 		`<a href="https://register.test/a">The Register</a>, **HTTPS://b.test**!`: {{url: "https://register.test/a", embedded: true}, {url: "HTTPS://b.test", embedded: true}},
 		`A relative [link](/launches/a), mailto:a@b.test and https://...`:         nil,
@@ -78,12 +78,16 @@ const (
 )
 
 func TestEmbeddedSourcesTakeLinearTime(t *testing.T) {
-	const link = " [A](https://a.test/x)"
-	start := time.Now()
+	const link = "](https://a.test/x)"
+	nested := func(nesting string) string { return strings.Repeat(nesting, pageScanSize/len(nesting)) }
+	pages := []string{"[" + nested("*a_ ") + link}
 	for _, nesting := range []string{"> ", "- ", "[a](", "*a_ "} {
-		content := strings.Repeat(nesting, pageScanSize/len(nesting)) + link
+		pages = append(pages, nested(nesting)+" [A"+link)
+	}
+	start := time.Now()
+	for _, content := range pages {
 		if got := embeddedSources(content); len(got) != 1 || got[0].url != "https://a.test/x" {
-			t.Fatalf("a page nested with %q holds %v", nesting, got)
+			t.Fatalf("a page nested as %.20q holds %v", content, got)
 		}
 	}
 	if took := time.Since(start); took > pageScanBudget {
