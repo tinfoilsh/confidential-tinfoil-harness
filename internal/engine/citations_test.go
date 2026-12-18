@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
@@ -51,6 +52,42 @@ func TestModelReadsSearchResultsAsCitedText(t *testing.T) {
 		if got, sources := modelCopy(tc.name, tc.content); got != tc.want || !reflect.DeepEqual(sources, tc.sources) {
 			t.Errorf("%s read %q as %q citing %v, want %q citing %v", tc.name, tc.content, got, sources, tc.want, tc.sources)
 		}
+	}
+}
+
+func TestEmbeddedSourcesReadLinksAsPagesWriteThem(t *testing.T) {
+	for content, want := range map[string][]citationSource{
+		`Titled [The Verge](<https://verge.test/a> "Verge").`:                     {{url: "https://verge.test/a", title: "The Verge", embedded: true}},
+		`Planet [Mercury](https://wiki.test/Mercury_(planet)).`:                   {{url: "https://wiki.test/Mercury_(planet)", title: "Mercury", embedded: true}},
+		`4. [**vals.ai/deepseek\_flash**](https://vals.test/deepseek_flash)`:      {{url: "https://vals.test/deepseek_flash", title: "vals.ai/deepseek_flash", embedded: true}},
+		`[![Logo](https://cdn.test/logo.png)](https://decoder.test/a)`:            {{url: "https://cdn.test/logo.png", title: "Logo", embedded: true}, {url: "https://decoder.test/a", embedded: true}},
+		`<a href="https://register.test/a">The Register</a>, **HTTPS://b.test**!`: {{url: "https://register.test/a", embedded: true}, {url: "HTTPS://b.test", embedded: true}},
+		`A relative [link](/launches/a), mailto:a@b.test and https://...`:         nil,
+	} {
+		if got := embeddedSources(content); !reflect.DeepEqual(got, want) {
+			t.Errorf("%q holds %v, want %v", content, got, want)
+		}
+	}
+}
+
+// pageScanBudget is far more than a linear scan of pageScanSize takes and far
+// less than a markdown parser's quadratic time on the same text.
+const (
+	pageScanSize   = 256 << 10
+	pageScanBudget = 10 * time.Second
+)
+
+func TestEmbeddedSourcesTakeLinearTime(t *testing.T) {
+	const link = " [A](https://a.test/x)"
+	start := time.Now()
+	for _, nesting := range []string{"> ", "- ", "[a](", "*a_ "} {
+		content := strings.Repeat(nesting, pageScanSize/len(nesting)) + link
+		if got := embeddedSources(content); len(got) != 1 || got[0].url != "https://a.test/x" {
+			t.Fatalf("a page nested with %q holds %v", nesting, got)
+		}
+	}
+	if took := time.Since(start); took > pageScanBudget {
+		t.Fatalf("scanning nested pages took %v", took)
 	}
 }
 

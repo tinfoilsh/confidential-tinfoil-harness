@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -15,6 +16,7 @@ import (
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 // Search and fetch results as the model reads them, ported from the model
@@ -109,42 +111,43 @@ func threadSources(messages []domain.Message) []citationSource {
 	return append(sources, embedded...)
 }
 
+// embeddedLinkPattern finds each HTTP(S) URL in tool output, with the label of
+// a markdown link to it when it is written as one. A URL may hold one level of
+// balanced parentheses, as Wikipedia's Mercury_(planet) does.
+var embeddedLinkPattern = regexp.MustCompile(`(?:\[([^\[\]\n]*)\]\(<?)?((?i:https?)://(?:[^\s()<>"]|\([^\s()<>"]*\))+)`)
+
+const (
+	// bareURLTrailers end the sentence or markup around a URL written into
+	// prose, not the URL.
+	bareURLTrailers = ".,;:!?'*_~]}"
+	// labelEmphasis is the markup around a link label that is not its text.
+	labelEmphasis = "*_~` \t"
+)
+
 // embeddedSources extracts HTTP(S) links that appeared inside retrieved tool
 // content so citations to outbound links read from fetched pages or snippets
-// still resolve to verified tool output.
+// still resolve to verified tool output. Pages are untrusted and long, and a
+// markdown parser can take quadratic time on one, so they are scanned with a
+// regular expression, which takes linear time.
 func embeddedSources(content string) []citationSource {
 	if !strings.Contains(content, "://") {
 		return nil
 	}
-	data := []byte(content)
-	doc := citationMarkdown.Parse(text.NewReader(data))
 	var out []citationSource
-	ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-		if !entering {
-			return ast.WalkContinue, nil
-		}
-		switch node := n.(type) {
-		case *ast.Link:
-			dest := strings.TrimSpace(string(node.Destination))
-			if !isHTTPURL(dest) {
-				return ast.WalkContinue, nil
-			}
-			title := strings.TrimSpace(linkLabelText(node, data))
-			if title == dest {
-				title = ""
-			}
-			out = append(out, citationSource{url: dest, title: title, embedded: true})
-		case *ast.AutoLink:
-			if node.AutoLinkType != ast.AutoLinkURL {
-				return ast.WalkContinue, nil
-			}
-			dest := strings.TrimSpace(string(node.URL(data)))
-			if isHTTPURL(dest) {
+	for _, match := range embeddedLinkPattern.FindAllStringSubmatchIndex(content, -1) {
+		dest := content[match[4]:match[5]]
+		if match[2] < 0 {
+			if dest = strings.TrimRight(dest, bareURLTrailers); !strings.HasSuffix(dest, "://") {
 				out = append(out, citationSource{url: dest, embedded: true})
 			}
+			continue
 		}
-		return ast.WalkContinue, nil
-	})
+		title := strings.Trim(string(util.UnescapePunctuations([]byte(content[match[2]:match[3]]))), labelEmphasis)
+		if title == dest {
+			title = ""
+		}
+		out = append(out, citationSource{url: dest, title: title, embedded: true})
+	}
 	return out
 }
 
@@ -152,19 +155,6 @@ func isHTTPURL(raw string) bool {
 	cleaned := strings.TrimSpace(stripInvisible(raw))
 	lower := strings.ToLower(cleaned)
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
-}
-
-func linkLabelText(link *ast.Link, data []byte) string {
-	var b strings.Builder
-	ast.Walk(link, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
-		if entering {
-			if t, ok := n.(*ast.Text); ok {
-				b.Write(t.Segment.Value(data))
-			}
-		}
-		return ast.WalkContinue, nil
-	})
-	return b.String()
 }
 
 func linkLabelSpan(link *ast.Link) (int, int, bool) {
