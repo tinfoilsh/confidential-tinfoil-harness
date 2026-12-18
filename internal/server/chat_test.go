@@ -2762,6 +2762,71 @@ func TestAnswersAnnotateTheSourcesTheyCite(t *testing.T) {
 	}
 }
 
+func TestFollowUpAnswersAnnotateEarlierAndEmbeddedSources(t *testing.T) {
+	serveWebsearch(t, func(name string, args map[string]any) (*mcp.CallToolResult, any) {
+		switch name {
+		case "fetch":
+			return nil, api.Object{
+				"pages":   []api.Object{{"url": "https://hutchpad.test/post", "content": "Roundup citing [TechCrunch](https://techcrunch.test/gemini)."}},
+				"results": []api.Object{{"url": "https://hutchpad.test/post", "status": "completed"}},
+			}
+		default:
+			if api.Str(args["query"]) == "grants" {
+				return nil, api.Object{"results": []api.Object{{"title": "Fortune", "url": "https://fortune.test/grant", "content": "grant"}}}
+			}
+			return nil, api.Object{"results": []api.Object{{"title": "Hutchpad", "url": "https://hutchpad.test/post", "content": "roundup"}}}
+		}
+	})
+	firstReply := "OpenAI [Hutchpad](https://hutchpad.test/post) and Google [TechCrunch](https://techcrunch.test/gemini) [Fake](https://unknown.test)."
+	secondReply := "Grant [Fortune](https://fortune.test/grant), earlier [Hutchpad](https://hutchpad.test/post/), and [TechCrunch](https://techcrunch.test/gemini)."
+	var turns atomic.Int32
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch turns.Add(1) {
+		case 1:
+			io.WriteString(w, toolCallChunk(0, "s1", "web_search", `{"query":"agents"}`)+"data: [DONE]\n\n")
+		case 2:
+			io.WriteString(w, toolCallChunk(0, "f1", "web_fetch", `{"urls":["https://hutchpad.test/post"]}`)+"data: [DONE]\n\n")
+		case 3:
+			io.WriteString(w, "data: "+string(api.Raw(api.Object{"choices": []api.Object{{"delta": api.Object{"content": firstReply}}}}))+"\n\ndata: [DONE]\n\n")
+		case 4:
+			io.WriteString(w, toolCallChunk(0, "s2", "web_search", `{"query":"grants"}`)+"data: [DONE]\n\n")
+		default:
+			io.WriteString(w, "data: "+string(api.Raw(api.Object{"choices": []api.Object{{"delta": api.Object{"content": secondReply}}}}))+"\n\ndata: [DONE]\n\n")
+		}
+	})
+	first := finishedRun(t, h, "/v1/threads/turn", searchInput(key))
+	threadID := first[0].ThreadID
+	followUp := searchInput(key)
+	followUp["threadId"] = threadID
+	followUp["content"] = "Tell me about grants"
+	second := finishedRun(t, h, "/v1/threads/turn", followUp)
+
+	citeIn := func(reply, url, title, label string) any {
+		start := strings.Index(reply, "["+label+"]") + 1
+		return map[string]any{"type": "url_citation", "url_citation": map[string]any{"url": url, "title": title, "start_index": float64(start), "end_index": float64(start + len(label))}}
+	}
+	wantFirst := []any{
+		citeIn(firstReply, "https://hutchpad.test/post", "Hutchpad", "Hutchpad"),
+		citeIn(firstReply, "https://techcrunch.test/gemini", "TechCrunch", "TechCrunch"),
+	}
+	wantSecond := []any{
+		citeIn(secondReply, "https://fortune.test/grant", "Fortune", "Fortune"),
+		citeIn(secondReply, "https://hutchpad.test/post/", "Hutchpad", "Hutchpad"),
+		citeIn(secondReply, "https://techcrunch.test/gemini", "TechCrunch", "TechCrunch"),
+	}
+	row, _ := rows.Load(context.Background(), &auth.Principal{ID: "alice"}, key, "chat", threadID)
+	storedMessages := mustRead(domain.ReadThreadRow(row)).Messages
+	if got := api.Parsed(api.Raw(storedMessages[1].Annotations)); !reflect.DeepEqual(got, any(wantFirst)) {
+		t.Fatalf("first reply annotations %v, want %v", got, wantFirst)
+	}
+	if got := api.Parsed(api.Raw(storedMessages[3].Annotations)); !reflect.DeepEqual(got, any(wantSecond)) {
+		t.Fatalf("follow-up reply annotations %v, want %v", got, wantSecond)
+	}
+	if got := api.Obj(api.Arr(api.Obj(api.Parsed(second[len(second)-1].Metadata))["messages"])[0])["annotations"]; !reflect.DeepEqual(got, any(wantSecond)) {
+		t.Fatalf("committed follow-up annotations %v, want %v", got, wantSecond)
+	}
+}
+
 func TestCutModelStreamDoesNotCompleteItsToolCall(t *testing.T) {
 	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, toolCallChunk(0, "search-call", "web_search", `{"query":"ca`))

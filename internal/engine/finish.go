@@ -59,6 +59,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		}
 	}()
 	continued := r.turn.Kind == "continue"
+	sources = append(sources, threadSources(r.row.Messages)...)
 	committed := []domain.CommittedReply{}
 	for i := range messages {
 		m := &messages[i]

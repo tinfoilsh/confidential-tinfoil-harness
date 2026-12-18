@@ -5,23 +5,34 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/text"
 )
 
 // Search and fetch results as the model reads them, ported from the model
 // router (toolruntime/citations/format.go) without its Harmony cursors: every
 // model here is asked for markdown links.
 
-const citationInstructions = "Attach sources by embedding a clickable markdown link to the original URL directly after the sentence it supports. Format every citation exactly like this example, copying the punctuation characters verbatim: The sky is blue [Example page](https://example.com/article). Reference 1-2 sources per claim; do not reference every source on every sentence. Copy the URL character-for-character from the tool output: preserve or omit a trailing slash exactly as the tool emitted it, keep query parameters verbatim, and do not append punctuation, whitespace, zero-width characters, or any other character after the URL before the closing parenthesis. Never invent URLs, never paraphrase URLs, and never wrap the link in any other brackets, braces, or quotation marks."
+const (
+	citationInstructions = "Attach sources by embedding a clickable markdown link to the original URL directly after the sentence it supports. Format every citation exactly like this example, copying the punctuation characters verbatim: The sky is blue [Example page](https://example.com/article). Reference 1-2 sources per claim; do not reference every source on every sentence. Copy the URL character-for-character from the tool output: preserve or omit a trailing slash exactly as the tool emitted it, keep query parameters verbatim, and do not append punctuation, whitespace, zero-width characters, or any other character after the URL before the closing parenthesis. Never invent URLs, never paraphrase URLs, and never wrap the link in any other brackets, braces, or quotation marks."
+	fetchedPageTitle     = "Fetched page"
+)
 
 // citationSource is a page a tool showed the model, which its answer may link.
-type citationSource struct{ url, title string }
+type citationSource struct {
+	url, title string
+	embedded   bool
+}
+
+var citationMarkdown = goldmark.New(goldmark.WithExtensions(extension.GFM)).Parser()
 
 // modelCopy is a search or fetch result as cited text, with the pages it
 // showed; other output is read as it is.
@@ -31,69 +42,256 @@ func modelCopy(name, content string) (string, []citationSource) {
 		return content, nil
 	}
 	formatted := ""
-	var sources []citationSource
+	var sources, embedded []citationSource
 	switch name {
 	case "web_search":
 		formatted = formatSearchOutput(value["results"])
 		for _, item := range api.Arr(value["results"]) {
-			sources = append(sources, citationSource{strings.TrimSpace(api.Str(api.Obj(item)["url"])), strings.TrimSpace(api.Str(api.Obj(item)["title"]))})
+			obj := api.Obj(item)
+			sources = append(sources, citationSource{url: strings.TrimSpace(api.Str(obj["url"])), title: strings.TrimSpace(api.Str(obj["title"]))})
+			embedded = append(embedded, embeddedSources(api.Str(obj["content"]))...)
 		}
 	case "web_fetch":
 		formatted = cmp.Or(formatFetchOutput(value["pages"]), formatFetchFailures(value["results"]))
 		for _, item := range api.Arr(value["pages"]) {
-			sources = append(sources, citationSource{strings.TrimSpace(api.Str(api.Obj(item)["url"])), "Fetched page"})
+			obj := api.Obj(item)
+			sources = append(sources, citationSource{url: strings.TrimSpace(api.Str(obj["url"])), title: fetchedPageTitle})
+			embedded = append(embedded, embeddedSources(api.Str(obj["content"]))...)
 		}
 	}
-	return cmp.Or(formatted, content), sources
+	return cmp.Or(formatted, content), append(sources, embedded...)
 }
 
-// A URL may hold one level of balanced parentheses, as Wikipedia's Mercury_(planet) does.
-var markdownLinkPattern = regexp.MustCompile(`\[([^\]]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)`)
+// threadSources collects the pages earlier turns in a chat showed the model,
+// from their recorded citations and search/fetch tool results.
+func threadSources(messages []domain.Message) []citationSource {
+	var sources, embedded []citationSource
+	for i := range messages {
+		m := &messages[i]
+		for _, a := range m.Annotations {
+			if a.URLCitation != nil {
+				if u := strings.TrimSpace(a.URLCitation.URL); u != "" {
+					sources = append(sources, citationSource{url: u, title: a.URLCitation.Title})
+				}
+			}
+		}
+		for _, block := range m.Timeline {
+			if block.Type != "tool_call" || (block.Name != "web_search" && block.Name != "web_fetch") {
+				continue
+			}
+			display := block.Display
+			if display == nil && len(block.Result) > 0 {
+				display = domain.SearchDisplay(block.Name, block.Arguments, block.Result)
+			}
+			if display != nil {
+				for _, s := range display.Sources {
+					if u := strings.TrimSpace(s.URL); u != "" {
+						sources = append(sources, citationSource{url: u, title: strings.TrimSpace(s.Title)})
+					}
+				}
+			}
+			if len(block.Result) > 0 {
+				value := api.Obj(api.Parsed(block.Result))
+				if block.Name == "web_search" {
+					for _, item := range api.Arr(value["results"]) {
+						obj := api.Obj(item)
+						embedded = append(embedded, embeddedSources(api.FirstString(obj["snippet"], obj["content"], obj["text"]))...)
+					}
+				} else {
+					for _, item := range api.Arr(value["pages"]) {
+						obj := api.Obj(item)
+						embedded = append(embedded, embeddedSources(api.FirstString(obj["text"], obj["content"]))...)
+					}
+				}
+			}
+		}
+	}
+	return append(sources, embedded...)
+}
+
+// embeddedSources extracts HTTP(S) links that appeared inside retrieved tool
+// content so citations to outbound links read from fetched pages or snippets
+// still resolve to verified tool output.
+func embeddedSources(content string) []citationSource {
+	if !strings.Contains(content, "://") {
+		return nil
+	}
+	data := []byte(content)
+	doc := citationMarkdown.Parse(text.NewReader(data))
+	var out []citationSource
+	ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch node := n.(type) {
+		case *ast.Link:
+			dest := strings.TrimSpace(string(node.Destination))
+			if !isHTTPURL(dest) {
+				return ast.WalkContinue, nil
+			}
+			title := strings.TrimSpace(linkLabelText(node, data))
+			if title == dest {
+				title = ""
+			}
+			out = append(out, citationSource{url: dest, title: title, embedded: true})
+		case *ast.AutoLink:
+			if node.AutoLinkType != ast.AutoLinkURL {
+				return ast.WalkContinue, nil
+			}
+			dest := strings.TrimSpace(string(node.URL(data)))
+			if isHTTPURL(dest) {
+				out = append(out, citationSource{url: dest, embedded: true})
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	return out
+}
+
+func isHTTPURL(raw string) bool {
+	cleaned := strings.TrimSpace(stripInvisible(raw))
+	lower := strings.ToLower(cleaned)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
+func linkLabelText(link *ast.Link, data []byte) string {
+	var b strings.Builder
+	ast.Walk(link, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if entering {
+			if t, ok := n.(*ast.Text); ok {
+				b.Write(t.Segment.Value(data))
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	return b.String()
+}
+
+func linkLabelSpan(link *ast.Link) (int, int, bool) {
+	start, end, found := 0, 0, false
+	ast.Walk(link, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		t, ok := n.(*ast.Text)
+		if !ok || t.Segment.Stop <= t.Segment.Start {
+			return ast.WalkContinue, nil
+		}
+		if !found || t.Segment.Start < start {
+			start = t.Segment.Start
+		}
+		if !found || t.Segment.Stop > end {
+			end = t.Segment.Stop
+		}
+		found = true
+		return ast.WalkContinue, nil
+	})
+	return start, end, found
+}
+
+func hasRealTitle(title string) bool {
+	trimmed := strings.TrimSpace(title)
+	return trimmed != "" && trimmed != fetchedPageTitle
+}
+
+func betterSource(existing, candidate citationSource) bool {
+	if existing.embedded && !candidate.embedded {
+		return hasRealTitle(candidate.title) || !hasRealTitle(existing.title)
+	}
+	if !existing.embedded && candidate.embedded {
+		return !hasRealTitle(existing.title) && hasRealTitle(candidate.title)
+	}
+	if strings.TrimSpace(existing.title) == "" {
+		return strings.TrimSpace(candidate.title) != ""
+	}
+	return !hasRealTitle(existing.title) && hasRealTitle(candidate.title)
+}
 
 // citationAnnotations marks each markdown link in text to a page the run's
 // tools showed the model, as chat completions url_citation annotations over
 // the link's label, in code points. A source without a title is named by its
 // URL; the model's own spelling of the URL is kept.
-func citationAnnotations(text string, sources []citationSource) []domain.Annotation {
+func citationAnnotations(reply string, sources []citationSource) []domain.Annotation {
 	byURL := map[string]citationSource{}
 	for _, source := range sources {
 		key := normalizeURL(source.url)
-		if existing, seen := byURL[key]; key != "" && (!seen || strings.TrimSpace(existing.title) == "") {
+		if key == "" {
+			continue
+		}
+		if existing, seen := byURL[key]; !seen || betterSource(existing, source) {
 			byURL[key] = source
 		}
 	}
+	if len(byURL) == 0 || reply == "" {
+		return nil
+	}
+	data := []byte(reply)
+	doc := citationMarkdown.Parse(text.NewReader(data))
 	var annotations []domain.Annotation
-	for _, match := range markdownLinkPattern.FindAllStringSubmatchIndex(text, -1) {
-		link := text[match[4]:match[5]]
+	lastByte, lastRune := 0, 0
+	runeOffset := func(byteOffset int) int {
+		if byteOffset < lastByte {
+			lastByte, lastRune = 0, 0
+		}
+		lastRune += utf8.RuneCount(data[lastByte:byteOffset])
+		lastByte = byteOffset
+		return lastRune
+	}
+	ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		node, ok := n.(*ast.Link)
+		if !ok {
+			return ast.WalkContinue, nil
+		}
+		link := string(node.Destination)
+		if !isHTTPURL(link) {
+			return ast.WalkSkipChildren, nil
+		}
 		source, ok := byURL[normalizeURL(link)]
 		if !ok {
-			continue
+			return ast.WalkSkipChildren, nil
+		}
+		start, end, ok := linkLabelSpan(node)
+		if !ok {
+			return ast.WalkSkipChildren, nil
 		}
 		title := source.title
 		if strings.TrimSpace(title) == "" {
 			title = link
 		}
 		annotations = append(annotations, domain.Annotation{Type: "url_citation", URLCitation: &domain.URLCitation{URL: link, Title: title,
-			StartIndex: utf8.RuneCountInString(text[:match[2]]), EndIndex: utf8.RuneCountInString(text[:match[3]])}})
-	}
+			StartIndex: runeOffset(start), EndIndex: runeOffset(end)}})
+		return ast.WalkSkipChildren, nil
+	})
 	return annotations
 }
 
 // trackingParams do not change which page a URL names.
-var trackingParams = map[string]bool{"utm_source": true, "utm_medium": true, "utm_campaign": true, "utm_term": true, "utm_content": true, "utm_id": true,
-	"fbclid": true, "gclid": true, "mc_cid": true, "mc_eid": true, "ref": true, "ref_src": true}
+var trackingParams = map[string]bool{
+	"utm_source": true, "utm_medium": true, "utm_campaign": true, "utm_term": true, "utm_content": true, "utm_id": true,
+	"fbclid": true, "gclid": true, "msclkid": true, "yclid": true,
+	"mc_cid": true, "mc_eid": true, "ref": true, "ref_src": true,
+	"srsltid": true, "ocid": true, "guccounter": true, "guce_referrer": true, "guce_referrer_sig": true,
+	"si": true, "igshid": true,
+}
+
+func stripInvisible(raw string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, raw)
+}
 
 // normalizeURL is the key a cited URL is matched to a source by, across what
 // search results and model output disagree on: trailing slashes, www., case,
 // tracking parameters, fragments and invisible characters. A string that does
 // not parse is its own key.
 func normalizeURL(raw string) string {
-	raw = strings.TrimSpace(strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
-			return -1
-		}
-		return r
-	}, raw))
+	raw = strings.TrimSpace(stripInvisible(raw))
 	if raw == "" {
 		return ""
 	}
@@ -102,8 +300,23 @@ func normalizeURL(raw string) string {
 		return raw
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
-	parsed.Host = strings.TrimPrefix(strings.ToLower(parsed.Host), "www.")
-	if len(parsed.Path) > 1 {
+	host := strings.TrimPrefix(strings.ToLower(parsed.Host), "www.")
+	if parsed.Scheme == "http" {
+		host = strings.TrimSuffix(host, ":80")
+		parsed.Scheme = "https"
+	} else if parsed.Scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	parsed.Host = host
+	if parsed.RawPath != "" {
+		trimmed := strings.TrimRight(parsed.RawPath, "/")
+		if removed := len(parsed.RawPath) - len(trimmed); removed > 0 {
+			parsed.RawPath = trimmed
+			if removed <= len(parsed.Path) {
+				parsed.Path = parsed.Path[:len(parsed.Path)-removed]
+			}
+		}
+	} else {
 		parsed.Path = strings.TrimRight(parsed.Path, "/")
 	}
 	if query := parsed.Query(); len(query) > 0 {
