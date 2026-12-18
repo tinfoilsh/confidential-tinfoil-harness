@@ -39,7 +39,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 
 A chat model is offered when Tinfoil's model catalog lists it with a context window, and the system prompt names it as the catalog does. Turns reach it through the router, which verifies the replica serving it.
 
-`GET /metrics` exports aggregate HTTP rates and latency, active and queued turns, retained replies, completed/canceled/failed run durations, and Go runtime metrics. The measured shim requires an admin key with `metrics.read`; metrics contain no chat text, caller identifiers, keys, URLs, or model/tool arguments.
+`GET /metrics` exports aggregate HTTP rates and latency, active and queued turns, retained replies, completed/canceled/failed run durations, sessions opened by chat app and app version, and Go runtime metrics. The measured shim requires an admin key with `metrics.read`; metrics contain no chat text, caller identifiers, keys, URLs, or model/tool arguments.
 
 ## Reporting Vulnerabilities
 
