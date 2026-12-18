@@ -258,7 +258,9 @@ func projectedMessage(m domain.MessageView) api.Object {
 }
 
 var (
-	volatileIDs    = regexp.MustCompile(`\d{13}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{36}|[0-9a-f]{32}`)
+	// A run of 64 hex digits, a digest, matches whole, so no shorter id
+	// is cut out of it; it is kept as it is.
+	volatileIDs    = regexp.MustCompile(`[0-9a-f]{64}|\d{13}_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{36}|[0-9a-f]{32}`)
 	moments        = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z`)
 	eventTimestamp = regexp.MustCompile(`^(\{"type":"[A-Z_]+","timestamp":")[^"]*"`)
 	epochMillis    = regexp.MustCompile(`("(?:startedAt|endedAt)":)\d+(?:\.\d+)?`)
@@ -299,6 +301,9 @@ func stableValues(data []byte) []byte {
 	data = volatileIDs.ReplaceAllFunc(data, func(id []byte) []byte {
 		if stable, ok := ids[string(id)]; ok {
 			return []byte(stable)
+		}
+		if len(id) == 64 {
+			return id
 		}
 		n := len(ids) + 1
 		stable := fmt.Sprintf("%032x", n)
