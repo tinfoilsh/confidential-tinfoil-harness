@@ -340,8 +340,6 @@ func attachmentDocument(a *domain.Attachment) summarize.Document {
 	text := attach.DocumentText(attach.Content(a))
 	if a.IsImage() {
 		text = cmp.Or(a.Description, "[An image with no description.]")
-	} else if a.NoteOnly {
-		text = fileNote(a)
 	}
 	return summarize.Document{Kind: "attachment", Attrs: []summarize.Attr{{Name: "name", Value: a.FileName}, {Name: "kind", Value: a.Kind}},
 		Text: cmp.Or(text, "[No text was read from this file.]")}

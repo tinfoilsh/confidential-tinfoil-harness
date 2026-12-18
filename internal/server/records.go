@@ -299,20 +299,20 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 	}
 	// The chat's directory goes first, so no chat is gone while its files
 	// stay; a refusal leaves the chat as it was.
-	session, err := h.bunkerToDelete(ctx, p, key, &in.BunkerKeysRequest)
-	if err != nil {
-		return nil, err
-	}
-	if session != nil {
-		err = deleteChatDirectories(ctx, session, in.ID)
-		session.Close()
-		if err != nil {
-			return nil, err
+	removeFiles := func() error {
+		session, err := h.bunkerToDelete(ctx, p, key, &in.BunkerKeysRequest)
+		if err != nil || session == nil {
+			return err
 		}
+		defer session.Close()
+		return deleteChatDirectories(ctx, session, in.ID)
 	}
+	var err error
 	if in.Revision != "" {
-		err = h.engine.FinishTransfer(ctx, p, key, &in.DeleteRequest)
-	} else {
+		// A move refuses a chat whose reply is running before its files
+		// go, so the reply keeps them.
+		err = h.engine.FinishTransfer(ctx, p, key, &in.DeleteRequest, removeFiles)
+	} else if err = removeFiles(); err == nil {
 		h.engine.StopThread(p, in.ID)
 		err = h.store.RemoveRow(ctx, p, key, "chat", in.ID)
 	}

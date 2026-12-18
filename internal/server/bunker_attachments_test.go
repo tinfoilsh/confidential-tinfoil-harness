@@ -21,6 +21,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 )
@@ -365,6 +366,51 @@ func TestMovingAChatToTheDeviceRemovesItsDirectory(t *testing.T) {
 	if stub.Files(aliceAccount, id) != nil || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 0 {
 		t.Errorf("the move left the directory %v and the chats %v", stub.Files(aliceAccount, id), storedIDs(rows, &auth.Principal{ID: "alice"}, "chat"))
 	}
+}
+
+// A document a Bunker run could not read back for its prompt is noted as
+// one to read from its file, not as text the prompt holds.
+func TestADocumentNotReadBackIsNotedAsOneToReadFromItsFile(t *testing.T) {
+	var prompt string
+	h, rows, key := testChatHarness(t, capturePrompt(&prompt))
+	useBunker(h)
+	storedThread(rows, "alice", "chat-1", api.Object{"id": strings.Repeat("a", 36), "type": "document", "fileName": "gone.pdf", "encryptionKey": keyBase64(randomKey())})
+	in := continueInput(key, "chat-1")
+	in["bunkerKeys"] = bunkerKeysOf(testBunkerKeys(18))
+	finishedRun(t, h, "/v1/threads/turn", in)
+	// The prompt is the request's JSON, whose newlines are escaped.
+	sent := strings.ReplaceAll(prompt, `\n`, "\n")
+	if !strings.Contains(sent, "File: gone.pdf\nIn the working directory as: gone.pdf\nText: not included; read it from the working directory") || strings.Contains(sent, "no longer available") {
+		t.Fatalf("the prompt notes the document as %s", prompt)
+	}
+}
+
+// A move refused while the chat's reply runs leaves the reply its files.
+func TestAMoveRefusedWhileAReplyRunsKeepsTheDirectory(t *testing.T) {
+	model, release := heldModel()
+	h, rows, key := testChatHarness(t, model)
+	t.Cleanup(release)
+	stub := useBunker(h)
+	keys := testBunkerKeys(19)
+	id := bunkerChats(t, rows, stub, &keys, 1)[0]
+	copy := postRoute(h, "/v1/threads/transcript", api.Object{"key": keyBase64(key), "threadId": id}, "alice")
+	revision := api.Str(api.Obj(api.Parsed(copy.Body.Bytes()))["revision"])
+	in := sendInput(key)
+	in["threadId"] = id
+	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision, "bunkerKeys": bunkerKeysOf(keys)}, "alice")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RUN_IN_FLIGHT") {
+		t.Fatalf("move while a reply runs: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if stub.Files(aliceAccount, id) == nil || len(stub.CallsOf("DeleteChat")) != 0 {
+		t.Errorf("a refused move removed the directory: %v", opsOf(stub))
+	}
+	release()
+	<-run.Finished
 }
 
 // A delete never creates a Bunker: keys for an account that has none, or

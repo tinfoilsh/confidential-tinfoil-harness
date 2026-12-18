@@ -166,7 +166,9 @@ func noteBunkerFiles(t *domain.Thread, files []bunkerFile) {
 			a := &t.Messages[i].Attachments[j]
 			if f := named[a.ID]; f != nil {
 				a.BunkerName, a.BunkerTextName = f.name, f.textName
-				a.NoteOnly = !a.IsImage() && len(attach.DocumentText(attach.Content(a))) > attach.BunkerInlineLimit
+				// A document the turn did not read back is read from its
+				// file too, rather than shown as a placeholder.
+				a.NoteOnly = !a.IsImage() && (attach.Unread(a) || len(attach.DocumentText(attach.Content(a))) > attach.BunkerInlineLimit)
 			}
 		}
 	}
@@ -211,7 +213,8 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 	}
 	for i := range b.files {
 		f := &b.files[i]
-		if size, there := listed[f.name]; there && f.attachment.Size != nil && size == *f.attachment.Size {
+		_, textThere := listed[f.textName]
+		if size, there := listed[f.name]; there && f.attachment.Size != nil && size == *f.attachment.Size && (f.textName == "" || textThere) {
 			continue
 		}
 		file, text, err := b.attachmentFiles(ctx, &f.attachment)

@@ -145,6 +145,21 @@ func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
 	}
 }
 
+// A document already in the directory whose text is not beside it has its
+// text copied in, so the note's "Text also at" holds.
+func TestADocumentsMissingTextIsCopiedIn(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	keys := testBunkerKeys(28)
+	pdf := []byte("%PDF-1.7 report")
+	chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "report.pdf", pdf, nil))
+	stub.Put("alice", chat, "report.pdf", pdf, &keys)
+	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	if got := putPaths(stub, 0); !slices.Equal(got, []string{"report.pdf.md"}) {
+		t.Fatalf("the run copied %v", got)
+	}
+}
+
 // Files that share a name are copied in under names of their own, which
 // the note gives the model as the copy has them: the first keeps the name,
 // and a later one is named for its attachment id too. A name that would
@@ -403,7 +418,7 @@ func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
 	keys := testBunkerKeys(26)
 	chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "sales.csv", []byte("region,total\nnorth,12\nsouth,7\n"), nil))
 	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
-		stub.Put(c.Account, c.ChatID, "totals.csv", []byte("total\n19\n"), nil)
+		stub.Put(c.Account, c.ChatID, "totals.csv", []byte("19\n"), nil)
 		return bunker.Result{ExitCode: 0, Stdout: []byte("19\n"), Stderr: []byte{}}, nil
 	}
 	model.next(remoteBashCall(0, "sum", "awk -F, 'NR>1{s+=$2}END{print s}' sales.csv | tee totals.csv", "Adding up the totals"), exportCall(0, "out", "totals.csv"))

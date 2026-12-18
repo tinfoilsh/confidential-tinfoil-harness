@@ -76,7 +76,7 @@ func (eng *Engine) ThreadTranscript(ctx context.Context, p *auth.Principal, key 
 	}{domain.DeviceTranscript{Thread: row.Thread}, row.ETag}, nil
 }
 
-func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest) error {
+func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest, before func() error) error {
 	eng.Live.mu.Lock()
 	name := liveKey(p, in.ID)
 	s := eng.Live.threads[name]
@@ -95,6 +95,9 @@ func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key au
 		eng.dropIdle(s)
 		eng.Live.mu.Unlock()
 	}()
+	if err := before(); err != nil {
+		return err
+	}
 	return eng.Store.RemoveThreadRevision(ctx, p, key, in.ID, in.Revision)
 }
 
