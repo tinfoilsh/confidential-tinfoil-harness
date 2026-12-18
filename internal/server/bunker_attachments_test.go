@@ -226,8 +226,8 @@ func TestABunkerRunShowsEachFileAlikeOnEveryTurn(t *testing.T) {
 }
 
 // sentReminders are the reminders of when a question was sent, which the
-// clock decides.
-var sentReminders = regexp.MustCompile(`<system-reminder>Sent: [^<]*</system-reminder>(\\n)*`)
+// clock decides, as a request's JSON writes them: its angle brackets escaped.
+var sentReminders = regexp.MustCompile(`(<|\\u003c)system-reminder(>|\\u003e)Sent: [^<\\]*(<|\\u003c)/system-reminder(>|\\u003e)(\\n)*`)
 
 // The harness ships before any client sends Bunker keys, so a run that
 // reaches no Bunker, whether the harness offers Bunkers or not, sends the
@@ -259,6 +259,9 @@ func TestARunWithoutABunkerSendsTheModelWhatItDidBefore(t *testing.T) {
 		return sent
 	}
 	before := requests(false, false)
+	if strings.Contains(strings.Join(before, ""), "Sent: ") {
+		t.Fatalf("a reminder of when a question was sent is still compared: %q", before)
+	}
 	if len(before) < 2 || !strings.Contains(before[len(before)-1], largeTail) || !strings.Contains(before[len(before)-1], reportBody) {
 		t.Fatalf("the files were not read into the prompt: %q", before)
 	}
