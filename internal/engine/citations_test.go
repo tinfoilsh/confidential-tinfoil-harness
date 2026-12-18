@@ -127,13 +127,20 @@ func TestCitationAnnotationsMatchMarkdownLinkForms(t *testing.T) {
 		citationSource{url: "https://decoder.test/a", title: "The Decoder"},
 		citationSource{url: "http://root.test", title: "Root"},
 	)
-	if len(got) != 4 {
-		t.Fatalf("expected 4 annotations, got %v", got)
+	want := []struct {
+		label, url, title string
+	}{
+		{"TechCrunch", "https://techcrunch.test/a", "TechCrunch"},
+		{"The Verge", "https://verge.test/a", "The Verge"},
+		{"Decoder", "https://decoder.test/a", "The Decoder"},
+		{"Root", "https://root.test/", "Root"},
 	}
-	wantLabels := []string{"TechCrunch", "The Verge", "Decoder", "Root"}
-	for i, label := range wantLabels {
-		if content[got[i].StartIndex:got[i].EndIndex] != label {
-			t.Errorf("annotation %d spanned %q, want %q", i, content[got[i].StartIndex:got[i].EndIndex], label)
+	if len(got) != len(want) {
+		t.Fatalf("expected %d annotations, got %v", len(want), got)
+	}
+	for i, w := range want {
+		if label := content[got[i].StartIndex:got[i].EndIndex]; label != w.label || got[i].URL != w.url || got[i].Title != w.title {
+			t.Errorf("annotation %d = (%q, %q, %q), want (%q, %q, %q)", i, label, got[i].URL, got[i].Title, w.label, w.url, w.title)
 		}
 	}
 }
@@ -168,7 +175,9 @@ func TestNormalizeURL(t *testing.T) {
 		"https://example.com/search?lang=en&q=apple": {"https://example.com/search?q=apple&lang=en"},
 		"https://example.com":                        {"https://example.com", "https://example.com/", "http://www.example.com:80/"},
 		"https://en.wikipedia.org/wiki/Caf%C3%A9":    {"https://en.wikipedia.org/wiki/Café", "https://en.wikipedia.org/wiki/Caf%C3%A9"},
-		"": {"   "},
+		"https://example.com/a%2Fb":                  {"https://example.com/a%2Fb", "https://example.com/a%2Fb/"},
+		"https://example.com/a%2F":                   {"https://example.com/a%2F"},
+		"":                                           {"   "},
 	} {
 		for _, input := range inputs {
 			if got := normalizeURL(input); got != want {

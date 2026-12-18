@@ -308,8 +308,17 @@ func normalizeURL(raw string) string {
 		host = strings.TrimSuffix(host, ":443")
 	}
 	parsed.Host = host
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	parsed.RawPath = ""
+	if parsed.RawPath != "" {
+		trimmed := strings.TrimRight(parsed.RawPath, "/")
+		if removed := len(parsed.RawPath) - len(trimmed); removed > 0 {
+			parsed.RawPath = trimmed
+			if removed <= len(parsed.Path) {
+				parsed.Path = parsed.Path[:len(parsed.Path)-removed]
+			}
+		}
+	} else {
+		parsed.Path = strings.TrimRight(parsed.Path, "/")
+	}
 	if query := parsed.Query(); len(query) > 0 {
 		for key := range query {
 			if trackingParams[strings.ToLower(key)] {
