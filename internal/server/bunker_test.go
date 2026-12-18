@@ -538,7 +538,8 @@ func TestBootBunkerReadsItsConfiguration(t *testing.T) {
 	}{
 		"unset":                          {map[string]string{}, true, false},
 		"false":                          {map[string]string{"BUNKER_ENABLED": "false"}, true, false},
-		"true":                           {map[string]string{"BUNKER_ENABLED": "1"}, true, true},
+		"true":                           {map[string]string{"BUNKER_ENABLED": "true"}, true, true},
+		"1, which reads as true":         {map[string]string{"BUNKER_ENABLED": "1"}, true, true},
 		"a value neither true nor false": {map[string]string{"BUNKER_ENABLED": "yes"}, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
