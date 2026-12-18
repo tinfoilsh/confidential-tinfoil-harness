@@ -930,10 +930,11 @@ func OfTurn(ctx context.Context, attachments []Sent, t *domain.Thread) ([]domain
 }
 
 // A local transcript may omit older images' bytes to stay small. The model
-// then reads such an image through its description, or not at all.
+// then reads such an image through its description, or not at all. Only
+// the questions' images are read: a prompt shows no reply's attachments.
 func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *domain.Thread, keyless bool) error {
 	vision := at.Models.Catalog.Get().Vision(t.Model)
-	return t.EachAttachment(func(a *domain.Attachment) error {
+	return eachQuestionAttachment(t, func(a *domain.Attachment) error {
 		if !a.IsImage() || !vision && a.Description != "" {
 			return nil
 		}
@@ -964,6 +965,22 @@ func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *dom
 		a.Description = response
 		return nil
 	})
+}
+
+// eachQuestionAttachment visits the attachments of the user's messages,
+// which are all a prompt shows.
+func eachQuestionAttachment(t *domain.Thread, visit func(*domain.Attachment) error) error {
+	for i := range t.Messages {
+		if t.Messages[i].Role != "user" {
+			continue
+		}
+		for j := range t.Messages[i].Attachments {
+			if err := visit(&t.Messages[i].Attachments[j]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // imageTiles are the images models read of an image, base64, which the

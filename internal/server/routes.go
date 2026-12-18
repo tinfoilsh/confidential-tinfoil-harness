@@ -24,6 +24,9 @@ func decoded[T any](handle func(context.Context, *auth.Principal, auth.ContentKe
 		if keyed, ok := any(in).(interface{ ClearKey() }); ok {
 			defer keyed.ClearKey()
 		}
+		if keyed, ok := any(in).(interface{ ClearBunkerKeys() }); ok {
+			defer keyed.ClearBunkerKeys()
+		}
 		if err := api.DecodeBody(body, in); err != nil {
 			return nil, err
 		}

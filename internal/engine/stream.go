@@ -33,8 +33,9 @@ type Stream struct {
 	mu       sync.Mutex
 	spend    api.Usage
 	Observe  func(e domain.Event, at string)
-	thoughts *thoughtSummaries // nil unless a summarizer summarizes the run's reasoning
-	sources  []citationSource  // pages the run's tools showed the model
+	thoughts *thoughtSummaries    // nil unless a summarizer summarizes the run's reasoning
+	sources  []citationSource     // pages the run's tools showed the model
+	exports  []exportedAttachment // files the run's calls gave the user
 
 	// folding is set while the reply streams, when a log past its budget is
 	// folded into a checkpoint; not before the reply starts or once it ends.

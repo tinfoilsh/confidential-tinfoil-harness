@@ -58,6 +58,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	set.browser, set.vision = req.browser, req.vision
 	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
 	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
+	set.bunker = req.bunker
 
 	defs, err := offer(set, req.rendered)
 	if err != nil {
@@ -278,6 +279,9 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 	if set.artifactTools {
 		defs = append(defs, findArtifactsDeclaration, readArtifactDeclaration)
 	}
+	if set.bunker != nil {
+		defs = append(defs, remoteBashDeclaration, bunkerExportDeclaration)
+	}
 	if len(defs) == 0 {
 		return nil, nil
 	}
@@ -297,9 +301,24 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 		}
 		return append(messages, set.images...)
 	}
+	// A turn's Bunker calls run one after another, in the order the model
+	// made them, since each may read what the one before wrote in the
+	// chat's directory; its other calls run beside them.
 	var wg sync.WaitGroup
+	var commands []int
 	for i, call := range calls {
+		if set.usesBunker(call) {
+			commands = append(commands, i)
+			continue
+		}
 		wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
+	}
+	if len(commands) > 0 {
+		wg.Go(func() {
+			for _, i := range commands {
+				messages[i] = Invoke(ctx, out, set, calls[i])
+			}
+		})
 	}
 	wg.Wait()
 	return messages
@@ -337,6 +356,14 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 	}
 	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
 		return callArtifactTool(ctx, out, set.artifacts, call)
+	}
+	if set.usesBunker(call) {
+		switch call.Name {
+		case remoteBashTool:
+			return callRemoteBash(ctx, out, set.bunker, call)
+		default:
+			return callBunkerExport(ctx, out, set.bunker, call)
+		}
 	}
 	// A widget is drawn by the caller from TOOL_CALL_ARGS; the model just needs a result.
 	if !set.searches(call.Name) {

@@ -274,6 +274,14 @@ type Attachment struct {
 	// Tiles are the images a model reads of an image, base64, set while a
 	// turn's prompt is built: its copy, or the parts of a strip's.
 	Tiles []string `json:"-"`
+	// These are set only on the prompt of a turn that reaches the caller's
+	// Bunker. BunkerName is the file's name in the chat's Bunker
+	// directory, which its message's note block lists it under;
+	// BunkerTextName is the name of its converted text there, when it was
+	// converted; NoteOnly leaves its text out of the prompt.
+	BunkerName     string `json:"-"`
+	BunkerTextName string `json:"-"`
+	NoteOnly       bool   `json:"-"`
 }
 
 // OriginalFile is an attachment's uploaded file as buckets keeps it under a

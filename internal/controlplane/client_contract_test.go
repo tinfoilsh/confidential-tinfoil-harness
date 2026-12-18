@@ -44,6 +44,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"HeaderLegacyClaim":         {HeaderLegacyClaim, "X-Legacy-Claim"},
 			"HeaderClerkUserID":         {HeaderClerkUserID, "X-Clerk-User-Id"},
 			"HeaderClerkOrgID":          {HeaderClerkOrgID, "X-Clerk-Org-Id"},
+			"HeaderChatToken":           {HeaderChatToken, "X-Chat-Token"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {
@@ -81,6 +82,7 @@ func TestWireContractMirrorsControlplane(t *testing.T) {
 			"StatusStaleArtifact":              {StatusStaleArtifact, "STALE_ARTIFACT"},
 			"StatusChatSeatRequired":           {StatusChatSeatRequired, "CHAT_SEAT_REQUIRED"},
 			"StatusChatCreditsUnavailable":     {StatusChatCreditsUnavailable, "CHAT_CREDITS_UNAVAILABLE"},
+			"StatusOwnerKeyMismatch":           {StatusOwnerKeyMismatch, "OWNER_KEY_MISMATCH"},
 		}
 		for name, c := range cases {
 			if c.have != c.want {

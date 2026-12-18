@@ -16,6 +16,15 @@ import (
 func Respond(w http.ResponseWriter, result any, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if secret, ok := result.(SecretResult); ok {
+		defer secret.Clear()
+		if err == nil {
+			body := secret.AppendJSON(make([]byte, 0, 256))
+			defer clear(body)
+			w.Write(body)
+			return
+		}
+	}
 	if err != nil {
 		e := AsError(err)
 		if e.RetryAfter > 0 {
@@ -28,6 +37,15 @@ func Respond(w http.ResponseWriter, result any, err error) {
 		result = Object{}
 	}
 	json.NewEncoder(w).Encode(result)
+}
+
+// SecretResult is a result that carries key material, such as the Bunker
+// keys. Respond writes the JSON it appends, in place of encoding it, so
+// that no buffer but its own, which it clears, holds the keys, and then
+// clears the result.
+type SecretResult interface {
+	AppendJSON([]byte) []byte
+	Clear()
 }
 
 const MaxRequestBody = 8 << 20
@@ -131,17 +149,19 @@ type KeyRequest struct {
 
 type keyBytes []byte
 
-func (key *keyBytes) UnmarshalJSON(data []byte) error {
+func (key *keyBytes) UnmarshalJSON(data []byte) error { return key.decode(data, "key") }
+
+func (key *keyBytes) decode(data []byte, name string) error {
 	clear(*key)
 	*key = nil
 	if bytes.Equal(data, []byte("null")) {
 		return nil
 	}
 	if len(data) == 0 || data[0] != '"' {
-		return Err(400, "BAD_REQUEST", "key must be a base64 string")
+		return Err(400, "BAD_REQUEST", name+" must be a base64 string")
 	}
 	if err := json.Unmarshal(data, (*[]byte)(key)); err != nil {
-		return Err(400, "BAD_REQUEST", "key must be a base64 string")
+		return Err(400, "BAD_REQUEST", name+" must be a base64 string")
 	}
 	return nil
 }
@@ -149,6 +169,63 @@ func (key *keyBytes) UnmarshalJSON(data []byte) error {
 func (in *KeyRequest) ClearKey() {
 	clear(in.Key)
 	in.Key = nil
+}
+
+// BunkerKeysRequest carries a chat account's Bunker keys beside the content
+// key, which the harness handles as it does the content key: they are kept
+// as sent, read (Wire) only where a route serves Bunkers, so a harness that
+// offers none reads past them as any member it does not know, and the
+// route clears this copy once it has read it.
+type BunkerKeysRequest struct {
+	BunkerKeys json.RawMessage `json:"bunkerKeys,omitempty"`
+}
+
+// Wire is the keys the request sent, or nil when it sent none. The caller
+// clears them.
+func (in *BunkerKeysRequest) Wire() (*BunkerKeys, error) {
+	if len(in.BunkerKeys) == 0 || string(in.BunkerKeys) == "null" {
+		return nil, nil
+	}
+	keys := new(BunkerKeys)
+	if err := json.Unmarshal(in.BunkerKeys, keys); err != nil {
+		keys.Clear()
+		return nil, RequestError(err)
+	}
+	return keys, nil
+}
+
+// BunkerKeys are the Bunker keys as a request or response carries them:
+// each the base64 encoding of 32 bytes.
+type BunkerKeys struct {
+	Owner     keyBytes `json:"owner"`
+	Workspace keyBytes `json:"workspace"`
+}
+
+func (k *BunkerKeys) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Owner, Workspace json.RawMessage
+	}
+	defer func() { clear(wire.Owner); clear(wire.Workspace) }()
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return Err(400, "BAD_REQUEST", "bunkerKeys must be an object")
+	}
+	k.Clear()
+	if err := k.Owner.decode(wire.Owner, "bunkerKeys.owner"); err != nil {
+		return err
+	}
+	return k.Workspace.decode(wire.Workspace, "bunkerKeys.workspace")
+}
+
+// Clear wipes both keys.
+func (k *BunkerKeys) Clear() {
+	clear(k.Owner)
+	clear(k.Workspace)
+	k.Owner, k.Workspace = nil, nil
+}
+
+func (in *BunkerKeysRequest) ClearBunkerKeys() {
+	clear(in.BunkerKeys)
+	in.BunkerKeys = nil
 }
 
 func RequestError(err error) error {

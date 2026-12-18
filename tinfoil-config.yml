@@ -52,6 +52,11 @@ containers:
       # metadata document names, and come back to the web app's callback.
       - CONNECTOR_CLIENT_ID: "https://chat.tinfoil.sh/oauth/client-metadata.json"
       - CONNECTOR_REDIRECT_URL: "https://chat.tinfoil.sh/connectors/callback"
+      # Offers Bunkers to turns that send the account's Bunker keys. The
+      # harness uses a Bunker only once it verifies, as the Tinfoil CLI
+      # does, that it runs a release of confidential-agent-sandbox, which
+      # it checks against GitHub over the upstream network.
+      - BUNKER_ENABLED: "true"
     secrets:
       - USAGE_CONTEXT_SECRET
       # The control plane's service secret for its storage API, which the

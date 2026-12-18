@@ -213,6 +213,9 @@ type Store struct {
 	PutArtifactFailures int
 	// CaptureHeaders sees every request before it is served, outside Mu.
 	CaptureHeaders func(r *http.Request)
+	// ChatBunkers are the chat accounts' Bunkers, which the personal store
+	// and every workspace's share, each keeping its own account's.
+	ChatBunkers *ChatBunkers
 
 	mux *http.ServeMux
 }
@@ -242,7 +245,9 @@ func New() *Store {
 		seats:                           map[string]bool{},
 		workspaces:                      map[string]*Store{},
 		mux:                             http.NewServeMux(),
+		ChatBunkers:                     &ChatBunkers{Bunkers: map[string]*ChatBunker{}},
 	}
+	s.registerChatBunkerRoutes()
 	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}", s.idempotent(s.handlePutBlob("chat")))
 	s.mux.HandleFunc("PUT /api/sync/blob/profile", s.idempotent(s.handlePutBlob("profile")))
 	s.mux.HandleFunc("PUT /api/sync/blob/project/{id}", s.idempotent(s.handlePutBlob("project")))
@@ -463,7 +468,7 @@ func (s *Store) Workspace(user, org string) *Store {
 	workspace := s.workspaces[account]
 	if workspace == nil {
 		workspace = New()
-		workspace.account, workspace.Secret = account, s.Secret
+		workspace.account, workspace.Secret, workspace.ChatBunkers = account, s.Secret, s.ChatBunkers
 		s.workspaces[account] = workspace
 	}
 	return workspace

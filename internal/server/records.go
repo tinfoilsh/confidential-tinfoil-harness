@@ -39,6 +39,7 @@ func (h *harness) apiRoutes() []routeSpec {
 		{"/v1/metadata/favicon", true, false, decoded(h.attachments.Favicon)}, {"/v1/metadata/link", true, false, decoded(h.attachments.LinkPreview)},
 	}
 	routes = append(routes, h.connectorRoutes()...)
+	routes = append(routes, h.bunkerRoutes()...)
 	return append(routes, h.keyRoutes()...)
 }
 
@@ -90,7 +91,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		ProfileDefaults: domain.DefaultProfile(),
 		Composer:        attach.Composer(),
 		Presets:         presets,
-		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "promptInjectionCheck": true, "webFetchMaxChars": true, "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "promptCacheSecret": !p.Anonymous, "writtenAnswers": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty},
+		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "promptInjectionCheck": true, "webFetchMaxChars": true, "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "promptCacheSecret": !p.Anonymous, "writtenAnswers": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty, "bunker": h.bunker != nil && !p.Anonymous},
 	}, nil
 }
 
@@ -289,17 +290,29 @@ func deviceReply(row *domain.ThreadRow) any {
 	}{domain.DeviceThread(&row.Thread)}
 }
 
-func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest) (any, error) {
+func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *threadDeleteRequest) (any, error) {
 	// A device chat is deleted by its client; the harness drops what it
 	// runs and keeps of it.
 	if in.Local {
 		h.engine.StopDeviceThread(p, in.ID)
 		return struct{}{}, nil
 	}
+	// The chat's directory goes first, so no chat is gone while its files
+	// stay; a refusal leaves the chat as it was.
+	removeFiles := func() error {
+		session, err := h.bunkerToDelete(ctx, p, key, &in.BunkerKeysRequest)
+		if err != nil || session == nil {
+			return err
+		}
+		defer session.Close()
+		return deleteChatDirectories(ctx, session, in.ID)
+	}
 	var err error
 	if in.Revision != "" {
-		err = h.engine.FinishTransfer(ctx, p, key, in)
-	} else {
+		// A move refuses a chat whose reply is running before its files
+		// go, so the reply keeps them.
+		err = h.engine.FinishTransfer(ctx, p, key, &in.DeleteRequest, removeFiles)
+	} else if err = removeFiles(); err == nil {
 		h.engine.StopThread(p, in.ID)
 		err = h.store.RemoveRow(ctx, p, key, "chat", in.ID)
 	}
@@ -469,12 +482,32 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	if err != nil {
 		return nil, err
 	}
+	// The chats' directories go first, on one connection: every chat's
+	// when every chat goes, or else those of the chats that go.
+	session, err := h.bunkerToDelete(ctx, p, key, &in.BunkerKeysRequest)
+	if err != nil {
+		return nil, err
+	}
+	if session != nil {
+		if in.ProjectID == nil && len(pins) == 0 {
+			err = session.DeleteAllChats(ctx)
+			if err != nil {
+				err = bunkerRefusal(err)
+			}
+		} else {
+			err = deleteChatDirectories(ctx, session, slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(pins, id) })...)
+		}
+		session.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
 	deleted := 0
 	for _, id := range ids {
 		if slices.Contains(pins, id) {
 			continue
 		}
-		if _, err := h.deleteThread(ctx, p, key, &api.DeleteRequest{IDRequest: api.IDRequest{ID: id}}); err != nil {
+		if _, err := h.deleteThread(ctx, p, key, &threadDeleteRequest{DeleteRequest: api.DeleteRequest{IDRequest: api.IDRequest{ID: id}}}); err != nil {
 			return nil, err
 		}
 		deleted++

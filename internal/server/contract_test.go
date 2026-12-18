@@ -732,6 +732,7 @@ func TestTheHarnessSendsOnlyTheValuesAnOpenListNames(t *testing.T) {
 func TestTheProtocolNamesEveryRoute(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	enableMetrics(h)
+	useBunker(h)
 	c, err := loadContract()
 	if err != nil {
 		t.Fatal(err)

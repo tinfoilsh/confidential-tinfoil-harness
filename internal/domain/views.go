@@ -304,6 +304,9 @@ type CommittedReply struct {
 	IsInterrupted    *bool           `json:"isInterrupted,omitempty"`
 	Annotations      []Annotation    `json:"annotations,omitempty"`
 	Research         *Research       `json:"research,omitempty"`
+	// Attachments are the files the reply's calls gave the user, as
+	// bunker_export calls do.
+	Attachments []AttachmentView `json:"attachments,omitempty"`
 }
 
 // QueueItem is a turn waiting behind its chat's running reply.

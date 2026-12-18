@@ -15,6 +15,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/connectors"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
@@ -43,6 +44,9 @@ type harness struct {
 	// connectors signs in to and reaches the servers users connect, or is
 	// nil when the harness is not configured to.
 	connectors *connectors.Client
+	// bunker reaches the chat accounts' Bunkers, or is nil when the harness
+	// offers none (BUNKER_ENABLED unset or false).
+	bunker bunker.Client
 }
 
 // listenAddr is the shim's upstream port in tinfoil-config.yml, which also
@@ -90,6 +94,10 @@ func Run() {
 		slog.Warn("connectors are off: CONNECTOR_CLIENT_ID and CONNECTOR_REDIRECT_URL are not both set")
 	}
 	h.engine = &engine.Engine{Safeguards: engine.NewSubmitter(os.Getenv("SAFEGUARDS_URL")), Store: h.store, Models: h.models, Attachments: h.attachments, Auth: h.auth, Summaries: h.summaries, Memory: engine.SystemMemory, Connectors: h.connectors}
+	if err := h.bootBunker(os.Getenv); err != nil {
+		slog.Error("initialize Bunkers", "error", err)
+		os.Exit(1)
+	}
 	h.metrics = observability.New(h.engine.Live.Stats)
 	h.engine.Metrics = h.metrics
 	h.store.LegacyProbes = h.metrics

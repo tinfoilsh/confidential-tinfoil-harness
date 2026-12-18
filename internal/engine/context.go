@@ -79,6 +79,10 @@ type Request struct {
 	// reads as the result of each artifact the chat's replies drew.
 	artifacts *store.RunArtifacts
 	drawn     map[drawing]string
+
+	// bunker is the caller's Bunker, which the run's tools reach
+	// (Engine.bunkerFor); nil for a run that reaches none.
+	bunker *runBunker
 }
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
@@ -476,10 +480,13 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 		}
 		text = answers
 	}
-	docs, descriptions := []string{}, []string{}
+	docs, descriptions, files := []string{}, []string{}, []string{}
 	parts, images := []api.Object{}, []api.Object{}
 	for i := range message.Attachments {
 		a := &message.Attachments[i]
+		if a.BunkerName != "" {
+			files = append(files, fileNote(a))
+		}
 		if a.IsImage() {
 			if vision && len(a.Tiles) > 0 {
 				if len(a.Tiles) > 1 {
@@ -491,6 +498,8 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 			} else if a.Description != "" {
 				descriptions = append(descriptions, "Image: "+a.FileName+"\nDescription:\n"+a.Description)
 			}
+		} else if a.NoteOnly {
+			// Its note stands for it; the model reads it from its file.
 		} else if vision && len(a.Pages) > 0 {
 			parts = append(parts, api.Object{"type": "text", "text": "[Attached file: " + a.FileName + "]"})
 			for _, page := range a.Pages {
@@ -510,6 +519,9 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 		} else if a.TextContent != "" {
 			docs = append(docs, "Document title: "+a.FileName+"\nDocument contents:\n"+a.TextContent)
 		}
+	}
+	if len(files) > 0 {
+		text = "---\nAttached files:\n" + strings.Join(files, "\n\n") + "\n\n" + bunkerFilesNote + "\n---\n\n" + text
 	}
 	if len(docs) > 0 {
 		text = "---\nDocument content:\n" + strings.Join(docs, "\n\n") + "\n---\n\n" + text

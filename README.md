@@ -22,7 +22,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 
 ## Deployment
 
-[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration and the only place the harness reads its hosts from. It provides:
+[tinfoil-config.yml](tinfoil-config.yml) is the measured configuration and the only place the harness reads its hosts from, but for a Bunker's: that host comes from the control plane, and the harness trusts it only once the Bunker's attestation is verified. It provides:
 
 - `USAGE_CONTEXT_SECRET`: required secret for usage accounting
 - `TINFOIL_API_KEY`: secret for the safeguards sidecar, and for embedding chats and search queries and writing chat titles, reasoning labels and compaction summaries through the inference service
@@ -34,6 +34,7 @@ Anonymous chat works only from a deployed harness, because Tinfoil trades the `f
 - `LONG_SUMMARY_MODEL`: required; the model that summarizes a chat's older messages when its prompt outgrows the chat model's window
 - `CONTEXT_DEV_API_KEY`: required secret for reading link previews through [context.dev](https://docs.context.dev), which needs zero data retention enabled for its organization; site favicons come from DuckDuckGo by host
 - `CONNECTOR_CLIENT_ID` and `CONNECTOR_REDIRECT_URL`: the client metadata document the harness registers with users' connectors under, and the web app page users come back to after signing in to one; connectors are off without both
+- `BUNKER_ENABLED`: a true value (`true`, `1`, `t`, as Go's `strconv.ParseBool` reads it) offers Bunkers, the confidential machines where the replies of stored chats run commands, to turns that send the account's Bunker keys; unset or a false value, the harness offers none and serves every route as before. A value that is neither stops the harness at boot. With it on, the harness creates and starts Bunkers through the control plane and, before it sends a Bunker anything, verifies it as the Tinfoil CLI verifies a Bunker (`internal/bunker/release.go` and `provenance.go` copy the CLI's code): the config the control plane reports is a release of `tinfoilsh/confidential-agent-sandbox`, its `tinfoil-config.yml` with only its parameters bound, that template and the images it runs carry GitHub build provenance from the release's workflows, the config measures the account's owner key, the reported instance and direct SSH, and the Bunker's attestation proves it runs exactly that config. It fetches each release's template and provenance from GitHub (`github.com` and `github-proxy.tinfoil.sh`) once and keeps them in memory, so a new sandbox release needs no change here.
 - `SAFEGUARDS_URL`: the [safeguards](https://github.com/tinfoilsh/confidential-safeguards) sidecar that classifies completed first-party and API-key chats
 
 A chat model is offered when Tinfoil's model catalog lists it with a context window, and the system prompt names it as the catalog does. Turns reach it through the router, which verifies the replica serving it.
