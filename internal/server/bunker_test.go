@@ -389,7 +389,7 @@ func TestACallerWithoutAChatTokenLearnsWhetherItHasABunker(t *testing.T) {
 	if chatBunkerOf(rows.cp, "alice") != nil {
 		t.Fatal("a delete created a Bunker")
 	}
-	if w := tokenless("/v1/bunker/ensure", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}); w.Code == http.StatusOK {
+	if w := tokenless("/v1/bunker/ensure", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "BUNKER_UNAVAILABLE") {
 		t.Fatalf("ensure without a chat token: HTTP %d %s", w.Code, w.Body.String())
 	}
 	if w := postRoute(h, "/v1/bunker/ensure", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
