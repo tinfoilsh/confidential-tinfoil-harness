@@ -10,6 +10,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
@@ -18,6 +19,7 @@ import (
 func enableMetrics(h *harness) {
 	h.metrics = observability.New(h.engine.Live.Stats)
 	h.engine.Metrics = h.metrics
+	h.store.LegacyProbes = h.metrics
 }
 
 func scrapeMetrics(t *testing.T, h *harness) string {
@@ -66,6 +68,28 @@ func TestMetricsPreserveStreamingAndCountInStreamFailures(t *testing.T) {
 	for _, private := range []string{api.Str(input["content"]), api.Str(input["threadId"]), api.Str(input["clientRequestId"]), keyBase64(key), "clerk-alice", "private upstream error sentinel", frames[0].RunID} {
 		if private != "" && strings.Contains(text, private) {
 			t.Fatalf("metrics contain private request or error data")
+		}
+	}
+}
+
+// A check of a key against the rows from before the registry is counted
+// by how it ended and the scope it ended in, with the rows it tried, and
+// names neither the key nor the caller.
+func TestMetricsCountKeyChecksByOutcome(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	enableMetrics(h)
+	rows.cp.SetBlob("chat", "c1", cpstub.Blob{ETag: 1, Body: sealedByAnOlderClient(t, randomKey(), `{"id":"c1"}`)})
+	if w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "recovery", "idempotency_key": "reg-1"}, "alice"); w.Code != http.StatusConflict {
+		t.Fatalf("a key that opens no row: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	text := scrapeMetrics(t, h)
+	expectMetric(t, text,
+		`harness_legacy_key_probe_rows_count{outcome="opens_none",scope="connector"} 1`,
+		`harness_legacy_key_probe_rows_sum{outcome="opens_none",scope="connector"} 1`,
+	)
+	for _, private := range []string{keyIDOf(key), keyBase64(key), "alice"} {
+		if strings.Contains(text, private) {
+			t.Fatalf("metrics contain %q", private)
 		}
 	}
 }

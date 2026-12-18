@@ -31,6 +31,9 @@ type Store struct {
 	Reseals *jobs.Runner[ResealReport]
 	// Search forgets a caller's search index when a new key fences it off.
 	Search SearchResetter
+	// LegacyProbes counts the checks of keys registered over rows from
+	// before the registry.
+	LegacyProbes LegacyProbeObserver
 
 	summariesOnce sync.Once
 	summaries     *expirable.LRU[summaryKey, keptSummary]
