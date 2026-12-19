@@ -168,6 +168,10 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	// A device chat's client stores the thread the run leaves as it is.
 	if s.local && r.input.Kind != "ask" {
 		metadata.Thread = new(domain.DeviceThread(&r.row.Thread))
+		// A voice session's next reply goes on from it.
+		if r.input.spoken {
+			r.left = metadata.Thread
+		}
 	}
 	committing = false
 	eng.Live.mu.Lock()

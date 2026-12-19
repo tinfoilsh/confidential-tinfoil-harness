@@ -1830,15 +1830,18 @@ paths:
         session's features.voice is true. The voice harness, a sidecar of this
         enclave, hears the caller, finds their turns and speaks the replies;
         this harness writes each reply as a send turn of a chat kept on the
-        device, which starts from what this request sends and holds what was
-        said since. The replies are runs of that one chat, one at a time, and
+        device. The first starts from what this request sends, and each one
+        after it from the chat as the reply before it left it, brought to what
+        the caller heard: a reply heard whole stays as its run wrote it, one
+        that was cut short says what was heard of it, and one nobody heard is
+        left out. The replies are runs of that one chat, one at a time, and
         the model is told that they are read aloud. Nothing of the
-        conversation is stored: the client keeps the chat, from the items its
-        voice session reports as they were heard. The harness holds what this
-        request sends in memory until the voice harness has left the session
-        for ten minutes, or for a minute when it never takes it up. A spoken
-        turn neither researches nor calls the tools of connected apps, and
-        draws no widget. A caller has at most four sessions.
+        conversation is stored: the client keeps the chat that each reply's
+        run returns. The harness holds the chat in memory until the voice
+        harness has left the session for ten minutes, or for a minute when it
+        never takes it up. A spoken turn neither researches nor calls the
+        tools of connected apps, and draws no widget. A caller has at most
+        four sessions.
       requestBody:
         required: true
         content:
