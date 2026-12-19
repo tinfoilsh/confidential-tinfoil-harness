@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -871,32 +872,25 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 	}
 	with, _, _, _ := voiceHarness(t, nil)
 	for h, offered := range map[*harness]bool{without: false, with: true} {
-		var session struct {
-			Features     map[string]bool
-			VoiceCatalog *domain.VoiceCatalog
-		}
-		if w := postRoute(h, "/v1/session", api.Object{}, "alice"); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered || session.Features["voiceStored"] != offered {
-			t.Fatalf("voice offered: %v, in stored chats: %v, want %v", session.Features["voice"], session.Features["voiceStored"], offered)
-		}
-		if (session.VoiceCatalog != nil) != offered {
-			t.Fatalf("voice catalog present: %v, want %v", session.VoiceCatalog != nil, offered)
-		}
-		if c := session.VoiceCatalog; c != nil {
-			ids := make(map[string]bool)
-			for _, voice := range c.Voices {
-				if ids[voice.ID] {
-					t.Fatalf("duplicate voice id %q", voice.ID)
-				}
-				ids[voice.ID] = true
-			}
-			if !ids[c.DefaultVoice] || c.DefaultSpeed < c.MinSpeed || c.DefaultSpeed > c.MaxSpeed {
-				t.Fatalf("voice defaults unavailable in catalog: %+v", c)
-			}
-		}
 		// A signed-out caller keeps its chats on the device.
-		session.Features = nil
-		if w := postRoute(h, "/v1/session", api.Object{}, ""); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered || session.Features["voiceStored"] {
-			t.Fatalf("to a signed-out caller, voice offered: %v, in stored chats: %v", session.Features["voice"], session.Features["voiceStored"])
+		for _, user := range []string{"alice", ""} {
+			var session struct {
+				Features     map[string]bool
+				VoiceCatalog *domain.VoiceCatalog
+			}
+			w := postRoute(h, "/v1/session", api.Object{}, user)
+			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &session) != nil {
+				t.Fatalf("session for %q: HTTP %d: %s", user, w.Code, w.Body.String())
+			}
+			if session.Features["voice"] != offered || session.Features["voiceStored"] != (offered && user != "") {
+				t.Fatalf("voice for %q: %v, in stored chats: %v, offered: %v", user, session.Features["voice"], session.Features["voiceStored"], offered)
+			}
+			if (session.VoiceCatalog != nil) != offered {
+				t.Fatalf("voice catalog present for %q: %v, want %v", user, session.VoiceCatalog != nil, offered)
+			}
+			if offered && !reflect.DeepEqual(session.VoiceCatalog, domain.BuiltInVoices()) {
+				t.Fatalf("session for %q did not return the full voice catalog: %+v", user, session.VoiceCatalog)
+			}
 		}
 	}
 	// The chat a session starts from is held to what a device chat may be.

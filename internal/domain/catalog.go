@@ -85,6 +85,19 @@ var BuiltInVoices = sync.OnceValue(func() *VoiceCatalog {
 	if err := json.Unmarshal(voiceJSON, &c); err != nil {
 		panic("invalid compiled voice catalog: " + err.Error())
 	}
+	if c.Model == "" || c.MinSpeed <= 0 || c.SpeedStep <= 0 || c.DefaultSpeed < c.MinSpeed || c.DefaultSpeed > c.MaxSpeed {
+		panic("invalid compiled voice model or speed range")
+	}
+	ids := make(map[string]bool, len(c.Voices))
+	for _, voice := range c.Voices {
+		if voice.ID == "" || voice.Name == "" || voice.Language == "" || ids[voice.ID] {
+			panic("invalid compiled voice preset: " + voice.ID)
+		}
+		ids[voice.ID] = true
+	}
+	if !ids[c.DefaultVoice] {
+		panic("unknown default voice: " + c.DefaultVoice)
+	}
 	return &c
 })
 
