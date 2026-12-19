@@ -97,6 +97,12 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 			if messages[i].Role == "assistant" {
 				r.written += messages[i].Content
 			}
+			// A call that changes the voice is for the conversation's client to
+			// carry out as the reply runs, and nothing the chat keeps: another
+			// client would find a component it cannot draw.
+			messages[i].Timeline = slices.DeleteFunc(messages[i].Timeline, func(b domain.Block) bool {
+				return b.Type == "tool_call" && b.Name == domain.VoiceTool
+			})
 		}
 	}
 	compacted := r.compacted

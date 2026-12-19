@@ -1779,8 +1779,8 @@ paths:
         run carries a call of the tool set_voice, as it would draw a widget:
         the call's arguments are pace, one of slower, faster and usual, and
         voice, one of male and female, at least one of them, and the model is
-        told that its voice changes from its next reply on. A caller has at
-        most four sessions open.
+        told that its voice changes from its next reply on. The chat keeps
+        nothing of such a call. A caller has at most four sessions open.
       requestBody:
         required: true
         content:

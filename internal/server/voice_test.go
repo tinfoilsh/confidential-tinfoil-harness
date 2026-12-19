@@ -516,6 +516,11 @@ func TestSpokenTurnOffersItsModelTheVoiceWhereItsClientChangesIt(t *testing.T) {
 	if call == nil || call.ToolName != domain.VoiceTool || sent != arguments {
 		t.Fatalf("the run carries the call %+v with the arguments %q", call, sent)
 	}
+	// The chat the run returns keeps the reply and nothing of the call,
+	// which a client that opens the chat later could not draw.
+	if left := string(events[len(events)-1].Metadata); !strings.Contains(left, "I will slow down.") || strings.Contains(left, domain.VoiceTool) {
+		t.Fatalf("the run left the chat as %s", left)
+	}
 
 	// A call the tool's schema refuses is not passed on as one to carry out.
 	arguments = `{"pace":"twice as fast"}`
