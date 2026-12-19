@@ -76,25 +76,41 @@ func (eng *Engine) ThreadTranscript(ctx context.Context, p *auth.Principal, key 
 	}{domain.DeviceTranscript{Thread: row.Thread}, row.ETag}, nil
 }
 
-func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest, before func() error) error {
+// ReserveIdleThreads keeps a turn from creating files between a deletion's
+// check for a Bunker and removal of the chat rows. Reserve the entire batch
+// before any I/O, so one busy chat leaves the other directories intact.
+func (eng *Engine) ReserveIdleThreads(p *auth.Principal, ids []string) (release func(), err error) {
 	eng.Live.mu.Lock()
-	name := liveKey(p, in.ID)
-	s := eng.Live.threads[name]
-	if s != nil && (s.deleted || s.Active != nil || len(s.Queue) > 0) {
-		eng.Live.mu.Unlock()
-		return api.Err(409, "RUN_IN_FLIGHT", "Wait for the reply to finish before moving this chat").WithAction(api.ActionRetry)
+	defer eng.Live.mu.Unlock()
+	for _, id := range ids {
+		s := eng.Live.threads[liveKey(p, id)]
+		if s != nil && (s.deleted || s.Active != nil || len(s.Queue) > 0) {
+			return nil, api.Err(409, "RUN_IN_FLIGHT", "Wait for the reply to finish and try again").WithAction(api.ActionRetry)
+		}
 	}
 	if eng.Live.threads == nil {
 		eng.Live.threads = map[string]*threadSession{}
 	}
-	s = &threadSession{ID: in.ID, owner: p.Scope(), deleted: true}
-	eng.Live.threads[name] = s
-	eng.Live.mu.Unlock()
-	defer func() {
+	held := make([]*threadSession, len(ids))
+	for i, id := range ids {
+		held[i] = &threadSession{ID: id, owner: p.Scope(), deleted: true}
+		eng.Live.threads[liveKey(p, id)] = held[i]
+	}
+	return func() {
 		eng.Live.mu.Lock()
-		eng.dropIdle(s)
-		eng.Live.mu.Unlock()
-	}()
+		defer eng.Live.mu.Unlock()
+		for _, s := range held {
+			eng.dropIdle(s)
+		}
+	}, nil
+}
+
+func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest, before func() error) error {
+	release, err := eng.ReserveIdleThreads(p, []string{in.ID})
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := before(); err != nil {
 		return err
 	}

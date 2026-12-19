@@ -299,6 +299,13 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 		h.engine.StopDeviceThread(p, in.ID)
 		return struct{}{}, nil
 	}
+	if in.Bunker && h.bunker != nil && in.Revision == "" {
+		release, err := h.engine.ReserveIdleThreads(p, []string{in.ID})
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	// The chat's directory goes first, so no chat is gone while its files
 	// stay; a refusal leaves the chat as it was.
 	removeFiles := func() error {
@@ -484,6 +491,14 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	if err != nil {
 		return nil, err
 	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { return slices.Contains(pins, id) })
+	if in.Bunker && h.bunker != nil {
+		release, err := h.engine.ReserveIdleThreads(p, ids)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	// The chats' directories go first, on one connection: every chat's
 	// when every chat goes, or else those of the chats that go.
 	session, err := h.bunkerToDelete(ctx, p, key, &in.BunkerKeysRequest)
@@ -497,7 +512,7 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 				err = bunkerRefusal(err)
 			}
 		} else {
-			err = deleteChatDirectories(ctx, session, slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(pins, id) })...)
+			err = deleteChatDirectories(ctx, session, ids...)
 		}
 		session.Close()
 		if err != nil {
@@ -506,9 +521,6 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	}
 	deleted := 0
 	for _, id := range ids {
-		if slices.Contains(pins, id) {
-			continue
-		}
 		if _, err := h.deleteThread(ctx, p, key, &threadDeleteRequest{DeleteRequest: api.DeleteRequest{IDRequest: api.IDRequest{ID: id}}}); err != nil {
 			return nil, err
 		}

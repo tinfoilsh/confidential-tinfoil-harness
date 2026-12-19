@@ -199,6 +199,50 @@ func TestManagedBunkerKeysFollowTheAccountAcrossRuns(t *testing.T) {
 	}
 }
 
+func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
+	model, release := heldModel()
+	h, rows, key := testChatHarness(t, model)
+	t.Cleanup(release)
+	useControlplaneBunker(t, h)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	in := sendInput(key)
+	in["bunker"] = true
+	id := api.Str(in["threadId"])
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	for route, body := range map[string]api.Object{
+		"/v1/threads/delete":     {"id": id, "key": keyBase64(key), "bunker": true},
+		"/v1/threads/delete-all": {"key": keyBase64(key), "bunker": true},
+	} {
+		w := postRoute(h, route, body, "alice")
+		if w.Code != http.StatusConflict || refusalOf(w).Code != "RUN_IN_FLIGHT" || len(storedIDs(rows, p, "chat")) != 1 {
+			t.Fatalf("%s while a turn could create a directory: HTTP %d %s", route, w.Code, w.Body.String())
+		}
+	}
+	release()
+	<-run.Finished
+
+	var refused atomic.Bool
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path != controlplane.ChatBunkerPath+"/status" {
+			return
+		}
+		next := sendInput(key)
+		next["threadId"], next["bunker"] = id, true
+		_, err := h.engine.AcceptTurn(r.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](next))
+		refused.Store(err != nil && api.AsError(err).Code == "THREAD_NOT_FOUND")
+	}
+	rows.cp.Mu.Unlock()
+	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
+	if w.Code != http.StatusOK || !refused.Load() || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatal("a new turn could start during Bunker cleanup or the deletion did not finish")
+	}
+}
+
 func TestManagedBunkerAdoptsClientKeysAndNeverCreatesOnDelete(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
 	removeAll := func(key auth.ContentKey) *httptest.ResponseRecorder {
