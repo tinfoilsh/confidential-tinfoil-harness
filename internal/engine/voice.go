@@ -141,11 +141,11 @@ func NewVoice(address, usageSecret string) (*Voice, error) {
 // left it for a moment.
 type voiceSession struct {
 	// id names the session where its client connects, and connections is how
-	// many of those are open. left is set while a client that was connected
-	// no longer is.
+	// many of those are open. gone is when the session ends because its
+	// client, which was connected, no longer is; zero otherwise.
 	id          string
 	connections int
-	left        bool
+	gone        time.Time
 	// taken is set once the voice harness has asked for the session.
 	taken bool
 	// owner is the caller's scope.
@@ -257,10 +257,11 @@ func (v *Voice) held(ticket string) *voiceSession {
 }
 
 // lasting is how long a session lasts from when the voice harness asks for
-// it: its lease, or a moment when its client has left. v.mu is held.
+// it: its lease, or what is left of the moment a session has once its client
+// is gone, which nothing the voice harness asks makes longer. v.mu is held.
 func (v *Voice) lasting(session *voiceSession) time.Duration {
-	if session.left {
-		return v.Leave
+	if !session.gone.IsZero() {
+		return time.Until(session.gone)
 	}
 	return v.Lease
 }
@@ -412,8 +413,8 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 		session.connections++
 		// A client that comes back in time has its session as before it
 		// left: for its lease, or for as long as its ticket waits.
-		if session.left && session.timer.Stop() {
-			session.left = false
+		if !session.gone.IsZero() && session.timer.Stop() {
+			session.gone = time.Time{}
 			if session.taken {
 				session.timer.Reset(v.Lease)
 			} else {
@@ -434,7 +435,7 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 		// unless the client comes back, and no longer counts among those its
 		// caller may have.
 		if session.connections == 0 && session.timer.Stop() {
-			session.left = true
+			session.gone = time.Now().Add(v.Leave)
 			session.timer.Reset(v.Leave)
 		}
 		v.mu.Unlock()

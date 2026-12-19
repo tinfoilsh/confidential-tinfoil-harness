@@ -365,7 +365,7 @@ func voiceEnded(h *harness, ticket, user string) bool {
 
 func TestVoiceSessionEndsOnceItsClientLeft(t *testing.T) {
 	h, _, _, address := voiceHarness(t, nil)
-	h.engine.Voice.Leave = 100 * time.Millisecond
+	h.engine.Voice.Leave = 200 * time.Millisecond
 	trade := func(ticket string) int { return asVoiceHarness(h, voiceCredentialPath, ticket, api.Object{}).Code }
 	// A caller who ends one conversation after another may start the next:
 	// none of them is held against the sessions a caller may have.
@@ -376,15 +376,17 @@ func TestVoiceSessionEndsOnceItsClientLeft(t *testing.T) {
 			t.Fatalf("the connection was answered %d and the ticket traded with HTTP %d", answer.StatusCode, got)
 		}
 		conn.Close()
-		// What the voice harness still asks for a session its client left
-		// does not give the session its lease back.
-		time.Sleep(h.engine.Voice.Leave / 2)
-		trade(session.Ticket)
+		// Whatever the voice harness still asks for a session its client
+		// left, the session ends when it was to.
+		traded := http.StatusOK
+		for left := time.Now(); traded == http.StatusOK && time.Since(left) < 3*h.engine.Voice.Leave; time.Sleep(h.engine.Voice.Leave / 4) {
+			traded = trade(session.Ticket)
+		}
+		if traded != http.StatusUnauthorized {
+			t.Fatalf("the ticket of a session its client left was still traded: HTTP %d", traded)
+		}
 		if !voiceEnded(h, session.Ticket, "alice") {
 			t.Fatal("a session whose client left was still open")
-		}
-		if got := trade(session.Ticket); got != http.StatusUnauthorized {
-			t.Fatalf("the ticket of a session its client left was traded: HTTP %d", got)
 		}
 	}
 }
