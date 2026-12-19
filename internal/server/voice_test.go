@@ -77,22 +77,22 @@ func voiceHarness(t *testing.T, upstream http.HandlerFunc) (*harness, *memoryRow
 }
 
 // voiceSession is a voice session as its client is told of it.
-type voiceSession struct{ Ticket, ThreadID, Instance, ExpiresAt string }
+type voiceSession struct{ Ticket, SessionID, ThreadID, Instance, ExpiresAt string }
 
 // openVoice opens a voice session for user.
 func openVoice(t *testing.T, h *harness, in api.Object, user string) voiceSession {
 	t.Helper()
 	w := postRoute(h, "/v1/voice/session", in, user)
 	var opened voiceSession
-	if json.Unmarshal(w.Body.Bytes(), &opened); w.Code != http.StatusOK || len(opened.Ticket) != 64 || opened.ThreadID == "" || opened.Instance != engine.InstanceID() {
+	if json.Unmarshal(w.Body.Bytes(), &opened); w.Code != http.StatusOK || len(opened.Ticket) != 64 || len(opened.SessionID) != 32 || opened.ThreadID == "" || opened.Instance != engine.InstanceID() {
 		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 	}
 	return opened
 }
 
-// voiceConnection opens the WebSocket of a voice session as a browser does,
-// and returns the connection and the harness's answer.
-func voiceConnection(t *testing.T, address, protocols string) (net.Conn, *bufio.Reader, *http.Response) {
+// voiceConnection opens the WebSocket of the voice session a client names as
+// a browser does, and returns the connection and the harness's answer.
+func voiceConnection(t *testing.T, address, session, protocols string) (net.Conn, *bufio.Reader, *http.Response) {
 	t.Helper()
 	conn, err := net.Dial("tcp", address)
 	if err != nil {
@@ -100,7 +100,7 @@ func voiceConnection(t *testing.T, address, protocols string) (net.Conn, *bufio.
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(voiceWait))
-	io.WriteString(conn, "GET "+engine.VoiceRealtimePath+"?from=the-page HTTP/1.1\r\nHost: chat.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+	io.WriteString(conn, "GET "+engine.VoiceRealtimePath+"?"+engine.VoiceSessionParameter+"="+session+"&from=the-page HTTP/1.1\r\nHost: chat.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: "+protocols+"\r\n"+
 		"Origin: https://chat.example\r\nCookie: session=of-the-page\r\nAuthorization: Bearer of-the-page\r\n\r\n")
 	reader := bufio.NewReader(conn)
@@ -196,8 +196,9 @@ func latestRun(h *harness, ticket, after, user string) (run *string, status int)
 }
 
 func TestVoiceSessionIsRelayedWithNothingOfThePage(t *testing.T) {
-	_, _, sidecar, address := voiceHarness(t, nil)
-	conn, reader, answer := voiceConnection(t, address, engine.VoiceProtocol)
+	h, _, sidecar, address := voiceHarness(t, nil)
+	session := openVoice(t, h, api.Object{}, "alice").SessionID
+	conn, reader, answer := voiceConnection(t, address, session, engine.VoiceProtocol)
 	if answer.StatusCode != http.StatusSwitchingProtocols || answer.Header.Get("Sec-WebSocket-Protocol") != engine.VoiceProtocol {
 		t.Fatalf("the connection was answered %d with the protocol %q", answer.StatusCode, answer.Header.Get("Sec-WebSocket-Protocol"))
 	}
@@ -223,8 +224,61 @@ func TestVoiceSessionIsRelayedWithNothingOfThePage(t *testing.T) {
 			t.Errorf("the voice harness was sent the page's %s", name)
 		}
 	}
-	if _, _, refused := voiceConnection(t, address, "another-protocol"); refused.StatusCode != http.StatusBadRequest {
+	if _, _, refused := voiceConnection(t, address, session, "another-protocol"); refused.StatusCode != http.StatusBadRequest {
 		t.Fatalf("a connection that does not offer the session's protocol was answered %d", refused.StatusCode)
+	}
+}
+
+func TestVoiceConnectionOpensOnlyForAnOpenSession(t *testing.T) {
+	h, _, sidecar, address := voiceHarness(t, nil)
+	session := openVoice(t, h, api.Object{}, "alice")
+	answered := func(named string) int {
+		_, _, answer := voiceConnection(t, address, named, engine.VoiceProtocol)
+		return answer.StatusCode
+	}
+	// Who connects is who opened a session, as a turn's caller: the
+	// connection names the session by its id, and not by the ticket, which
+	// travels inside the channel alone.
+	for _, named := range []string{"", strings.Repeat("0", len(session.SessionID)), session.Ticket} {
+		if got := answered(named); got != http.StatusUnauthorized {
+			t.Fatalf("a connection naming the session %q was answered %d", named, got)
+		}
+	}
+	// The id opens the connection and nothing else.
+	if got := asVoiceHarness(h, voiceCredentialPath, session.SessionID, api.Object{}).Code; got != http.StatusUnauthorized {
+		t.Fatalf("a session's id was traded for its caller's credential: HTTP %d", got)
+	}
+	var open []net.Conn
+	for range engine.MaxVoiceConnections {
+		conn, _, answer := voiceConnection(t, address, session.SessionID, engine.VoiceProtocol)
+		if answer.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("a session's connection was answered %d", answer.StatusCode)
+		}
+		open = append(open, conn)
+	}
+	if got := answered(session.SessionID); got != http.StatusServiceUnavailable {
+		t.Fatalf("one connection more than a session may have was answered %d", got)
+	}
+	// A connection that ended leaves its place to the next.
+	open[0].Close()
+	for began := time.Now(); answered(session.SessionID) != http.StatusSwitchingProtocols; time.Sleep(10 * time.Millisecond) {
+		if time.Since(began) > voiceWait {
+			t.Fatal("no connection opened in the place of one that ended")
+		}
+	}
+	// None of the refused connections reached the voice harness.
+	sidecar.mu.Lock()
+	taken := len(sidecar.upgrades)
+	sidecar.mu.Unlock()
+	if taken != engine.MaxVoiceConnections+1 {
+		t.Fatalf("the voice harness took %d connections", taken)
+	}
+	// A session that is over opens none.
+	h.engine.Voice.TicketTTL = 50 * time.Millisecond
+	over := openVoice(t, h, api.Object{}, "alice")
+	time.Sleep(2 * h.engine.Voice.TicketTTL)
+	if got := answered(over.SessionID); got != http.StatusUnauthorized {
+		t.Fatalf("a connection of a session that is over was answered %d", got)
 	}
 }
 

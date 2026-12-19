@@ -1908,7 +1908,16 @@ paths:
         credential of its first event, inside that channel, and nothing that
         names the caller with the request itself: the voice harness trades the
         ticket with this harness for what its model calls carry, which no
-        client holds.
+        client holds. A browser attaches no credential to a WebSocket, so the
+        address names the session, which its caller opened as a turn's caller
+        is known: a connection that names no open session is refused, and a
+        session has at most two connections open.
+      parameters:
+        - name: session
+          in: query
+          required: true
+          schema: {type: string}
+          description: The session's sessionId.
       responses:
         "101":
           description: The connection is the voice harness's session from here on.
@@ -2594,9 +2603,10 @@ components:
     VoiceSession:
       description: A voice session, until the voice harness has left it.
       type: object
-      required: [ticket, expiresAt, threadId, instance]
+      required: [ticket, sessionId, expiresAt, threadId, instance]
       properties:
         ticket: {type: string, description: "The credential of the session's client at the voice harness, which the client sends only inside its sealed channel."}
+        sessionId: {type: string, description: "Names the session in the address its client connects to, as the session query parameter. It opens that connection and nothing else."}
         expiresAt: {type: string, format: date-time, description: "When the session is over unless the voice harness has taken up its ticket by then."}
         threadId: {$ref: "#/components/schemas/Identifier", description: "The chat the session's replies are runs of."}
         instance: {type: string, description: "The instance that holds the session, which requests about it and its runs name in X-Tinfoil-Harness-Instance."}

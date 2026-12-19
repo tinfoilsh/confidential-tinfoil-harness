@@ -60,6 +60,11 @@ const (
 	// MaxVoiceSessionsPerCaller is how many voice sessions one caller may
 	// have.
 	MaxVoiceSessionsPerCaller = 4
+	// MaxVoiceConnections is how many connections a session may have open:
+	// its own, and the one its client opens before a lost one is known gone.
+	MaxVoiceConnections = 2
+	// VoiceSessionParameter is where a connection's address names its session.
+	VoiceSessionParameter = "session"
 	// maxVoiceReplyBody bounds what the voice harness sends to ask for a
 	// reply: the conversation as it was heard.
 	maxVoiceReplyBody = 16 << 20
@@ -77,6 +82,8 @@ const (
 var (
 	errVoiceOff     = api.Err(404, "VOICE_UNAVAILABLE", "This harness has no voice harness beside it")
 	errVoiceSession = api.Err(401, "UNAUTHENTICATED", "The voice ticket is unknown or its session is over")
+	errVoiceUnnamed = api.Err(401, "UNAUTHENTICATED", "The connection names no voice session that is open")
+	errVoiceCrowded = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "The voice session has too many connections open", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
 	errVoiceBusy    = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "Too many voice sessions are open", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
 	errVoiceUpgrade = api.Err(400, "BAD_REQUEST", "A voice session is a WebSocket that offers "+VoiceProtocol)
 	errVoiceNoWords = api.Err(400, "BAD_REQUEST", "The conversation ends with no words of the caller")
@@ -97,8 +104,10 @@ type Voice struct {
 	Sessions                  int
 
 	mu sync.Mutex
-	// sessions holds the open sessions by the hash of their ticket.
+	// sessions holds the open sessions by the hash of their ticket, and named
+	// holds them by their id.
 	sessions map[[sha256.Size]byte]*voiceSession
+	named    map[string]*voiceSession
 }
 
 // NewVoice returns the voice harness at address, or nil for no address.
@@ -111,7 +120,7 @@ func NewVoice(address, usageSecret string) (*Voice, error) {
 		return nil, fmt.Errorf("VOICE_URL must be an http or https URL of a host: %q", address)
 	}
 	return &Voice{URL: at, UsageSecret: usageSecret, TicketTTL: voiceTicketTTL, Lease: voiceLease, RunWait: voiceRunWait, Sessions: maxVoiceSessions,
-		sessions: map[[sha256.Size]byte]*voiceSession{}}, nil
+		sessions: map[[sha256.Size]byte]*voiceSession{}, named: map[string]*voiceSession{}}, nil
 }
 
 // voiceSession is one spoken conversation: who speaks, the access their
@@ -119,6 +128,10 @@ func NewVoice(address, usageSecret string) (*Voice, error) {
 // held in memory from its request until the voice harness has left it for
 // the length of its lease.
 type voiceSession struct {
+	// id names the session where its client connects, and connections is how
+	// many of those are open.
+	id          string
+	connections int
 	// owner is the caller's scope.
 	owner     string
 	principal *auth.Principal
@@ -150,7 +163,10 @@ type VoiceSessionRequest struct {
 
 type voiceSessionView struct {
 	// Ticket is the credential of the session's client at the voice harness.
-	Ticket    string `json:"ticket"`
+	Ticket string `json:"ticket"`
+	// SessionID names the session in the address its client connects to. It
+	// opens that connection and nothing else: no reply and no credential.
+	SessionID string `json:"sessionId"`
 	ExpiresAt string `json:"expiresAt"`
 	// ThreadID is the chat the session's replies are runs of, and Instance
 	// the harness instance that holds the session and those runs.
@@ -169,6 +185,7 @@ func voiceSecret() string {
 func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSession) {
 	v.mu.Lock()
 	delete(v.sessions, key)
+	delete(v.named, session.id)
 	reply := session.reply
 	v.mu.Unlock()
 	if reply != nil {
@@ -253,7 +270,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	v := eng.Voice
-	session := &voiceSession{owner: p.Scope(), principal: p, credential: credential, access: eng.Store.ChatAccess(eng.Auth, p, credential),
+	session := &voiceSession{id: api.Token(), owner: p.Scope(), principal: p, credential: credential, access: eng.Store.ChatAccess(eng.Auth, p, credential),
 		usageID: "voice_" + api.Token(), turn: *turn, started: make(chan struct{})}
 	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
 	key := sha256.Sum256([]byte(ticket))
@@ -266,7 +283,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	}
 	full := len(v.sessions) >= v.Sessions || own >= MaxVoiceSessionsPerCaller
 	if !full {
-		v.sessions[key] = session
+		v.sessions[key], v.named[session.id] = session, session
 		session.timer = time.AfterFunc(v.TicketTTL, func() { eng.endVoice(v, key, session) })
 	}
 	v.mu.Unlock()
@@ -274,13 +291,16 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, errVoiceBusy)
 		return
 	}
-	api.Respond(w, voiceSessionView{Ticket: ticket, ExpiresAt: expires.UTC().Format(time.RFC3339), ThreadID: turn.ThreadID, Instance: InstanceID()}, nil)
+	api.Respond(w, voiceSessionView{Ticket: ticket, SessionID: session.id, ExpiresAt: expires.UTC().Format(time.RFC3339), ThreadID: turn.ThreadID, Instance: InstanceID()}, nil)
 }
 
 // HandleVoiceRealtime relays a voice session's WebSocket to the voice
 // harness and back. What it relays is sealed between the client and the
 // voice harness, the client's ticket included, and nothing a browser
-// attached to its request goes with it.
+// attached to its request goes with it. A browser can attach no credential
+// to a WebSocket, so the connection names its session instead, which a
+// caller opened as it sends a turn: only such a caller's connection reaches
+// the voice harness, and a session has few of them.
 func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 	if eng.Voice == nil {
 		api.Respond(w, nil, errVoiceOff)
@@ -296,6 +316,27 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, errVoiceUpgrade)
 		return
 	}
+	v := eng.Voice
+	v.mu.Lock()
+	session, refusal := v.named[r.URL.Query().Get(VoiceSessionParameter)], errVoiceUnnamed
+	switch {
+	case session == nil:
+	case session.connections >= MaxVoiceConnections:
+		refusal = errVoiceCrowded
+	default:
+		session.connections++
+		refusal = nil
+	}
+	v.mu.Unlock()
+	if refusal != nil {
+		api.Respond(w, nil, refusal)
+		return
+	}
+	defer func() {
+		v.mu.Lock()
+		session.connections--
+		v.mu.Unlock()
+	}()
 	relay := &httputil.ReverseProxy{
 		Rewrite: func(out *httputil.ProxyRequest) {
 			out.SetURL(eng.Voice.URL)
