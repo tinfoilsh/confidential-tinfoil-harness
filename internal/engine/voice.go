@@ -30,7 +30,8 @@ import (
 // carries the ticket, and the voice harness trades it here, over the
 // enclave's network, for what its model calls carry. It hears the caller,
 // finds the turns and speaks the replies; it asks this harness for each
-// reply, which is a device chat's turn like any other.
+// reply, which is a device chat's turn like any other, on the chat as the
+// reply before it left it and as the caller heard it.
 
 const (
 	// VoiceProtocol is the WebSocket subprotocol of a voice harness session.
@@ -127,9 +128,9 @@ func NewVoice(address, usageSecret string) (*Voice, error) {
 }
 
 // voiceSession is one spoken conversation: who speaks, the access their
-// model calls are made with, and the turn every reply starts from. It is
-// held in memory from its request until the voice harness has left it for
-// the length of its lease.
+// model calls are made with, the turn every reply is made from and the chat
+// the next one goes on from. It is held in memory from its request until the
+// voice harness has left it for the length of its lease.
 type voiceSession struct {
 	// id names the session where its client connects, and connections is how
 	// many of those are open.
@@ -150,13 +151,27 @@ type voiceSession struct {
 	// timer ends the session when its time is over.
 	timer *time.Timer
 	// reply is the run of the latest reply, and started is closed when a
-	// reply's run starts, and made anew.
+	// reply's run starts, and made anew. over is set once the session
+	// ended, which closes started for the last time.
 	reply   *Run
 	started chan struct{}
+	over    bool
+	// turns has the session's replies start one after the other: each goes
+	// on from the chat as the one before it left it, which the fields below
+	// hold.
+	turns sync.Mutex
+	// chat is the session's chat as its latest reply left it, and nil until
+	// one did: the first goes on from the chat the session opened with.
+	chat *domain.Thread
+	// asked is where the caller's words that the latest reply answered are
+	// in the conversation the voice harness sends, and -1 before any reply.
+	// turnID names that reply's turn, and so the message of those words.
+	asked  int
+	turnID string
 }
 
-// VoiceSessionRequest opens a voice session with what each of its replies
-// starts from, as a device chat's turn sends them: the chat and its id, the
+// VoiceSessionRequest opens a voice session with what its first reply starts
+// from, as a device chat's turn sends them: the chat and its id, the
 // caller's profile, the chat's preset and the turns' options.
 type VoiceSessionRequest struct {
 	ThreadID string               `json:"threadId,omitempty"`
@@ -192,6 +207,9 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	delete(v.sessions, key)
 	delete(v.named, session.id)
 	reply, taken := session.reply, session.taken
+	// Whoever waits for the session's next reply learns that none comes.
+	session.over = true
+	close(session.started)
 	v.mu.Unlock()
 	eng.Metrics.EndVoiceSession(taken)
 	if reply != nil {
@@ -288,7 +306,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	}
 	v := eng.Voice
 	session := &voiceSession{id: api.Token(), owner: p.Scope(), principal: p, credential: credential, access: eng.Store.ChatAccess(eng.Auth, p, credential),
-		usageID: "voice_" + api.Token(), turn: *turn, started: make(chan struct{})}
+		usageID: "voice_" + api.Token(), turn: *turn, started: make(chan struct{}), asked: -1}
 	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
 	key := sha256.Sum256([]byte(ticket))
 	v.mu.Lock()
@@ -445,42 +463,119 @@ type spokenMessage struct {
 }
 
 // spokenTurn is the turn that answers a conversation as it was heard: the
-// session's own turn, on its device chat with what was said since the session
-// opened, sending the caller's latest words.
-func (s *voiceSession) spokenTurn(in *voiceReplyRequest) (*TurnRequest, error) {
+// session's own turn, on its chat as the reply before it left it and as the
+// caller heard it, sending the caller's latest words. before is the run of
+// that reply, once it ended, and the turn's caller words are at the place in
+// the conversation that is returned with it.
+func (s *voiceSession) spokenTurn(in *voiceReplyRequest, before *Run) (*TurnRequest, int, error) {
 	// The voice harness's own instructions and its tools are not the
 	// chat's: this harness writes the prompt.
 	said := slices.DeleteFunc(slices.Clone(in.Messages), func(m spokenMessage) bool {
 		return m.Role != "user" && m.Role != "assistant" || m.Content == nil || strings.TrimSpace(*m.Content) == ""
 	})
 	if len(said) == 0 || said[len(said)-1].Role != "user" {
-		return nil, errVoiceNoWords
+		return nil, 0, errVoiceNoWords
 	}
+	last := len(said) - 1
 	turn := s.turn
 	turn.ClientRequestID = uuid.NewString()
-	turn.Content = said[len(said)-1].Content
-	thread := newThread(turn.ThreadID, nil, nil)
-	if s.turn.Thread != nil {
+	turn.Content = said[last].Content
+	var thread domain.Thread
+	switch {
+	case s.chat != nil:
+		// A turn that is refused leaves the session's chat as it was.
+		thread = s.chat.Clone()
+	case s.turn.Thread != nil:
 		var err error
 		if thread, err = domain.ReadDeviceThread(turn.ThreadID, s.turn.Thread); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+	default:
+		thread = newThread(turn.ThreadID, nil, nil)
 	}
-	// A chat is named by the client that keeps it, not by each of its
-	// spoken turns.
-	if thread.TitleState == "placeholder" {
-		thread.TitleState = "generated"
+	written := ""
+	if before != nil {
+		written = before.written
 	}
-	for _, message := range said[:len(said)-1] {
-		heard := domain.Message{ID: uuid.NewString(), Role: message.Role, CreatedAt: api.Timestamp(), Content: *message.Content}
-		if message.Role == "assistant" {
-			heard.Timeline = []domain.Block{{ID: uuid.NewString(), Type: "content", Content: *message.Content}}
-		}
-		thread.Messages = append(thread.Messages, heard)
-	}
+	asHeard(&thread, said[:last], s.asked, s.turnID, written)
 	device := domain.DeviceThread(&thread)
 	turn.Thread = api.Raw(device)
-	return &turn, nil
+	return &turn, last, nil
+}
+
+// asHeard brings a chat up to the conversation that came before the caller's
+// latest words. heard is that conversation as the voice harness sends it,
+// whole each time. The chat holds it up to the words at asked, which the
+// turn named turnID answered with a reply that wrote written; before any
+// reply, asked is -1 and the chat holds none of it. What follows in heard is
+// what the caller heard of that reply, if anything, and what they said that
+// got no reply.
+func asHeard(t *domain.Thread, heard []spokenMessage, asked int, turnID, written string) {
+	if asked < 0 {
+		appendHeard(t, heard)
+		return
+	}
+	// A conversation the voice harness holds less of than the chat does
+	// adds nothing to it.
+	if asked > len(heard) {
+		return
+	}
+	at := t.MessageIndex(turnID)
+	switch {
+	case at < 0:
+		// The turn left nothing in the chat, as one that could not start:
+		// its words were heard like the rest.
+		appendHeard(t, heard[asked:])
+	case asked == len(heard):
+		// The same words are asked again, with nothing heard since: the turn
+		// that answers them now takes the place of the one that did.
+		t.Messages = t.Messages[:at]
+	default:
+		rest := heard[asked+1:]
+		if len(rest) > 0 && rest[0].Role == "assistant" {
+			replyAsHeard(t, at, *rest[0].Content, written)
+			rest = rest[1:]
+		} else {
+			// Nobody heard the reply: the caller spoke on from their own
+			// words.
+			t.Messages = append(t.Messages[:at+1], slices.DeleteFunc(t.Messages[at+1:], func(m domain.Message) bool { return m.Role == "assistant" })...)
+		}
+		appendHeard(t, rest)
+	}
+}
+
+// appendHeard adds messages to a chat as they were heard: their words alone.
+func appendHeard(t *domain.Thread, heard []spokenMessage) {
+	for _, message := range heard {
+		said := domain.Message{ID: uuid.NewString(), Role: message.Role, CreatedAt: api.Timestamp(), Content: *message.Content}
+		if message.Role == "assistant" {
+			said.Timeline = []domain.Block{{ID: uuid.NewString(), Type: "content", Content: *message.Content}}
+		}
+		t.Messages = append(t.Messages, said)
+	}
+}
+
+// replyAsHeard leaves the reply to the message at index at as its caller
+// heard it. One heard whole stays as its run wrote it, with what it did
+// besides. One that was cut short keeps that and its id, and says what was
+// heard of it; the places its citations pointed to are gone with the text.
+func replyAsHeard(t *domain.Thread, at int, heard, written string) {
+	if strings.TrimSpace(heard) == strings.TrimSpace(written) {
+		return
+	}
+	reply := -1
+	for index := len(t.Messages) - 1; index > at; index-- {
+		if t.Messages[index].Role == "assistant" {
+			reply = index
+			break
+		}
+	}
+	if reply < 0 {
+		appendHeard(t, []spokenMessage{{Role: "assistant", Content: &heard}})
+		return
+	}
+	domain.ReplaceReplyText(&t.Messages[reply], heard)
+	t.Messages[reply].Annotations = nil
 }
 
 // HandleVoiceReply writes the reply the voice harness asks for, as a chat
@@ -509,15 +604,28 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "Expected a chat completions request"))
 		return
 	}
-	turn, err := session.spokenTurn(in)
-	if err == nil {
-		// What was heard since is held to what a device chat may be.
-		err = turn.validateContent()
-	}
+	run, err := eng.spokenReply(r, session, in)
 	if err != nil {
-		api.Respond(w, nil, err)
+		if r.Context().Err() == nil {
+			api.Respond(w, nil, auth.WithQuota(session.principal, api.RateLimit{}, err))
+		}
 		return
 	}
+	defer run.Log.Frames.Detach()
+	sent, failed := eng.streamReply(w, r, run)
+	if !sent {
+		// The voice harness left: its caller spoke on, or is gone.
+		eng.stopRun(run)
+	}
+	eng.Metrics.FinishVoiceReply(sent, failed)
+}
+
+// spokenReply starts the run of the reply a voice session is asked for, once
+// the reply before it ended: the new one goes on from the chat as that one
+// left it.
+func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voiceReplyRequest) (*Run, error) {
+	session.turns.Lock()
+	defer session.turns.Unlock()
 	eng.Voice.mu.Lock()
 	before := session.reply
 	eng.Voice.mu.Unlock()
@@ -526,37 +634,50 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-before.Finished:
 		case <-time.After(voiceTurnWait):
-			api.Respond(w, nil, errBusy)
-			return
+			return nil, errBusy
 		case <-r.Context().Done():
-			return
+			return nil, r.Context().Err()
 		}
+		if before.left != nil {
+			// The chat the session opened with is held no longer.
+			session.chat, session.turn.Thread = before.left, nil
+		}
+	}
+	turn, asked, err := session.spokenTurn(in, before)
+	if err != nil {
+		return nil, err
+	}
+	// What was heard since is held to what a device chat may be.
+	if err := turn.validateContent(); err != nil {
+		return nil, err
 	}
 	run, err := eng.AcceptTurn(r.Context(), session.principal, session.credential, auth.ContentKey{}, turn)
 	if err != nil {
-		api.Respond(w, nil, auth.WithQuota(session.principal, api.RateLimit{}, err))
-		return
+		return nil, err
 	}
-	defer run.Log.Frames.Detach()
 	// A turn that waits behind another reply of the chat, one its client
 	// asked for in writing, would go on from that reply and not from what
 	// was heard.
 	if run.Queued {
 		eng.stopRun(run)
-		api.Respond(w, nil, errVoiceRunning)
-		return
+		run.Log.Frames.Detach()
+		return nil, errVoiceRunning
 	}
 	eng.Voice.mu.Lock()
+	if session.over {
+		eng.Voice.mu.Unlock()
+		// The session ended as the run started, and nothing else would stop
+		// the run.
+		eng.stopRun(run)
+		run.Log.Frames.Detach()
+		return nil, errVoiceSession
+	}
+	session.asked, session.turnID = asked, turn.ClientRequestID
 	session.reply = run
 	close(session.started)
 	session.started = make(chan struct{})
 	eng.Voice.mu.Unlock()
-	sent, failed := eng.streamReply(w, r, run)
-	if !sent {
-		// The voice harness left: its caller spoke on, or is gone.
-		eng.stopRun(run)
-	}
-	eng.Metrics.FinishVoiceReply(sent, failed)
+	return run, nil
 }
 
 // VoiceRunsRequest asks for the run of a session's latest reply, other than

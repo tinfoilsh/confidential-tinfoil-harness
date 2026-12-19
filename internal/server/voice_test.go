@@ -19,6 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
@@ -350,6 +351,17 @@ func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	}
 }
 
+func TestClientWaitingForAReplyLearnsAtOnceThatItsSessionEnded(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, nil)
+	h.engine.Voice.TicketTTL, h.engine.Voice.RunWait = 50*time.Millisecond, voiceWait
+	session := openVoice(t, h, api.Object{}, "alice")
+	began := time.Now()
+	// Nobody takes the ticket up, so the session ends while its client waits.
+	if run, status := latestRun(h, session.Ticket, "", "alice"); run != nil || status == http.StatusOK || time.Since(began) >= voiceWait {
+		t.Fatalf("a client waiting for the reply of a session that ended was answered HTTP %d after %v", status, time.Since(began))
+	}
+}
+
 func TestVoiceSessionNothingAsksForEndsWithItsReply(t *testing.T) {
 	stopped := make(chan struct{}, 1)
 	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
@@ -467,6 +479,113 @@ func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
 	asked = ""
 	if _, _, refused := spokenReply(h, session.Ticket, heard(slices.Repeat([]string{"word"}, overfullChat)...)); refused.Code != http.StatusRequestEntityTooLarge || asked != "" {
 		t.Fatalf("a conversation longer than a chat may be was answered %d, the model asked: %v", refused.Code, asked != "")
+	}
+}
+
+// talk is a conversation as the voice harness sends it, from lines of the
+// caller ("caller: ...") and of the assistant ("assistant: ...").
+func talk(lines ...string) api.Object {
+	messages := []any{api.Object{"role": "system", "content": "You are in a spoken conversation."}}
+	for _, line := range lines {
+		who, words, _ := strings.Cut(line, ": ")
+		role := "assistant"
+		if who == "caller" {
+			role = "user"
+		}
+		messages = append(messages, api.Object{"role": role, "content": words})
+	}
+	return api.Object{"model": "any", "stream": true, "messages": messages}
+}
+
+// chatLeftBy asks for the reply to a conversation, follows its run as the
+// session's client does, and returns the chat the run left for that client to
+// store. after is the run of the reply before it.
+func chatLeftBy(t *testing.T, h *harness, session voiceSession, after *string, lines ...string) domain.Thread {
+	t.Helper()
+	if text, _, w := spokenReply(h, session.Ticket, talk(lines...)); w.Code != http.StatusOK || text != "an answer" {
+		t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+	}
+	run, _ := latestRun(h, session.Ticket, *after, "alice")
+	if run == nil {
+		t.Fatal("the reply has no run")
+	}
+	*after = *run
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": session.ThreadID, "runId": *run}, "alice"))
+	var metadata struct {
+		Thread *domain.Thread `json:"thread"`
+	}
+	if json.Unmarshal(events[len(events)-1].Metadata, &metadata); metadata.Thread == nil {
+		t.Fatalf("the run returned no chat: %s", events[len(events)-1].Metadata)
+	}
+	return *metadata.Thread
+}
+
+// wordsOf is a chat's messages as "role:content".
+func wordsOf(messages []domain.Message) string {
+	said := []string{}
+	for _, m := range messages {
+		said = append(said, m.Role+":"+m.Content)
+	}
+	return strings.Join(said, "|")
+}
+
+func TestSpokenReplyGoesOnFromTheChatAsTheOneBeforeLeftIt(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "thread": priorThread(), "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	after := ""
+	first := chatLeftBy(t, h, session, &after, "caller: second question").Messages
+	if got := wordsOf(first); got != "user:first question|assistant:first answer|user:second question|assistant:an answer" {
+		t.Fatalf("the first reply left %q", got)
+	}
+
+	// A reply heard whole stays as its run left it: the next reply's chat
+	// holds the same messages, under the same ids.
+	second := chatLeftBy(t, h, session, &after, "caller: second question", "assistant: an answer", "caller: third question").Messages
+	if string(api.Raw(second[:4])) != string(api.Raw(first)) || wordsOf(second[4:]) != "user:third question|assistant:an answer" {
+		t.Fatalf("after a reply heard whole the chat is %q, its first messages %s, not %s", wordsOf(second), api.Raw(second[:4]), api.Raw(first))
+	}
+
+	// A reply the caller cut short says what was heard of it, under its id.
+	third := chatLeftBy(t, h, session, &after, "caller: second question", "assistant: an answer", "caller: third question", "assistant: an...", "caller: fourth question").Messages
+	if cut := third[5]; cut.ID != second[5].ID || cut.Content != "an..." || wordsOf(third[6:]) != "user:fourth question|assistant:an answer" {
+		t.Fatalf("after a reply cut short the chat is %q, the reply %+v", wordsOf(third), cut)
+	}
+
+	// A reply nobody heard is not part of the chat: the caller spoke on.
+	unheard := []string{"caller: second question", "assistant: an answer", "caller: third question", "assistant: an...", "caller: fourth question", "caller: fifth question"}
+	fourth := chatLeftBy(t, h, session, &after, unheard...).Messages
+	if got := wordsOf(fourth[6:]); got != "user:fourth question|user:fifth question|assistant:an answer" || fourth[6].ID != third[6].ID {
+		t.Fatalf("after a reply nobody heard the chat ends %q", got)
+	}
+
+	// The same words asked again are answered once in the chat.
+	fifth := chatLeftBy(t, h, session, &after, unheard...).Messages
+	if got := wordsOf(fifth[6:]); got != "user:fourth question|user:fifth question|assistant:an answer" || fifth[7].ID == fourth[7].ID {
+		t.Fatalf("after the same words were asked again the chat ends %q", got)
+	}
+}
+
+func TestChatBegunBySpeakingIsTitledOnce(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	titles := 0
+	h.summarizeWith(func(string, string) (string, error) {
+		titles++
+		return "Spoken title", nil
+	})
+	session := openVoice(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	after := ""
+	first := chatLeftBy(t, h, session, &after, "caller: first question")
+	if first.Title != "Spoken title" || first.TitleState != "generated" || titles == 0 {
+		t.Fatalf("the chat is titled %q (%s) after %d summaries", first.Title, first.TitleState, titles)
+	}
+	written := titles
+	second := chatLeftBy(t, h, session, &after, "caller: first question", "assistant: an answer", "caller: second question")
+	if second.Title != "Spoken title" || titles != written {
+		t.Fatalf("the next reply left the title %q after %d more summaries", second.Title, titles-written)
 	}
 }
 

@@ -1,11 +1,115 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
+
+// conversation is what the voice harness sends of a conversation: lines of
+// the caller ("caller: ...") and of the assistant ("assistant: ...").
+func conversation(lines ...string) []spokenMessage {
+	said := []spokenMessage{}
+	for _, line := range lines {
+		who, words, _ := strings.Cut(line, ": ")
+		role := "assistant"
+		if who == "caller" {
+			role = "user"
+		}
+		said = append(said, spokenMessage{Role: role, Content: &words})
+	}
+	return said
+}
+
+// spokenChat is a chat a spoken turn left: a question the turn named "turn"
+// asked, and a reply that searched before it wrote "The capital is Canberra."
+// with a citation.
+func spokenChat() domain.Thread {
+	return domain.Thread{Messages: []domain.Message{
+		{ID: "kept", Role: "user", Content: "Kept question"},
+		{ID: "turn", Role: "user", Content: "And the capital?"},
+		{ID: "reply", Role: "assistant", Content: "The capital is Canberra.", Model: "kimi-k3",
+			Timeline: []domain.Block{
+				{ID: "search", Type: "tool_call", Name: "web_search", Complete: true},
+				{ID: "words", Type: "content", Content: "The capital is Canberra."},
+			},
+			Annotations: []domain.Annotation{{Type: "url_citation", URLCitation: &domain.URLCitation{URL: "https://example.org", StartIndex: 15, EndIndex: 23}}}},
+	}}
+}
+
+// said is a chat's messages as "role id: content", with a "*" for an id the
+// harness made, and the kinds of a reply's blocks.
+func said(t domain.Thread) []string {
+	out := []string{}
+	for _, m := range t.Messages {
+		id := m.ID
+		if !strings.Contains("kept turn reply", id) {
+			id = "*"
+		}
+		line := m.Role + " " + id + ": " + m.Content
+		for _, block := range m.Timeline {
+			line += " [" + block.Type + " " + block.Content + "]"
+		}
+		if len(m.Annotations) > 0 {
+			line += " cited"
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func TestChatIsBroughtUpToWhatWasHeardBeforeASpokenTurn(t *testing.T) {
+	const written = "The capital is Canberra."
+	whole := []string{
+		"user kept: Kept question",
+		"user turn: And the capital?",
+		"assistant reply: The capital is Canberra. [tool_call ] [content The capital is Canberra.] cited",
+	}
+	for _, tc := range []struct {
+		name  string
+		heard []spokenMessage
+		asked int
+		turn  string
+		want  []string
+	}{
+		{"before any reply, all that was said is added as it was heard",
+			conversation("caller: Earlier words", "assistant: Earlier reply"), -1, "",
+			append(copied(whole), "user *: Earlier words", "assistant *: Earlier reply [content Earlier reply]")},
+		{"a reply heard whole stays as its run wrote it",
+			conversation("caller: And the capital?", "assistant: The capital is Canberra. "), 0, "turn", whole},
+		{"a reply cut short keeps its id and what it did, and says what was heard",
+			conversation("caller: And the capital?", "assistant: The capital..."), 0, "turn",
+			[]string{whole[0], whole[1], "assistant reply: The capital... [tool_call ] [content The capital...]"}},
+		{"a reply nobody heard is gone, and what the caller said next is kept",
+			conversation("caller: And the capital?", "caller: Wait"), 0, "turn",
+			[]string{whole[0], whole[1], "user *: Wait"}},
+		{"the same words asked again take the place of their turn",
+			conversation(), 0, "turn", []string{whole[0]}},
+		{"a turn that left nothing in the chat had its words heard like the rest",
+			conversation("caller: Lost words", "caller: More"), 0, "missing",
+			append(copied(whole), "user *: Lost words", "user *: More")},
+		{"a conversation the voice harness holds less of adds nothing",
+			conversation("caller: And the capital?"), 4, "turn", whole},
+	} {
+		chat := spokenChat()
+		asHeard(&chat, tc.heard, tc.asked, tc.turn, written)
+		if got := said(chat); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+			t.Errorf("%s:\n got %q\nwant %q", tc.name, got, tc.want)
+		}
+	}
+	// What was heard takes the place of the reply's first words in what its
+	// client shows.
+	chat := spokenChat()
+	asHeard(&chat, conversation("caller: And the capital?", "assistant: The capital..."), 0, "turn", written)
+	if block := chat.Messages[2].Timeline[1]; block.ID != "words" || chat.Messages[2].Model != "kimi-k3" {
+		t.Fatalf("the reply as heard is %+v", chat.Messages[2])
+	}
+}
+
+// copied is a copy of lines that a case may append to.
+func copied(lines []string) []string { return append([]string{}, lines...) }
 
 func TestSpokenReplyGoesOnAcrossAFoldOfItsLog(t *testing.T) {
 	log := NewLog("run")

@@ -240,6 +240,8 @@ type Run struct {
 	Finished                 chan struct{}
 	titleDone                chan struct{}
 	row                      *domain.ThreadRow // the thread as the run started and committed it
+	left                     *domain.Thread    // a spoken turn's device chat as the run returned it, which its voice session's next reply goes on from
+	written                  string            // the text a spoken turn's run wrote for its reply, which its voice session holds against what was heard
 	firstShown               string            // the first message of the run's MESSAGES_SNAPSHOT
 	assembler                *domain.MessageAssembler
 	retryTarget              *retryTarget

@@ -92,6 +92,13 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 			committed = append(committed, reply)
 		}
 	}
+	if r.input.spoken {
+		for i := range messages {
+			if messages[i].Role == "assistant" {
+				r.written += messages[i].Content
+			}
+		}
+	}
 	compacted := r.compacted
 	// unreplaced is why a widget retry's call could not be replaced, which
 	// fails the run without undoing the rest of what it commits.
@@ -168,6 +175,10 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	// A device chat's client stores the thread the run leaves as it is.
 	if s.local && r.input.Kind != "ask" {
 		metadata.Thread = new(domain.DeviceThread(&r.row.Thread))
+		// A voice session's next reply goes on from it.
+		if r.input.spoken {
+			r.left = metadata.Thread
+		}
 	}
 	committing = false
 	eng.Live.mu.Lock()
