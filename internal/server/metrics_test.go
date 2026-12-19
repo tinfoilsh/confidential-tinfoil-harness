@@ -18,7 +18,7 @@ import (
 )
 
 func enableMetrics(h *harness) {
-	h.metrics = observability.New(h.engine.Live.Stats)
+	h.metrics = observability.New(h.engine.Live.Stats, h.engine.VoiceSessions)
 	h.engine.Metrics = h.metrics
 	h.store.LegacyProbes = h.metrics
 }
