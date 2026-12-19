@@ -69,6 +69,33 @@ const (
 // maxStoredIndexBytes is what load reads at most; a test lowers it.
 var maxStoredIndexBytes int64 = maxStoredBytes
 
+// Callers hold the owner's lock from the publication lookup through the
+// last use of the index. Another replica can still retire the object in
+// between. Follow a replacement, but preserve errors on the current object.
+func (s *Service) loadPublished(ctx context.Context, c caller) (*controlplane.SearchIndexState, *searchindex.Index, loadState, error) {
+	publication, objectKey, err := s.publication(ctx, c)
+	if err != nil {
+		return nil, nil, loadUnreadable, err
+	}
+	for attempt := 1; ; attempt++ {
+		ix, state, err := s.load(ctx, c.owner(), objectKey, c.indexKey)
+		if objectKey == "" && publication.ObjectKey != "" {
+			state = loadUnreadable
+		}
+		if objectKey == "" || state == loadOK || attempt == publishAttempts || ctx.Err() != nil {
+			return publication, ix, state, err
+		}
+		next, nextKey, lookupErr := s.publication(ctx, c)
+		if lookupErr != nil {
+			return nil, nil, loadUnreadable, lookupErr
+		}
+		if next.ObjectKey == publication.ObjectKey {
+			return publication, ix, state, err
+		}
+		publication, objectKey = next, nextKey
+	}
+}
+
 // load is the caller's decoded index, from the cache when it has it and
 // from the bucket otherwise. A missing object, an index sealed under
 // another key, an unknown format or a model change give a fresh empty
@@ -247,8 +274,8 @@ func (s *Service) publish(ctx context.Context, c caller, state *controlplane.Sea
 // the revision it was published at: the control plane says so, or this
 // process published it as complete and only a write that landed meanwhile
 // made the control plane say otherwise.
-func (s *Service) completeThrough(c caller, publication *controlplane.SearchIndexState, objectKey string) bool {
-	return !publication.PublicationIncomplete || s.cache.completeAt(c.owner(), cacheKey(c.indexKey, objectKey), publication.PublicationGeneration)
+func (s *Service) completeThrough(c caller, publication *controlplane.SearchIndexState) bool {
+	return !publication.PublicationIncomplete || s.cache.completeAt(c.owner(), cacheKey(c.indexKey, publication.ObjectKey), publication.PublicationGeneration)
 }
 
 // isConflict is whether a publication lost to another replica's, which

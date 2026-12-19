@@ -488,6 +488,64 @@ func TestARebuildUnderAnotherKeyReplacesTheRunningOne(t *testing.T) {
 	}
 }
 
+func TestSearchFollowsAnIndexReplacedDuringTheRead(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			h := newSearchHarness(t)
+			h.push(t, "old", "Pond", "duck")
+			old := h.objectKey(t)
+			reading, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			mux := http.NewServeMux()
+			mux.HandleFunc("/"+testSearchBucket+"/{key}", func(w http.ResponseWriter, r *http.Request) {
+				if r.PathValue("key") == old {
+					close(reading)
+					<-resume
+					w.WriteHeader(status)
+					return
+				}
+				h.bk.Handle(w, r)
+			})
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+			t.Cleanup(release)
+			reader := New(h.service.Controlplane, buckets.NewClient(server.URL, testSearchBucket, nil), h.embedder, h.rows)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ids, rebuild, err := reader.Query(t.Context(), h.p, h.key, "tent", defaultLimit)
+				if err != nil || rebuild || len(ids) == 0 || ids[0] != "new" {
+					t.Errorf("query across publications = %v (rebuild %v, %v), want the new match first", ids, rebuild, err)
+				}
+			}()
+			select {
+			case <-reading:
+			case <-done:
+				t.Fatal("the reader did not open the original index")
+			}
+			h.push(t, "new", "Camping", "pitch a tent")
+			if h.bk.Has(old) {
+				t.Fatal("the writer did not retire the original index")
+			}
+			release()
+			<-done
+		})
+	}
+}
+
+func TestAnUnavailablePublishedIndexDoesNotStartOver(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "old", "Pond", "duck")
+	h.service.cache.drop(h.p.ID)
+	var failing atomic.Bool
+	failing.Store(true)
+	h.bucketProxy(t, &failing, http.MethodGet)
+	_, rebuild, err := h.service.Query(t.Context(), h.p, h.key, "duck", defaultLimit)
+	if rebuild || codeOf(err) != "UPSTREAM_REFUSED" {
+		t.Fatalf("query during a storage outage = (rebuild %v, %v), want a retryable error", rebuild, err)
+	}
+}
+
 func TestAPublicationConflictIsRetriedFromTheWinner(t *testing.T) {
 	h := newSearchHarness(t)
 	ctx := context.Background()

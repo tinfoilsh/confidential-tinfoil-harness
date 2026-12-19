@@ -138,16 +138,9 @@ func (s *Service) apply(ctx context.Context, c caller, updates []chatUpdate) (ma
 		}
 	}
 	for attempt := 0; attempt < publishAttempts; attempt++ {
-		publication, objectKey, err := s.publication(ctx, c)
+		publication, ix, state, err := s.loadPublished(ctx, c)
 		if err != nil {
 			return nil, err
-		}
-		ix, state, err := s.load(ctx, owner, objectKey, c.indexKey)
-		if err != nil {
-			return nil, err
-		}
-		if publication.ObjectKey != "" && objectKey == "" {
-			state = loadUnreadable
 		}
 		changed, took, behind := false, map[int64]bool{}, map[string][]int64{}
 		for i := range updates {
@@ -177,7 +170,7 @@ func (s *Service) apply(ctx context.Context, c caller, updates []chatUpdate) (ma
 			return behind, nil
 		}
 		readable := publication.ObjectKey == "" || state == loadOK
-		incomplete := !readable || !s.completeThrough(c, publication, objectKey)
+		incomplete := !readable || !s.completeThrough(c, publication)
 		ix.Incomplete = incomplete
 		if _, err := s.publish(ctx, c, publication, covered, incomplete, ix); err != nil {
 			if isConflict(err) {

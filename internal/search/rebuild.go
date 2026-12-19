@@ -9,7 +9,6 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
-	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
@@ -209,7 +208,7 @@ func (s *Service) forgetLocked(owner string) {
 // done survive.
 func (s *Service) rebuild(ctx context.Context, c caller, report func(RebuildReport)) (RebuildReport, error) {
 	var out RebuildReport
-	publication, _, err := s.publication(ctx, c)
+	target, checkpoint, err := s.loadCheckpoint(ctx, c)
 	if err != nil {
 		if ctx.Err() != nil {
 			out.Partial = true
@@ -217,16 +216,8 @@ func (s *Service) rebuild(ctx context.Context, c caller, report func(RebuildRepo
 		}
 		return out, err
 	}
-	cursor, startedAt, target, embed := "", time.Now().UTC(), publication.SourceRevision, true
-	checkpoint, resume, err := s.loadCheckpoint(ctx, c, publication)
-	if err != nil {
-		if ctx.Err() != nil {
-			out.Partial = true
-			return out, nil
-		}
-		return out, err
-	}
-	if resume {
+	cursor, startedAt, embed := "", time.Now().UTC(), true
+	if checkpoint != nil {
 		cursor, startedAt, target = checkpoint.NextCursor, entryTime(checkpoint.StartedAt), checkpoint.TargetSourceRevision
 	}
 	coverageFailure := false
@@ -280,21 +271,17 @@ func (s *Service) rebuild(ctx context.Context, c caller, report func(RebuildRepo
 // loadCheckpoint is the checkpoint a rebuild resumes: the one the stored
 // index holds, when the index is this caller's, incomplete, and
 // published at the checkpoint's own target.
-func (s *Service) loadCheckpoint(ctx context.Context, c caller, publication *controlplane.SearchIndexState) (*searchindex.ReindexProgress, bool, error) {
-	if publication.ObjectKey == "" || !publication.PublicationIncomplete || s.readableObject(publication, c) == "" {
-		return nil, false, nil
-	}
-	owner := c.owner()
-	runlock := s.rlock(owner)
+func (s *Service) loadCheckpoint(ctx context.Context, c caller) (int64, *searchindex.ReindexProgress, error) {
+	runlock := s.rlock(c.owner())
 	defer runlock()
-	ix, state, err := s.load(ctx, owner, publication.ObjectKey, c.indexKey)
+	publication, ix, state, err := s.loadPublished(ctx, c)
 	if err != nil {
-		return nil, false, err
+		return 0, nil, err
 	}
-	if state != loadOK || ix.Reindex == nil || !ix.Incomplete || publication.PublishedSourceRevision != ix.Reindex.TargetSourceRevision {
-		return nil, false, nil
+	if !publication.PublicationIncomplete || state != loadOK || ix.Reindex == nil || !ix.Incomplete || publication.PublishedSourceRevision != ix.Reindex.TargetSourceRevision {
+		return publication.SourceRevision, nil, nil
 	}
-	return ix.Reindex, true, nil
+	return publication.SourceRevision, ix.Reindex, nil
 }
 
 // pageResult is one page of a rebuild: what it indexed and left out,
@@ -361,12 +348,7 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 	unlock := s.lock(owner)
 	defer unlock()
 	for attempt := 0; attempt < publishAttempts; attempt++ {
-		publication, objectKey, err := s.publication(ctx, c)
-		if err != nil {
-			return nil, err
-		}
-		compatible := publication.ObjectKey == "" || objectKey != ""
-		ix, state, err := s.load(ctx, owner, objectKey, c.indexKey)
+		publication, ix, state, err := s.loadPublished(ctx, c)
 		if err != nil {
 			return nil, err
 		}
@@ -432,7 +414,7 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 			indexed++
 		}
 		incomplete := listed.Next != "" || priorFailure || attemptFailed > 0
-		if (!compatible || state != loadOK) && cursor != "" {
+		if state != loadOK && cursor != "" {
 			incomplete = true
 		}
 		if publication.PublishedSourceRevision > target && publication.PublicationIncomplete {
@@ -487,16 +469,8 @@ type embeddingBlocked struct {
 func (s *Service) repairEmbeddings(ctx context.Context, c caller, report func(RebuildReport)) (RebuildReport, error) {
 	var out RebuildReport
 	owner := c.owner()
-	_, objectKey, err := s.publication(ctx, c)
-	if err != nil {
-		return out, err
-	}
-	if objectKey == "" {
-		out.Partial = true
-		return out, nil
-	}
 	runlock := s.rlock(owner)
-	ix, state, err := s.load(ctx, owner, objectKey, c.indexKey)
+	_, ix, state, err := s.loadPublished(ctx, c)
 	if err != nil {
 		runlock()
 		return out, err
@@ -614,14 +588,7 @@ func (s *Service) applyRepairs(ctx context.Context, c caller, repairs []embeddin
 	unlock := s.lock(owner)
 	defer unlock()
 	for attempt := 0; attempt < publishAttempts; attempt++ {
-		publication, objectKey, err := s.publication(ctx, c)
-		if err != nil {
-			return 0, 0, err
-		}
-		if objectKey == "" {
-			return 0, 0, nil
-		}
-		ix, state, err := s.load(ctx, owner, objectKey, c.indexKey)
+		publication, ix, state, err := s.loadPublished(ctx, c)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -658,7 +625,7 @@ func (s *Service) applyRepairs(ctx context.Context, c caller, repairs []embeddin
 		if !mutated {
 			return 0, len(ix.Chats), nil
 		}
-		incomplete := !s.completeThrough(c, publication, objectKey) || ix.Incomplete
+		incomplete := !s.completeThrough(c, publication) || ix.Incomplete
 		if _, err := s.publish(ctx, c, publication, publication.PublishedSourceRevision, incomplete, ix); err != nil {
 			if isConflict(err) {
 				continue
