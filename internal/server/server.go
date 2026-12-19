@@ -104,7 +104,7 @@ func Run() {
 		slog.Error("reach the voice harness", "error", err)
 		os.Exit(1)
 	}
-	h.metrics = observability.New(h.engine.Live.Stats)
+	h.metrics = observability.New(h.engine.Live.Stats, h.engine.VoiceSessions)
 	h.engine.Metrics = h.metrics
 	h.store.LegacyProbes = h.metrics
 	if available, total, err := engine.SystemMemory(); err != nil {

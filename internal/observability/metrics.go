@@ -19,6 +19,12 @@ const (
 	completed = "completed"
 	canceled  = "canceled"
 	failed    = "failed"
+	// A voice session ends served when the voice harness took it up and
+	// unused when it never did, and a spoken reply the voice harness left
+	// before its end is stopped.
+	served  = "served"
+	unused  = "unused"
+	stopped = "stopped"
 	// A client that names no app counts as unnamed, and an app or a version
 	// the harness does not count apart as other.
 	unnamed = "none"
@@ -52,6 +58,10 @@ type Metrics struct {
 	runs     *prometheus.HistogramVec
 	probes   *prometheus.HistogramVec
 	sessions *prometheus.CounterVec
+	// ended and spoken count voice sessions that are over and spoken
+	// replies, by how each ended.
+	ended  *prometheus.CounterVec
+	spoken *prometheus.CounterVec
 
 	mu sync.Mutex
 	// versions holds the versions counted apart for each app, the one seen
@@ -59,8 +69,9 @@ type Metrics struct {
 	versions map[string][]string
 }
 
-// New owns an independent registry. snapshot reads only aggregate run counts.
-func New(snapshot func() (active, queued, held int)) *Metrics {
+// New owns an independent registry. snapshot reads only aggregate run counts,
+// and voiceSessions how many voice sessions are open.
+func New(snapshot func() (active, queued, held int), voiceSessions func() int) *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "http_requests_total", Help: "Completed HTTP handlers by registered route, method and response status; streaming errors are counted separately in run outcomes."}, []string{"route", "method", "code"}),
@@ -70,16 +81,26 @@ func New(snapshot func() (active, queued, held int)) *Metrics {
 		runs:     prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "run_duration_seconds", Help: "Admitted turns ending by outcome, timed from admission through queueing, generation and persistence.", Buckets: durationBuckets}, []string{"outcome"}),
 		probes:   prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "legacy_key_probe_rows", Help: "Checks that a key registered over rows from before the key registry opens one, by how each ended and the scope it ended in, observed as the rows tried.", Buckets: legacyKeyProbeRowBuckets}, []string{"outcome", "scope"}),
 		sessions: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "sessions_total", Help: "Sessions opened, by the chat app that opened them and its version as the app names them, for the versions of an app seen last; none for a client that names no app, other for an app that is none of the chat apps or a version that does not read as one."}, []string{"app", "version"}),
+		ended:    prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "voice_sessions_ended_total", Help: "Voice sessions that are over: served when the voice harness took them up, unused when it never did."}, []string{"outcome"}),
+		spoken:   prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "voice_replies_total", Help: "Spoken replies the harness started, by how they ended: completed, stopped when the voice harness left them, or failed."}, []string{"outcome"}),
 		versions: map[string][]string{},
 	}
 	m.registry.MustRegister(m.requests, m.duration, m.inFlight, m.admitted, m.runs, m.probes, m.sessions, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	for _, outcome := range []string{completed, canceled, failed} {
 		m.runs.WithLabelValues(outcome)
 	}
+	m.registry.MustRegister(m.ended, m.spoken)
+	for _, outcome := range []string{served, unused} {
+		m.ended.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{completed, stopped, failed} {
+		m.spoken.WithLabelValues(outcome)
+	}
 	m.registry.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "runs_active", Help: "Turns occupying a chat's running slot, including startup and persistence."}, func() float64 { active, _, _ := snapshot(); return float64(active) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "runs_queued", Help: "Turns waiting behind an active turn."}, func() float64 { _, queued, _ := snapshot(); return float64(queued) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "runs_retained", Help: "Finished device-chat replies retained for clients to collect."}, func() float64 { _, _, held := snapshot(); return float64(held) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "voice_sessions", Help: "Voice sessions that are open: opened and not yet over."}, func() float64 { return float64(voiceSessions()) }),
 	)
 	return m
 }
@@ -160,6 +181,35 @@ func (m *Metrics) FinishRun(admittedAt time.Time, wasCanceled, wasFailed bool) {
 		outcome = failed
 	}
 	m.runs.WithLabelValues(outcome).Observe(time.Since(admittedAt).Seconds())
+}
+
+// EndVoiceSession counts a voice session that is over, by whether the voice
+// harness ever took it up.
+func (m *Metrics) EndVoiceSession(taken bool) {
+	if m == nil {
+		return
+	}
+	outcome := unused
+	if taken {
+		outcome = served
+	}
+	m.ended.WithLabelValues(outcome).Inc()
+}
+
+// FinishVoiceReply counts a spoken reply the harness started: sent says
+// whether the voice harness took it to its end, and wasFailed whether that
+// end was a failure.
+func (m *Metrics) FinishVoiceReply(sent, wasFailed bool) {
+	if m == nil {
+		return
+	}
+	outcome := completed
+	if !sent {
+		outcome = stopped
+	} else if wasFailed {
+		outcome = failed
+	}
+	m.spoken.WithLabelValues(outcome).Inc()
 }
 
 // ObserveLegacyKeyProbe counts a check of a key against an account's rows

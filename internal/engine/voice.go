@@ -132,6 +132,8 @@ type voiceSession struct {
 	// many of those are open.
 	id          string
 	connections int
+	// taken is set once the voice harness has asked for the session.
+	taken bool
 	// owner is the caller's scope.
 	owner     string
 	principal *auth.Principal
@@ -186,8 +188,9 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	v.mu.Lock()
 	delete(v.sessions, key)
 	delete(v.named, session.id)
-	reply := session.reply
+	reply, taken := session.reply, session.taken
 	v.mu.Unlock()
+	eng.Metrics.EndVoiceSession(taken)
 	if reply != nil {
 		eng.stopRun(reply)
 	}
@@ -204,7 +207,18 @@ func (v *Voice) held(ticket string) *voiceSession {
 		return nil
 	}
 	session.timer.Reset(v.Lease)
+	session.taken = true
 	return session
+}
+
+// VoiceSessions is how many voice sessions are open.
+func (eng *Engine) VoiceSessions() int {
+	if eng.Voice == nil {
+		return 0
+	}
+	eng.Voice.mu.Lock()
+	defer eng.Voice.mu.Unlock()
+	return len(eng.Voice.sessions)
 }
 
 // HandleVoiceSession opens a voice session for its caller.
@@ -534,10 +548,12 @@ func (eng *Engine) HandleVoiceReply(w http.ResponseWriter, r *http.Request) {
 	close(session.started)
 	session.started = make(chan struct{})
 	eng.Voice.mu.Unlock()
-	if !eng.streamReply(w, r, run) {
+	sent, failed := eng.streamReply(w, r, run)
+	if !sent {
 		// The voice harness left: its caller spoke on, or is gone.
 		eng.stopRun(run)
 	}
+	eng.Metrics.FinishVoiceReply(sent, failed)
 }
 
 // VoiceRunsRequest asks for the run of a session's latest reply, other than
@@ -658,8 +674,9 @@ type replyFrame struct {
 
 // streamReply sends a run's reply as a chat completions stream: the text
 // the model writes, and nothing of its reasoning, tools or widgets. It
-// reports whether it sent the run to its end.
-func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run) bool {
+// reports whether it sent the run to its end, and whether that end was a
+// failure.
+func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run) (bool, bool) {
 	flush := http.NewResponseController(w)
 	heartbeat := time.NewTicker(voiceHeartbeat)
 	defer heartbeat.Stop()
@@ -694,44 +711,50 @@ func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run)
 		text, failed, whole := unsent(checkpoint, frames, written)
 		done()
 		if !whole {
-			return false
+			return false, false
 		}
 		if failed != nil {
 			failure = failed
 		}
 		err := write(text)
 		if err != nil {
-			return false
+			return false, false
 		}
 		from = first + len(frames)
 		if opened {
 			if err := flush.Flush(); err != nil {
-				return false
+				return false, false
 			}
 		}
 		if closed != nil {
+			var left error
 			switch {
 			case failure != nil && !opened:
 				api.Respond(w, nil, api.Err(http.StatusBadGateway, failure.Code, failure.Message).WithAction(failure.Action))
 			case failure != nil:
-				chunk(api.Object{"error": api.Object{"code": failure.Code, "message": failure.Message}})
+				left = chunk(api.Object{"error": api.Object{"code": failure.Code, "message": failure.Message}})
 			default:
-				chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{}, "finish_reason": "stop"}}})
+				left = chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{}, "finish_reason": "stop"}}})
 			}
-			return true
+			if left == nil && opened {
+				left = flush.Flush()
+			}
+			// A run that was stopped ends as one that finished does, and
+			// neither it nor a reply whose end was not taken was sent whole.
+			return left == nil && run.stopped.Err() == nil, failure != nil
 		}
 		select {
 		case <-wake:
 		case <-heartbeat.C:
 			open()
 			if _, err := io.WriteString(w, ": keep-alive\n\n"); err != nil {
-				return false
+				return false, false
 			}
 			if err := flush.Flush(); err != nil {
-				return false
+				return false, false
 			}
 		case <-r.Context().Done():
-			return false
+			return false, false
 		}
 	}
 }

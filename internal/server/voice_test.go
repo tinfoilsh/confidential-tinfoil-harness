@@ -502,6 +502,81 @@ func TestReplyTheVoiceHarnessLeavesIsStopped(t *testing.T) {
 	ended("another had taken the place of")
 }
 
+func TestVoiceSessionsAndSpokenRepliesAreCounted(t *testing.T) {
+	// The model writes a short reply, one that is no reply, or a long one, as
+	// it is told.
+	var writes atomic.Value
+	writes.Store("short")
+	left := make(chan struct{}, 1)
+	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch writes.Load() {
+		case "nonsense":
+			io.WriteString(w, "data: {no reply\n\n")
+		case "long":
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"A long\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			left <- struct{}{}
+		default:
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Short.\"}}]}\n\ndata: [DONE]\n\n")
+		}
+	})
+	enableMetrics(h)
+	h.engine.Voice.TicketTTL, h.engine.Voice.Lease = 400*time.Millisecond, 800*time.Millisecond
+	// The voice harness takes one session up and never the other.
+	kept := openVoice(t, h, api.Object{"options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	if got := asVoiceHarness(h, voiceCredentialPath, kept.Ticket, api.Object{}).Code; got != http.StatusOK {
+		t.Fatalf("the session's ticket was not traded: HTTP %d", got)
+	}
+	openVoice(t, h, api.Object{}, "alice")
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_voice_sessions 2`,
+		`harness_voice_sessions_ended_total{outcome="served"} 0`,
+		`harness_voice_sessions_ended_total{outcome="unused"} 0`,
+	)
+	// A reply that is spoken whole, one the model fails, and one the voice
+	// harness leaves because its caller spoke on.
+	if text, _, w := spokenReply(h, kept.Ticket, heard("A question")); w.Code != http.StatusOK || text != "Short." {
+		t.Fatalf("the reply: HTTP %d, %q", w.Code, text)
+	}
+	writes.Store("nonsense")
+	if _, _, w := spokenReply(h, kept.Ticket, heard("A question", "Short.", "Another")); w.Code != http.StatusBadGateway {
+		t.Fatalf("a reply the model failed was answered %d", w.Code)
+	}
+	writes.Store("long")
+	asking, abandon := context.WithCancel(context.Background())
+	beginReply(asking, t, address, kept.Ticket, "A long", heard("Tell me a story"))
+	abandon()
+	select {
+	case <-left:
+	case <-time.After(voiceWait):
+		t.Fatal("the model went on writing a reply the voice harness had left")
+	}
+	// A reply the next one takes the place of is stopped as well, though the
+	// voice harness still waits for it.
+	beginReply(context.Background(), t, address, kept.Ticket, "A long", heard("Tell me a story"))
+	writes.Store("short")
+	if text, _, w := spokenReply(h, kept.Ticket, heard("Tell me a story", "A long", "A short one")); w.Code != http.StatusOK || text != "Short." {
+		t.Fatalf("the reply asked for over another: HTTP %d, %q", w.Code, text)
+	}
+	// Both sessions are over once nothing asks for them any more.
+	time.Sleep(2 * h.engine.Voice.Lease)
+	text := scrapeMetrics(t, h)
+	expectMetric(t, text,
+		`harness_voice_replies_total{outcome="completed"} 2`,
+		`harness_voice_replies_total{outcome="failed"} 1`,
+		`harness_voice_replies_total{outcome="stopped"} 2`,
+		`harness_voice_sessions 0`,
+		`harness_voice_sessions_ended_total{outcome="served"} 1`,
+		`harness_voice_sessions_ended_total{outcome="unused"} 1`,
+	)
+	for _, private := range []string{kept.Ticket, kept.SessionID, kept.ThreadID, "alice"} {
+		if strings.Contains(text, private) {
+			t.Fatalf("metrics contain %q", private)
+		}
+	}
+}
+
 func TestFlaggedChatTakesNoSpokenTurn(t *testing.T) {
 	asked := false
 	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) { asked = true })
