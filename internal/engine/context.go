@@ -361,6 +361,12 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 			req.widgetHint += "\n- " + w.Name + ": " + w.Hint
 		}
 	}
+	// A spoken turn whose client changes the voice on the model's word
+	// offers the tool for it.
+	if in.voiceTool {
+		w := domain.VoiceWidget()
+		req.widgets, req.rendered = append(req.widgets, w), append(req.rendered, w.Declaration())
+	}
 	req.messages, req.vision, req.loc = thread.Messages, c.Vision(name), loc
 	req.render()
 	req.remind()

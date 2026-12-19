@@ -405,6 +405,9 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		if call.Name == domain.QuestionsWidget {
 			return answered(call.ID, domain.QuestionsShown)
 		}
+		if call.Name == domain.VoiceTool {
+			return answered(call.ID, domain.VoiceToolDone)
+		}
 		return answered(call.ID, "[rendered for the user]")
 	}
 	out.activity(call)

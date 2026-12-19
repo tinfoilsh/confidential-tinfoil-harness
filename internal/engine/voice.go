@@ -199,6 +199,9 @@ type VoiceSessionRequest struct {
 	ProjectID *string              `json:"projectId,omitempty"`
 	PresetID  api.Nullable[string] `json:"presetId,omitzero"`
 	Options   turnOptions          `json:"options"`
+	// VoiceTool is set by a client that changes the assistant's voice when
+	// the model calls domain.VoiceTool in a reply.
+	VoiceTool bool `json:"voiceTool,omitempty"`
 }
 
 type voiceSessionView struct {
@@ -333,7 +336,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	defer clear(content[:])
 	in.ClearKey()
 	turn := &TurnRequest{ClientRequestID: uuid.NewString(), ThreadID: in.ThreadID, Kind: "send", Local: !stored,
-		Thread: in.Thread, Profile: in.Profile, ProjectID: in.ProjectID, PresetID: in.PresetID, Options: in.Options, spoken: true}
+		Thread: in.Thread, Profile: in.Profile, ProjectID: in.ProjectID, PresetID: in.PresetID, Options: in.Options, spoken: true, voiceTool: in.VoiceTool}
 	if turn.ThreadID == "" {
 		turn.ThreadID = domain.RowID()
 	}

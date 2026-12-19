@@ -464,6 +464,83 @@ func TestSpokenTurnThatSearchesNamesItsSourcesInWords(t *testing.T) {
 	}
 }
 
+func TestSpokenTurnOffersItsModelTheVoiceWhereItsClientChangesIt(t *testing.T) {
+	var mu sync.Mutex
+	offered, answers := [][]string{}, []string{}
+	arguments := `{"pace":"slower","voice":"female"}`
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		tools, answered := []string{}, false
+		for _, tool := range api.Arr(body["tools"]) {
+			tools = append(tools, api.Str(api.Obj(api.Obj(tool)["function"])["name"]))
+		}
+		mu.Lock()
+		offered = append(offered, tools)
+		// A request that ends with a tool's answer is the model reading it.
+		messages := api.Arr(body["messages"])
+		if last := api.Obj(messages[len(messages)-1]); last["role"] == "tool" {
+			answers, answered = append(answers, api.Str(last["content"])), true
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		// The model changes its voice where it may, then says so.
+		if slices.Contains(tools, domain.VoiceTool) && !answered {
+			io.WriteString(w, toolCallChunk(0, "voice-call", domain.VoiceTool, arguments)+"data: [DONE]\n\n")
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"I will slow down.\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	options := api.Object{"model": "kimi-k3", "webSearch": false}
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": options, "voiceTool": true}, "alice")
+	if text, _, w := spokenReply(h, session.Ticket, heard("Please speak more slowly, as a woman.")); w.Code != http.StatusOK || text != "I will slow down." {
+		t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+	}
+	// The model was told that its voice changes, not that something was drawn.
+	if len(answers) != 1 || answers[0] != domain.VoiceToolDone {
+		t.Fatalf("the model read %q of its call", answers)
+	}
+	// The reply's run carries the call, with its arguments, for the client
+	// that changes the voice.
+	run, _ := latestRun(h, session.Ticket, "", "alice")
+	if run == nil {
+		t.Fatal("the reply has no run")
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": spokenChat, "runId": *run}, "alice"))
+	call, sent := eventOfType(events, "TOOL_CALL_START"), ""
+	for _, e := range events {
+		if e.Type == "TOOL_CALL_ARGS" {
+			sent += api.Str(e.Delta)
+		}
+	}
+	if call == nil || call.ToolName != domain.VoiceTool || sent != arguments {
+		t.Fatalf("the run carries the call %+v with the arguments %q", call, sent)
+	}
+
+	// A call the tool's schema refuses is not passed on as one to carry out.
+	arguments = `{"pace":"twice as fast"}`
+	answers = answers[:0]
+	if _, _, w := spokenReply(h, session.Ticket, heard("Please speak more slowly, as a woman.", "I will slow down.", "And twice as fast.")); w.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if len(answers) == 0 || answers[len(answers)-1] == domain.VoiceToolDone || !strings.Contains(answers[len(answers)-1], domain.VoiceTool) {
+		t.Fatalf("the model read %q of a call its schema refuses", answers)
+	}
+
+	// A session whose client does not change the voice offers its model no
+	// such tool.
+	offered = offered[:0]
+	plain := openVoice(t, h, api.Object{"options": options}, "bob")
+	if text, _, w := spokenReply(h, plain.Ticket, heard("Please speak more slowly.")); w.Code != http.StatusOK || text != "I will slow down." {
+		t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+	}
+	for _, tools := range offered {
+		if slices.Contains(tools, domain.VoiceTool) {
+			t.Fatalf("a session that does not change the voice offered %q", tools)
+		}
+	}
+}
+
 func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
 	var prompt []any
 	var asked string
