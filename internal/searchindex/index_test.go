@@ -373,6 +373,43 @@ func TestSearchFusesLexicalAndSemantic(t *testing.T) {
 	}
 }
 
+func TestSearchPrefersAllKeywordsEvenWhileEmbeddingsArePending(t *testing.T) {
+	ix := New("m")
+	mustUpsert(t, ix, "repair", Entry{EmbeddingPending: true}, Tokenize("tent door zipper"))
+	mustUpsert(t, ix, "tent", Entry{Vectors: []Vector{{1, 0}}}, Tokenize("tent repairs"))
+	mustUpsert(t, ix, "gear", Entry{Vectors: []Vector{{1, 2}}}, Tokenize("camping gear maintenance"))
+	mustUpsert(t, ix, "coat", Entry{Vectors: []Vector{{1, 3}}}, Tokenize("coat zipper"))
+
+	got := ix.Search([]float32{1, 0}, Tokenize("tent zipper"), 10)
+	if ids := resultIDs(got); !reflect.DeepEqual(ids, []string{"repair", "tent", "gear"}) {
+		t.Fatalf("matches = %v, want all keywords, then one keyword, then a related chat", ids)
+	}
+	got = ix.Search(nil, Tokenize("tent zipper"), 10)
+	if ids := resultIDs(got); !reflect.DeepEqual(ids, []string{"repair", "coat", "tent"}) {
+		t.Fatalf("keyword fallback lost partial matches: %v", ids)
+	}
+}
+
+func TestSearchDoesNotFillThePageWithWeakSemanticMatches(t *testing.T) {
+	ix := New("m")
+	mustUpsert(t, ix, "pond", Entry{Vectors: []Vector{{1, 3}}}, Tokenize("ducks"))
+	mustUpsert(t, ix, "other", Entry{Vectors: []Vector{{-1, 0}}}, Tokenize("garden"))
+	if got := ix.Search([]float32{1, 0}, Tokenize("tent zipper"), 10); len(got) != 0 {
+		t.Fatalf("unrelated chats returned for an unmatched query: %v", got)
+	}
+}
+
+func TestSemanticRelevanceBreaksEqualKeywordScoresBeforeTheCutoff(t *testing.T) {
+	ix := New("m")
+	for i := range rrfCandidateDepth {
+		mustUpsert(t, ix, fmt.Sprintf("a_%d", i), Entry{Vectors: []Vector{{1, 2}}}, Tokenize("performance review"))
+	}
+	mustUpsert(t, ix, "z", Entry{Vectors: []Vector{{1, 0}}}, Tokenize("database performance"))
+	if got := ix.Search([]float32{1, 0}, Tokenize("performance"), 1); len(got) != 1 || got[0].ID != "z" {
+		t.Fatalf("the best match was crowded out by chat id: %v", got)
+	}
+}
+
 func TestSearchRanksEveryKeywordHitBeforeSemanticOnlyMatches(t *testing.T) {
 	ix := New("m")
 	const keywordMatches = 64
