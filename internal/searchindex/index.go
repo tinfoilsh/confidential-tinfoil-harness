@@ -92,6 +92,10 @@ const (
 	// similarity the bonus tier.
 	lexicalRRFWeight  = 1.0
 	semanticRRFWeight = 0.5
+
+	// A rank alone gives even unrelated chats a score. Apply a cosine
+	// floor before fusing ranks.
+	minSemanticSimilarity = 0.40
 )
 
 var (
@@ -633,13 +637,13 @@ func (ix *Index) Search(queryVec []float32, queryTokens []string, limit int) []R
 	if limit <= 0 || len(ix.Chats) == 0 {
 		return nil
 	}
+	semantic, similarities := ix.semanticRanked(queryVec)
+	lexical, matches := ix.lexicalRanked(queryTokens, similarities)
 	fused := map[int]float64{}
-	lexical := map[int]struct{}{}
-	for rank, slot := range ix.lexicalRanked(queryTokens) {
-		lexical[slot] = struct{}{}
+	for rank, slot := range lexical {
 		fused[slot] += lexicalRRFWeight / float64(rrfK+rank+1)
 	}
-	for rank, slot := range ix.semanticRanked(queryVec) {
+	for rank, slot := range semantic {
 		fused[slot] += semanticRRFWeight / float64(rrfK+rank+1)
 	}
 	results := make([]Result, 0, len(fused))
@@ -647,10 +651,10 @@ func (ix *Index) Search(queryVec []float32, queryTokens []string, limit int) []R
 		results = append(results, Result{ID: ix.Slots[slot], Score: score})
 	}
 	sort.Slice(results, func(i, j int) bool {
-		_, iLexical := lexical[ix.Chats[results[i].ID].Slot]
-		_, jLexical := lexical[ix.Chats[results[j].ID].Slot]
-		if iLexical != jLexical {
-			return iLexical
+		iMatches := matches[ix.Chats[results[i].ID].Slot]
+		jMatches := matches[ix.Chats[results[j].ID].Slot]
+		if iMatches != jMatches {
+			return iMatches > jMatches
 		}
 		if results[i].Score != results[j].Score {
 			return results[i].Score > results[j].Score
@@ -665,9 +669,10 @@ func (ix *Index) Search(queryVec []float32, queryTokens []string, limit int) []R
 
 // lexicalRanked returns live slots ordered by summed IDF over the
 // matched query tokens, truncated to rrfCandidateDepth.
-func (ix *Index) lexicalRanked(queryTokens []string) []int {
+func (ix *Index) lexicalRanked(queryTokens []string, similarities map[int]float64) ([]int, map[int]int) {
 	n := len(ix.Chats)
 	scores := map[int]float64{}
+	matches := map[int]int{}
 	seen := map[string]struct{}{}
 	for _, tok := range queryTokens {
 		if _, dup := seen[tok]; dup {
@@ -683,9 +688,24 @@ func (ix *Index) lexicalRanked(queryTokens []string) []int {
 		idf := math.Log(1 + (float64(n)-float64(len(live))+0.5)/(float64(len(live))+0.5))
 		for _, slot := range live {
 			scores[slot] += idf
+			matches[slot]++
 		}
 	}
-	return rankSlots(scores, func(a, b int) bool { return ix.Slots[a] < ix.Slots[b] })
+	// A lone word in a longer query can be incidental. Require semantic
+	// support for partial hits when both vectors exist.
+	if similarities != nil {
+		for slot, count := range matches {
+			if count < len(seen) && similarities[slot] == 0 && len(ix.Chats[ix.Slots[slot]].Vectors) != 0 {
+				delete(scores, slot)
+			}
+		}
+	}
+	return rankSlots(scores, func(a, b int) bool {
+		if similarities[a] != similarities[b] {
+			return similarities[a] > similarities[b]
+		}
+		return ix.Slots[a] < ix.Slots[b]
+	}), matches
 }
 
 // semanticRanked returns live slots ordered by the best cosine
@@ -693,9 +713,9 @@ func (ix *Index) lexicalRanked(queryTokens []string) []int {
 // vectors, truncated to rrfCandidateDepth. Max-sim over chunks means
 // a long chat matches on its most relevant passage instead of an
 // average washed out by the rest of the conversation.
-func (ix *Index) semanticRanked(queryVec []float32) []int {
-	if len(queryVec) == 0 {
-		return nil
+func (ix *Index) semanticRanked(queryVec []float32) ([]int, map[int]float64) {
+	if len(queryVec) == 0 || len(queryVec) != ix.Dims {
+		return nil, nil
 	}
 	scores := map[int]float64{}
 	for _, e := range ix.Chats {
@@ -708,11 +728,11 @@ func (ix *Index) semanticRanked(queryVec []float32) []int {
 				best = c
 			}
 		}
-		if !math.IsInf(best, -1) {
+		if best >= minSemanticSimilarity {
 			scores[e.Slot] = best
 		}
 	}
-	return rankSlots(scores, func(a, b int) bool { return ix.Slots[a] < ix.Slots[b] })
+	return rankSlots(scores, func(a, b int) bool { return ix.Slots[a] < ix.Slots[b] }), scores
 }
 
 // livePostings returns the token's posting list with tombstoned and
