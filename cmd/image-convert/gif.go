@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"image"
 	"image/gif"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
@@ -18,11 +19,24 @@ const (
 // gifScreenBytes, and the global palette the descriptor's flags describe.
 const gifScreenBytes = 13
 
+// remoteGIF is a fetched GIF re-encoded with its animation, or the PNG remote
+// makes of its first frame when the animation is past the limits or cannot be
+// decoded or re-encoded whole.
 func remoteGIF(input []byte) ([]byte, error) {
 	cfg, err := gif.DecodeConfig(bytes.NewReader(input))
 	if err != nil || !within(cfg, convert.MaxRemoteSide, convert.MaxRemotePixels) {
 		return nil, errRefused
 	}
+	if encoded, err := animatedGIF(input, cfg); err == nil {
+		return encoded, nil
+	}
+	return remote(input)
+}
+
+// animatedGIF is input re-encoded with its animation, in a function of its
+// own so that nothing it decoded stays reachable while remote decodes the
+// first frame.
+func animatedGIF(input []byte, cfg image.Config) ([]byte, error) {
 	limit := min(maxGIFFrames, maxGIFPixels/(cfg.Width*cfg.Height))
 	if !gifFramesFit(input, limit) {
 		return nil, errRefused

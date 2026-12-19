@@ -97,7 +97,8 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 // Fetch returns a bounded PNG copy, which the image converter makes.
 // Decoding drops active formats and metadata; an animated image contributes
 // only its first frame.
-// Clients opting into animation receive a re-encoded GIF for GIF sources.
+// Clients opting into animation receive a re-encoded GIF for GIF sources
+// within the converter's frame limits.
 func (c *Client) Fetch(ctx context.Context, rawURL string, animated bool) (*Image, error) {
 	target, err := imageURL(rawURL)
 	if err != nil {
@@ -122,17 +123,17 @@ func (c *Client) Fetch(ctx context.Context, rawURL string, animated bool) (*Imag
 	if err != nil || len(body) == 0 || len(body) > maxImageBytes {
 		return nil, unavailable
 	}
-	contentType, encode := imageContentType, convert.Remote
+	encode := convert.Remote
 	switch http.DetectContentType(body) {
 	case gifContentType:
 		if animated {
-			contentType, encode = gifContentType, convert.RemoteGIF
+			encode = convert.RemoteGIF
 		}
 	case imageContentType, "image/jpeg", "image/webp":
 	default:
 		return nil, unavailable
 	}
-	encoded, err := encode(ctx, body)
+	encoded, contentType, err := encode(ctx, body)
 	if errors.Is(err, convert.ErrBusy) {
 		return nil, api.AtCapacity()
 	}

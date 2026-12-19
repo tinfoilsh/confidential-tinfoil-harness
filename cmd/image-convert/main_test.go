@@ -7,10 +7,13 @@ import (
 	"image/color"
 	"image/gif"
 	"image/jpeg"
+	"image/png"
+	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -117,23 +120,33 @@ func TestAMemoryBombEndsAtTheLimit(t *testing.T) {
 	}
 }
 
-func TestRemoteGIFLimitsFramesAndCompositedPixels(t *testing.T) {
-	frame := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.White, color.Black})
+// animationOf is a GIF of frame count times, after blocks. Encoded without a
+// global palette, the frame follows the screen descriptor and precedes the
+// trailer.
+func animationOf(t *testing.T, frame *image.Paletted, count int, blocks ...byte) []byte {
+	t.Helper()
+	var still bytes.Buffer
+	if err := gif.EncodeAll(&still, &gif.GIF{Image: []*image.Paletted{frame}, Delay: []int{0}}); err != nil {
+		t.Fatal(err)
+	}
+	encoded, end := still.Bytes(), still.Len()-1
+	return slices.Concat(encoded[:gifScreenBytes], blocks, bytes.Repeat(encoded[gifScreenBytes:end], count), encoded[end:])
+}
+
+// An animation past the frame limits converts to the PNG of its first frame
+// without the rest decoded: all the frames of the second would take twice the
+// converter's memory limit, which only Linux enforces.
+func TestAnAnimationPastTheFrameLimitsBecomesItsFirstFrame(t *testing.T) {
+	side := int(math.Sqrt(convert.MaxRemotePixels))
 	for _, tc := range []struct{ side, count int }{
 		{1, maxGIFFrames + 1},
-		{4000, maxGIFPixels/(4000*4000) + 1},
+		{side, 2*hardMemoryBytes/(side*side) + 1},
 	} {
-		animation := &gif.GIF{Config: image.Config{Width: tc.side, Height: tc.side}}
-		for range tc.count {
-			animation.Image = append(animation.Image, frame)
-			animation.Delay = append(animation.Delay, 5)
-		}
-		var input bytes.Buffer
-		if err := gif.EncodeAll(&input, animation); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := remoteGIF(input.Bytes()); err == nil {
-			t.Errorf("accepted %d frames on a %dx%d canvas", tc.count, tc.side, tc.side)
+		frame := image.NewPaletted(image.Rect(0, 0, tc.side, tc.side), color.Palette{color.Black, color.White})
+		out, took, state := converted(t, convert.ModeRemoteGIF, animationOf(t, frame, tc.count))
+		cfg, err := png.DecodeConfig(bytes.NewReader(out))
+		if !state.Success() || err != nil || cfg.Width != tc.side || cfg.Height != tc.side {
+			t.Fatalf("%d frames of %dx%d: %v after %v, a PNG of %+v: %v", tc.count, tc.side, tc.side, state, took, cfg, err)
 		}
 	}
 }

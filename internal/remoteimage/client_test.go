@@ -144,6 +144,32 @@ func TestFetchPreservesGIFAnimationOnlyWhenRequested(t *testing.T) {
 	}
 }
 
+// An animation the converter cannot keep whole comes back as the PNG of its
+// first frame that a client not asking for animation gets.
+func TestFetchFallsBackToTheFirstFrameOfAnAnimationItCannotKeep(t *testing.T) {
+	pixel := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White})
+	var input bytes.Buffer
+	if err := gif.EncodeAll(&input, &gif.GIF{Image: []*image.Paletted{pixel, pixel}, Delay: []int{5, 5}}); err != nil {
+		t.Fatal(err)
+	}
+	// An extension of no known kind, after the frames, which DecodeAll
+	// refuses and decoding the first frame never reaches.
+	trailer := input.Len() - 1
+	body := slices.Concat(input.Bytes()[:trailer], []byte{0x21, 0x99, 0}, input.Bytes()[trailer:])
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) })
+	still, err := client.Fetch(t.Context(), testImageURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Fetch(t.Context(), testImageURL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ContentType != imageContentType || !bytes.Equal(result.Bytes, still.Bytes) {
+		t.Fatalf("an animation that could not be kept came back as %s of %d bytes", result.ContentType, len(result.Bytes))
+	}
+}
+
 func TestFetchRefusesUnsafeURLsBeforeNetwork(t *testing.T) {
 	var requests atomic.Int32
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) { requests.Add(1) })
@@ -323,7 +349,7 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 // A converter's output that is not a PNG is refused as an image that could not
 // be loaded.
 func TestFetchRefusesAConvertedImageThatIsNotAPNG(t *testing.T) {
-	converttest.Fake(t, "printf 'not a png'")
+	converttest.Fake(t, `printf 'GIF89a\001\000\001\000\000\000\000'`)
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(testPNG(t, image.NewGray(image.Rect(0, 0, 1, 1))))
 	})
