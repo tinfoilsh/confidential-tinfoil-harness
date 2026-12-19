@@ -871,9 +871,27 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 	}
 	with, _, _, _ := voiceHarness(t, nil)
 	for h, offered := range map[*harness]bool{without: false, with: true} {
-		var session struct{ Features map[string]bool }
+		var session struct {
+			Features     map[string]bool
+			VoiceCatalog *domain.VoiceCatalog
+		}
 		if w := postRoute(h, "/v1/session", api.Object{}, "alice"); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered || session.Features["voiceStored"] != offered {
 			t.Fatalf("voice offered: %v, in stored chats: %v, want %v", session.Features["voice"], session.Features["voiceStored"], offered)
+		}
+		if (session.VoiceCatalog != nil) != offered {
+			t.Fatalf("voice catalog present: %v, want %v", session.VoiceCatalog != nil, offered)
+		}
+		if c := session.VoiceCatalog; c != nil {
+			ids := make(map[string]bool)
+			for _, voice := range c.Voices {
+				if ids[voice.ID] {
+					t.Fatalf("duplicate voice id %q", voice.ID)
+				}
+				ids[voice.ID] = true
+			}
+			if !ids[c.DefaultVoice] || c.DefaultSpeed < c.MinSpeed || c.DefaultSpeed > c.MaxSpeed {
+				t.Fatalf("voice defaults unavailable in catalog: %+v", c)
+			}
 		}
 		// A signed-out caller keeps its chats on the device.
 		session.Features = nil

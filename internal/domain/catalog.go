@@ -19,6 +19,9 @@ var widgetJSON []byte
 //go:embed presets.json
 var presetJSON []byte
 
+//go:embed voices.json
+var voiceJSON []byte
+
 //go:embed prompt.json
 var promptJSON []byte
 
@@ -58,6 +61,32 @@ func BuiltInPresets() []Preset {
 	json.Unmarshal(presetJSON, &presets)
 	return presets
 }
+
+type VoiceCatalog struct {
+	Model        string        `json:"model"`
+	DefaultVoice string        `json:"defaultVoice"`
+	DefaultSpeed float64       `json:"defaultSpeed"`
+	MinSpeed     float64       `json:"minSpeed"`
+	MaxSpeed     float64       `json:"maxSpeed"`
+	SpeedStep    float64       `json:"speedStep"`
+	Voices       []VoicePreset `json:"voices"`
+}
+
+type VoicePreset struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Language string `json:"language"`
+	Style    string `json:"style,omitempty"`
+	Gender   string `json:"gender,omitempty"`
+}
+
+var BuiltInVoices = sync.OnceValue(func() *VoiceCatalog {
+	var c VoiceCatalog
+	if err := json.Unmarshal(voiceJSON, &c); err != nil {
+		panic("invalid compiled voice catalog: " + err.Error())
+	}
+	return &c
+})
 
 type Widget struct {
 	Name        string          `json:"name"`
