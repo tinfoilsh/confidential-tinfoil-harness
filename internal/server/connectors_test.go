@@ -54,6 +54,8 @@ type fakeConnector struct {
 	// noRefreshToken has the authorization server issue access tokens
 	// alone, which its user renews by signing in again.
 	noRefreshToken bool
+	// loseCallResult drops the response after the service acts.
+	loseCallResult bool
 	// longTool has the server offer one more tool, notes, whose description
 	// fills about this many tokens of a prompt.
 	longTool int
@@ -116,6 +118,10 @@ func serveConnector(t *testing.T, f *fakeConnector) *fakeConnector {
 				w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+resourceMetadata+`", scope="pages"`)
 				w.WriteHeader(http.StatusUnauthorized)
 				return
+			}
+			if f.loseCallResult && r.Method == http.MethodPost && calls(r) {
+				tools.ServeHTTP(httptest.NewRecorder(), r)
+				panic(http.ErrAbortHandler)
 			}
 			tools.ServeHTTP(w, r)
 		case "mcp.example.test/.well-known/oauth-protected-resource/mcp":
@@ -676,6 +682,45 @@ func TestACallThatNeedsApprovalRunsOnlyOnceTheUserApproves(t *testing.T) {
 				t.Fatalf("the chat keeps the call as %+v, want its approval %s", block.Display, status)
 			}
 		})
+	}
+}
+
+func TestAnInterruptedToolCallCannotRepeatWithoutApproval(t *testing.T) {
+	f := serveConnector(t, &fakeConnector{loseCallResult: true})
+	const args = `{"title":"Plans"}`
+	var turns atomic.Int32
+	result := make(chan string, 1)
+	h, _, key := connectorHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch turns.Add(1) {
+		case 1:
+			io.WriteString(w, toolCallChunk(0, "first", "fake__create_page", args)+"data: [DONE]\n\n")
+		case 2:
+			result <- toolMessage(lastRequest(r), "first")
+			io.WriteString(w, toolCallChunk(0, "repeat", "fake__create_page", args)+"data: [DONE]\n\n")
+		default:
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n")
+		}
+	}, f)
+	id := connect(t, h, key, f)
+	connectorRoute(t, h, key, "/v1/connectors/update", api.Object{"id": id, "tools": api.Object{"create_page": domain.ToolAllow}})
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](connectorInput(key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Log.Frames.Detach()
+	approval := awaitApproval(t, run.Log)
+	answer := api.Object{"key": keyBase64(key), "threadId": run.Thread.ID, "runId": run.Log.ID, "approvalId": approval, "approved": false}
+	if w := postRoute(h, "/v1/threads/approve", answer, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("decline refused: HTTP %d %s", w.Code, w.Body)
+	}
+	awaitFrame(t, run.Log, "RUN_FINISHED")
+	<-run.Finished
+	if read := <-result; !strings.Contains(read, "may have completed") {
+		t.Fatalf("model was not warned about an unknown outcome: %q", read)
+	}
+	if calls := f.called(); len(calls) != 1 || calls[0].name != "create_page" || calls[0].args["title"] != "Plans" {
+		t.Fatalf("server calls: %+v, want one page creation", calls)
 	}
 }
 

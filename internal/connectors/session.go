@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"golang.org/x/oauth2"
@@ -163,6 +164,9 @@ func Title(t *mcp.Tool) string {
 	return title
 }
 
+// ErrUnconfirmed means the server may have acted before the reply was lost.
+var ErrUnconfirmed = errors.New("the app did not confirm the result; the action may have completed. Do not repeat it automatically")
+
 // Call calls a tool, reporting progress under the progress token, and
 // returns its output as text. A call the tool reports failed returns its
 // output as the error.
@@ -173,7 +177,19 @@ func (s *Session) Call(ctx context.Context, name string, arguments map[string]an
 	}
 	result, err := s.mcp.CallTool(ctx, params)
 	if err != nil {
-		return "", err
+		if errors.Is(err, ErrSignedOut) || ctx.Err() != nil {
+			return "", err
+		}
+		// The SDK also wraps transport failures as JSON-RPC errors. Only
+		// explicit request rejections tell us the tool did not run.
+		var rejected *jsonrpc.Error
+		if errors.As(err, &rejected) {
+			switch rejected.Code {
+			case jsonrpc.CodeParseError, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound, jsonrpc.CodeInvalidParams:
+				return "", err
+			}
+		}
+		return "", ErrUnconfirmed
 	}
 	out := output(result)
 	if result.IsError {
