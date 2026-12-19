@@ -727,15 +727,21 @@ func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run)
 			}
 		}
 		if closed != nil {
+			var left error
 			switch {
 			case failure != nil && !opened:
 				api.Respond(w, nil, api.Err(http.StatusBadGateway, failure.Code, failure.Message).WithAction(failure.Action))
 			case failure != nil:
-				chunk(api.Object{"error": api.Object{"code": failure.Code, "message": failure.Message}})
+				left = chunk(api.Object{"error": api.Object{"code": failure.Code, "message": failure.Message}})
 			default:
-				chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{}, "finish_reason": "stop"}}})
+				left = chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{}, "finish_reason": "stop"}}})
 			}
-			return true, failure != nil
+			if left == nil && opened {
+				left = flush.Flush()
+			}
+			// A run that was stopped ends as one that finished does, and
+			// neither it nor a reply whose end was not taken was sent whole.
+			return left == nil && run.stopped.Err() == nil, failure != nil
 		}
 		select {
 		case <-wake:

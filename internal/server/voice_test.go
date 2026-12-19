@@ -552,13 +552,20 @@ func TestVoiceSessionsAndSpokenRepliesAreCounted(t *testing.T) {
 	case <-time.After(voiceWait):
 		t.Fatal("the model went on writing a reply the voice harness had left")
 	}
+	// A reply the next one takes the place of is stopped as well, though the
+	// voice harness still waits for it.
+	beginReply(context.Background(), t, address, kept.Ticket, "A long", heard("Tell me a story"))
+	writes.Store("short")
+	if text, _, w := spokenReply(h, kept.Ticket, heard("Tell me a story", "A long", "A short one")); w.Code != http.StatusOK || text != "Short." {
+		t.Fatalf("the reply asked for over another: HTTP %d, %q", w.Code, text)
+	}
 	// Both sessions are over once nothing asks for them any more.
 	time.Sleep(2 * h.engine.Voice.Lease)
 	text := scrapeMetrics(t, h)
 	expectMetric(t, text,
-		`harness_voice_replies_total{outcome="completed"} 1`,
+		`harness_voice_replies_total{outcome="completed"} 2`,
 		`harness_voice_replies_total{outcome="failed"} 1`,
-		`harness_voice_replies_total{outcome="stopped"} 1`,
+		`harness_voice_replies_total{outcome="stopped"} 2`,
 		`harness_voice_sessions 0`,
 		`harness_voice_sessions_ended_total{outcome="served"} 1`,
 		`harness_voice_sessions_ended_total{outcome="unused"} 1`,
