@@ -119,7 +119,7 @@ func (s *Service) startRebuild(ctx context.Context, c caller, key auth.ContentKe
 			case status.State == jobs.Running && (embeddingOnly || prev.fingerprint == fingerprint):
 				s.mu.Unlock()
 				return prev.job, nil
-			case status.State == jobs.Failed && !embeddingOnly:
+			case status.State == jobs.Failed && !embeddingOnly && prev.fingerprint == fingerprint:
 				// Reported to this caller; the next request starts over.
 				s.forgetLocked(owner)
 				s.mu.Unlock()
@@ -271,6 +271,8 @@ func (s *Service) rebuild(ctx context.Context, c caller, report func(RebuildRepo
 // loadCheckpoint is the checkpoint a rebuild resumes: the one the stored
 // index holds, when the index is this caller's, incomplete, and
 // published at the checkpoint's own target.
+// The writer may have advanced coverage past that target by merging
+// consecutive writes into the checkpoint.
 func (s *Service) loadCheckpoint(ctx context.Context, c caller) (int64, *searchindex.ReindexProgress, error) {
 	runlock := s.rlock(c.owner())
 	defer runlock()
@@ -278,7 +280,7 @@ func (s *Service) loadCheckpoint(ctx context.Context, c caller) (int64, *searchi
 	if err != nil {
 		return 0, nil, err
 	}
-	if !publication.PublicationIncomplete || state != loadOK || ix.Reindex == nil || !ix.Incomplete || publication.PublishedSourceRevision != ix.Reindex.TargetSourceRevision {
+	if !publication.PublicationIncomplete || state != loadOK || ix.Reindex == nil || !ix.Incomplete || publication.PublishedSourceRevision < ix.Reindex.TargetSourceRevision {
 		return publication.SourceRevision, nil, nil
 	}
 	return publication.SourceRevision, ix.Reindex, nil
@@ -301,6 +303,13 @@ type pageResult struct {
 type pendingChat struct {
 	id, etag, kid string
 	chunks        []string
+}
+
+func predatesRebuild(entry searchindex.Entry, target int64, startedAt time.Time) bool {
+	if entry.SourceRevision > 0 && entry.SourceRevision != target {
+		return entry.SourceRevision < target
+	}
+	return entryTime(entry.UpdatedAt).Before(startedAt)
 }
 
 // rebuildPage rebuilds one page of the caller's index from their stored
@@ -358,49 +367,55 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 				return &pageResult{next: ix.Reindex.NextCursor, total: len(ix.Chats), resumeStartedAt: checkpointStartedAt, resumeTarget: ix.Reindex.TargetSourceRevision}, nil
 			}
 		} else if cursor != "" {
-			return &pageResult{done: true, partial: ix.Incomplete || publication.PublicationIncomplete, total: len(ix.Chats), resumeStartedAt: startedAt, resumeTarget: target}, nil
+			return &pageResult{done: true, partial: s.rebuildNeeded(publication, ix, state), total: len(ix.Chats), resumeStartedAt: startedAt, resumeTarget: target}, nil
 		}
-		if cursor == "" {
-			var stale []string
-			for id, entry := range ix.Chats {
-				if entry.SourceRevision > 0 {
-					if entry.SourceRevision <= target {
-						stale = append(stale, id)
-					}
-				} else if entryTime(entry.UpdatedAt).Before(startedAt) {
-					stale = append(stale, id)
+		// An unchanged source revision covers the whole page. Otherwise
+		// check for edits and deletions before mutating the cached index.
+		snapshots := make([]snapshotState, len(page))
+		if target == 0 || publication.SourceRevision != target {
+			for i, chat := range page {
+				snapshots[i], err = s.snapshotState(ctx, c, chat.id, chat.etag)
+				if err != nil {
+					return nil, err
 				}
 			}
-			for _, id := range stale {
-				ix.Remove(id)
+		}
+		incomplete := listed.Next != "" || priorFailure || failed > 0
+		if ix.Reindex == nil && publication.PublishedSourceRevision > target && publication.PublicationIncomplete {
+			incomplete = true
+		}
+		// Keep matches from pages still to come until the last page,
+		// unless the index needs the space to accept new chats.
+		if !incomplete || len(ix.Chats)+len(page) > searchindex.MaxChats {
+			for id, entry := range ix.Chats {
+				if predatesRebuild(entry, target, startedAt) {
+					ix.Remove(id)
+				}
 			}
 		}
+		stamp := startedAt.UTC().Format(time.RFC3339Nano)
 		indexed, attemptFailed, vectorAt := 0, failed, 0
-		for _, chat := range page {
+		for i, chat := range page {
 			var chatVectors [][]float32
 			if vectors != nil {
 				chatVectors = vectors[vectorAt : vectorAt+len(chat.chunks)]
 				vectorAt += len(chat.chunks)
 			}
-			snapshot, err := s.snapshotState(ctx, c, chat.id, chat.etag)
-			if err != nil {
-				return nil, err
-			}
-			if snapshot == snapshotDeleted {
+			if snapshots[i] == snapshotDeleted {
 				ix.Remove(chat.id)
 				continue
 			}
-			if existing, ok := ix.Chats[chat.id]; ok && entrySupersedes(existing, chat.etag, target, startedAt) {
+			if existing, ok := ix.Chats[chat.id]; ok && !predatesRebuild(existing, target, startedAt) && entrySupersedes(existing, chat.etag, target, startedAt) {
 				indexed++
 				continue
 			}
-			if snapshot == snapshotStale {
+			if snapshots[i] == snapshotStale {
 				continue
 			}
 			entry := searchindex.Entry{
 				ETag:             chat.etag,
 				SourceRevision:   target,
-				UpdatedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+				UpdatedAt:        stamp,
 				Vectors:          quantizeAll(chatVectors),
 				EmbeddingPending: len(chat.chunks) > 0 && vectors == nil,
 			}
@@ -409,23 +424,17 @@ func (s *Service) rebuildPage(ctx context.Context, c caller, cursor string, star
 			}
 			if err := ix.Upsert(chat.id, entry, searchindex.Tokenize(strings.Join(chat.chunks, "\n"))); err != nil {
 				attemptFailed++
+				incomplete = true
 				continue
 			}
 			indexed++
-		}
-		incomplete := listed.Next != "" || priorFailure || attemptFailed > 0
-		if state != loadOK && cursor != "" {
-			incomplete = true
-		}
-		if publication.PublishedSourceRevision > target && publication.PublicationIncomplete {
-			incomplete = true
 		}
 		covered := max(target, publication.PublishedSourceRevision)
 		switch {
 		case !incomplete:
 			ix.Reindex = nil
 		case !priorFailure && attemptFailed == 0 && listed.Next != "":
-			ix.Reindex = &searchindex.ReindexProgress{NextCursor: listed.Next, TargetSourceRevision: target, StartedAt: startedAt.UTC().Format(time.RFC3339Nano)}
+			ix.Reindex = &searchindex.ReindexProgress{NextCursor: listed.Next, TargetSourceRevision: target, StartedAt: stamp}
 		default:
 			ix.Reindex = nil
 		}

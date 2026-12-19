@@ -292,6 +292,26 @@ func TestAWriteAfterAModelChangeKeepsOldKeywordsAvailable(t *testing.T) {
 	}
 }
 
+func TestAFailedEmbeddingRepairDoesNotFailALaterRebuild(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "old", "Camping", "tent")
+	h.embedder.setModel(qwenEmbeddingModel)
+	var failing atomic.Bool
+	h.bucketProxy(t, &failing, http.MethodPut)
+	failing.Store(true)
+	if ids, rebuild := h.query(t, "tent"); rebuild || !slices.Equal(ids, []string{"old"}) {
+		t.Fatalf("keyword search before repair = %v (rebuild %v)", ids, rebuild)
+	}
+	if status := h.rebuildEnded(t); status.State != jobs.Failed || !errors.Is(status.Err, errIndexNotStored) {
+		t.Fatalf("embedding repair = %+v, want a failed publication", status)
+	}
+	failing.Store(false)
+	h.loseIndex(t)
+	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.TotalIndexed != 1 {
+		t.Fatalf("rebuild after losing the index = %+v, want the chat restored", status)
+	}
+}
+
 func TestAChatIndexedOverAnUnreadableIndexReportsARebuildUntilOneRuns(t *testing.T) {
 	h := newSearchHarness(t)
 	h.push(t, "chat_duck", "Pond", "a duck swam by")
@@ -388,6 +408,30 @@ func TestARebuildResumesFromItsCheckpoint(t *testing.T) {
 	}
 	if ix := h.index(t); ix.Incomplete || ix.Reindex != nil || len(ix.Chats) != chats {
 		t.Fatalf("the index after the resumed rebuild: incomplete=%v checkpoint=%+v chats=%d", ix.Incomplete, ix.Reindex, len(ix.Chats))
+	}
+}
+
+func TestARebuildKeepsExistingMatchesAndFinishesAcrossWrites(t *testing.T) {
+	h := newSearchHarness(t)
+	const chats = rebuildPage + 1
+	for i := range chats {
+		h.push(t, fmt.Sprintf("chat_%02d", i), "Camping", "tent")
+	}
+	c := h.caller(t).detached(h.key)
+	defer c.zero()
+	page, err := h.service.rebuildPage(t.Context(), c, "", time.Now().UTC(), h.sourceRevision(), false, true)
+	if err != nil || page.done {
+		t.Fatalf("first page = %+v (%v), want a checkpoint", page, err)
+	}
+	if ids, rebuild := h.query(t, "tent"); !rebuild || len(ids) != chats {
+		t.Errorf("search between pages found %d chats (rebuild %v), want all %d", len(ids), rebuild, chats)
+	}
+	h.push(t, "new", "Trip", "train tickets")
+	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.Partial || status.Report.TotalIndexed != chats+1 {
+		t.Fatalf("rebuild after a concurrent write = %+v, want complete including the new chat", status)
+	}
+	if ids, rebuild := h.query(t, "tickets"); rebuild || len(ids) == 0 || ids[0] != "new" {
+		t.Fatalf("search after rebuild = %v (rebuild %v), want the new chat first", ids, rebuild)
 	}
 }
 
