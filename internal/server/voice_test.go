@@ -814,8 +814,13 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 	with, _, _, _ := voiceHarness(t, nil)
 	for h, offered := range map[*harness]bool{without: false, with: true} {
 		var session struct{ Features map[string]bool }
-		if w := postRoute(h, "/v1/session", api.Object{}, "alice"); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered {
-			t.Fatalf("voice offered: %v, want %v", session.Features["voice"], offered)
+		if w := postRoute(h, "/v1/session", api.Object{}, "alice"); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered || session.Features["voiceStored"] != offered {
+			t.Fatalf("voice offered: %v, in stored chats: %v, want %v", session.Features["voice"], session.Features["voiceStored"], offered)
+		}
+		// A signed-out caller keeps its chats on the device.
+		session.Features = nil
+		if w := postRoute(h, "/v1/session", api.Object{}, ""); json.Unmarshal(w.Body.Bytes(), &session) != nil || session.Features["voice"] != offered || session.Features["voiceStored"] {
+			t.Fatalf("to a signed-out caller, voice offered: %v, in stored chats: %v", session.Features["voice"], session.Features["voiceStored"])
 		}
 	}
 	// The chat a session starts from is held to what a device chat may be.
