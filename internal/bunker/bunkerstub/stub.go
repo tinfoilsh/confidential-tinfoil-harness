@@ -311,17 +311,25 @@ func (s *Stub) Connect(ctx context.Context, caller bunker.Caller, keys *bunker.K
 }
 
 func (s *Stub) Exists(ctx context.Context, caller bunker.Caller) (bool, error) {
+	_, exists, err := s.StoredKeys(ctx, caller)
+	return exists, err
+}
+
+func (s *Stub) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	account := caller.AccountID()
 	s.record(Call{Op: "Exists", Account: account})
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if s.condition == Unavailable {
-		return false, bunker.ErrUnavailable
+		return nil, false, bunker.ErrUnavailable
 	}
-	return s.bunkers[account] != nil, nil
+	if b := s.bunkers[account]; b != nil {
+		return slices.Clone(b.sealed), true, nil
+	}
+	return nil, false, nil
 }
 
 func (s *Stub) Renew(ctx context.Context, caller bunker.Caller) error {

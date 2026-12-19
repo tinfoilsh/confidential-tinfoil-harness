@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -90,6 +91,9 @@ func TestTheBunkerFeatureIsOfferedOnlyToSignedInCallersOfAnOfferingHarness(t *te
 		if w.Code != http.StatusOK {
 			t.Fatalf("session: HTTP %d %s", w.Code, w.Body.String())
 		}
+		if session.Features["bunkerManagedKeys"] != session.Features["bunker"] {
+			t.Fatal("the Bunker and its managed keys were offered to different callers")
+		}
 		return session.Features["bunker"]
 	}
 	off, _, _ := testChatHarness(t, nil)
@@ -103,6 +107,167 @@ func TestTheBunkerFeatureIsOfferedOnlyToSignedInCallersOfAnOfferingHarness(t *te
 	}
 	if got := feature(on, ""); got != false {
 		t.Errorf("a signed-out caller was announced bunker %v", got)
+	}
+}
+
+type simultaneousBunkerStarts struct {
+	*bunkerstub.Stub
+	read sync.WaitGroup
+}
+
+func (s *simultaneousBunkerStarts) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
+	kept, exists, err := s.Stub.StoredKeys(ctx, caller)
+	if !exists {
+		s.read.Done()
+		s.read.Wait()
+	}
+	return kept, exists, err
+}
+
+func TestManagedBunkerConcurrentFirstCallsShareOneWorkspace(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	stub := &simultaneousBunkerStarts{Stub: useBunker(h)}
+	p := &auth.Principal{ID: "alice"}
+	caller := bunker.Caller{Account: controlplane.Caller{UserID: p.ID}}
+	const callers = 2
+	stub.read.Add(callers)
+	var runs sync.WaitGroup
+	for range callers {
+		runs.Go(func() {
+			session, err := h.store.ConnectBunker(t.Context(), p, key, stub, caller, true)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer session.Close()
+			if err := session.CreateChat(t.Context(), domain.RowID()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	runs.Wait()
+	if stub.Starts("alice") != 1 || len(stub.Chats("alice")) != callers || len(stub.CallsOf("Connect")) != callers+1 {
+		t.Fatalf("the losing call did not retry with the winning keys: %v", opsOf(stub.Stub))
+	}
+}
+
+func TestManagedBunkerKeysFollowTheAccountAcrossRuns(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	turn := func() api.Object {
+		in := sendInput(key)
+		in["bunker"] = true
+		return in
+	}
+	in := turn()
+	finishedRun(t, h, "/v1/threads/turn", in)
+	if len(stub.Calls()) != 0 {
+		t.Fatal("a reply without a tool call reached the Bunker")
+	}
+	id := api.Str(in["threadId"])
+	for _, call := range []string{"first", "resumed"} {
+		model.next(remoteBashCall(0, call, "ls", "Listing files"))
+		next := turn()
+		next["threadId"] = id
+		finishedRun(t, h, "/v1/threads/turn", next)
+		if result := readBy(t, model, call); result.ExitCode == nil || *result.ExitCode != 0 {
+			t.Fatalf("command %s: %+v", call, result)
+		}
+		stub.Lapse("alice")
+	}
+	sealed := stub.Sealed("alice")
+	if len(sealed) == 0 || stub.Starts("alice") != 2 || len(stub.Chats("alice")) != 1 {
+		t.Fatal("the second run did not reopen the account's workspace")
+	}
+	rows.cp.ChatBunkers.Mu.Lock()
+	rows.cp.ChatBunkers.Bunkers["alice"] = &cpstub.ChatBunker{SealedKeys: sealed}
+	rows.cp.ChatBunkers.Mu.Unlock()
+	w := postRoute(h, "/v1/bunker/keys/current", api.Object{"key": keyBase64(key)}, "alice")
+	if w.Code != http.StatusUnprocessableEntity || refusalOf(w).Code != "RECORD_UNSUPPORTED" || bytes.Contains(w.Body.Bytes(), []byte(`"workspace"`)) {
+		t.Fatal("the client key route did not refuse a harness-generated pair")
+	}
+
+	remove := api.Object{"id": id, "key": keyBase64(key), "bunker": true}
+	stub.Set(bunkerstub.Unavailable)
+	w = postRoute(h, "/v1/threads/delete", remove, "alice")
+	if refusalOf(w).Code != "BUNKER_UNAVAILABLE" || len(stub.Chats("alice")) != 1 || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 1 {
+		t.Fatal("a failed cleanup did not preserve the chat and its directory")
+	}
+	stub.Set(bunkerstub.Ready)
+	w = postRoute(h, "/v1/threads/delete", remove, "alice")
+	if w.Code != http.StatusOK || len(stub.Chats("alice")) != 0 || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 0 {
+		t.Fatal("the managed delete did not remove both the directory and the chat")
+	}
+}
+
+func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
+	model, release := heldModel()
+	h, rows, key := testChatHarness(t, model)
+	t.Cleanup(release)
+	useControlplaneBunker(t, h)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	in := sendInput(key)
+	in["bunker"] = true
+	id := api.Str(in["threadId"])
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	for route, body := range map[string]api.Object{
+		"/v1/threads/delete":     {"id": id, "key": keyBase64(key), "bunker": true},
+		"/v1/threads/delete-all": {"key": keyBase64(key), "bunker": true},
+	} {
+		w := postRoute(h, route, body, "alice")
+		if w.Code != http.StatusConflict || refusalOf(w).Code != "RUN_IN_FLIGHT" || len(storedIDs(rows, p, "chat")) != 1 {
+			t.Fatalf("%s while a turn could create a directory: HTTP %d %s", route, w.Code, w.Body.String())
+		}
+	}
+	release()
+	<-run.Finished
+
+	var refused atomic.Bool
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path != controlplane.ChatBunkerPath+"/status" {
+			return
+		}
+		next := sendInput(key)
+		next["threadId"], next["bunker"] = id, true
+		_, err := h.engine.AcceptTurn(r.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](next))
+		refused.Store(err != nil && api.AsError(err).Code == "THREAD_NOT_FOUND")
+	}
+	rows.cp.Mu.Unlock()
+	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
+	if w.Code != http.StatusOK || !refused.Load() || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatal("a new turn could start during Bunker cleanup or the deletion did not finish")
+	}
+}
+
+func TestManagedBunkerAdoptsClientKeysAndNeverCreatesOnDelete(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	removeAll := func(key auth.ContentKey) *httptest.ResponseRecorder {
+		return postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
+	}
+	storedThread(rows, "alice", chatIDs(1)[0])
+	if w := removeAll(key); w.Code != http.StatusOK || stub.Starts("alice") != 0 || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 0 {
+		t.Fatal("deletion without a Bunker did not just delete the chat")
+	}
+	keys := testBunkerKeys(15)
+	if w := postRoute(h, "/v1/bunker/ensure", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("ensure: HTTP %d", w.Code)
+	}
+	in := sendInput(key)
+	in["bunker"] = true
+	model.next(remoteBashCall(0, "list", "ls", "Listing files"))
+	finishedRun(t, h, "/v1/threads/turn", in)
+	if stub.OwnerKey("alice") != keys.OwnerPublicKey() || len(stub.Chats("alice")) != 1 || readBy(t, model, "list").ExitCode == nil {
+		t.Fatal("the harness did not reuse the client-created Bunker")
+	}
+	if w := removeAll(randomKey()); refusalOf(w).Code != "KEY_MISMATCH" || len(stub.Chats("alice")) != 1 {
+		t.Fatal("the wrong content key did not prevent cleanup")
+	}
+	if w := removeAll(key); w.Code != http.StatusOK || len(stub.Chats("alice")) != 0 {
+		t.Fatal("delete all did not clean up the client-created Bunker")
 	}
 }
 

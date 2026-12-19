@@ -101,7 +101,7 @@ func (eng *Engine) removeQueued(r *Run) bool {
 func (eng *Engine) StopThread(p *auth.Principal, id string) {
 	eng.Live.mu.Lock()
 	defer eng.Live.mu.Unlock()
-	if s := eng.Live.threads[liveKey(p, id)]; s != nil {
+	if s := eng.Live.threads[liveKey(p, id)]; s != nil && !s.deleted {
 		eng.stop(s)
 	}
 }

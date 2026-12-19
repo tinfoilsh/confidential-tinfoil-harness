@@ -186,18 +186,23 @@ func (r *Remote) Renew(ctx context.Context, caller Caller) error {
 }
 
 func (r *Remote) Exists(ctx context.Context, caller Caller) (bool, error) {
+	_, exists, err := r.StoredKeys(ctx, caller)
+	return exists, err
+}
+
+func (r *Remote) StoredKeys(ctx context.Context, caller Caller) ([]byte, bool, error) {
 	// An account without chat access may still have a Bunker, and its
 	// deletes must find it, so the status goes without a token the caller
 	// does not hold.
 	token, _ := chatToken(ctx, caller)
-	_, err := r.cfg.Controlplane.ChatBunkerStatus(ctx, caller.Account, token)
+	b, err := r.cfg.Controlplane.ChatBunkerStatus(ctx, caller.Account, token)
 	if refused := (*controlplane.Error)(nil); errors.As(err, &refused) && refused.StatusCode == http.StatusNotFound {
-		return false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return false, controlplaneError(err)
+		return nil, false, controlplaneError(err)
 	}
-	return true, nil
+	return b.SealedKeys, true, nil
 }
 
 // Connect returns a session on the caller's Bunker over a new connection:

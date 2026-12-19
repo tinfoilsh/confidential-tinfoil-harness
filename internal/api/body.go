@@ -177,6 +177,7 @@ func (in *KeyRequest) ClearKey() {
 // offers none reads past them as any member it does not know, and the
 // route clears this copy once it has read it.
 type BunkerKeysRequest struct {
+	Bunker     bool            `json:"bunker,omitempty"`
 	BunkerKeys json.RawMessage `json:"bunkerKeys,omitempty"`
 }
 
@@ -185,6 +186,9 @@ type BunkerKeysRequest struct {
 func (in *BunkerKeysRequest) Wire() (*BunkerKeys, error) {
 	if len(in.BunkerKeys) == 0 || string(in.BunkerKeys) == "null" {
 		return nil, nil
+	}
+	if in.Bunker {
+		return nil, Err(400, "BAD_REQUEST", "Send either bunker or bunkerKeys")
 	}
 	keys := new(BunkerKeys)
 	if err := json.Unmarshal(in.BunkerKeys, keys); err != nil {

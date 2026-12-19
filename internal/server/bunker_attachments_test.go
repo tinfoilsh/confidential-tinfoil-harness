@@ -229,6 +229,10 @@ func TestABunkerRunShowsEachFileAlikeOnEveryTurn(t *testing.T) {
 // clock decides, as a request's JSON writes them: its angle brackets escaped.
 var sentReminders = regexp.MustCompile(`(<|\\u003c)system-reminder(>|\\u003e)Sent: [^<\\]*(<|\\u003c)/system-reminder(>|\\u003e)(\\n)*`)
 
+// The closing reminder's clock can cross a minute between runs. Keep the
+// time zone and context usage in the comparison.
+var promptClock = regexp.MustCompile(`(system-reminder(?:>|\\u003e)Current time: )[^<"\\]+( UTC \(UTC\)\\nContext used:)`)
+
 // The harness ships before any client sends Bunker keys, so a run that
 // reaches no Bunker, whether the harness offers Bunkers or not, sends the
 // model exactly what it did before Bunkers: the same prompt and tools, byte
@@ -254,11 +258,15 @@ func TestARunWithoutABunkerSendsTheModelWhatItDidBefore(t *testing.T) {
 		}
 		var sent []string
 		for _, body := range bodies() {
-			sent = append(sent, sentReminders.ReplaceAllString(string(body), ""))
+			prompt := sentReminders.ReplaceAllString(string(body), "")
+			sent = append(sent, promptClock.ReplaceAllString(prompt, "${1}<time>${2}"))
 		}
 		return sent
 	}
 	before := requests(false, false)
+	if !strings.Contains(strings.Join(before, ""), "Current time: <time> UTC (UTC)") {
+		t.Fatal("the closing reminder's clock was not normalized")
+	}
 	if strings.Contains(strings.Join(before, ""), "Sent: ") {
 		t.Fatalf("a reminder of when a question was sent is still compared: %q", before)
 	}

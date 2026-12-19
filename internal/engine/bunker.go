@@ -92,7 +92,7 @@ func (eng *Engine) turnBunkerKeys(p *auth.Principal, in *TurnRequest) (*bunker.K
 // to, and run through, exactly the runs it is set for.
 func (eng *Engine) bunkerFor(r *Run, p *auth.Principal, t *domain.Thread, turn *TurnRequest) *runBunker {
 	s := r.Thread
-	if eng.Bunker == nil || p.Anonymous || s.local || s.keyless || r.bunkerKeys.IsZero() {
+	if eng.Bunker == nil || p.Anonymous || s.local || s.keyless || (!r.input.Bunker && r.bunkerKeys.IsZero()) {
 		return nil
 	}
 	if turn.Kind == "ask" || turn.Kind == "compact" || r.input.Kind == "retryToolCall" || researches(t, turn.Kind) {
@@ -137,11 +137,17 @@ func (b *runBunker) use(ctx context.Context, do func(bunker.Session) error) erro
 
 // connect opens the run's session, which renews the lease; b.mu is held.
 func (b *runBunker) connect(ctx context.Context) error {
-	sealed, err := b.store.SealBunkerKeys(b.principal, *b.key, b.keys)
-	if err != nil {
-		return err
+	var session bunker.Session
+	var err error
+	if b.keys == nil {
+		session, err = b.store.ConnectBunker(ctx, b.principal, *b.key, b.client, b.caller, true)
+	} else {
+		sealed, sealErr := b.store.SealBunkerKeys(b.principal, *b.key, b.keys)
+		if sealErr != nil {
+			return sealErr
+		}
+		session, err = b.client.Connect(ctx, b.caller, b.keys, sealed)
 	}
-	session, err := b.client.Connect(ctx, b.caller, b.keys, sealed)
 	if err != nil {
 		return err
 	}
