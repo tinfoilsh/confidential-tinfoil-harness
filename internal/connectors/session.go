@@ -177,7 +177,7 @@ func (s *Session) Call(ctx context.Context, name string, arguments map[string]an
 	}
 	result, err := s.mcp.CallTool(ctx, params)
 	if err != nil {
-		if errors.Is(err, ErrSignedOut) || ctx.Err() != nil {
+		if errors.Is(err, ErrSignedOut) {
 			return "", err
 		}
 		// The SDK also wraps transport failures as JSON-RPC errors. Only
