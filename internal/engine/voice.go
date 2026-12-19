@@ -84,6 +84,9 @@ var (
 	errVoiceOff     = api.Err(404, "VOICE_UNAVAILABLE", "This harness has no voice harness beside it")
 	errVoiceSession = api.Err(401, "UNAUTHENTICATED", "The voice ticket is unknown or its session is over")
 	errVoiceUnnamed = api.Err(401, "UNAUTHENTICATED", "The connection names no voice session that is open")
+	// errVoiceEnded answers a client that asks about a session that is over.
+	// Its caller is signed in, and is not asked to sign in again.
+	errVoiceEnded   = api.Err(404, "VOICE_SESSION_ENDED", "The voice session is over, or its ticket is unknown")
 	errVoiceCrowded = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "The voice session has too many connections open", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
 	errVoiceBusy    = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "Too many voice sessions are open", Action: api.ActionRetry, RetryAfter: voiceRetryAfter}
 	errVoiceUpgrade = api.Err(400, "BAD_REQUEST", "A voice session is a WebSocket that offers "+VoiceProtocol)
@@ -727,7 +730,7 @@ func (eng *Engine) HandleVoiceRuns(w http.ResponseWriter, r *http.Request) {
 		v.mu.Unlock()
 		switch {
 		case started == nil:
-			api.Respond(w, nil, errVoiceSession)
+			api.Respond(w, nil, errVoiceEnded)
 			return
 		case reply != nil && reply.Log.ID != in.After:
 			api.Respond(w, voiceRunView{RunID: &reply.Log.ID}, nil)

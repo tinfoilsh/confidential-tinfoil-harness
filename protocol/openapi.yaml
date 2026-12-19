@@ -1874,7 +1874,9 @@ paths:
         follows the run with /v1/threads/follow, under the session's threadId
         and instance, to show what the reply does besides being spoken: what
         it searches and reads, its sources, and how it ends. A reply the voice
-        harness dropped, because the caller spoke on, ends cancelled.
+        harness dropped, because the caller spoke on, ends cancelled. Once the
+        session is over the answer is the error VOICE_SESSION_ENDED, and the
+        client asks no more.
       requestBody:
         required: true
         content:
@@ -2464,6 +2466,7 @@ components:
             - TOOL_UNAVAILABLE
             - UNAUTHENTICATED
             - UPSTREAM_REFUSED
+            - VOICE_SESSION_ENDED
             - VOICE_UNAVAILABLE
         - {type: string}
 

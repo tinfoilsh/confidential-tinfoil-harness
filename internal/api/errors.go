@@ -96,6 +96,7 @@ var Actions = map[string]string{
 	"TOOL_UNAVAILABLE":         ActionRetry,
 	"UNAUTHENTICATED":          ActionReauthenticate,
 	"UPSTREAM_REFUSED":         ActionRetry,
+	"VOICE_SESSION_ENDED":      ActionStop,
 	"VOICE_UNAVAILABLE":        ActionStop,
 }
 
