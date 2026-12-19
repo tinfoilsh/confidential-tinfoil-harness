@@ -529,6 +529,22 @@ func (ix *Index) Compatible(model string) bool {
 	return ix.Model == model
 }
 
+// UseModel keeps keyword coverage and rebuild progress across a model
+// change. Even equal-length vectors from different models cannot be mixed.
+func (ix *Index) UseModel(model string) {
+	if ix.Compatible(model) {
+		return
+	}
+	ix.Model, ix.Dims = model, 0
+	for id, entry := range ix.Chats {
+		if len(entry.Vectors) != 0 {
+			entry.Vectors = nil
+			entry.EmbeddingPending = true
+			ix.Chats[id] = entry
+		}
+	}
+}
+
 // NeedsEmbeddingRepair reports whether any lexically indexed entry is
 // still waiting for semantic vectors.
 func (ix *Index) NeedsEmbeddingRepair() bool {

@@ -151,9 +151,10 @@ func (s *Service) read(ctx context.Context, owner, objectKey string, indexKey []
 		return readIndex{state: loadUnreadable}, nil
 	}
 	ix, err := searchindex.Decode(encoded)
-	if err != nil || !ix.Compatible(s.Embedder.Model()) {
+	if err != nil {
 		return readIndex{state: loadUnreadable}, nil
 	}
+	ix.UseModel(s.Embedder.Model())
 	s.cache.put(owner, key, ix, len(encoded))
 	return readIndex{ix: ix, state: loadOK}, nil
 }
@@ -299,8 +300,10 @@ func (s *Service) publication(ctx context.Context, c caller) (*controlplane.Sear
 
 // readableObject is the published object when it is sealed under the
 // caller's key and built with the current model.
+// A same-key object from another model is also readable for its postings:
+// read resets its vectors before sharing the decoded index.
 func (s *Service) readableObject(state *controlplane.SearchIndexState, c caller) string {
-	if state.ObjectKey != "" && (state.KeyID != c.kid || state.Model != s.Embedder.Model()) {
+	if state.KeyID != c.kid {
 		return ""
 	}
 	return state.ObjectKey
