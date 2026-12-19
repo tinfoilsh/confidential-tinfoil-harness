@@ -341,6 +341,13 @@ func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	if got := status(kept.Ticket); got != http.StatusUnauthorized {
 		t.Fatalf("a session the voice harness left was still traded for: HTTP %d", got)
 	}
+	// Its client is still signed in: it is told that the session is over,
+	// and not to sign in again.
+	w := postRoute(h, "/v1/voice/runs", api.Object{"ticket": kept.Ticket}, "alice")
+	var refused struct{ Error struct{ Code, Action string } }
+	if json.Unmarshal(w.Body.Bytes(), &refused); w.Code != http.StatusNotFound || refused.Error.Code != "VOICE_SESSION_ENDED" || refused.Error.Action != api.ActionStop {
+		t.Fatalf("the client of a session that is over was answered HTTP %d: %s", w.Code, w.Body.String())
+	}
 }
 
 func TestVoiceSessionNothingAsksForEndsWithItsReply(t *testing.T) {
@@ -430,7 +437,7 @@ func TestSpokenTurnIsADeviceChatsTurnOnWhatWasHeard(t *testing.T) {
 	if status != http.StatusOK || first == nil {
 		t.Fatalf("the reply's run: HTTP %d, %v", status, first)
 	}
-	if _, status := latestRun(h, session.Ticket, "", "bob"); status != http.StatusUnauthorized {
+	if _, status := latestRun(h, session.Ticket, "", "bob"); status != http.StatusNotFound {
 		t.Fatalf("another caller asked for the session's runs: HTTP %d", status)
 	}
 	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": spokenChat, "runId": *first}, "alice"))
