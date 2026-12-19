@@ -2525,6 +2525,7 @@ components:
         profileDefaults: {$ref: "#/components/schemas/Profile"}
         composer: {$ref: "#/components/schemas/Composer"}
         presets: {type: array, items: {$ref: "#/components/schemas/Preset"}}
+        voiceCatalog: {$ref: "#/components/schemas/VoiceCatalog"}
         features:
           description: Optional behaviors this harness offers. A client acts on a feature only when it is true here. compaction is true while a chat whose prompt would outgrow its model's window is compacted rather than refused. manualCompaction is true while a turn of kind compact compacts a chat on request. compactLatest is true while such a turn summarizes the chat's latest exchange too when it sends compactLatest. research is true while this caller may send a turn with options.research, which only a subscriber may. partialThread is true while a client may send a device chat from its latest compaction marker on, as ThreadInput describes. imageOriginals is true while an image upload may send a separate original file alongside its model copy. documentVersions is true while a project document upload that names a documentId replaces that document. artifacts is true while /v1/artifacts/list and /v1/artifacts/get list and open the artifacts of the account's chats. artifactVersions is true while artifacts live apart from the chats that drew them, so /v1/artifacts/thread follows a chat's artifacts to their latest versions, and /v1/artifacts/get opens one by artifactId. threadSort is true while /v1/threads/list lists the chats in the order its sort names. keepPinned is true while /v1/threads/delete-all keeps the favorites its keepPinned or keep names. alwaysNotify is true while the profile keeps alwaysNotifyEnabled, for a signed-in caller. promptCacheSecret is true while the profile keeps promptCacheSecret, for a signed-in caller. writtenAnswers is true while /v1/threads/messages/answer takes written, what the user wrote in answer to a question that asks for it. connectors is true while this caller may connect servers, whose tools a stored chat's replies call. bunker is true while this signed-in caller's turns of stored chats, and its deletes of them, may send bunkerKeys, which offer the replies the account's Bunker and remove the deleted chats' directories from it, as the bunker tag describes. voice is true while this harness has a voice harness beside it, which /v1/voice/session opens a spoken conversation with. voiceStored is true while this signed-in caller may open one in a chat the harness stores, by sending its content key.
           type: object
@@ -2629,6 +2630,34 @@ components:
         remaining: {type: integer}
 
     # --- Turns and runs -------------------------------------------------------
+
+    VoiceCatalog:
+      description: |
+        The speech model and ordered voice choices for a spoken conversation.
+        Send the model, selected voice id and speed in audio.output. Use the
+        defaults if a saved choice no longer applies to this model. Without
+        this catalog, omit audio.output and let the voice service choose.
+      type: object
+      required: [model, defaultVoice, defaultSpeed, minSpeed, maxSpeed, speedStep, voices]
+      properties:
+        model: {type: string, minLength: 1}
+        defaultVoice: {type: string, minLength: 1}
+        defaultSpeed: {type: number, exclusiveMinimum: 0}
+        minSpeed: {type: number, exclusiveMinimum: 0}
+        maxSpeed: {type: number, exclusiveMinimum: 0}
+        speedStep: {type: number, exclusiveMinimum: 0}
+        voices:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [id, name, language]
+            properties:
+              id: {type: string, minLength: 1, description: Unique within this model.}
+              name: {type: string, minLength: 1}
+              language: {type: string, minLength: 1}
+              style: {type: string}
+              gender: {type: string}
 
     VoiceSession:
       description: A voice session, until the voice harness has left it.
