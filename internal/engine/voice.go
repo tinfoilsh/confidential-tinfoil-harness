@@ -47,6 +47,10 @@ const (
 	// harness last traded the ticket or asked for a reply.
 	voiceTicketTTL = time.Minute
 	voiceLease     = 10 * time.Minute
+	// voiceLeave is how long a session lasts once its client has no
+	// connection to it any more: time for a client that lost its connection
+	// to open another.
+	voiceLeave = 15 * time.Second
 	// voiceCredentialLife is how long what a ticket was traded for is good:
 	// under the time the router takes a signed usage context for.
 	voiceCredentialLife = 5 * time.Minute
@@ -104,11 +108,11 @@ type Voice struct {
 	URL *url.URL
 	// UsageSecret signs the usage a session's audio reports.
 	UsageSecret string
-	// TicketTTL, Lease and RunWait are voiceTicketTTL, voiceLease and
-	// voiceRunWait, and Sessions is maxVoiceSessions, unless a test lowers
-	// them.
-	TicketTTL, Lease, RunWait time.Duration
-	Sessions                  int
+	// TicketTTL, Lease, Leave and RunWait are voiceTicketTTL, voiceLease,
+	// voiceLeave and voiceRunWait, and Sessions is maxVoiceSessions, unless a
+	// test lowers them.
+	TicketTTL, Lease, Leave, RunWait time.Duration
+	Sessions                         int
 
 	mu sync.Mutex
 	// sessions holds the open sessions by the hash of their ticket, and named
@@ -126,19 +130,22 @@ func NewVoice(address, usageSecret string) (*Voice, error) {
 	if err != nil || at.Host == "" || at.Scheme != "http" && at.Scheme != "https" {
 		return nil, fmt.Errorf("VOICE_URL must be an http or https URL of a host: %q", address)
 	}
-	return &Voice{URL: at, UsageSecret: usageSecret, TicketTTL: voiceTicketTTL, Lease: voiceLease, RunWait: voiceRunWait, Sessions: maxVoiceSessions,
+	return &Voice{URL: at, UsageSecret: usageSecret, TicketTTL: voiceTicketTTL, Lease: voiceLease, Leave: voiceLeave, RunWait: voiceRunWait, Sessions: maxVoiceSessions,
 		sessions: map[[sha256.Size]byte]*voiceSession{}, named: map[string]*voiceSession{}}, nil
 }
 
 // voiceSession is one spoken conversation: who speaks, the access their
 // model calls are made with, the turn every reply is made from and the chat
 // the next one goes on from. It is held in memory from its request until the
-// voice harness has left it for the length of its lease.
+// voice harness has left it for the length of its lease, or its client has
+// left it for a moment.
 type voiceSession struct {
 	// id names the session where its client connects, and connections is how
-	// many of those are open.
+	// many of those are open. gone is when the session ends because its
+	// client, which was connected, no longer is; zero otherwise.
 	id          string
 	connections int
+	gone        time.Time
 	// taken is set once the voice harness has asked for the session.
 	taken bool
 	// owner is the caller's scope.
@@ -244,9 +251,19 @@ func (v *Voice) held(ticket string) *voiceSession {
 	if session == nil || !session.timer.Stop() {
 		return nil
 	}
-	session.timer.Reset(v.Lease)
+	session.timer.Reset(v.lasting(session))
 	session.taken = true
 	return session
+}
+
+// lasting is how long a session lasts from when the voice harness asks for
+// it: its lease, or what is left of the moment a session has once its client
+// is gone, which nothing the voice harness asks makes longer. v.mu is held.
+func (v *Voice) lasting(session *voiceSession) time.Duration {
+	if !session.gone.IsZero() {
+		return time.Until(session.gone)
+	}
+	return v.Lease
 }
 
 // VoiceSessions is how many voice sessions are open.
@@ -394,6 +411,16 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 		refusal = errVoiceCrowded
 	default:
 		session.connections++
+		// A client that comes back in time has its session as before it
+		// left: for its lease, or for as long as its ticket waits.
+		if !session.gone.IsZero() && session.timer.Stop() {
+			session.gone = time.Time{}
+			if session.taken {
+				session.timer.Reset(v.Lease)
+			} else {
+				session.timer.Reset(v.TicketTTL)
+			}
+		}
 		refusal = nil
 	}
 	v.mu.Unlock()
@@ -404,6 +431,13 @@ func (eng *Engine) HandleVoiceRealtime(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		v.mu.Lock()
 		session.connections--
+		// The conversation is over once its client is gone: its session ends
+		// unless the client comes back, and no longer counts among those its
+		// caller may have.
+		if session.connections == 0 && session.timer.Stop() {
+			session.gone = time.Now().Add(v.Leave)
+			session.timer.Reset(v.Leave)
+		}
 		v.mu.Unlock()
 	}()
 	relay := &httputil.ReverseProxy{
