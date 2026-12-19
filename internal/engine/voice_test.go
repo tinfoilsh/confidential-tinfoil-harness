@@ -98,6 +98,10 @@ func TestChatIsBroughtUpToWhatWasHeardBeforeASpokenTurn(t *testing.T) {
 		if got := said(chat); strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
 			t.Errorf("%s:\n got %q\nwant %q", tc.name, got, tc.want)
 		}
+		// A stored chat is saved again only when what was heard changes it.
+		if unchanged := strings.Join(tc.want, "\n") == strings.Join(whole, "\n"); heardAsWritten(tc.heard, tc.asked, written) != unchanged {
+			t.Errorf("%s: the chat is taken to be as written: %v", tc.name, !unchanged)
+		}
 	}
 	// What was heard takes the place of the reply's first words in what its
 	// client shows.
