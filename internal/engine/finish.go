@@ -92,6 +92,13 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 			committed = append(committed, reply)
 		}
 	}
+	if r.input.spoken {
+		for i := range messages {
+			if messages[i].Role == "assistant" {
+				r.written += messages[i].Content
+			}
+		}
+	}
 	compacted := r.compacted
 	// unreplaced is why a widget retry's call could not be replaced, which
 	// fails the run without undoing the rest of what it commits.

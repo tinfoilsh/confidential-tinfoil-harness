@@ -487,21 +487,12 @@ func (s *voiceSession) spokenTurn(in *voiceReplyRequest, before *Run) (*TurnRequ
 	}
 	written := ""
 	if before != nil {
-		written = writtenBy(before)
+		written = before.written
 	}
 	asHeard(&thread, said[:last], s.asked, s.turnID, written)
 	device := domain.DeviceThread(&thread)
 	turn.Thread = api.Raw(device)
 	return &turn, last, nil
-}
-
-// writtenBy is the text a run that ended wrote for its reply, as a voice
-// session's reply stream sends it.
-func writtenBy(run *Run) string {
-	checkpoint, frames, _, _, _, done := run.Log.Frames.Read(0)
-	defer done()
-	text, _, _ := unsent(checkpoint, frames, 0)
-	return text
 }
 
 // asHeard brings a chat up to the conversation that came before the caller's
