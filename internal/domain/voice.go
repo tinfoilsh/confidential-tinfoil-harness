@@ -1,7 +1,9 @@
 package domain
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"sync"
 )
 
@@ -24,9 +26,18 @@ const voiceToolSchema = `{
     "pace":{"type":"string","enum":["slower","faster","usual"],"description":"A step slower or faster than now, or back to the usual pace."},
     "voice":{"type":"string","enum":["male","female"]}
   },
-  "minProperties":1,
   "additionalProperties":false
 }`
+
+// checkVoiceCall holds a call of the voice tool to asking for something:
+// its schema alone lets through one that names neither a pace nor a voice.
+func checkVoiceCall(args string) error {
+	var call struct{ Pace, Voice string }
+	if json.Unmarshal([]byte(cmp.Or(args, "{}")), &call) != nil || call.Pace == "" && call.Voice == "" {
+		return errors.New("give a pace, a voice, or both")
+	}
+	return nil
+}
 
 // VoiceWidget is the voice tool as a widget: a call its caller carries out,
 // whose arguments are held to its schema before the caller is sent them.

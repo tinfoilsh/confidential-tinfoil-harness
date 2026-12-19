@@ -522,14 +522,28 @@ func TestSpokenTurnOffersItsModelTheVoiceWhereItsClientChangesIt(t *testing.T) {
 		t.Fatalf("the run left the chat as %s", left)
 	}
 
-	// A call the tool's schema refuses is not passed on as one to carry out.
-	arguments = `{"pace":"twice as fast"}`
-	answers = answers[:0]
-	if _, _, w := spokenReply(h, session.Ticket, heard("Please speak more slowly, as a woman.", "I will slow down.", "And twice as fast.")); w.Code != http.StatusOK {
-		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
-	}
-	if len(answers) == 0 || answers[len(answers)-1] == domain.VoiceToolDone || !strings.Contains(answers[len(answers)-1], domain.VoiceTool) {
-		t.Fatalf("the model read %q of a call its schema refuses", answers)
+	// A call that asks for no voice the tool knows is not one to carry out:
+	// the model reads why, and the run tells the client that it was refused.
+	said := []string{"Please speak more slowly, as a woman.", "I will slow down."}
+	for _, refused := range []string{`{"pace":"twice as fast"}`, `{"unsupported":true}`} {
+		arguments, answers = refused, answers[:0]
+		said = append(said, "And now otherwise.")
+		if _, _, w := spokenReply(h, session.Ticket, heard(said...)); w.Code != http.StatusOK {
+			t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+		}
+		said = append(said, "I will slow down.")
+		if len(answers) == 0 || answers[len(answers)-1] == domain.VoiceToolDone || !strings.Contains(answers[len(answers)-1], domain.VoiceTool) {
+			t.Fatalf("the model read %q of the call %s", answers, refused)
+		}
+		next, _ := latestRun(h, session.Ticket, *run, "alice")
+		if next == nil {
+			t.Fatalf("the reply with the call %s has no run", refused)
+		}
+		run = next
+		result := eventOfType(eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": spokenChat, "runId": *run}, "alice")), "TOOL_CALL_RESULT")
+		if result == nil || !strings.Contains(string(result.Content), `"status":"error"`) {
+			t.Fatalf("the run of the call %s tells its client %+v", refused, result)
+		}
 	}
 
 	// A session whose client does not change the voice offers its model no
