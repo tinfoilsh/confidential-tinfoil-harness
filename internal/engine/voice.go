@@ -224,14 +224,14 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	session.over = true
 	close(session.started)
 	v.mu.Unlock()
-	// A reply that starts now is refused its chat.
-	session.turns.Lock()
-	clear(session.key[:])
-	session.turns.Unlock()
 	eng.Metrics.EndVoiceSession(taken)
 	if reply != nil {
 		eng.stopRun(reply)
 	}
+	// A reply that would start now is refused its chat.
+	session.turns.Lock()
+	clear(session.key[:])
+	session.turns.Unlock()
 }
 
 // held returns the session a ticket names, and extends its lease: the voice
