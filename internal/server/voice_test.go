@@ -18,6 +18,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
@@ -586,6 +587,90 @@ func TestChatBegunBySpeakingIsTitledOnce(t *testing.T) {
 	second := chatLeftBy(t, h, session, &after, "caller: first question", "assistant: an answer", "caller: second question")
 	if second.Title != "Spoken title" || titles != written {
 		t.Fatalf("the next reply left the title %q after %d more summaries", second.Title, titles-written)
+	}
+}
+
+// storedWords is a stored chat as its client reads it: its messages, and
+// their words as "role:content".
+func storedWords(t *testing.T, h *harness, key auth.ContentKey, id string) ([]domain.Message, string) {
+	t.Helper()
+	w := postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": id}, "alice")
+	var window struct {
+		Messages []domain.Message `json:"messages"`
+	}
+	if json.Unmarshal(w.Body.Bytes(), &window); w.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+	}
+	said := []string{}
+	for _, m := range window.Messages {
+		words := m.Content
+		for _, block := range m.Timeline {
+			if m.Content == "" && block.Type == "content" {
+				words += block.Content
+			}
+		}
+		said = append(said, m.Role+":"+words)
+	}
+	return window.Messages, strings.Join(said, "|")
+}
+
+func TestSpokenTurnOfAStoredChatIsSavedAsItWasHeard(t *testing.T) {
+	h, rows, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	key, chat := rows.key, domain.RowID()
+	options := api.Object{"model": "kimi-k3", "webSearch": false}
+	// A signed-out caller has no stored chat, and a stored chat is not sent.
+	if w := postRoute(h, "/v1/voice/session", api.Object{"key": keyBase64(key), "threadId": chat, "options": options}, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("a signed-out caller opened a session in a stored chat: HTTP %d", w.Code)
+	}
+	if w := postRoute(h, "/v1/voice/session", api.Object{"key": keyBase64(key), "threadId": chat, "thread": priorThread(), "options": options}, "alice"); w.Code != http.StatusBadRequest {
+		t.Fatalf("a session of a stored chat was sent a chat: HTTP %d", w.Code)
+	}
+	session := openVoice(t, h, api.Object{"key": keyBase64(key), "threadId": chat, "options": options}, "alice")
+	reply := func(lines ...string) {
+		t.Helper()
+		if text, _, w := spokenReply(h, session.Ticket, talk(lines...)); w.Code != http.StatusOK || text != "an answer" {
+			t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+		}
+	}
+
+	// The reply is a turn of the stored chat.
+	reply("caller: first question")
+	first, words := storedWords(t, h, key, chat)
+	if words != "user:first question|assistant:an answer" {
+		t.Fatalf("the stored chat is %q", words)
+	}
+	if run, _ := latestRun(h, session.Ticket, "", "alice"); run == nil {
+		t.Fatal("the reply has no run for its client to follow")
+	}
+
+	// A reply heard whole is left as it was stored, and nothing is saved
+	// before the next turn.
+	var saves atomic.Int32
+	rows.refuse = func(row *domain.StoredRow) error {
+		if row.ID == chat {
+			saves.Add(1)
+		}
+		return nil
+	}
+	reply("caller: first question", "assistant: an answer", "caller: second question")
+	whole := saves.Swap(0)
+	second, words := storedWords(t, h, key, chat)
+	if string(api.Raw(second[:2])) != string(api.Raw(first)) || words != "user:first question|assistant:an answer|user:second question|assistant:an answer" {
+		t.Fatalf("after a reply heard whole the stored chat is %q", words)
+	}
+
+	// A reply that was cut short is saved as it was heard, under its id,
+	// before the next turn reads the chat.
+	reply("caller: first question", "assistant: an answer", "caller: second question", "assistant: an...", "caller: third question")
+	cut := saves.Load()
+	third, words := storedWords(t, h, key, chat)
+	if third[3].ID != second[3].ID || words != "user:first question|assistant:an answer|user:second question|assistant:an...|user:third question|assistant:an answer" {
+		t.Fatalf("after a reply cut short the stored chat is %q", words)
+	}
+	if cut != whole+1 {
+		t.Fatalf("a turn after a reply cut short saved the chat %d times, one after a reply heard whole %d times", cut, whole)
 	}
 }
 
