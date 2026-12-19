@@ -148,9 +148,11 @@ type voiceSession struct {
 	// timer ends the session when its time is over.
 	timer *time.Timer
 	// reply is the run of the latest reply, and started is closed when a
-	// reply's run starts, and made anew.
+	// reply's run starts, and made anew. over is set once the session
+	// ended, which closes started for the last time.
 	reply   *Run
 	started chan struct{}
+	over    bool
 	// turns has the session's replies start one after the other: each goes
 	// on from the chat as the one before it left it, which the fields below
 	// hold.
@@ -202,6 +204,9 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	delete(v.sessions, key)
 	delete(v.named, session.id)
 	reply, taken := session.reply, session.taken
+	// Whoever waits for the session's next reply learns that none comes.
+	session.over = true
+	close(session.started)
 	v.mu.Unlock()
 	eng.Metrics.EndVoiceSession(taken)
 	if reply != nil {
@@ -566,20 +571,8 @@ func replyAsHeard(t *domain.Thread, at int, heard, written string) {
 		appendHeard(t, []spokenMessage{{Role: "assistant", Content: &heard}})
 		return
 	}
-	m := &t.Messages[reply]
-	said := domain.Block{ID: uuid.NewString(), Type: "content", Content: heard}
-	var kept []domain.Block
-	named := false
-	for _, block := range m.Timeline {
-		switch {
-		case block.Type != "content":
-			kept = append(kept, block)
-		case !named:
-			// What was heard is shown where the reply's first words were.
-			said.ID, named = block.ID, true
-		}
-	}
-	m.Content, m.Timeline, m.Annotations = heard, append(kept, said), nil
+	domain.ReplaceReplyText(&t.Messages[reply], heard)
+	t.Messages[reply].Annotations = nil
 }
 
 // HandleVoiceReply writes the reply the voice harness asks for, as a chat
@@ -667,8 +660,16 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 		run.Log.Frames.Detach()
 		return nil, errVoiceRunning
 	}
-	session.asked, session.turnID = asked, turn.ClientRequestID
 	eng.Voice.mu.Lock()
+	if session.over {
+		eng.Voice.mu.Unlock()
+		// The session ended as the run started, and nothing else would stop
+		// the run.
+		eng.stopRun(run)
+		run.Log.Frames.Detach()
+		return nil, errVoiceSession
+	}
+	session.asked, session.turnID = asked, turn.ClientRequestID
 	session.reply = run
 	close(session.started)
 	session.started = make(chan struct{})

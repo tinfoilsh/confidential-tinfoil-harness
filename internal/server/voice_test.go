@@ -344,6 +344,17 @@ func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	}
 }
 
+func TestClientWaitingForAReplyLearnsAtOnceThatItsSessionEnded(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, nil)
+	h.engine.Voice.TicketTTL, h.engine.Voice.RunWait = 50*time.Millisecond, voiceWait
+	session := openVoice(t, h, api.Object{}, "alice")
+	began := time.Now()
+	// Nobody takes the ticket up, so the session ends while its client waits.
+	if run, status := latestRun(h, session.Ticket, "", "alice"); run != nil || status == http.StatusOK || time.Since(began) >= voiceWait {
+		t.Fatalf("a client waiting for the reply of a session that ended was answered HTTP %d after %v", status, time.Since(began))
+	}
+}
+
 func TestVoiceSessionNothingAsksForEndsWithItsReply(t *testing.T) {
 	stopped := make(chan struct{}, 1)
 	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
