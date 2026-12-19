@@ -8,12 +8,87 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"code.dny.dev/ssrf"
+	tinfoilconfig "github.com/tinfoilsh/tinfoil-config"
+	"github.com/tinfoilsh/tinfoil-config/yamlconfig"
 )
+
+func TestMeasuredConnectorProxyIsPrivateToTheHarness(t *testing.T) {
+	const (
+		configPath   = "../../tinfoil-config.yml"
+		harness      = "harness"
+		proxyURL     = "CONNECTOR_PROXY_URL"
+		secretPrefix = "WIREGUARD_"
+		closed       = "closed"
+		open         = "open"
+	)
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := yamlconfig.Decode(data, tinfoilconfig.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	containers := make(map[string]tinfoilconfig.Container)
+	for _, container := range cfg.Containers {
+		containers[container.Name] = container
+	}
+	var address string
+	for _, setting := range containers[harness].Env {
+		if pair, ok := setting.(map[string]any); ok && pair[proxyURL] != nil {
+			address, _ = pair[proxyURL].(string)
+		}
+	}
+	client, err := NewThroughProxy("", "", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := client.http.direct.Transport.(bounded).inner.(*http.Transport)
+	proxy, err := transport.Proxy(httptest.NewRequest(http.MethodGet, "https://connector.test/mcp", nil))
+	if err != nil || proxy == nil {
+		t.Fatalf("missing proxy: %v", err)
+	}
+	sidecar, ok := containers[proxy.Hostname()]
+	if !ok || len(sidecar.Ports) != 0 {
+		t.Fatal("the configured proxy must be an unpublished sidecar")
+	}
+	var shared, outbound bool
+	for _, network := range sidecar.Networks {
+		if slices.Contains(containers[harness].Networks, network) {
+			if cfg.Networks[network].Egress != closed {
+				t.Fatal("the harness and proxy share an outbound network")
+			}
+			shared = true
+		} else if cfg.Networks[network].Egress == open {
+			outbound = true
+		}
+	}
+	if !shared || !outbound {
+		t.Fatal("the proxy needs a private connection to the harness and its own relay network")
+	}
+	for name, container := range containers {
+		if name == sidecar.Name {
+			continue
+		}
+		for _, secret := range container.Secrets {
+			if strings.HasPrefix(secret, secretPrefix) {
+				t.Fatalf("%s receives a relay secret", name)
+			}
+		}
+		for _, network := range container.Networks {
+			if name != harness && slices.Contains(sidecar.Networks, network) {
+				t.Fatalf("%s can reach the connector proxy", name)
+			}
+		}
+	}
+}
 
 func TestEveryRequestDialsPublicAddressesAlone(t *testing.T) {
 	c := New("https://chat.example.test/oauth/client-metadata.json", "https://chat.example.test/connectors/callback")
@@ -126,7 +201,10 @@ func TestProxiedRequestsLeaveThroughTheProxyAlone(t *testing.T) {
 }
 
 func TestAProxyIsAnHTTPHostAndPort(t *testing.T) {
-	for _, address := range []string{"egress:3128", "https://egress:3128", "http://egress", "http://:3128", "socks5://egress:1080", "http://egress:port"} {
+	for _, address := range []string{
+		"", "egress:3128", "https://egress:3128", "http://egress", "http://:3128", "socks5://egress:1080", "http://egress:port",
+		"http://egress:0", "http://egress:65536", "http://egress:3128/path", "http://user@egress:3128", "http://egress:3128?query",
+	} {
 		if _, err := NewThroughProxy("https://chat.example.test/oauth/client-metadata.json", "https://chat.example.test/connectors/callback", address); err == nil {
 			t.Errorf("%q was taken for a proxy", address)
 		}
