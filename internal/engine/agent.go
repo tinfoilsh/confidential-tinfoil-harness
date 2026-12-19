@@ -31,6 +31,11 @@ const (
 
 	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
 	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
+	// SpokenInstruction closes the prompt of a voice session's turn, and
+	// SpokenSourcesInstruction follows it when the turn may search the web,
+	// whose instructions ask for a link to each source.
+	SpokenInstruction        = "The user is talking with you by voice, and your reply is read aloud to them. Answer in plain spoken sentences, briefly unless they ask for more, without Markdown, lists, tables, code blocks, links or emoji, and write numbers, dates and symbols as they are said."
+	SpokenSourcesInstruction = "Write none of the link citations asked for above: where a fact comes from a source, say the source's name in words."
 	// ClearedResult is what the model reads in place of a tool result it
 	// already answered, once the run's exchange outgrows the window, and in
 	// place of a page an earlier reply observed.

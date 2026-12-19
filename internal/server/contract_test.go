@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -481,6 +483,10 @@ func (c *contract) problems(r *http.Request, sent []byte, answer *teeResponse) [
 		note("status %d is not in the protocol", status)
 		return problems
 	}
+	// What follows a switch of protocols is not this protocol's to describe.
+	if status == http.StatusSwitchingProtocols {
+		return problems
+	}
 	content := append(response, "content", responseType)
 	if c.at(content...) == nil {
 		note("a %d answer is %s, which the protocol does not declare", status, cmpString(responseType, "empty"))
@@ -612,6 +618,16 @@ func (t *teeResponse) Write(b []byte) (int, error) {
 }
 
 func (t *teeResponse) Unwrap() http.ResponseWriter { return t.ResponseWriter }
+
+// Hijack hands the connection to a route that switches protocols, which is
+// its answer from then on.
+func (t *teeResponse) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffered, err := http.NewResponseController(t.ResponseWriter).Hijack()
+	if err == nil && t.status == 0 {
+		t.status = http.StatusSwitchingProtocols
+	}
+	return conn, buffered, err
+}
 
 // The running test a protocol failure fails, and the failures no running
 // test was there to claim.

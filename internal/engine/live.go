@@ -44,6 +44,9 @@ type Engine struct {
 	// DefaultBunkerRenewal.
 	RemoteBashTimeout time.Duration
 	BunkerRenewal     time.Duration
+	// Voice is the voice harness beside this one, which carries spoken
+	// conversations; nil when the enclave has none.
+	Voice *Voice
 }
 
 // liveRuns holds what this instance is executing: each chat's running reply

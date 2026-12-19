@@ -9,6 +9,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 )
 
 type jsonEndpoint func(context.Context, *auth.Principal, auth.ContentKey, json.RawMessage) (any, error)
@@ -52,6 +53,15 @@ const (
 	// appHeader names the app a request comes from and its version, as
 	// name/version: ios/2.14.7.
 	appHeader = "X-Tinfoil-App"
+)
+
+// voiceCredentialPath and voiceReplyPath are where the voice harness trades a
+// session's ticket and asks for a reply, on a network of the enclave: they
+// are outside the paths the shim forwards in tinfoil-config.yml, so no
+// request from outside reaches them.
+const (
+	voiceCredentialPath = "/internal/voice/credential"
+	voiceReplyPath      = "/internal/voice/chat/completions"
 )
 
 func (h *harness) routes() http.Handler {
@@ -100,6 +110,11 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 	if h.metrics != nil {
 		add(metricsPattern, h.metrics.ServeHTTP)
 	}
+	add("POST /v1/voice/session", h.engine.HandleVoiceSession)
+	add("POST /v1/voice/runs", h.engine.HandleVoiceRuns)
+	add("GET "+engine.VoiceRealtimePath, h.engine.HandleVoiceRealtime)
+	add("POST "+voiceCredentialPath, h.engine.HandleVoiceCredential)
+	add("POST "+voiceReplyPath, h.engine.HandleVoiceReply)
 	for _, spec := range h.apiRoutes() {
 		handler := h.jsonRoute(spec)
 		if spec.path == sessionPath {
