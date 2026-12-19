@@ -97,6 +97,9 @@ type Client interface {
 	// Exists reports whether the account has a Bunker, without creating
 	// or starting one, so a delete reaches only a Bunker that is there.
 	Exists(ctx context.Context, caller Caller) (bool, error)
+	// StoredKeys reads the sealed record without starting the Bunker. Only
+	// a missing Bunker permits generation of a new pair.
+	StoredKeys(ctx context.Context, caller Caller) (sealed []byte, exists bool, err error)
 }
 
 // Session is a connection to a ready Bunker. Chat ids are checked with

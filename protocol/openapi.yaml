@@ -149,11 +149,13 @@ tags:
     description: >-
       The chat account's Bunker, the confidential machine where the replies
       of its stored chats run commands, each chat in a working directory of
-      its own, and the Bunker keys that open it. A client adopts the keys
-      /v1/bunker/keys/current returns, or generates them when it returns
-      null, creates the Bunker with them through /v1/bunker/ensure, and
-      sends them as a stored chat's turn's bunkerKeys, which offers that
-      turn's reply the Bunker tools, remote_bash and bunker_export. A chat's
+      its own. When features.bunkerManagedKeys is true, send bunker: true
+      with the content key on stored turns and deletions. The harness
+      opens the account's sealed Bunker keys or generates them on the
+      first tool call. Neither key is sent to the client. Do not send
+      bunkerKeys or call the client key routes in this mode. Clients that
+      manage their own keys can still send bunkerKeys instead. Both modes
+      offer remote_bash and bunker_export on eligible turns. A chat's
       uploads stay in storage, and the harness copies each file of the
       chat's questions, images included, into the chat's directory as a
       run's first Bunker call opens it, unless it is there already; the
@@ -161,7 +163,7 @@ tags:
       file whose name is taken by an earlier one is named for the first 8
       characters of its attachment id too, and a file the model wrote under
       a file's name is not replaced. Deleting a
-      chat, or every chat, with bunkerKeys removes their directories from
+      chat, or every chat, in either mode removes their directories from
       the Bunker first, and a Bunker that cannot do so refuses the delete.
       These routes are served while the session's features.bunker is true.
   - name: archives
@@ -656,6 +658,7 @@ paths:
                 id: {$ref: "#/components/schemas/Identifier"}
                 revision: {type: string, description: "Set when a chat moved to the device is deleted from the cloud; the delete then needs the revision the move read."}
                 local: {type: boolean, description: "The chat is a device chat its client deleted. Its running reply stops and the harness drops the replies it keeps of it; nothing stored changes."}
+                bunker: {type: boolean, description: "With features.bunkerManagedKeys, clean up the chat's directory before deletion or a move to the device. Uses the stored keys, never provisions a Bunker. A failed cleanup leaves the chat in place."}
                 bunkerKeys:
                   $ref: "#/components/schemas/BunkerKeys"
                   description: "Sent with key while the session's features.bunker is true, to remove the chat's directory from the account's Bunker before the chat is deleted, also when the chat is moved to the device or is already gone. An account without a Bunker deletes as without them; no Bunker is created. A Bunker that is starting, cannot be reached, or does not open with the keys refuses the delete with BUNKER_STARTING, BUNKER_UNAVAILABLE or BUNKER_KEY_MISMATCH, and the chat is left as it was. A harness without the feature ignores them."
@@ -680,6 +683,7 @@ paths:
                 local: {type: boolean, description: "The client deleted every device chat, but those keep names. Their running replies stop and the harness drops the replies it keeps of them; nothing stored changes. The count is of the chats it held anything of."}
                 keepPinned: {type: boolean, description: "The chats the account's favorites name are kept, and stay favorites; the count leaves them out. Favorites that cannot be read refuse the request, and no chat is deleted. Refused with local, since a device keeps which of its chats are favorites. A client sends it only while the session's features.keepPinned is true; a harness without that feature deletes the favorites too."}
                 keep: {type: array, items: {$ref: "#/components/schemas/Identifier"}, description: "With local, the device chats the client kept, as its favorites: their replies go on. Refused without local. A client sends it only while the session's features.keepPinned is true."}
+                bunker: {type: boolean, description: "As on /v1/threads/delete, clean up just the directories of the chats being deleted before deleting any chat."}
                 bunkerKeys:
                   $ref: "#/components/schemas/BunkerKeys"
                   description: "As on /v1/threads/delete: the directories of the chats that go are removed from the account's Bunker, on one connection, before any chat is deleted, and every directory when every chat goes. A refusal deletes no chat."
@@ -1632,8 +1636,8 @@ paths:
       description: >-
         The Bunker keys the chat account's Bunker was created with, which the
         control plane keeps sealed under the content key, or null while the
-        account has no Bunker. A client adopts the keys this route returns in
-        place of any it generated.
+        account has no Bunker. Only client-generated keys can be read here.
+        A harness-generated pair is refused with RECORD_UNSUPPORTED.
       requestBody:
         required: true
         content:
@@ -2679,6 +2683,7 @@ components:
       required: [clientRequestId, threadId]
       properties:
         key: {type: string, description: "The account's content key, base64. Absent for device chats and signed-out callers."}
+        bunker: {type: boolean, description: "With features.bunkerManagedKeys, offer the Bunker tools on this stored turn. Only a tool call starts the Bunker. Omit bunkerKeys."}
         bunkerKeys: {$ref: "#/components/schemas/BunkerKeys"}
         clientRequestId: {type: string, format: uuid, description: "A nonce. A turn sent again with it is answered with the run it started."}
         threadId: {$ref: "#/components/schemas/Identifier"}

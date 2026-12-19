@@ -190,10 +190,17 @@ func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key aut
 	}
 	keys, err := bunker.FromRequest(in)
 	defer keys.Zero()
-	if err != nil || keys == nil {
+	if err != nil || keys == nil && !in.Bunker {
 		return nil, err
 	}
 	caller := bunker.Caller{Account: store.CallerOf(p), ChatToken: bunker.HeldToken(p.InferenceKey)}
+	if in.Bunker {
+		session, err := h.store.ConnectBunker(ctx, p, key, h.bunker, caller, false)
+		if err != nil {
+			return nil, bunkerRefusal(err)
+		}
+		return session, nil
+	}
 	exists, err := h.bunker.Exists(ctx, caller)
 	if err != nil {
 		return nil, bunkerRefusal(err)
