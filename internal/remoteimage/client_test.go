@@ -96,6 +96,7 @@ func TestFetchPreservesGIFAnimationOnlyWhenRequested(t *testing.T) {
 		Image: []*image.Paletted{first, second},
 		Delay: []int{8, 17}, LoopCount: 3,
 		Disposal: []byte{gif.DisposalNone, gif.DisposalBackground},
+		Config:   image.Config{ColorModel: palette, Width: 3, Height: 2},
 	}
 	var input bytes.Buffer
 	if err := gif.EncodeAll(&input, animation); err != nil {

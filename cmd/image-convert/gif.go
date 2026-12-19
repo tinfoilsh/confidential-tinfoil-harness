@@ -14,14 +14,17 @@ const (
 	maxGIFPixels = 100_000_000
 )
 
+// A GIF's blocks follow its header and logical screen descriptor, of
+// gifScreenBytes, and the global palette the descriptor's flags describe.
+const gifScreenBytes = 13
+
 func remoteGIF(input []byte) ([]byte, error) {
-	blocks := bytes.NewBuffer(input)
-	cfg, err := gif.DecodeConfig(blocks)
+	cfg, err := gif.DecodeConfig(bytes.NewReader(input))
 	if err != nil || !within(cfg, convert.MaxRemoteSide, convert.MaxRemotePixels) {
 		return nil, errRefused
 	}
 	limit := min(maxGIFFrames, maxGIFPixels/(cfg.Width*cfg.Height))
-	if !gifFramesFit(blocks, limit) {
+	if !gifFramesFit(input, limit) {
 		return nil, errRefused
 	}
 	animation, err := gif.DecodeAll(bytes.NewReader(input))
@@ -35,10 +38,11 @@ func remoteGIF(input []byte) ([]byte, error) {
 	return encoded.Bytes(), nil
 }
 
-// DecodeConfig leaves the buffer after the global palette. Walk the
-// length-prefixed blocks before DecodeAll allocates any frame buffers.
-func gifFramesFit(blocks *bytes.Buffer, remaining int) bool {
+// Walk the length-prefixed blocks after the global palette before DecodeAll
+// allocates any frame buffers.
+func gifFramesFit(input []byte, remaining int) bool {
 	const (
+		screenFlags     = 10
 		trailer         = 0x3b
 		extension       = 0x21
 		plainText       = 0x01
@@ -46,10 +50,21 @@ func gifFramesFit(blocks *bytes.Buffer, remaining int) bool {
 		application     = 0xff
 		frame           = 0x2c
 		descriptorSize  = 9
-		localPalette    = 0x80
+		hasPalette      = 0x80
 		paletteSizeMask = 0x07
 		rgbBytes        = 3
 	)
+	if len(input) < gifScreenBytes {
+		return false
+	}
+	start := gifScreenBytes
+	if flags := input[screenFlags]; flags&hasPalette != 0 {
+		start += rgbBytes << (1 + (flags & paletteSizeMask))
+	}
+	if start > len(input) {
+		return false
+	}
+	blocks := bytes.NewBuffer(input[start:])
 	for {
 		marker, err := blocks.ReadByte()
 		if err != nil {
@@ -73,7 +88,7 @@ func gifFramesFit(blocks *bytes.Buffer, remaining int) bool {
 			if remaining < 0 || len(desc) != descriptorSize {
 				return false
 			}
-			if flags := desc[descriptorSize-1]; flags&localPalette != 0 {
+			if flags := desc[descriptorSize-1]; flags&hasPalette != 0 {
 				blocks.Next(rgbBytes << (1 + (flags & paletteSizeMask)))
 			}
 			blocks.Next(1) // LZW minimum code size
