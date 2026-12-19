@@ -352,6 +352,62 @@ func TestVoiceSessionIsOverOnceTheVoiceHarnessLeftIt(t *testing.T) {
 	}
 }
 
+// voiceEnded waits for a session to end, as its client learns of it: asking
+// for its next reply does not keep a session.
+func voiceEnded(h *harness, ticket, user string) bool {
+	for began := time.Now(); time.Since(began) < voiceWait; {
+		if _, status := latestRun(h, ticket, "", user); status == http.StatusNotFound {
+			return true
+		}
+	}
+	return false
+}
+
+func TestVoiceSessionEndsOnceItsClientLeft(t *testing.T) {
+	h, _, _, address := voiceHarness(t, nil)
+	h.engine.Voice.Leave = 100 * time.Millisecond
+	trade := func(ticket string) int { return asVoiceHarness(h, voiceCredentialPath, ticket, api.Object{}).Code }
+	// A caller who ends one conversation after another may start the next:
+	// none of them is held against the sessions a caller may have.
+	for range engine.MaxVoiceSessionsPerCaller + 1 {
+		session := openVoice(t, h, api.Object{}, "alice")
+		conn, _, answer := voiceConnection(t, address, session.SessionID, engine.VoiceProtocol)
+		if got := trade(session.Ticket); answer.StatusCode != http.StatusSwitchingProtocols || got != http.StatusOK {
+			t.Fatalf("the connection was answered %d and the ticket traded with HTTP %d", answer.StatusCode, got)
+		}
+		conn.Close()
+		// What the voice harness still asks for a session its client left
+		// does not give the session its lease back.
+		time.Sleep(h.engine.Voice.Leave / 2)
+		trade(session.Ticket)
+		if !voiceEnded(h, session.Ticket, "alice") {
+			t.Fatal("a session whose client left was still open")
+		}
+		if got := trade(session.Ticket); got != http.StatusUnauthorized {
+			t.Fatalf("the ticket of a session its client left was traded: HTTP %d", got)
+		}
+	}
+}
+
+func TestVoiceSessionIsKeptForAClientThatComesBack(t *testing.T) {
+	h, _, _, address := voiceHarness(t, nil)
+	h.engine.Voice.Leave = time.Second
+	session := openVoice(t, h, api.Object{}, "alice")
+	lost, _, _ := voiceConnection(t, address, session.SessionID, engine.VoiceProtocol)
+	if got := asVoiceHarness(h, voiceCredentialPath, session.Ticket, api.Object{}).Code; got != http.StatusOK {
+		t.Fatalf("the ticket was traded with HTTP %d", got)
+	}
+	lost.Close()
+	time.Sleep(h.engine.Voice.Leave / 5)
+	if _, _, answer := voiceConnection(t, address, session.SessionID, engine.VoiceProtocol); answer.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("a client that came back was answered %d", answer.StatusCode)
+	}
+	time.Sleep(2 * h.engine.Voice.Leave)
+	if run, status := latestRun(h, session.Ticket, "", "alice"); run != nil || status != http.StatusOK {
+		t.Fatalf("the session of a client that came back was answered HTTP %d", status)
+	}
+}
+
 func TestClientWaitingForAReplyLearnsAtOnceThatItsSessionEnded(t *testing.T) {
 	h, _, _, _ := voiceHarness(t, nil)
 	h.engine.Voice.TicketTTL, h.engine.Voice.RunWait = 50*time.Millisecond, voiceWait
