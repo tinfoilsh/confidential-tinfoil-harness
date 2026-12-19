@@ -19,10 +19,10 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/remoteimage"
 )
 
-type imageFetch func(context.Context, string) (*remoteimage.Image, error)
+type imageFetch func(context.Context, string, bool) (*remoteimage.Image, error)
 
-func (fetch imageFetch) Fetch(ctx context.Context, url string) (*remoteimage.Image, error) {
-	return fetch(ctx, url)
+func (fetch imageFetch) Fetch(ctx context.Context, url string, animated bool) (*remoteimage.Image, error) {
+	return fetch(ctx, url, animated)
 }
 
 // A caller's images hold their slots until each answer is written, but no
@@ -33,7 +33,7 @@ func TestOneCallersImagesLeaveRoomForAnothers(t *testing.T) {
 	const slow = "https://slow.example/photo.png"
 	var fetching atomic.Int32
 	release := make(chan struct{})
-	h.attachments.Images = imageFetch(func(ctx context.Context, url string) (*remoteimage.Image, error) {
+	h.attachments.Images = imageFetch(func(ctx context.Context, url string, _ bool) (*remoteimage.Image, error) {
 		if url == slow {
 			fetching.Add(1)
 			select {
@@ -76,7 +76,7 @@ func (b stalledBody) Read([]byte) (int, error) {
 // requests stop arriving keeps its share for those that do.
 func TestImageRequestsTakeNoSlotWhileTheyArrive(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
-	h.attachments.Images = imageFetch(func(context.Context, string) (*remoteimage.Image, error) {
+	h.attachments.Images = imageFetch(func(context.Context, string, bool) (*remoteimage.Image, error) {
 		return &remoteimage.Image{Bytes: []byte{1, 2, 3}, ContentType: "image/png"}, nil
 	})
 	const stalled = 32
@@ -114,7 +114,7 @@ func TestImageRequestsAndAnswersHaveDeadlines(t *testing.T) {
 	const slow, large = "https://slow.example/photo.png", "https://large.example/photo.png"
 	// Far more than the connection buffers, so its answer's writes block.
 	const largeBytes = 16 << 20
-	h.attachments.Images = imageFetch(func(ctx context.Context, url string) (*remoteimage.Image, error) {
+	h.attachments.Images = imageFetch(func(ctx context.Context, url string, _ bool) (*remoteimage.Image, error) {
 		switch url {
 		case slow:
 			select {
@@ -165,10 +165,13 @@ func TestRemoteImagesRequireChatAccessAndReturnImagePayload(t *testing.T) {
 	const imageURL = "https://images.example.test/private.png"
 	imageBytes := []byte("image bytes from the validated fetcher")
 	calls := 0
-	h.attachments.Images = imageFetch(func(_ context.Context, url string) (*remoteimage.Image, error) {
+	h.attachments.Images = imageFetch(func(_ context.Context, url string, animated bool) (*remoteimage.Image, error) {
 		calls++
 		if url != imageURL {
 			t.Fatalf("wrong image URL")
+		}
+		if animated {
+			return &remoteimage.Image{Bytes: imageBytes, ContentType: "image/gif"}, nil
 		}
 		return &remoteimage.Image{Bytes: imageBytes, ContentType: "image/png"}, nil
 	})
@@ -190,7 +193,9 @@ func TestRemoteImagesRequireChatAccessAndReturnImagePayload(t *testing.T) {
 			t.Fatalf("incorrect image payload: HTTP %d", answer.Code)
 		}
 	}
-	if calls != 2 {
-		t.Fatalf("expected two authenticated fetches, got %d", calls)
+	answer := postRoute(h, "/v1/metadata/image", api.Object{"url": imageURL, "animated": true}, "alice")
+	var animated remoteimage.Image
+	if json.Unmarshal(answer.Body.Bytes(), &animated) != nil || animated.ContentType != "image/gif" || !bytes.Equal(animated.Bytes, imageBytes) || calls != 3 {
+		t.Fatalf("animation request: %s, %d fetches", answer.Body, calls)
 	}
 }

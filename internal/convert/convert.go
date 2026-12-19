@@ -2,7 +2,7 @@
 // harness's own, that decodes the images users send and the internet serves
 // in a process of its own, so that a decoder's crash, or a limit an image
 // drives it past, ends that process alone. The harness reads only the headers
-// of the JPEGs and PNGs the converter writes.
+// of the JPEGs, PNGs and GIFs the converter writes.
 package convert
 
 import (
@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -87,12 +88,14 @@ const (
 
 // The converter's modes, the one argument it is run with: an image's size,
 // read from its header; the copies an upload keeps of an image; the images
-// models read of one; and a fetched image as an upright PNG.
+// models read of one; a fetched image as an upright PNG; and a fetched GIF
+// as a GIF that keeps its animation, or else as a PNG of its first frame.
 const (
-	ModeSize   = "size"
-	ModeCopies = "copies"
-	ModeTiles  = "tiles"
-	ModeRemote = "remote"
+	ModeSize      = "size"
+	ModeCopies    = "copies"
+	ModeTiles     = "tiles"
+	ModeRemote    = "remote"
+	ModeRemoteGIF = "remote-gif"
 )
 
 // Program is the converter's file name, beside the harness's executable.
@@ -236,19 +239,45 @@ func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
 	return tiles, nil
 }
 
-// Remote converts a fetched image to an upright PNG.
-func Remote(ctx context.Context, img []byte) ([]byte, error) {
+// Remote converts a fetched image to an upright PNG, returned with its
+// content type.
+func Remote(ctx context.Context, img []byte) ([]byte, string, error) {
+	return remote(ctx, img, ModeRemote, pngImage)
+}
+
+// RemoteGIF converts a fetched GIF to a GIF that keeps its animation,
+// returned with its content type. An animation past the converter's frame
+// limits, or one it cannot decode or re-encode whole, comes back as the PNG
+// Remote makes of its first frame.
+func RemoteGIF(ctx context.Context, img []byte) ([]byte, string, error) {
+	return remote(ctx, img, ModeRemoteGIF, pngImage, gifImage)
+}
+
+// remoteFormat is a format the converter may write a fetched image in, whose
+// header reader accepts only that format's signature.
+type remoteFormat struct {
+	contentType string
+	config      func(io.Reader) (image.Config, error)
+}
+
+var (
+	pngImage = remoteFormat{"image/png", png.DecodeConfig}
+	gifImage = remoteFormat{"image/gif", gif.DecodeConfig}
+)
+
+func remote(ctx context.Context, img []byte, mode string, formats ...remoteFormat) ([]byte, string, error) {
 	wait, stop := context.WithTimeout(ctx, remoteWait)
 	defer stop()
-	out, err := runIn(ctx, wait, ModeRemote, img, MaxRemoteBytes, remoteConverters, converters)
+	out, err := runIn(ctx, wait, mode, img, MaxRemoteBytes, remoteConverters, converters)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(out))
-	if err != nil || !within(cfg, MaxRemoteSide, MaxRemotePixels) {
-		return nil, ErrUnconvertible
+	for _, format := range formats {
+		if cfg, err := format.config(bytes.NewReader(out)); err == nil && within(cfg, MaxRemoteSide, MaxRemotePixels) {
+			return out, format.contentType, nil
+		}
 	}
-	return out, nil
+	return nil, "", ErrUnconvertible
 }
 
 // AppendPart appends a part of Copies, as the converter writes it.
