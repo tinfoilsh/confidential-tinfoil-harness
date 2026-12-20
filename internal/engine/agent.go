@@ -314,22 +314,29 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 	}
 	// A turn's Bunker calls run one after another, in the order the model
 	// made them, since each may read what the one before wrote in the
-	// chat's directory; its other calls run beside them.
+	// chat's directory. So do its calls of the voice tool, each of which
+	// starts from the voice the one before left. Its other calls run beside
+	// them.
 	var wg sync.WaitGroup
-	var commands []int
+	var commands, revoices []int
 	for i, call := range calls {
-		if set.usesBunker(call) {
+		switch {
+		case set.usesBunker(call):
 			commands = append(commands, i)
-			continue
+		case call.Name == domain.VoiceTool:
+			revoices = append(revoices, i)
+		default:
+			wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
 		}
-		wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
 	}
-	if len(commands) > 0 {
-		wg.Go(func() {
-			for _, i := range commands {
-				messages[i] = Invoke(ctx, out, set, calls[i])
-			}
-		})
+	for _, ordered := range [][]int{commands, revoices} {
+		if len(ordered) > 0 {
+			wg.Go(func() {
+				for _, i := range ordered {
+					messages[i] = Invoke(ctx, out, set, calls[i])
+				}
+			})
+		}
 	}
 	wg.Wait()
 	return messages

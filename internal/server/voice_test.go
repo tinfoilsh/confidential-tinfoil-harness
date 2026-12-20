@@ -506,7 +506,8 @@ func asRead(t *testing.T, w *httptest.ResponseRecorder) []any {
 func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 	var mu sync.Mutex
 	offered, answers, told := [][]string{}, []string{}, ""
-	arguments := `{"pace":"slower","voice":"female"}`
+	// The model's call, and a second one it makes in the same turn.
+	arguments, second := `{"pace":"slower","voice":"female"}`, ""
 	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		var body api.Object
 		json.NewDecoder(r.Body).Decode(&body)
@@ -527,7 +528,11 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		// The model agrees, changes its voice where it may, then says so.
 		if slices.Contains(tools, domain.VoiceTool) && !answered {
-			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Of course. \"}}]}\n\n"+toolCallChunk(0, "voice-call", domain.VoiceTool, arguments)+"data: [DONE]\n\n")
+			calls := toolCallChunk(0, "voice-call", domain.VoiceTool, arguments)
+			if second != "" {
+				calls += toolCallChunk(1, "second-call", domain.VoiceTool, second)
+			}
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Of course. \"}}]}\n\n"+calls+"data: [DONE]\n\n")
 			return
 		}
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Is this better?\"}}]}\n\ndata: [DONE]\n\n")
@@ -594,6 +599,7 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 		{"a gender keeps the language where no voice has the style", voice("cheerful_female", 1), `{"voice":"male"}`, voice("neutral_male", 1)},
 		{"a voice of the gender asked for stays", voice("casual_female", 1), `{"voice":"female"}`, domain.Voice{}},
 		{"a voice by its id is one of the catalog's model", domain.Voice{Model: "qwen3-tts", Voice: "serena", Speed: 1}, `{"voice":"de_male"}`, voice("de_male", 1)},
+		{"a voice alone leaves the pace as it is, even one the catalog does not have", voice("neutral_male", 0.5), `{"voice":"female"}`, voice("neutral_female", 0.5)},
 	} {
 		arguments, answers = tc.call, answers[:0]
 		caller := openVoice(t, h, api.Object{"options": options}, fmt.Sprintf("caller-%d", index))
@@ -609,6 +615,16 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 			t.Fatalf("%s: the model read %q", tc.name, answers)
 		}
 	}
+
+	// Calls of one turn are carried out in the order the model made them:
+	// each starts from the voice the one before left.
+	arguments, second, answers = `{"voice":"female"}`, `{"voice":"male"}`, answers[:0]
+	twice := openVoice(t, h, api.Object{"options": options}, "carol")
+	_, _, w = spokenReply(h, twice.Ticket, readWith(voice("fr_male", 1), "A woman's voice. No, a man's."))
+	if read := asRead(t, w); w.Code != http.StatusOK || !slices.Equal(read, []any{"Of course. ", voice("fr_female", 1), voice("fr_male", 1), "Is this better?"}) {
+		t.Fatalf("HTTP %d, the reply with two calls read as %#v", w.Code, read)
+	}
+	second = ""
 
 	// A voice harness that does not tell the voice cannot change it either:
 	// its replies' model is offered no such tool.

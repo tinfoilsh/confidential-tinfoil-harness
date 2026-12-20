@@ -89,8 +89,10 @@ type Toolset struct {
 
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
+
 	// voice is the voice a spoken turn's reply is read with as the run's
-	// calls of the voice tool have left it; nil unless the turn offers it.
+	// calls of the voice tool have left it, which run one after another;
+	// nil unless the turn offers the tool.
 	voice *domain.Voice
 
 	// artifacts are the caller's artifacts the run's drawings make or
@@ -112,8 +114,6 @@ type Toolset struct {
 // changes the voice results in the voice the reply is read with from then
 // on, which the reply's answer tells the voice harness.
 func (t *Toolset) revoice(args string) (result any, read string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	voice, read := domain.BuiltInVoices().Revoice(*t.voice, args)
 	if voice == *t.voice {
 		return read, read

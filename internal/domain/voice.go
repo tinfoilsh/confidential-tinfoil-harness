@@ -142,9 +142,11 @@ func (c *VoiceCatalog) Revoice(now Voice, args string) (Voice, string) {
 	case paceUsual:
 		next.Speed = c.DefaultSpeed
 	}
-	// A pace is a whole number of the catalog's steps.
-	perUnit := math.Round(1 / c.SpeedStep)
-	next.Speed = math.Round(min(max(next.Speed, c.MinSpeed), c.MaxSpeed)*perUnit) / perUnit
+	if call.Pace != "" {
+		// A pace the tool sets is a whole number of the catalog's steps.
+		perUnit := math.Round(1 / c.SpeedStep)
+		next.Speed = math.Round(min(max(next.Speed, c.MinSpeed), c.MaxSpeed)*perUnit) / perUnit
+	}
 	switch current, known := c.preset(now); {
 	case call.Voice == genderMale || call.Voice == genderFemale:
 		if known && current.Gender == call.Voice {
