@@ -8,7 +8,7 @@ import (
 
 // RecordVersion is the format of the rows and device records this harness
 // writes. A change to what they hold changes it.
-const RecordVersion = 2
+const RecordVersion = 3
 
 // readVersions are the formats a record is read in as written: version 1,
 // version 2, which adds compaction markers to chats and is otherwise the

@@ -62,27 +62,10 @@ info:
       written, reads one without a version as an older client kept it, and
       refuses any other with RECORD_UNSUPPORTED. It knows versions 1, 2 and 3;
       version 2 adds compaction markers to chats and is otherwise version 1,
-      and version 3 names the members below that version 2 rows may also hold.
-      A version 2 profile row may also hold readAloudSpeed, accent,
-      alwaysNotifyEnabled and promptCacheSecret, which a harness that does
-      not name them keeps, as it keeps any profile member it does not name;
-      the next version names them. A version 2 chat's reply may also hold
-      research, which a harness that does not name it leaves out when it
-      writes the chat back, reading the reply with its steps; the next
-      version names it. A version 2 chat's attachment may also hold
-      original, where the file it was uploaded as is kept, which a harness
-      that does not name it leaves out when it writes the chat back; the
-      next version names it. A version 2 project document row may also hold
-      file, where the uploaded file is kept, which a harness that does not
-      name it leaves out when it writes the row back; the next version
-      names it.
-      A version 2 chat's tool call may also hold a display's connector,
-      which a harness that does not name it leaves out when it writes the
-      chat back; the next version names it.
-      A version 2 chat's questions widget call may also hold written, and
-      an answered question a message sent may also hold written, which a
-      harness that does not name them leaves out when it writes the chat
-      back; the next version names them.
+      and version 3 adds readAloudSpeed, accent, alwaysNotifyEnabled and
+      promptCacheSecret to profiles, research to replies, original to chat
+      attachments, file to project documents, connector to a tool call's
+      display, and written to questions widget calls and answered questions.
       A harness reads a version before it writes it. A member of a stored row it
       does not name is read past, since other clients of the same rows write
       members of their own; the harness leaves such members out when it
