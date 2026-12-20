@@ -101,7 +101,9 @@ containers:
   # Only the harness shares the proxy's private network. The relay list
   # and DNS are measured; the deployment selects which identity to use.
   - name: "egress"
-    image: "ghcr.io/tinfoilsh/tinfoil-egress-sidecar@sha256:9df4e921a87d1ed62a273911cace3a4c3b1ca773360b01b2b0c73011bf72ec58" # v0.0.1
+    # Incompatible with WIREGUARD_SLOT:
+    # v0.0.1
+    image: "ghcr.io/tinfoilsh/tinfoil-egress-sidecar@sha256:975365d0b1b9440f741ebda883e68ccec345fbf31a6a7f57d2f14e60e24b136a" # v0.0.2
     restart: always
     read_only: true
     networks: [connectors, relay]
