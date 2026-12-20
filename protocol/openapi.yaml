@@ -60,8 +60,9 @@ info:
     - A change to what a ThreadRecord or a stored row holds changes its
       recordVersion. The harness reads a record in a version it knows as
       written, reads one without a version as an older client kept it, and
-      refuses any other with RECORD_UNSUPPORTED. It knows versions 1 and 2;
-      version 2 adds compaction markers to chats and is otherwise version 1.
+      refuses any other with RECORD_UNSUPPORTED. It knows versions 1, 2 and 3;
+      version 2 adds compaction markers to chats and is otherwise version 1,
+      and version 3 names the members below that version 2 rows may also hold.
       A version 2 profile row may also hold readAloudSpeed, accent,
       alwaysNotifyEnabled and promptCacheSecret, which a harness that does
       not name them keeps, as it keeps any profile member it does not name;
