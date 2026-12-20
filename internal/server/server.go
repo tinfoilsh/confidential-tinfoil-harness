@@ -89,7 +89,13 @@ func Run() {
 	// Users sign in to their connectors through the client the harness
 	// names by its metadata document, and come back to the web app.
 	if clientID, redirect := os.Getenv("CONNECTOR_CLIENT_ID"), os.Getenv("CONNECTOR_REDIRECT_URL"); clientID != "" && redirect != "" {
-		h.connectors = connectors.New(clientID, redirect)
+		// With a proxy beside the harness, connectors are reached through
+		// it alone, so a proxy that cannot be used stops the harness
+		// rather than leave their requests to go out directly.
+		if h.connectors, err = connectors.NewThroughProxy(clientID, redirect, os.Getenv("CONNECTOR_PROXY_URL")); err != nil {
+			slog.Error("reach connectors through their proxy", "error", err)
+			os.Exit(1)
+		}
 	} else {
 		slog.Warn("connectors are off: CONNECTOR_CLIENT_ID and CONNECTOR_REDIRECT_URL are not both set")
 	}

@@ -20,6 +20,10 @@ shim:
 networks:
   upstream:
     egress: open
+  connectors:
+    egress: closed
+  relay:
+    egress: open
   # The buckets sidecar trusts its caller's tenant, so only the harness
   # shares a network with it; the sidecar reaches its buckets over its own.
   storage:
@@ -46,7 +50,7 @@ attested-keys:
 containers:
   - name: harness
     image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-    networks: [upstream, storage, voice]
+    networks: [upstream, storage, voice, connectors]
     env:
       - TINFOIL_CONTROLPLANE_URL: https://api.tinfoil.sh
       - CLERK_ISSUER: https://clerk.tinfoil.sh
@@ -68,6 +72,7 @@ containers:
       # metadata document names, and come back to the web app's callback.
       - CONNECTOR_CLIENT_ID: "https://chat.tinfoil.sh/oauth/client-metadata.json"
       - CONNECTOR_REDIRECT_URL: "https://chat.tinfoil.sh/connectors/callback"
+      - CONNECTOR_PROXY_URL: "http://egress:3128"
       # Offers Bunkers to turns that send the account's Bunker keys. The
       # harness uses a Bunker only once it verifies, as the Tinfoil CLI
       # does, that it runs a release of confidential-agent-sandbox, which
@@ -92,6 +97,37 @@ containers:
     tmpfs:
       /tmp: rw,noexec,nosuid,nodev,size=1100m
     restart: always
+
+  # Only the harness shares the proxy's private network. The relay list
+  # and DNS are measured; the deployment selects which identity to use.
+  - name: "egress"
+    # Incompatible with WIREGUARD_SLOT:
+    # v0.0.1
+    image: "ghcr.io/tinfoilsh/tinfoil-egress-sidecar@sha256:975365d0b1b9440f741ebda883e68ccec345fbf31a6a7f57d2f14e60e24b136a" # v0.0.2
+    restart: always
+    read_only: true
+    networks: [connectors, relay]
+    env:
+      - WIREGUARD_SLOT
+      - WIREGUARD_DNS: "10.64.0.1"
+      # Mullvad: Chicago, Ashburn, New York, Atlanta and Boston, with
+      # consecutive peers in different cities on different providers.
+      - WIREGUARD_RELAYS: |-
+          9A86/dLBUSAD6+n7EV25NdW0jDKZNA2kNgHZXlnuxEI=@135.136.54.2:51820
+          WUF0hoTY+kiklSDjMt2Z9kuebB6L/xTm5LcdNbwnslk=@23.234.96.2:51820
+          8kBm0P9xz3cXVn3so1czm5mLv0dEcrM6vFCOlozQ7Hk=@23.165.56.3:51820
+          nvyBkaEXHwyPBAm8spGB0TFzf2W5wPAl8EEuJ0t+bzs=@45.134.140.130:51820
+          CsysTnZ0HvyYRjsKMPx60JIgy777JhD0h9WpbHbV83o=@173.209.5.3:51820
+          HMvcz+L7tNQc6FRMkkRDV7BUPzBH8SW74gN7yarX+hk=@173.249.252.2:51820
+          FMNXnFgDHNTrT9o49U8bb3Z8J90LZzVJPpRzKtJM9W8=@146.70.165.2:51820
+          JEuuPzZE8uE53OFhd3YFiZuwwANLqwmdXWMHPUbBwnk=@185.156.46.130:51820
+          49LoowbQpQfc/Yw+1DZ0A/Gien3wRnxwJzvo7Gz8Zhw=@23.234.108.3:51820
+          oxJ2PIqrQOmS0uiyXvnxT64E1uZnjZDWPbP/+APToAE=@149.40.50.98:51820
+    secrets:
+      - WIREGUARD_PRIVATE_KEY
+      - WIREGUARD_ADDRESSES
+      - WIREGUARD_PRIVATE_KEY_GREEN
+      - WIREGUARD_ADDRESSES_GREEN
 
   # Attachment bytes, sealed by the sidecar under a key per attachment that
   # the harness mints and the chat embeds, in a bucket per kind of object.

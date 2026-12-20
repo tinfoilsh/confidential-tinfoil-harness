@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,26 @@ type Client struct {
 // New is a client that reaches servers over the public internet.
 func New(clientID, redirectURL string) *Client {
 	return NewWithTransport(clientID, redirectURL, transport())
+}
+
+// proxyScheme is how the harness speaks to a proxy beside it.
+const (
+	proxyScheme   = "http"
+	proxyPortBits = 16
+)
+
+// NewThroughProxy is a client that reaches servers through the HTTP proxy at
+// address, a host and port in the harness's own enclave, and in no other
+// way. The proxy keeps the requests to public addresses.
+func NewThroughProxy(clientID, redirectURL, address string) (*Client, error) {
+	proxy, err := url.Parse(address)
+	if err != nil || proxy.Scheme != proxyScheme || proxy.Hostname() == "" || address != proxyScheme+"://"+proxy.Host {
+		return nil, errors.New("the connector proxy is written http://host:port")
+	}
+	if port, err := strconv.ParseUint(proxy.Port(), 10, proxyPortBits); err != nil || port == 0 {
+		return nil, errors.New("the connector proxy needs a valid TCP port")
+	}
+	return NewWithTransport(clientID, redirectURL, through(proxy)), nil
 }
 
 // NewWithTransport is a client whose requests go through rt, which must keep
