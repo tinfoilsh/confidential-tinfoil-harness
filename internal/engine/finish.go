@@ -162,7 +162,6 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		}
 	}
 	clear(r.key[:])
-	r.bunkerKeys.Zero()
 	limit := held
 	if r.out.modelAccepted {
 		limit = held.Debited(spend)

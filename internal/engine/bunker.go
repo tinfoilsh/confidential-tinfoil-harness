@@ -17,10 +17,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
-// runBunker is the caller's Bunker as a run reaches it: the client, who the
-// calls act for, the run's own Bunker keys, which the run zeroes as it
-// ends, the chat whose directory its commands run in, and how long each
-// may take.
+// runBunker shares the run's content key. The store handles the Bunker
+// keys only while opening a connection.
 //
 // A run's Bunker calls share one session, opened by the first and closed as
 // the run ends, and go one at a time. Connecting renews the Bunker's lease,
@@ -32,7 +30,6 @@ import (
 type runBunker struct {
 	client  bunker.Client
 	caller  bunker.Caller
-	keys    *bunker.Keys
 	chatID  string
 	timeout time.Duration
 	renewal time.Duration
@@ -72,33 +69,16 @@ const (
 	renewTimeout = 30 * time.Second
 )
 
-// turnBunkerKeys decodes the Bunker keys a turn sent, and clears the turn's
-// copy. A harness that offers no Bunker, and a turn of a device chat or a
-// signed-out caller, read none. The caller zeroes what it returns.
-func (eng *Engine) turnBunkerKeys(p *auth.Principal, in *TurnRequest) (*bunker.Keys, error) {
-	defer in.ClearBunkerKeys()
-	if eng.Bunker == nil || p.Anonymous || in.Local {
-		return nil, nil
-	}
-	return bunker.FromRequest(&in.BunkerKeysRequest)
-}
-
-// bunkerFor is the Bunker a run's tools reach: a signed-in caller's turn of
-// a stored chat, t, that sent the Bunker keys, while the harness offers
-// Bunkers, and that the agent loop carries out. Nil for any other run,
-// which reaches no Bunker: an ask, and a compaction, a widget call's retry
-// or a research, which offer no tools of the agent loop and build their
-// prompts as without a Bunker. remote_bash and bunker_export are offered
-// to, and run through, exactly the runs it is set for.
+// Only opted-in stored turns that run the agent loop get Bunker tools.
 func (eng *Engine) bunkerFor(r *Run, p *auth.Principal, t *domain.Thread, turn *TurnRequest) *runBunker {
 	s := r.Thread
-	if eng.Bunker == nil || p.Anonymous || s.local || s.keyless || (!r.input.Bunker && r.bunkerKeys.IsZero()) {
+	if eng.Bunker == nil || p.Anonymous || s.local || s.keyless || !r.input.Bunker {
 		return nil
 	}
 	if turn.Kind == "ask" || turn.Kind == "compact" || r.input.Kind == "retryToolCall" || researches(t, turn.Kind) {
 		return nil
 	}
-	return &runBunker{client: eng.Bunker, caller: bunker.Caller{Account: store.CallerOf(p), ChatToken: r.access.Key}, keys: r.bunkerKeys, chatID: s.ID,
+	return &runBunker{client: eng.Bunker, caller: bunker.Caller{Account: store.CallerOf(p), ChatToken: r.access.Key}, chatID: s.ID,
 		timeout: cmp.Or(eng.RemoteBashTimeout, bunker.CommandTimeout), renewal: cmp.Or(eng.BunkerRenewal, DefaultBunkerRenewal),
 		store: eng.Store, attachments: eng.Attachments, principal: p, key: &r.key}
 }
@@ -137,17 +117,7 @@ func (b *runBunker) use(ctx context.Context, do func(bunker.Session) error) erro
 
 // connect opens the run's session, which renews the lease; b.mu is held.
 func (b *runBunker) connect(ctx context.Context) error {
-	var session bunker.Session
-	var err error
-	if b.keys == nil {
-		session, err = b.store.ConnectBunker(ctx, b.principal, *b.key, b.client, b.caller, true)
-	} else {
-		sealed, sealErr := b.store.SealBunkerKeys(b.principal, *b.key, b.keys)
-		if sealErr != nil {
-			return sealErr
-		}
-		session, err = b.client.Connect(ctx, b.caller, b.keys, sealed)
-	}
+	session, err := b.store.ConnectBunker(ctx, b.principal, *b.key, b.client, b.caller, true)
 	if err != nil {
 		return err
 	}

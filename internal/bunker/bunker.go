@@ -3,9 +3,8 @@
 // send. One Bunker serves each chat account, a user's own or one workspace
 // seat's, and holds each chat's files under its own directory.
 //
-// The harness holds no Bunker key between requests: a request or a run
-// decodes the keys its client sends, uses them, and zeroes them, as it does
-// the content key.
+// The harness opens a Bunker with keys it generates and seals under the
+// chat account's content key. Only the sealed record persists.
 package bunker
 
 import (
@@ -162,5 +161,5 @@ var (
 	ErrNotFile = errors.New("bunker: not a regular file in the chat's directory")
 	// ErrKeyMismatch refuses keys that are not the ones the account's
 	// Bunker was created with.
-	ErrKeyMismatch = api.Err(409, "BUNKER_KEY_MISMATCH", "These keys do not open the account's Tinfoil Bunker; fetch the stored keys")
+	ErrKeyMismatch = api.Err(409, "BUNKER_KEY_MISMATCH", "The stored keys do not open the account's Tinfoil Bunker")
 )

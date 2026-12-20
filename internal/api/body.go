@@ -149,19 +149,14 @@ type KeyRequest struct {
 
 type keyBytes []byte
 
-func (key *keyBytes) UnmarshalJSON(data []byte) error { return key.decode(data, "key") }
-
-func (key *keyBytes) decode(data []byte, name string) error {
+func (key *keyBytes) UnmarshalJSON(data []byte) error {
 	clear(*key)
 	*key = nil
 	if bytes.Equal(data, []byte("null")) {
 		return nil
 	}
-	if len(data) == 0 || data[0] != '"' {
-		return Err(400, "BAD_REQUEST", name+" must be a base64 string")
-	}
-	if err := json.Unmarshal(data, (*[]byte)(key)); err != nil {
-		return Err(400, "BAD_REQUEST", name+" must be a base64 string")
+	if len(data) == 0 || data[0] != '"' || json.Unmarshal(data, (*[]byte)(key)) != nil {
+		return Err(400, "BAD_REQUEST", "key must be a base64 string")
 	}
 	return nil
 }
@@ -171,65 +166,16 @@ func (in *KeyRequest) ClearKey() {
 	in.Key = nil
 }
 
-// BunkerKeysRequest carries a chat account's Bunker keys beside the content
-// key, which the harness handles as it does the content key: they are kept
-// as sent, read (Wire) only where a route serves Bunkers, so a harness that
-// offers none reads past them as any member it does not know, and the
-// route clears this copy once it has read it.
-type BunkerKeysRequest struct {
-	Bunker     bool            `json:"bunker,omitempty"`
-	BunkerKeys json.RawMessage `json:"bunkerKeys,omitempty"`
+type BunkerRequest struct {
+	Bunker     bool               `json:"bunker,omitempty"`
+	BunkerKeys rejectedBunkerKeys `json:"bunkerKeys,omitzero"`
 }
 
-// Wire is the keys the request sent, or nil when it sent none. The caller
-// clears them.
-func (in *BunkerKeysRequest) Wire() (*BunkerKeys, error) {
-	if len(in.BunkerKeys) == 0 || string(in.BunkerKeys) == "null" {
-		return nil, nil
-	}
-	if in.Bunker {
-		return nil, Err(400, "BAD_REQUEST", "Send either bunker or bunkerKeys")
-	}
-	keys := new(BunkerKeys)
-	if err := json.Unmarshal(in.BunkerKeys, keys); err != nil {
-		keys.Clear()
-		return nil, RequestError(err)
-	}
-	return keys, nil
-}
+// Reject the field during decoding so even a delete cannot silently skip cleanup.
+type rejectedBunkerKeys struct{}
 
-// BunkerKeys are the Bunker keys as a request or response carries them:
-// each the base64 encoding of 32 bytes.
-type BunkerKeys struct {
-	Owner     keyBytes `json:"owner"`
-	Workspace keyBytes `json:"workspace"`
-}
-
-func (k *BunkerKeys) UnmarshalJSON(data []byte) error {
-	var wire struct {
-		Owner, Workspace json.RawMessage
-	}
-	defer func() { clear(wire.Owner); clear(wire.Workspace) }()
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return Err(400, "BAD_REQUEST", "bunkerKeys must be an object")
-	}
-	k.Clear()
-	if err := k.Owner.decode(wire.Owner, "bunkerKeys.owner"); err != nil {
-		return err
-	}
-	return k.Workspace.decode(wire.Workspace, "bunkerKeys.workspace")
-}
-
-// Clear wipes both keys.
-func (k *BunkerKeys) Clear() {
-	clear(k.Owner)
-	clear(k.Workspace)
-	k.Owner, k.Workspace = nil, nil
-}
-
-func (in *BunkerKeysRequest) ClearBunkerKeys() {
-	clear(in.BunkerKeys)
-	in.BunkerKeys = nil
+func (*rejectedBunkerKeys) UnmarshalJSON([]byte) error {
+	return Err(http.StatusBadRequest, "BAD_REQUEST", "The harness generates Bunker keys; omit bunkerKeys and send bunker: true")
 }
 
 func RequestError(err error) error {

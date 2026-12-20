@@ -6,15 +6,11 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"golang.org/x/crypto/ssh"
 )
 
-// Keys are a chat account's Bunker keys, which its client generates and
-// sends beside the content key: Owner is the seed of the Ed25519 key the
-// harness signs in to the Bunker with, and Workspace unlocks its volume.
-// They are request-scoped, as the content key is: whoever decodes them
-// zeroes them once the request or run that sent them ends.
+// Keys contains the owner signing seed and workspace key. Only the store
+// generates or opens them, and it clears both after connecting.
 type Keys struct{ Owner, Workspace [32]byte }
 
 func (Keys) LogValue() slog.Value { return slog.StringValue("REDACTED") }
@@ -49,24 +45,4 @@ func (k *Keys) OwnerPublicKey() string {
 		panic(err) // an Ed25519 public key always converts
 	}
 	return strings.TrimSuffix(string(ssh.MarshalAuthorizedKey(public)), "\n")
-}
-
-var errMalformedKeys = api.Err(400, "BAD_REQUEST", "bunkerKeys must hold owner and workspace, each the base64 encoding of 32 bytes")
-
-// FromRequest decodes the Bunker keys a request sent, or nil when it sent
-// none. The caller zeroes what it returns, and clears the request's copy
-// (api.BunkerKeysRequest.ClearBunkerKeys).
-func FromRequest(in *api.BunkerKeysRequest) (*Keys, error) {
-	wire, err := in.Wire()
-	if wire == nil {
-		return nil, err
-	}
-	defer wire.Clear()
-	k := new(Keys)
-	if len(wire.Owner) != len(k.Owner) || len(wire.Workspace) != len(k.Workspace) {
-		return nil, errMalformedKeys
-	}
-	copy(k.Owner[:], wire.Owner)
-	copy(k.Workspace[:], wire.Workspace)
-	return k, nil
 }

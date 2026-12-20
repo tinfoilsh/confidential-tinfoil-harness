@@ -117,6 +117,12 @@ func (s *Stub) Calls() []Call {
 	return slices.Clone(s.calls)
 }
 
+func (s *Stub) ResetCalls() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = nil
+}
+
 // CallsOf are the calls of one method, in order.
 func (s *Stub) CallsOf(op string) []Call {
 	var of []Call

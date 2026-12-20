@@ -227,7 +227,6 @@ type Run struct {
 	admittedAt               time.Time
 	Principal                *auth.Principal
 	key                      auth.ContentKey
-	bunkerKeys               *bunker.Keys // the Bunker keys a stored chat's turn sent; nil without them
 	credential               auth.Credential
 	access                   *auth.Access // the key the run's calls carry, kept current
 	nonce, digest, messageID string
@@ -274,14 +273,9 @@ type Run struct {
 // HoldsKey reports whether the run still holds its caller's content key.
 func (r *Run) HoldsKey() bool { return r.key != (auth.ContentKey{}) }
 
-// HoldsBunkerKeys reports whether the run still holds its caller's Bunker
-// keys.
-func (r *Run) HoldsBunkerKeys() bool { return !r.bunkerKeys.IsZero() }
-
 // release drops what a run holds of its caller once nothing reads it.
 func (r *Run) release() {
 	clear(r.key[:])
-	r.bunkerKeys.Zero()
 	r.input, r.turn, r.retryTarget, r.assembler, r.screening, r.profile = nil, nil, nil, nil, nil, nil
 	r.replacement = domain.ReplacedWidget{}
 	r.Principal = &auth.Principal{ID: r.Principal.ID, Org: r.Principal.Org, AnonymousID: r.Principal.AnonymousID, Anonymous: r.Principal.Anonymous}

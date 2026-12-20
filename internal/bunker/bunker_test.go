@@ -1,12 +1,6 @@
 package bunker
 
-import (
-	"encoding/base64"
-	"strings"
-	"testing"
-
-	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
-)
+import "testing"
 
 // The owner public key every client and the harness derive from the same
 // seed, pinned to the vector every client shares: a different derivation, or
@@ -20,50 +14,6 @@ func TestTheOwnerKeyIsTheSharedVector(t *testing.T) {
 	const want = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOhB7/zzhC+HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4"
 	if got := keys.OwnerPublicKey(); got != want {
 		t.Fatalf("owner key %q, want %q", got, want)
-	}
-}
-
-// Keys decode from the wire as the content key does: each exactly 32 bytes,
-// a missing half refused rather than read as zeros, and the request's copy
-// gone once cleared.
-func TestBunkerKeysDecodeOnlyWhole(t *testing.T) {
-	owner, workspace := make([]byte, 32), make([]byte, 32)
-	for i := range owner {
-		owner[i], workspace[i] = byte(i), byte(0xff-i)
-	}
-	body := func(o, w any) []byte {
-		return api.Raw(api.Object{"bunkerKeys": api.Object{"owner": o, "workspace": w}})
-	}
-	var in api.BunkerKeysRequest
-	if err := api.DecodeRequest(body(base64.StdEncoding.EncodeToString(owner), base64.StdEncoding.EncodeToString(workspace)), &in); err != nil {
-		t.Fatal(err)
-	}
-	keys, err := FromRequest(&in)
-	if err != nil || string(keys.Owner[:]) != string(owner) || string(keys.Workspace[:]) != string(workspace) {
-		t.Fatalf("decoded %v, %v", keys, err)
-	}
-	in.ClearBunkerKeys()
-	if in.BunkerKeys != nil {
-		t.Error("the request kept its Bunker keys once cleared")
-	}
-	keys.Zero()
-	if !keys.IsZero() {
-		t.Error("zeroed keys still hold key bytes")
-	}
-
-	for name, raw := range map[string][]byte{
-		"a short owner":     body(base64.StdEncoding.EncodeToString(owner[:31]), base64.StdEncoding.EncodeToString(workspace)),
-		"a missing half":    api.Raw(api.Object{"bunkerKeys": api.Object{"owner": base64.StdEncoding.EncodeToString(owner)}}),
-		"a non-string half": body(base64.StdEncoding.EncodeToString(owner), 7),
-	} {
-		var in api.BunkerKeysRequest
-		err := api.DecodeRequest(raw, &in)
-		if err == nil {
-			_, err = FromRequest(&in)
-		}
-		if e := api.AsError(err); err == nil || e.Code != "BAD_REQUEST" || !strings.Contains(e.Message, "bunkerKeys") {
-			t.Errorf("%s: %v", name, err)
-		}
 	}
 }
 
