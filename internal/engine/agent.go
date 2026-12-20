@@ -36,6 +36,9 @@ const (
 	// whose instructions ask for a link to each source.
 	SpokenInstruction        = "The user is talking with you by voice, and your reply is read aloud to them. Answer in plain spoken sentences, briefly unless they ask for more, without Markdown, lists, tables, code blocks, links or emoji, and write numbers, dates and symbols as they are said."
 	SpokenSourcesInstruction = "Write none of the link citations asked for above: where a fact comes from a source, say the source's name in words."
+	// SpokenVoiceInstruction follows them when the voice harness told what
+	// voice the reply is read with: it says how that voice sounds.
+	SpokenVoiceInstruction = "You speak %s."
 	// ClearedResult is what the model reads in place of a tool result it
 	// already answered, once the run's exchange outgrows the window, and in
 	// place of a page an earlier reply observed.
@@ -60,6 +63,9 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		set.Widgets[w.Name] = w
 	}
 	set.Local = eng.widgetResult
+	if req.voice != nil {
+		set.voice = new(*req.voice)
+	}
 	set.browser, set.vision = req.browser, req.vision
 	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
 	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
@@ -395,6 +401,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 				return answered(call.ID, string(refused))
 			}
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown)})
+			return answered(call.ID, read)
+		}
+		if call.Name == domain.VoiceTool {
+			result, read := set.revoice(call.Args)
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
 			return answered(call.ID, read)
 		}
 		content, err := set.Local(ctx, call)

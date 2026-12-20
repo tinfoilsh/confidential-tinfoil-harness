@@ -47,6 +47,7 @@ type Request struct {
 	cacheScope                  string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
 	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
 	rendered                    []json.RawMessage // their declarations
+	voice                       *domain.Voice     // the voice a spoken reply is read with, which its model may change
 	webSearch, piiCheck         bool
 	injectionCheck              bool
 	webFetchMaxChars            int
@@ -345,6 +346,13 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	}
 	if in.spoken && req.webSearch {
 		req.instruction += " " + SpokenSourcesInstruction
+	}
+	// A spoken turn that knows the voice its reply is read with tells its
+	// model of it, and offers the tool that changes it.
+	if in.voice != nil {
+		w := domain.VoiceWidget()
+		req.voice, req.widgets, req.rendered = in.voice, append(req.widgets, w), append(req.rendered, w.Declaration())
+		req.instruction += " " + fmt.Sprintf(SpokenVoiceInstruction, domain.BuiltInVoices().Describe(*in.voice))
 	}
 	widgets := c.SelectedWidgets(in.Widgets, domain.ValueOr(options.GenUI, domain.ValueOr(profile.GenUIEnabled, true)))
 	// A research offers no widget but the questions it may ask first and the

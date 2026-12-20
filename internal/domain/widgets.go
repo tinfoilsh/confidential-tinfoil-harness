@@ -121,6 +121,9 @@ func WidgetFailure(w Widget, args string) json.RawMessage {
 		if err == nil && w.Name == QuestionsWidget {
 			_, err = readQuestions(args)
 		}
+		if err == nil && w.Name == VoiceTool {
+			err = checkVoiceCall(args)
+		}
 		if err == nil {
 			return nil
 		}

@@ -1774,8 +1774,13 @@ paths:
         voice harness has left it for ten minutes, a minute after it opened
         when the voice harness never takes it up, or fifteen seconds after its
         client's last connection closed. A spoken turn neither researches nor
-        calls the tools of connected apps, and draws no widget. A caller has
-        at most four sessions open.
+        calls the tools of connected apps, and draws no widget. Where the
+        voice harness tells the voice each reply is read with, a reply's model
+        changes that voice when the caller asks it to, for the rest of the
+        conversation: its pace, or the voice itself, to one of the session's
+        voiceCatalog. The voice harness reads the reply on with the new voice
+        and tells its client of it; the chat keeps nothing of the change. A
+        caller has at most four sessions open.
       requestBody:
         required: true
         content:
@@ -1901,9 +1906,15 @@ paths:
         it. The request is a chat completions request whose messages are the
         conversation as it was heard and whose bearer credential is the
         session's ticket. The answer streams the reply's text, and nothing of
-        its reasoning or its tools. A request the voice harness abandons, as
-        it does when the caller speaks on, stops the reply's run, and so does
-        the request for the next reply.
+        its reasoning or its tools. A request that names the voice the reply
+        is read with offers the reply's model the tool set_voice: its
+        arguments are pace, one of slower, faster and usual, and voice, one of
+        male, female and the ids of the voiceCatalog, at least one of them.
+        The harness works out the voice a call leaves and sends it in the
+        answer where the call was made, for the voice harness to read what
+        follows with. A request the voice harness abandons, as it does when
+        the caller speaks on, stops the reply's run, and so does the request
+        for the next reply.
       requestBody:
         required: true
         content:
@@ -1930,6 +1941,18 @@ paths:
                 reasoning_effort: {type: string}
                 tools: {type: array, items: {type: object}}
                 metadata: {type: object}
+                audio:
+                  type: object
+                  description: Sent by a voice harness that changes the voice on a reply's word.
+                  properties:
+                    output:
+                      description: The voice the reply is read with, as the voice harness's session names it.
+                      type: object
+                      properties:
+                        model: {type: string}
+                        voice: {type: string}
+                        speed: {type: number}
+                        format: {type: object, description: "Read past."}
       responses:
         "200":
           description: The reply's text as it is written.
@@ -2603,8 +2626,23 @@ components:
         expires_in: {type: integer, description: "The seconds the answer is good for."}
 
     VoiceReplyEvent:
-      description: A piece of a spoken turn's reply, as a chat completions stream sends it. The last event of a reply names why it finished, or the error that ended it.
+      description: A piece of a spoken turn's reply, as a chat completions stream sends it, or the voice that what follows it is read with. The last event of a reply names why it finished, or the error that ended it.
       oneOf:
+        - type: object
+          required: [audio]
+          properties:
+            audio:
+              type: object
+              required: [output]
+              properties:
+                output:
+                  description: The voice the reply's model changed its own to, as the voice harness's session names one.
+                  type: object
+                  required: [model, voice, speed]
+                  properties:
+                    model: {type: string}
+                    voice: {type: string}
+                    speed: {type: number}
         - type: object
           required: [choices]
           properties:

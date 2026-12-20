@@ -97,6 +97,11 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 			if messages[i].Role == "assistant" {
 				r.written += messages[i].Content
 			}
+			// A call that changed the voice was for the voice harness, and
+			// is nothing the chat keeps: no client has a view for it.
+			messages[i].Timeline = slices.DeleteFunc(messages[i].Timeline, func(b domain.Block) bool {
+				return b.Type == "tool_call" && b.Name == domain.VoiceTool
+			})
 		}
 	}
 	compacted := r.compacted

@@ -115,37 +115,60 @@ func TestChatIsBroughtUpToWhatWasHeardBeforeASpokenTurn(t *testing.T) {
 // copied is a copy of lines that a case may append to.
 func copied(lines []string) []string { return append([]string{}, lines...) }
 
+// asSent is a reply's parts as its stream sends them, in order: the text as
+// it is, and each voice the reply changed its own to in brackets.
+func asSent(parts []spokenPart) string {
+	var sent strings.Builder
+	for _, part := range parts {
+		sent.WriteString(part.text)
+		if part.voice != nil {
+			sent.WriteString("[" + part.voice.Voice + "]")
+		}
+	}
+	return sent.String()
+}
+
 func TestSpokenReplyGoesOnAcrossAFoldOfItsLog(t *testing.T) {
 	log := NewLog("run")
 	s := &Stream{Run: log}
-	say := func(text string) {
-		event := domain.TextChunk{MessageID: "reply", Role: "assistant", Delta: text}
+	put := func(event domain.Event) {
 		kind, key := kindOf(event)
 		s.mu.Lock()
 		s.write(event, kind, key, api.Timestamp())
 		s.mu.Unlock()
 	}
-	say("One ")
-	checkpoint, frames, first, _, _, done := log.Frames.Read(0)
-	text, _, whole := unsent(checkpoint, frames, 0)
-	done()
-	if text != "One " || !whole {
-		t.Fatalf("the reply's first words were read as %q", text)
+	say := func(text string) { put(domain.TextChunk{MessageID: "reply", Role: "assistant", Delta: text}) }
+	// The model changes its voice with a call, whose result tells the voice.
+	revoice := func(call, voice string) {
+		put(domain.ToolCallStart{ToolCallID: call, ToolCallName: domain.VoiceTool})
+		put(domain.ToolCallResult{MessageID: "result-" + call, ToolCallID: call, Role: "tool", Content: api.Raw(domain.Voice{Model: "voxtral-tts", Voice: voice, Speed: 1})})
 	}
-	written, from := len(text), first+len(frames)
+	calls := map[string]bool{}
+	say("One ")
+	revoice("first", "iris")
+	checkpoint, frames, first, _, _, done := log.Frames.Read(0)
+	parts, _, whole := unsent(checkpoint, frames, calls, 0, 0)
+	done()
+	if asSent(parts) != "One [iris]" || !whole {
+		t.Fatalf("the reply's first words were read as %q", asSent(parts))
+	}
+	written, revoiced, from := len("One "), 1, first+len(frames)
 
-	// The reader is behind when the log folds what came after those words.
+	// The reader is behind when the log folds what came after those words:
+	// it goes on after what it sent, and sends each change where it was made.
 	say("two ")
-	say("three")
+	say("three ")
+	revoice("second", "reed")
+	say("four")
 	log.Frames.fold(merged, s.activityFrame)
-	say(" four")
+	say(" five")
 	checkpoint, frames, _, _, _, done = log.Frames.Read(from)
-	text, _, whole = unsent(checkpoint, frames, written)
+	parts, _, whole = unsent(checkpoint, frames, calls, written, revoiced)
 	done()
 	if len(checkpoint) == 0 {
 		t.Fatal("the log did not fold under the reader")
 	}
-	if !whole || text != "two three four" {
-		t.Fatalf("after the fold the reader had %q left to send", text)
+	if !whole || asSent(parts) != "two three [reed]four five" {
+		t.Fatalf("after the fold the reader had %q left to send", asSent(parts))
 	}
 }
