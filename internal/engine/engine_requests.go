@@ -74,10 +74,7 @@ func (in *ThreadImportRequest) Validate() error {
 // TurnRequest is one user action on a chat, which its run carries out.
 type TurnRequest struct {
 	api.KeyRequest
-	// BunkerKeys are the chat account's Bunker keys, which a stored chat's
-	// turn sends to reach the Bunker; AcceptTurn decodes them into the run
-	// and clears them here.
-	api.BunkerKeysRequest
+	api.BunkerRequest
 	ClientRequestID string               `json:"clientRequestId"`
 	ThreadID        string               `json:"threadId"`
 	Kind            string               `json:"kind"`
@@ -224,6 +221,6 @@ func (in *TurnRequest) validateContent() error {
 // another request under the same id.
 func (in *TurnRequest) digest() string {
 	copy := *in
-	copy.Key, copy.BunkerKeys = nil, nil
+	copy.Key = nil
 	return api.HashHex(api.Raw(copy))
 }

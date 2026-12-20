@@ -70,7 +70,7 @@ const (
 	commandStopped = "The call was stopped because the reply was stopped."
 	commandTimeout = "The command ran longer than %s and was stopped. Run something quicker, or split the work into shorter commands."
 	commandCut     = "The connection to the Tinfoil Bunker was lost while the command ran, so it may have partly run. Check what it changed before running it again."
-	bunkerKeysOff  = "This device's keys do not open the Tinfoil Bunker, so the call did not run. Do not call remote_bash or bunker_export again in this reply; tell the user the Tinfoil Bunker could not be opened from this device and to try again."
+	bunkerKeysOff  = "The stored keys do not open the Tinfoil Bunker, so the call did not run. Do not call remote_bash or bunker_export again in this reply; tell the user the Tinfoil Bunker could not be opened."
 	bunkerFailed   = "The call to the Tinfoil Bunker failed and did not run. Call %s again once; if it fails again, tell the user it did not work."
 )
 

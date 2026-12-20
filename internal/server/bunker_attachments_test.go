@@ -18,7 +18,6 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
-	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
@@ -162,7 +161,7 @@ func storedAttachments(t *testing.T, rows *memoryRows, key auth.ContentKey, id s
 func TestABunkerRunReadsSmallFilesAndNotesEveryFile(t *testing.T) {
 	h, rows, key, prompts, _ := filesHarness(t)
 	stub := useBunker(h)
-	in := bunkerTurn(key, testBunkerKeys(10))
+	in := bunkerTurn(key)
 	in["content"] = "first question"
 	in["attachments"] = fourFiles(t, h, key)
 	finishedRun(t, h, "/v1/threads/turn", in)
@@ -209,14 +208,13 @@ func TestABunkerRunReadsSmallFilesAndNotesEveryFile(t *testing.T) {
 func TestABunkerRunShowsEachFileAlikeOnEveryTurn(t *testing.T) {
 	h, _, key, prompts, _ := filesHarness(t)
 	useBunker(h)
-	keys := testBunkerKeys(11)
-	first := bunkerTurn(key, keys)
+	first := bunkerTurn(key)
 	first["content"] = "first question"
 	first["attachments"] = fourFiles(t, h, key)
 	finishedRun(t, h, "/v1/threads/turn", first)
 	before, _ := question(t, prompts()[len(prompts())-1], "first question")
 
-	later := bunkerTurn(key, keys)
+	later := bunkerTurn(key)
 	later["threadId"], later["content"] = first["threadId"], "second question"
 	finishedRun(t, h, "/v1/threads/turn", later)
 	again, images := question(t, prompts()[len(prompts())-1], "first question")
@@ -239,7 +237,7 @@ var promptClock = regexp.MustCompile(`(system-reminder(?:>|\\u003e)Current time:
 // for byte, on a first turn and a later one.
 func TestARunWithoutABunkerSendsTheModelWhatItDidBefore(t *testing.T) {
 	chat := domain.RowID()
-	requests := func(on bool, keys bool) []string {
+	requests := func(on, optIn bool) []string {
 		t.Helper()
 		h, _, key, _, bodies := filesHarness(t)
 		if on {
@@ -251,8 +249,8 @@ func TestARunWithoutABunkerSendsTheModelWhatItDidBefore(t *testing.T) {
 			if i == 0 {
 				in["attachments"] = fourFiles(t, h, key)
 			}
-			if keys {
-				in["bunkerKeys"] = bunkerKeysOf(testBunkerKeys(12))
+			if optIn {
+				in["bunker"] = true
 			}
 			finishedRun(t, h, "/v1/threads/turn", in)
 		}
@@ -274,8 +272,8 @@ func TestARunWithoutABunkerSendsTheModelWhatItDidBefore(t *testing.T) {
 		t.Fatalf("the files were not read into the prompt: %q", before)
 	}
 	for name, got := range map[string][]string{
-		"Bunkers offered, no keys sent":  requests(true, false),
-		"Bunkers not offered, keys sent": requests(false, true),
+		"Bunkers offered, no opt-in":    requests(true, false),
+		"Bunkers not offered, opted in": requests(false, true),
 	} {
 		if !slices.Equal(got, before) {
 			t.Errorf("%s: the model was sent\n%q\nwas\n%q", name, got, before)
@@ -296,13 +294,13 @@ func chatIDs(n int) []string {
 
 // bunkerChats stores n chats for alice and, with keys, seeds each a
 // directory in her Bunker.
-func bunkerChats(t *testing.T, rows *memoryRows, stub *bunkerstub.Stub, keys *bunker.Keys, n int) []string {
+func bunkerChats(t *testing.T, rows *memoryRows, stub *bunkerstub.Stub, n int) []string {
 	t.Helper()
 	ids := chatIDs(n)
 	for _, id := range ids {
 		storedThread(rows, "alice", id)
-		if keys != nil {
-			if err := stub.Put(aliceAccount, id, "notes.txt", []byte("imported"), keys); err != nil {
+		if stub != nil {
+			if err := stub.Put(aliceAccount, id, "notes.txt", []byte("imported"), nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -317,9 +315,9 @@ func bunkerChats(t *testing.T, rows *memoryRows, stub *bunkerstub.Stub, keys *bu
 func TestADeleteWithBunkerKeysRemovesTheChatsDirectory(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	stub := useBunker(h)
-	keys := testBunkerKeys(13)
 	p := &auth.Principal{ID: "alice"}
-	ids := bunkerChats(t, rows, stub, &keys, 3)
+	seedBunker(t, h, key, stub)
+	ids := bunkerChats(t, rows, stub, 3)
 
 	thread := storedThreadRow(t, rows, key, ids[0])
 	fork := api.Object{"key": keyBase64(key), "threadId": ids[0], "messageId": thread.Messages[len(thread.Messages)-1].ID}
@@ -336,7 +334,7 @@ func TestADeleteWithBunkerKeysRemovesTheChatsDirectory(t *testing.T) {
 		t.Fatalf("a delete without keys left chats %v and the directory %v", storedIDs(rows, p, "chat"), stub.Files(aliceAccount, ids[1]))
 	}
 
-	w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[2], "bunkerKeys": bunkerKeysOf(keys)}, "alice")
+	w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[2], "bunker": true}, "alice")
 	if w.Code != http.StatusOK {
 		t.Fatalf("delete with keys: HTTP %d %s", w.Code, w.Body.String())
 	}
@@ -351,7 +349,7 @@ func TestADeleteWithBunkerKeysRemovesTheChatsDirectory(t *testing.T) {
 	}
 
 	// A chat whose row is already gone still has its directory removed.
-	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[1], "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[1], "bunker": true}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("delete of a gone chat: HTTP %d %s", w.Code, w.Body.String())
 	}
 	if stub.Files(aliceAccount, ids[1]) != nil {
@@ -364,14 +362,14 @@ func TestADeleteWithBunkerKeysRemovesTheChatsDirectory(t *testing.T) {
 func TestMovingAChatToTheDeviceRemovesItsDirectory(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	stub := useBunker(h)
-	keys := testBunkerKeys(14)
-	id := bunkerChats(t, rows, stub, &keys, 1)[0]
+	seedBunker(t, h, key, stub)
+	id := bunkerChats(t, rows, stub, 1)[0]
 	copy := postRoute(h, "/v1/threads/transcript", api.Object{"key": keyBase64(key), "threadId": id}, "alice")
 	revision := api.Str(api.Obj(api.Parsed(copy.Body.Bytes()))["revision"])
 	if copy.Code != http.StatusOK || revision == "" {
 		t.Fatalf("copy: HTTP %d %s", copy.Code, copy.Body.String())
 	}
-	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision, "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision, "bunker": true}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("move: HTTP %d %s", w.Code, w.Body.String())
 	}
 	if stub.Files(aliceAccount, id) != nil || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 0 {
@@ -387,7 +385,7 @@ func TestADocumentNotReadBackIsNotedAsOneToReadFromItsFile(t *testing.T) {
 	useBunker(h)
 	storedThread(rows, "alice", "chat-1", api.Object{"id": strings.Repeat("a", 36), "type": "document", "fileName": "gone.pdf", "encryptionKey": keyBase64(randomKey())})
 	in := continueInput(key, "chat-1")
-	in["bunkerKeys"] = bunkerKeysOf(testBunkerKeys(18))
+	in["bunker"] = true
 	finishedRun(t, h, "/v1/threads/turn", in)
 	// The prompt is the request's JSON, whose newlines are escaped.
 	sent := strings.ReplaceAll(prompt, `\n`, "\n")
@@ -402,8 +400,8 @@ func TestAMoveRefusedWhileAReplyRunsKeepsTheDirectory(t *testing.T) {
 	h, rows, key := testChatHarness(t, model)
 	t.Cleanup(release)
 	stub := useBunker(h)
-	keys := testBunkerKeys(19)
-	id := bunkerChats(t, rows, stub, &keys, 1)[0]
+	seedBunker(t, h, key, stub)
+	id := bunkerChats(t, rows, stub, 1)[0]
 	copy := postRoute(h, "/v1/threads/transcript", api.Object{"key": keyBase64(key), "threadId": id}, "alice")
 	revision := api.Str(api.Obj(api.Parsed(copy.Body.Bytes()))["revision"])
 	in := sendInput(key)
@@ -413,7 +411,7 @@ func TestAMoveRefusedWhileAReplyRunsKeepsTheDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
-	w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision, "bunkerKeys": bunkerKeysOf(keys)}, "alice")
+	w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision, "bunker": true}, "alice")
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "RUN_IN_FLIGHT") {
 		t.Fatalf("move while a reply runs: HTTP %d %s", w.Code, w.Body.String())
 	}
@@ -427,16 +425,15 @@ func TestAMoveRefusedWhileAReplyRunsKeepsTheDirectory(t *testing.T) {
 // A delete never creates a Bunker: keys for an account that has none, or
 // sent to a harness that offers none, delete the chat as before.
 func TestADeleteWithKeysButNoBunkerDeletesAsBefore(t *testing.T) {
-	keys := testBunkerKeys(15)
 	p := &auth.Principal{ID: "alice"}
 	t.Run("no Bunker yet", func(t *testing.T) {
 		h, rows, key := testChatHarness(t, nil)
 		stub := useBunker(h)
-		ids := bunkerChats(t, rows, stub, nil, 2)
-		if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[0], "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+		ids := bunkerChats(t, rows, nil, 2)
+		if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[0], "bunker": true}, "alice"); w.Code != http.StatusOK {
 			t.Fatalf("delete: HTTP %d %s", w.Code, w.Body.String())
 		}
-		if w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+		if w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice"); w.Code != http.StatusOK {
 			t.Fatalf("delete-all: HTTP %d %s", w.Code, w.Body.String())
 		}
 		if got := opsOf(stub); !slices.Equal(got, []string{"Exists", "Exists"}) {
@@ -451,11 +448,11 @@ func TestADeleteWithKeysButNoBunkerDeletesAsBefore(t *testing.T) {
 	})
 	t.Run("Bunkers not offered", func(t *testing.T) {
 		h, rows, key := testChatHarness(t, nil)
-		ids := bunkerChats(t, rows, nil, nil, 2)
-		if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[0], "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+		ids := bunkerChats(t, rows, nil, 2)
+		if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[0], "bunker": true}, "alice"); w.Code != http.StatusOK {
 			t.Fatalf("delete: HTTP %d %s", w.Code, w.Body.String())
 		}
-		if w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}, "alice"); w.Code != http.StatusOK {
+		if w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice"); w.Code != http.StatusOK {
 			t.Fatalf("delete-all: HTTP %d %s", w.Code, w.Body.String())
 		}
 		if left := storedIDs(rows, p, "chat"); len(left) != 0 {
@@ -476,24 +473,24 @@ func TestABunkerThatCannotDeleteKeepsTheChats(t *testing.T) {
 	}{
 		{"starting", bunkerstub.Starting, false, "BUNKER_STARTING"},
 		{"unavailable", bunkerstub.Unavailable, false, "BUNKER_UNAVAILABLE"},
-		{"other keys", bunkerstub.Ready, true, "BUNKER_KEY_MISMATCH"},
+		{"wrong content key", bunkerstub.Ready, true, "KEY_MISMATCH"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, rows, key := testChatHarness(t, nil)
 			stub := useBunker(h)
-			keys := testBunkerKeys(16)
-			ids := bunkerChats(t, rows, stub, &keys, 2)
+			seedBunker(t, h, key, stub)
+			ids := bunkerChats(t, rows, stub, 2)
 			stub.Set(tc.condition)
-			sent := keys
+			sent := key
 			if tc.other {
-				sent = testBunkerKeys(17)
+				sent = randomKey()
 			}
 			for _, route := range []api.Object{{"id": ids[0]}, {}} {
 				path := "/v1/threads/delete"
 				if len(route) == 0 {
 					path = "/v1/threads/delete-all"
 				}
-				route["key"], route["bunkerKeys"] = keyBase64(key), bunkerKeysOf(sent)
+				route["key"], route["bunker"] = keyBase64(sent), true
 				w := postRoute(h, path, route, "alice")
 				if w.Code == http.StatusOK || errorCode(w) != tc.code {
 					t.Errorf("%s: HTTP %d %s, want %s", path, w.Code, w.Body.String(), tc.code)
@@ -517,12 +514,12 @@ func TestABunkerThatCannotDeleteKeepsTheChats(t *testing.T) {
 func TestDeletingEveryChatWithBunkerKeysClearsTheirDirectories(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	stub := useBunker(h)
-	keys := testBunkerKeys(18)
 	p := &auth.Principal{ID: "alice"}
-	ids := bunkerChats(t, rows, stub, &keys, 3)
+	seedBunker(t, h, key, stub)
+	ids := bunkerChats(t, rows, stub, 3)
 	rows.rows[rowMapKey(p, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(api.Object{"pinnedChatIds": []string{ids[0]}})}
 
-	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "keepPinned": true, "bunkerKeys": bunkerKeysOf(keys)}, "alice")
+	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "keepPinned": true, "bunker": true}, "alice")
 	if w.Code != http.StatusOK || !slices.Equal(storedIDs(rows, p, "chat"), ids[:1]) {
 		t.Fatalf("keeping favorites: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
 	}
@@ -533,11 +530,11 @@ func TestDeletingEveryChatWithBunkerKeysClearsTheirDirectories(t *testing.T) {
 		t.Errorf("keeping favorites left the directories %v", got)
 	}
 
-	if err := stub.Put(aliceAccount, ids[1], "stray.txt", []byte("left behind"), &keys); err != nil {
+	if err := stub.Put(aliceAccount, ids[1], "stray.txt", []byte("left behind"), nil); err != nil {
 		t.Fatal(err)
 	}
 	before := len(stub.Calls())
-	w = postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunkerKeys": bunkerKeysOf(keys)}, "alice")
+	w = postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
 	if w.Code != http.StatusOK || len(storedIDs(rows, p, "chat")) != 0 {
 		t.Fatalf("every chat: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
 	}
@@ -565,7 +562,7 @@ func TestAResearchWithBunkerKeysReadsLargeFilesAsBefore(t *testing.T) {
 	lighthouses(t, "Maine has 65 lighthouses.")
 	h, _, key, prompts, _ := filesHarness(t)
 	useBunker(h)
-	in := bunkerTurn(key, testBunkerKeys(14))
+	in := bunkerTurn(key)
 	api.Obj(in["options"])["research"] = true
 	in["content"] = "first question"
 	in["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
@@ -588,17 +585,16 @@ func TestACompactionWithBunkerKeysReadsLargeFilesAsBefore(t *testing.T) {
 		}
 		return compactionOf("The user shared a large file."), nil
 	})
-	keys := testBunkerKeys(15)
-	first := bunkerTurn(key, keys)
+	first := bunkerTurn(key)
 	first["content"] = "first question"
 	first["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
 	finishedRun(t, h, "/v1/threads/turn", first)
 	chat := api.Str(first["threadId"])
-	later := bunkerTurnOf(key, keys, chat)
+	later := bunkerTurnOf(key, chat)
 	later["content"] = "second question"
 	finishedRun(t, h, "/v1/threads/turn", later)
 	compact := compactInput(key, chat)
-	compact["bunkerKeys"] = bunkerKeysOf(keys)
+	compact["bunker"] = true
 	finishedRun(t, h, "/v1/threads/turn", compact)
 	if len(asked) != 1 || !strings.Contains(asked[0], largeTail) || strings.Contains(asked[0], "In the working directory as") {
 		t.Fatalf("the compaction summarized %d texts: %.400q", len(asked), asked)

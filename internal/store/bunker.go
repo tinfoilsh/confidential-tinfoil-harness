@@ -22,10 +22,7 @@ import (
 
 // bunkerKeysVersion is the version of the sealed keys this harness writes;
 // it opens none newer.
-const (
-	clientBunkerKeysVersion = 1
-	bunkerKeysVersion       = 2
-)
+const bunkerKeysVersion = 2
 
 var errBunkerKeysUnsupported = api.Err(422, "RECORD_UNSUPPORTED", "The Bunker keys cannot be read")
 
@@ -45,7 +42,7 @@ func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.C
 		defer keys.Zero()
 		rand.Read(keys.Owner[:])
 		rand.Read(keys.Workspace[:])
-		sealed, err := sealBunkerKeys(p, key, keys, bunkerKeysVersion)
+		sealed, err := sealBunkerKeys(p, key, keys)
 		if err != nil {
 			return nil, err
 		}
@@ -63,7 +60,7 @@ func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.C
 			return nil, bunker.ErrUnavailable
 		}
 	}
-	keys, err := openBunkerKeys(p, key, kept, bunkerKeysVersion)
+	keys, err := openBunkerKeys(p, key, kept)
 	if err != nil {
 		return nil, err
 	}
@@ -73,14 +70,9 @@ func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.C
 
 // SealBunkerKeys seals keys under the content key, for the account's
 // Bunker to keep.
-func (s *Store) SealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bunker.Keys) (bunker.SealedKeys, error) {
+func sealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bunker.Keys) (bunker.SealedKeys, error) {
 	defer clear(key[:])
-	return sealBunkerKeys(p, key, keys, clientBunkerKeysVersion)
-}
-
-func sealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bunker.Keys, version int) (bunker.SealedKeys, error) {
-	defer clear(key[:])
-	plaintext := bunkerKeysPlaintext(keys, version)
+	plaintext := bunkerKeysPlaintext(keys)
 	defer seal.Zero(plaintext)
 	kid := keyID(key)
 	sealed, err := seal.Encrypt(key[:], plaintext, seal.AAD{KeyIDHex: kid, Scope: seal.ScopeBunker, ID: seal.BunkerKeysID, ClerkUserID: p.Account()})
@@ -94,13 +86,8 @@ func sealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bunker.Keys, v
 // sealed under another content key are refused as a row sealed so is
 // (KEY_MISMATCH), and keys that otherwise do not open as unreadable. The
 // caller zeroes the keys.
-func (s *Store) OpenBunkerKeys(p *auth.Principal, key auth.ContentKey, sealed []byte) (*bunker.Keys, error) {
-	defer clear(key[:])
+func openBunkerKeys(p *auth.Principal, key auth.ContentKey, sealed []byte) (*bunker.Keys, error) {
 	// The client key routes must never export a harness-generated pair.
-	return openBunkerKeys(p, key, sealed, clientBunkerKeysVersion)
-}
-
-func openBunkerKeys(p *auth.Principal, key auth.ContentKey, sealed []byte, maxVersion int) (*bunker.Keys, error) {
 	defer clear(key[:])
 	kid := keyID(key)
 	opened, err := seal.DecryptV2(sealed, []seal.Key{{Bytes: key[:], KeyIDHex: kid}}, seal.AAD{Scope: seal.ScopeBunker, ID: seal.BunkerKeysID, ClerkUserID: p.Account()})
@@ -113,17 +100,17 @@ func openBunkerKeys(p *auth.Principal, key auth.ContentKey, sealed []byte, maxVe
 		return nil, errBunkerKeysUnsupported
 	}
 	defer seal.Zero(opened.Plaintext)
-	return readBunkerKeys(opened.Plaintext, maxVersion)
+	return readBunkerKeys(opened.Plaintext)
 }
 
 // bunkerKeysPlaintext is the keys as they are sealed, written by hand so
 // that no buffer but the one returned, which the caller clears, holds
 // them.
-func bunkerKeysPlaintext(keys *bunker.Keys, version int) []byte {
+func bunkerKeysPlaintext(keys *bunker.Keys) []byte {
 	encoded := base64.StdEncoding.EncodedLen(len(keys.Owner))
 	data := make([]byte, 0, 64+2*encoded)
 	data = append(data, `{"recordVersion":`...)
-	data = strconv.AppendInt(data, int64(version), 10)
+	data = strconv.AppendInt(data, bunkerKeysVersion, 10)
 	data = append(data, `,"owner":"`...)
 	data = base64.StdEncoding.AppendEncode(data, keys.Owner[:])
 	data = append(data, `","workspace":"`...)
@@ -133,7 +120,7 @@ func bunkerKeysPlaintext(keys *bunker.Keys, version int) []byte {
 
 // readBunkerKeys reads the keys as they were sealed. The caller clears
 // data.
-func readBunkerKeys(data []byte, maxVersion int) (*bunker.Keys, error) {
+func readBunkerKeys(data []byte) (*bunker.Keys, error) {
 	var stored struct {
 		RecordVersion int    `json:"recordVersion"`
 		Owner         []byte `json:"owner"`
@@ -141,7 +128,8 @@ func readBunkerKeys(data []byte, maxVersion int) (*bunker.Keys, error) {
 	}
 	err := json.Unmarshal(data, &stored)
 	defer func() { clear(stored.Owner); clear(stored.Workspace) }()
-	if err != nil || stored.RecordVersion < clientBunkerKeysVersion || stored.RecordVersion > maxVersion {
+	// Version 1 records contain client-chosen keys, even when the seal is valid.
+	if err != nil || stored.RecordVersion != bunkerKeysVersion {
 		return nil, errBunkerKeysUnsupported
 	}
 	keys := new(bunker.Keys)

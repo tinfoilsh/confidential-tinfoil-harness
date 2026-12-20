@@ -55,9 +55,9 @@ func (m *modelTurns) next(turns ...string) {
 // bunkerChatWith is a new chat, whose first turn sends the Bunker keys and
 // whose first message attaches files, and the attachments it stored, by
 // file name, in the order sent.
-func bunkerChatWith(t *testing.T, h *harness, rows *memoryRows, key auth.ContentKey, keys bunker.Keys, files ...any) (string, []domain.Attachment) {
+func bunkerChatWith(t *testing.T, h *harness, rows *memoryRows, key auth.ContentKey, files ...any) (string, []domain.Attachment) {
 	t.Helper()
-	in := bunkerTurn(key, keys)
+	in := bunkerTurn(key)
 	if len(files) > 0 {
 		in["attachments"] = files
 	}
@@ -67,8 +67,8 @@ func bunkerChatWith(t *testing.T, h *harness, rows *memoryRows, key auth.Content
 }
 
 // bunkerTurnOf is a later turn of a chat that sends the Bunker keys.
-func bunkerTurnOf(key auth.ContentKey, keys bunker.Keys, chat string) api.Object {
-	in := bunkerTurn(key, keys)
+func bunkerTurnOf(key auth.ContentKey, chat string) api.Object {
+	in := bunkerTurn(key)
 	in["threadId"] = chat
 	return in
 }
@@ -101,14 +101,13 @@ func putPaths(stub *bunkerstub.Stub, n int) []string {
 // exported is never copied back in.
 func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(20)
 	pdf, notes, photo := []byte("%PDF-1.7 report"), []byte("buy milk\n"), pngFile()
-	chat, stored := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "report.pdf", pdf, nil), uploaded(t, h, key, "notes.txt", notes, nil), uploaded(t, h, key, "photo.png", photo, nil))
+	chat, stored := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "report.pdf", pdf, nil), uploaded(t, h, key, "notes.txt", notes, nil), uploaded(t, h, key, "photo.png", photo, nil))
 	if calls := stub.Calls(); len(calls) != 0 {
 		t.Fatalf("a turn without a Bunker call reached the Bunker: %v", opsOf(stub))
 	}
 	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 
 	files := stub.Files("alice", chat)
 	original := attachmentBytes(t, rows, domain.Attachment{ID: stored[2].Original.ID, EncryptionKey: stored[2].Original.EncryptionKey})
@@ -126,14 +125,14 @@ func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
 	stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), nil)
 	puts := len(stub.CallsOf("PutFile"))
 	model.next(remoteBashCall(0, "again", "ls", "Listing the files"), exportCall(0, "out", "summary.csv"))
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	if got := putPaths(stub, puts); len(got) != 0 {
 		t.Fatalf("a later run copied %v again", got)
 	}
 
 	// The model replaces the export's file, which a copy back would undo.
 	stub.Put("alice", chat, "summary.csv", []byte("changed\n"), nil)
-	later := bunkerTurnOf(key, keys, chat)
+	later := bunkerTurnOf(key, chat)
 	later["attachments"] = []any{uploaded(t, h, key, "later.txt", []byte("one more\n"), nil)}
 	model.next(remoteBashCall(0, "later", "ls", "Listing the files"))
 	finishedRun(t, h, "/v1/threads/turn", later)
@@ -149,12 +148,12 @@ func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
 // text copied in, so the note's "Text also at" holds.
 func TestADocumentsMissingTextIsCopiedIn(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(28)
+	seedBunker(t, h, key, stub)
 	pdf := []byte("%PDF-1.7 report")
-	chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "report.pdf", pdf, nil))
-	stub.Put("alice", chat, "report.pdf", pdf, &keys)
+	chat, _ := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "report.pdf", pdf, nil))
+	stub.Put("alice", chat, "report.pdf", pdf, nil)
 	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	if got := putPaths(stub, 0); !slices.Equal(got, []string{"report.pdf.md"}) {
 		t.Fatalf("the run copied %v", got)
 	}
@@ -167,12 +166,12 @@ func TestADocumentsMissingTextIsCopiedIn(t *testing.T) {
 // a file's name is not replaced.
 func TestFilesThatShareANameAreCopiedInUnderTheNamesTheNoteGives(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(22)
-	chat, stored := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "data.csv", []byte("a,b\n"), nil), uploaded(t, h, key, "data.csv", []byte("c,d\n"), nil), uploaded(t, h, key, ".env", []byte("X=1\n"), nil), uploaded(t, h, key, "mine.txt", []byte("theirs\n"), nil))
-	stub.Put("alice", chat, "mine.txt", []byte("the model's own\n"), &keys)
+	seedBunker(t, h, key, stub)
+	chat, stored := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "data.csv", []byte("a,b\n"), nil), uploaded(t, h, key, "data.csv", []byte("c,d\n"), nil), uploaded(t, h, key, ".env", []byte("X=1\n"), nil), uploaded(t, h, key, "mine.txt", []byte("theirs\n"), nil))
+	stub.Put("alice", chat, "mine.txt", []byte("the model's own\n"), nil)
 	second := stored[1].ID[:8] + "-data.csv"
 	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	files := stub.Files("alice", chat)
 	if string(files["data.csv"]) != "a,b\n" || string(files[second]) != "c,d\n" || string(files["_env"]) != "X=1\n" || string(files["mine.txt"]) != "the model's own\n" || len(files) != 4 {
 		t.Fatalf("the chat's directory holds %q", files)
@@ -192,15 +191,14 @@ func TestFilesThatShareANameAreCopiedInUnderTheNamesTheNoteGives(t *testing.T) {
 // told which; the command still runs, and the other files are copied.
 func TestAFileThatCannotBeCopiedIsNamedAndTheCommandRuns(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(21)
-	chat, stored := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "report.pdf", []byte("%PDF-1.7 report"), nil), uploaded(t, h, key, "notes.txt", []byte("hi\n"), nil))
+	chat, stored := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "report.pdf", []byte("%PDF-1.7 report"), nil), uploaded(t, h, key, "notes.txt", []byte("hi\n"), nil))
 	// The uploaded file opens with another key; the text read from it, which
 	// the prompt shows, is kept apart and still opens.
 	item, _ := rows.bk.Item(stored[0].Original.ID)
 	item.EncryptionKeys = [][]byte{bytes.Repeat([]byte{7}, 32)}
 	rows.bk.Put(stored[0].Original.ID, item)
 	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"), remoteBashCall(0, "again", "ls", "Listing the files"))
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	if read := readBy(t, model, "ls"); read.ExitCode == nil || !slices.Equal(read.NotCopied, []string{"report.pdf"}) {
 		t.Fatalf("the model read %+v", read)
 	}
@@ -231,18 +229,18 @@ func TestAnExportedFileIsAttachedToTheReplyAndDownloads(t *testing.T) {
 		}
 		return row.Thread
 	}
-	keys := testBunkerKeys(23)
-	first := bunkerTurn(key, keys)
+	seedBunker(t, h, key, stub)
+	first := bunkerTurn(key)
 	finishedRun(t, h, "/v1/threads/turn", first)
 	chat := api.Str(first["threadId"])
 	chart, table := pngFile(), []byte("region,total\nnorth,12\n")
-	stub.Put("alice", chat, "out/chart.png", chart, &keys)
-	stub.Put("alice", chat, "summary.csv", table, &keys)
+	stub.Put("alice", chat, "out/chart.png", chart, nil)
+	stub.Put("alice", chat, "summary.csv", table, nil)
 	blob := []byte{0, 1, 2, 0xff}
-	stub.Put("alice", chat, "model.bin", blob, &keys)
+	stub.Put("alice", chat, "model.bin", blob, nil)
 	dir, _ := bunker.ChatDir(chat)
 	model.next(exportCall(0, "chart", "out/chart.png") + exportCall(1, "table", dir+"/summary.csv") + exportCall(2, "blob", "model.bin"))
-	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	stub.Set(bunkerstub.Unavailable)
 
 	kept := loaded(chat)
@@ -341,7 +339,7 @@ func TestAnExportedFileIsAttachedToTheReplyAndDownloads(t *testing.T) {
 	// A later turn of the fork reads the chat as before, but not the
 	// reply's files, which the model made and read when it exported them.
 	model.next()
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, fork))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, fork))
 	sent := model.sent()
 	later := string(api.Raw(sent[len(sent)-1]["messages"]))
 	if strings.Contains(later, "north,12") || strings.Contains(later, "image_url") || strings.Contains(later, "In the working directory as") {
@@ -356,13 +354,13 @@ func TestAnExportedFileIsAttachedToTheReplyAndDownloads(t *testing.T) {
 // keeps its session.
 func TestOnlyAFileOfTheChatsDirectoryWithinTheLimitIsExported(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(24)
-	chat, _ := bunkerChatWith(t, h, rows, key, keys)
-	stub.Put("alice", chat, "huge.bin", make([]byte, engine.MaxBunkerExport+1), &keys)
-	stub.Put("alice", chat, "out/chart.png", pngFile(), &keys)
+	seedBunker(t, h, key, stub)
+	chat, _ := bunkerChatWith(t, h, rows, key)
+	stub.Put("alice", chat, "huge.bin", make([]byte, engine.MaxBunkerExport+1), nil)
+	stub.Put("alice", chat, "out/chart.png", pngFile(), nil)
 	stored := attachmentsStored(rows)
 	model.next(exportCall(0, "up", "../other/secret.txt") + exportCall(1, "abs", "/etc/passwd") + exportCall(2, "huge", "huge.bin") + exportCall(3, "none", "missing.txt") + exportCall(4, "dir", "out"))
-	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	if connects := stub.CallsOf("Connect"); len(connects) != 1 {
 		t.Errorf("refused exports connected %d times", len(connects))
 	}
@@ -397,11 +395,10 @@ func TestFileCallsForABunkerThatIsNotReadyTellTheModelWhy(t *testing.T) {
 	}{{bunkerstub.Starting, "BUNKER_STARTING"}, {bunkerstub.Unavailable, "BUNKER_UNAVAILABLE"}} {
 		t.Run(tc.code, func(t *testing.T) {
 			h, rows, key, stub, model := fileHarness(t)
-			keys := testBunkerKeys(25)
-			chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "notes.txt", []byte("hi"), nil))
+			chat, _ := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "notes.txt", []byte("hi"), nil))
 			stub.Set(tc.condition)
 			model.next(remoteBashCall(0, "in", "cat notes.txt", "Reading the notes") + exportCall(1, "out", "notes.txt"))
-			finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+			finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 			for _, call := range []string{"in", "out"} {
 				if read := readBy(t, model, call); read.Code != tc.code || read.ExitCode != nil || read.AttachmentID != "" {
 					t.Errorf("%s: the model read %+v", call, read)
@@ -415,14 +412,13 @@ func TestFileCallsForABunkerThatIsNotReadyTellTheModelWhy(t *testing.T) {
 // recorded for clients to replay.
 func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(26)
-	chat, _ := bunkerChatWith(t, h, rows, key, keys, uploaded(t, h, key, "sales.csv", []byte("region,total\nnorth,12\nsouth,7\n"), nil))
+	chat, _ := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "sales.csv", []byte("region,total\nnorth,12\nsouth,7\n"), nil))
 	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
 		stub.Put(c.Account, c.ChatID, "totals.csv", []byte("19\n"), nil)
 		return bunker.Result{ExitCode: 0, Stdout: []byte("19\n"), Stderr: []byte{}}, nil
 	}
 	model.next(remoteBashCall(0, "sum", "awk -F, 'NR>1{s+=$2}END{print s}' sales.csv | tee totals.csv", "Adding up the totals"), exportCall(0, "out", "totals.csv"))
-	w := postRoute(h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat), "alice")
+	w := postRoute(h, "/v1/threads/turn", bunkerTurnOf(key, chat), "alice")
 	events := eventsIn(t, w)
 	if last := events[len(events)-1].Type; last != "RUN_FINISHED" {
 		t.Fatalf("the run ended with %s", last)
@@ -433,7 +429,7 @@ func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
 	for i := range frames {
 		frames[i].Event = contextFilled.ReplaceAll(frames[i].Event, []byte(`"contextUsage":{"usedTokens":250,"limitTokens":6553,"percentage":3.8150465435678317}`))
 	}
-	conformance(t, "bunker-files", "A turn that sends the Bunker keys, whose reply runs a command with remote_bash on a file the user attached, which the harness copied into the chat's directory in the Bunker, and gives the user the result with bunker_export, which attaches it to the reply.", frames, &kept)
+	conformance(t, "bunker-files", "A stored turn with bunker: true. Its reply runs a command with remote_bash on a file the user attached, which the harness copied into the chat's directory in the Bunker, and gives the user the result with bunker_export, which attaches it to the reply.", frames, &kept)
 }
 
 // Each Bunker call's result tells the client which accepted configuration
@@ -442,11 +438,11 @@ func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
 // it. A call that reached no Bunker carries none.
 func TestABunkerCallsResultNamesTheVerifiedConfiguration(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
-	keys := testBunkerKeys(27)
-	chat, _ := bunkerChatWith(t, h, rows, key, keys)
-	stub.Put("alice", chat, "notes.txt", []byte("hi\n"), &keys)
+	seedBunker(t, h, key, stub)
+	chat, _ := bunkerChatWith(t, h, rows, key)
+	stub.Put("alice", chat, "notes.txt", []byte("hi\n"), nil)
 	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"), exportCall(0, "out", "notes.txt"))
-	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	type verified struct {
 		Bunker struct {
 			ConfigDigest string `json:"configDigest"`
@@ -482,7 +478,7 @@ func TestABunkerCallsResultNamesTheVerifiedConfiguration(t *testing.T) {
 
 	stub.Set(bunkerstub.Unavailable)
 	model.next(remoteBashCall(0, "down", "ls", "Listing the files"))
-	for _, e := range finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, keys, chat)) {
+	for _, e := range finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat)) {
 		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "down" && len(e.Metadata) != 0 {
 			t.Errorf("a call that reached no Bunker was sent %s", e.Metadata)
 		}
@@ -507,9 +503,9 @@ func TestAnExportOutlivesTheRunStoppingOrFailing(t *testing.T) {
 	}
 	t.Run("stopped", func(t *testing.T) {
 		h, rows, key, stub, model := fileHarness(t)
-		keys := testBunkerKeys(27)
-		chat, _ := bunkerChatWith(t, h, rows, key, keys)
-		stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), &keys)
+		seedBunker(t, h, key, stub)
+		chat, _ := bunkerChatWith(t, h, rows, key)
+		stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), nil)
 		running := make(chan struct{})
 		stub.Answer = func(ctx context.Context, _ bunkerstub.Command) (bunker.Result, error) {
 			close(running)
@@ -518,7 +514,7 @@ func TestAnExportOutlivesTheRunStoppingOrFailing(t *testing.T) {
 		}
 		model.next(exportCall(0, "out", "summary.csv"), remoteBashCall(0, "hang", "sleep 600", "Waiting"))
 		p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
-		r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurnOf(key, keys, chat)))
+		r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurnOf(key, chat)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -553,10 +549,10 @@ func TestAnExportOutlivesTheRunStoppingOrFailing(t *testing.T) {
 			io.WriteString(w, `{"error":{"message":"refused"}}`)
 		})
 		stub := useBunker(h)
-		keys := testBunkerKeys(28)
-		in := bunkerTurn(key, keys)
+		seedBunker(t, h, key, stub)
+		in := bunkerTurn(key)
 		chat := api.Str(in["threadId"])
-		stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), &keys)
+		stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), nil)
 		events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
 		if last := events[len(events)-1]; last.Type != "RUN_ERROR" {
 			t.Fatalf("the run ended with %+v", last)

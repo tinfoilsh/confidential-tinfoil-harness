@@ -18,6 +18,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/pages"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
 // remoteBashCall is a model chunk calling remote_bash.
@@ -119,12 +120,12 @@ func TestTheModelRunsCommandsInTheChatsBunkerAndReadsWhatTheyPrinted(t *testing.
 		}
 		return bunker.Result{ExitCode: 0, Stdout: []byte("12\n"), Stderr: []byte("note: <header> & 1 blank line\n")}, nil
 	}
-	in := bunkerTurn(key, testBunkerKeys(10))
+	in := bunkerTurn(key)
 	id := api.Str(in["threadId"])
 	events := finishedRun(t, h, "/v1/threads/turn", in)
 
 	if tools := offered(model.sent()[0]); !slices.Contains(tools, "remote_bash") {
-		t.Fatalf("a turn that sent the Bunker keys was offered %v", tools)
+		t.Fatalf("a turn with bunker: true was offered %v", tools)
 	}
 	want := []bunkerstub.Command{{Account: "alice", ChatID: id, Script: "wc -l < sales.csv"}, {Account: "alice", ChatID: id, Script: "grep -c refund sales.csv"}}
 	if !slices.Equal(commands, want) {
@@ -160,7 +161,7 @@ func TestTheModelRunsCommandsInTheChatsBunkerAndReadsWhatTheyPrinted(t *testing.
 	}
 
 	settled(t, stub)
-	if ops := opsOf(stub); !slices.Equal(ops, []string{"Connect", "CreateChat", "RunCommand", "RunCommand", "Close"}) {
+	if ops := opsOf(stub); !slices.Equal(ops, []string{"Exists", "Connect", "CreateChat", "RunCommand", "RunCommand", "Close"}) {
 		t.Fatalf("the run reached its Bunker with %v", ops)
 	}
 }
@@ -173,7 +174,6 @@ var bunkerTools = []string{"remote_bash", "bunker_export"}
 // offers Bunkers, whatever the chat's earlier turns sent; any other turn
 // is offered none, and no turn reaches a Bunker until a tool does.
 func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.T) {
-	keys := testBunkerKeys(11)
 	for _, tc := range []struct {
 		name    string
 		bunkers bool
@@ -185,35 +185,35 @@ func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.
 		plainChat bool
 		want      bool
 	}{
-		{"a stored chat's turn that sends the keys", true, "alice", func(key auth.ContentKey, chat string) api.Object {
-			return bunkerTurnOf(key, keys, chat)
+		{"a stored chat's turn that requests a Bunker", true, "alice", func(key auth.ContentKey, chat string) api.Object {
+			return bunkerTurnOf(key, chat)
 		}, false, true},
-		{"a turn that sends the keys to a chat made without them", true, "alice", func(key auth.ContentKey, chat string) api.Object {
-			return bunkerTurnOf(key, keys, chat)
+		{"a turn that requests a Bunker on a chat made without one", true, "alice", func(key auth.ContentKey, chat string) api.Object {
+			return bunkerTurnOf(key, chat)
 		}, true, true},
-		{"a new chat's first turn that sends the keys", true, "alice", func(key auth.ContentKey, _ string) api.Object { return bunkerTurn(key, keys) }, false, true},
-		{"a harness that offers no Bunkers", false, "alice", func(key auth.ContentKey, _ string) api.Object { return bunkerTurn(key, keys) }, false, false},
+		{"a new chat's first turn that requests a Bunker", true, "alice", func(key auth.ContentKey, _ string) api.Object { return bunkerTurn(key) }, false, true},
+		{"a harness that offers no Bunkers", false, "alice", func(key auth.ContentKey, _ string) api.Object { return bunkerTurn(key) }, false, false},
 		{"a device chat", true, "alice", func(key auth.ContentKey, _ string) api.Object {
-			in := bunkerTurn(key, keys)
+			in := bunkerTurn(key)
 			in["local"] = true
 			delete(in, "key")
 			return in
 		}, false, false},
 		{"a signed-out caller", true, "", func(key auth.ContentKey, _ string) api.Object {
-			in := bunkerTurn(key, keys)
+			in := bunkerTurn(key)
 			in["local"] = true
 			delete(in, "key")
 			return in
 		}, false, false},
 		{"an ask", true, "alice", func(key auth.ContentKey, chat string) api.Object {
-			in := bunkerTurnOf(key, keys, chat)
+			in := bunkerTurnOf(key, chat)
 			in["kind"], in["quote"] = "ask", "ok"
 			delete(in, "content")
 			return in
 		}, false, false},
 		{"a turn without the keys", true, "alice", func(key auth.ContentKey, chat string) api.Object {
-			in := bunkerTurnOf(key, keys, chat)
-			delete(in, "bunkerKeys")
+			in := bunkerTurnOf(key, chat)
+			delete(in, "bunker")
 			return in
 		}, false, false},
 	} {
@@ -226,7 +226,7 @@ func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.
 			}
 			chat := ""
 			if tc.bunkers && tc.user != "" {
-				first := bunkerTurn(key, keys)
+				first := bunkerTurn(key)
 				if tc.plainChat {
 					first = sendInput(key)
 				}
@@ -270,7 +270,7 @@ func TestACommandsOutputIsClippedForTheModel(t *testing.T) {
 	stub.Answer = func(context.Context, bunkerstub.Command) (bunker.Result, error) {
 		return bunker.Result{ExitCode: 0, Stdout: []byte(stdout), Stderr: []byte("disk nearly full")}, nil
 	}
-	in := bunkerTurn(key, testBunkerKeys(12))
+	in := bunkerTurn(key)
 	finishedRun(t, h, "/v1/threads/turn", in)
 	var read string
 	for _, body := range model.sent() {
@@ -310,7 +310,7 @@ func TestStoppingAReplyAbandonsItsCommand(t *testing.T) {
 		}
 	}
 	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
-	r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurn(key, testBunkerKeys(13))))
+	r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurn(key)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestACommandForABunkerThatIsNotReadyTellsTheModelWhy(t *testing.T) {
 				return bunker.Result{ExitCode: 0, Stdout: []byte("sales.csv\n"), Stderr: []byte{}}, nil
 			}
 			stub.Set(tc.condition)
-			events := finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(14)))
+			events := finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 			read := readBy(t, model, "early")
 			if read.ExitCode != nil || !strings.Contains(read.Error, tc.says) || read.Code != tc.code {
 				t.Fatalf("the model read %+v", read)
@@ -388,7 +388,7 @@ func TestARemoteBashCallWithoutItsArgumentsIsRefused(t *testing.T) {
 		contentChunk("done"))
 	h, _, key := testChatHarness(t, model.ServeHTTP)
 	stub := useBunker(h)
-	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(15)))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 	for id, names := range map[string]string{"noscript": "script", "nosummary": "summary", "blank": "summary"} {
 		if read := readBy(t, model, id); read.ExitCode != nil || !strings.Contains(read.Error, "needs a "+names) {
 			t.Errorf("%s: the model read %+v", id, read)
@@ -413,7 +413,7 @@ func TestACommandThatRunsTooLongIsStopped(t *testing.T) {
 		<-ctx.Done()
 		return bunker.Result{}, ctx.Err()
 	}
-	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(16)))
+	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 	if read := readBy(t, model, "hang"); read.ExitCode != nil || !strings.Contains(read.Error, "ran longer than 50ms") || read.Code != "" {
 		t.Fatalf("the model read %+v", read)
 	}
@@ -445,7 +445,7 @@ func TestATurnsCommandsRunInTheOrderTheModelMadeThem(t *testing.T) {
 		mu.Unlock()
 		return bunker.Result{Stdout: []byte{}, Stderr: []byte{}}, nil
 	}
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(17)))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 	if overlapped || !slices.Equal(order, []string{"echo 1 > n.txt", "cat n.txt", "rm n.txt"}) {
 		t.Fatalf("the turn's commands ran as %q, overlapping: %v", order, overlapped)
 	}
@@ -464,7 +464,7 @@ func TestARunRenewsItsBunkersLeaseOnlyWhileItCallsIt(t *testing.T) {
 			time.Sleep(150 * time.Millisecond)
 			return bunker.Result{Stdout: []byte{}, Stderr: []byte{}}, nil
 		}
-		finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(18)))
+		finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 		settled(t, stub)
 		renewed := len(stub.CallsOf("Renew"))
 		if renewed < 2 {
@@ -487,7 +487,7 @@ func TestARunRenewsItsBunkersLeaseOnlyWhileItCallsIt(t *testing.T) {
 			return bunker.Result{}, ctx.Err()
 		}
 		p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
-		r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurn(key, testBunkerKeys(19))))
+		r, err := h.engine.AcceptTurn(context.Background(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](bunkerTurn(key)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -532,7 +532,7 @@ func TestACommandCutOffByItsBunkerStoppingIsNotRunAgain(t *testing.T) {
 		}
 		return bunker.Result{Stdout: []byte{}, Stderr: []byte{}}, nil
 	}
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(20)))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 	if cut := readBy(t, model, "cut"); cut.ExitCode != nil || !strings.Contains(cut.Error, "may have partly run") || cut.Code != "BUNKER_CALL_INTERRUPTED" {
 		t.Fatalf("the model read the cut-off command as %+v", cut)
 	}
@@ -562,7 +562,7 @@ func TestACallOnALapsedBunkerConnectsAgain(t *testing.T) {
 	stub.Answer = func(context.Context, bunkerstub.Command) (bunker.Result, error) {
 		return bunker.Result{Stdout: []byte("sales.csv\n"), Stderr: []byte{}}, nil
 	}
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key, testBunkerKeys(21)))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
 	if again := readBy(t, model, "again"); again.ExitCode == nil || again.Stdout != "sales.csv\n" {
 		t.Fatalf("the call after the lapse read %+v", again)
 	}
@@ -581,14 +581,17 @@ func TestACallWithKeysTheBunkerWasNotCreatedWithTellsTheModelAndTheClient(t *tes
 	model := scripted(remoteBashCall(0, "ls", "ls", "Listing the files"), contentChunk("done"))
 	h, _, key := testChatHarness(t, model.ServeHTTP)
 	stub := useBunker(h)
-	in := bunkerTurn(key, testBunkerKeys(31))
+	in := bunkerTurn(key)
 	created := testBunkerKeys(30)
-	if err := stub.Put("alice", api.Str(in["threadId"]), "notes.txt", []byte("kept"), &created); err != nil {
+	other := bunkerstub.New()
+	seedBunker(t, h, key, other)
+	caller := bunker.Caller{Account: store.CallerOf(&auth.Principal{ID: "alice"})}
+	if _, _, err := stub.Ensure(t.Context(), caller, &created, bunker.SealedKeys{Sealed: other.Sealed("alice"), KeyID: "kid"}); err != nil {
 		t.Fatal(err)
 	}
 	events := finishedRun(t, h, "/v1/threads/turn", in)
 	read := readBy(t, model, "ls")
-	if read.ExitCode != nil || read.Code != "BUNKER_KEY_MISMATCH" || !strings.Contains(read.Error, "Do not call remote_bash or bunker_export again") || !strings.Contains(read.Error, "could not be opened from this device") {
+	if read.ExitCode != nil || read.Code != "BUNKER_KEY_MISMATCH" || !strings.Contains(read.Error, "Do not call remote_bash or bunker_export again") || !strings.Contains(read.Error, "could not be opened") {
 		t.Fatalf("the model read %+v", read)
 	}
 	if sent := sentTo(t, events, "ls"); sent.Code != "BUNKER_KEY_MISMATCH" {
@@ -606,7 +609,7 @@ func TestAWorkspaceTurnReachesTheWorkspacesBunker(t *testing.T) {
 	h, rows, key := testChatHarness(t, model.ServeHTTP)
 	rows.cp.Seat("alice", "org_b", true)
 	stub := useBunker(h)
-	in := bunkerTurn(key, testBunkerKeys(32))
+	in := bunkerTurn(key)
 	events := eventsIn(t, workspaceRoute(h, "/v1/threads/turn", in, "alice", "org_b"))
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
 		t.Fatalf("the turn ended with %+v", last)
@@ -648,7 +651,7 @@ func TestAWidgetRetryReachesNoBunker(t *testing.T) {
 	}})}
 	in := sendInput(key)
 	in["threadId"], in["kind"], in["toolCallId"], in["widgets"] = "chat", "retryToolCall", "call", []any{"render_link_preview"}
-	in["bunkerKeys"] = bunkerKeysOf(testBunkerKeys(33))
+	in["bunker"] = true
 	delete(in, "content")
 	finishedRun(t, h, "/v1/threads/turn", in)
 	mu.Lock()

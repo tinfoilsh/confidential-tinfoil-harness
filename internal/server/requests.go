@@ -129,11 +129,11 @@ type searchRequest struct {
 // its directory in the account's Bunker.
 type threadDeleteRequest struct {
 	api.DeleteRequest
-	api.BunkerKeysRequest
+	api.BunkerRequest
 }
 
 type deleteAllRequest struct {
-	api.BunkerKeysRequest
+	api.BunkerRequest
 	ProjectID  *string  `json:"projectId"`
 	Local      bool     `json:"local"`
 	KeepPinned bool     `json:"keepPinned"`
