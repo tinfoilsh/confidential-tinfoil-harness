@@ -158,7 +158,7 @@ func TestStoredRowsNameTheirFormat(t *testing.T) {
 }
 
 // laterRecordVersion is a format newer than any this harness reads.
-const laterRecordVersion = 3
+const laterRecordVersion = 4
 
 // A record is read by the format it names: the current one as written, and
 // one older clients wrote, naming none, through the legacy reader. One naming
@@ -180,7 +180,11 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	formats := map[string]func(api.Object){
 		"legacy":  func(api.Object) {},
 		"current": current,
-		"later":   func(data api.Object) { data["recordVersion"] = laterRecordVersion },
+		"next": func(data api.Object) {
+			current(data)
+			data["recordVersion"] = domain.RecordVersion + 1
+		},
+		"later": func(data api.Object) { data["recordVersion"] = laterRecordVersion },
 		"extra": func(data api.Object) {
 			current(data)
 			data["mood"] = "sunny"
@@ -204,7 +208,7 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	}
 	// A member another client of the same rows added does not make a record
 	// unreadable; a missing or nulled one the format requires does.
-	readable := map[string]bool{"legacy": true, "current": true, "extra": true}
+	readable := map[string]bool{"legacy": true, "current": true, "next": true, "extra": true}
 	refused := func(w *httptest.ResponseRecorder) bool {
 		e := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])
 		return w.Code == http.StatusConflict && e["code"] == "RECORD_UNSUPPORTED" && e["action"] == "stop"
@@ -243,7 +247,7 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	for _, thread := range list.Threads {
 		listed = append(listed, thread.ID)
 	}
-	if slices.Sort(listed); !slices.Equal(listed, []string{"current", "extra", "legacy"}) {
+	if slices.Sort(listed); !slices.Equal(listed, []string{"current", "extra", "legacy", "next"}) {
 		t.Errorf("the list holds %v", listed)
 	}
 	rows.rows[rowMapKey(p, "project", "later")] = domain.StoredRow{ID: "later", ETag: "1", Data: api.Raw(api.Object{"name": "Trip", "recordVersion": laterRecordVersion})}

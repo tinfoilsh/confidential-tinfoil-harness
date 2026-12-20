@@ -11,9 +11,10 @@ import (
 const RecordVersion = 2
 
 // readVersions are the formats a record is read in as written: version 1,
-// and version 2, which adds compaction markers to chats and is otherwise the
-// same.
-var readVersions = []int{1, 2}
+// version 2, which adds compaction markers to chats and is otherwise the
+// same, and version 3, which names the optional members added to version 2
+// rows.
+var readVersions = []int{1, 2, 3}
 
 // Thread is a chat in the thread format: what the harness stores in the cloud,
 // what a device keeps, and what a device chat's run returns.
