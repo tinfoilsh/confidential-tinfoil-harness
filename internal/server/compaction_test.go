@@ -359,7 +359,7 @@ func TestALongChatIsCompactedBeforeItsQuestion(t *testing.T) {
 	chat := mustRead(domain.ReadThreadRow(row))
 	marker := chat.Messages[5]
 	if len(chat.Messages) != 8 || marker.Role != domain.CompactionRole || chat.Messages[6].Content != "test message" || marker.Compaction == nil ||
-		marker.Compaction.Messages != 4 || marker.Compaction.Model != longSummaryModel || chat.ContextUsage == nil || chat.ContextUsage.Percentage >= 100 || rowJSON(row)["recordVersion"] != 2.0 {
+		marker.Compaction.Messages != 4 || marker.Compaction.Model != longSummaryModel || chat.ContextUsage == nil || chat.ContextUsage.Percentage >= 100 || rowJSON(row)["recordVersion"] != float64(domain.RecordVersion) {
 		t.Fatalf("the turn stored %s", row.Data)
 	}
 	types := []string{}
