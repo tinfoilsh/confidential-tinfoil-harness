@@ -1,8 +1,10 @@
 package importer
 
 import (
+	"cmp"
 	"encoding/json"
 	"path"
+	"regexp"
 	"strings"
 )
 
@@ -37,13 +39,17 @@ type claudeAttachment struct {
 	FileSize         int64  `json:"file_size"`
 	ExtractedContent string `json:"extracted_content"`
 	// Tinfoil's attachment
-	ID          string `json:"id"`
-	Type        string `json:"type"`
-	Name        string `json:"fileName"`
-	MimeType    string `json:"mimeType"`
-	Size        int64  `json:"fileSize"`
-	ExportPath  string `json:"exportPath"`
-	TextContent string `json:"textContent"`
+	ID               string          `json:"id"`
+	Type             string          `json:"type"`
+	Name             string          `json:"fileName"`
+	MimeType         string          `json:"mimeType"`
+	Size             int64           `json:"fileSize"`
+	ExportPath       string          `json:"exportPath"`
+	TextContent      string          `json:"textContent"`
+	Pages            json.RawMessage `json:"pages"`
+	OriginalPath     string          `json:"originalPath"`
+	OriginalFileName string          `json:"originalFileName"`
+	OriginalMimeType string          `json:"originalMimeType"`
 }
 
 type claudeFile struct {
@@ -89,21 +95,38 @@ func ReadClaude(record json.RawMessage, index *Index) (*Conversation, error) {
 	return &Conversation{Key: key, Title: conv.Name, CreatedAt: parseISOTime(conv.CreatedAt), UpdatedAt: parseISOTime(conv.UpdatedAt), Messages: messages}, nil
 }
 
+// Recovery archives pair a numbered preview with its original and page data.
+// Only match siblings of that exact preview, never a basename elsewhere.
+var recoveryID = regexp.MustCompile(`^[0-9]{3,}-[0-9]{3,}-[0-9]{3,}$`)
+
+func exportedAttachment(a claudeAttachment, index *Index) Attachment {
+	out := Attachment{ID: a.ID, Image: a.Type == "image", Audio: a.Type == "audio", FileName: a.Name, MimeType: a.MimeType, Size: a.Size, TextContent: a.TextContent, Pages: a.Pages, OriginalPath: a.OriginalPath, OriginalFileName: a.OriginalFileName, OriginalMimeType: a.OriginalMimeType}
+	entry, ok := index.Exact(a.ExportPath)
+	if out.Image && ok {
+		out.Entry = entry
+		out.FileName = cmp.Or(out.FileName, path.Base(entry))
+	}
+	if ok && entry == a.ExportPath && recoveryID.MatchString(a.ID) && strings.TrimSuffix(entry, path.Ext(entry)) == "attachments/"+a.ID {
+		if out.OriginalPath == "" {
+			out.OriginalPath, _ = index.originals[a.ID].unique()
+		}
+		if !out.Image {
+			out.PageEntry, _ = index.Exact("attachments/" + a.ID + ".json")
+			switch strings.ToLower(path.Ext(out.OriginalPath)) {
+			case ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".webm", ".wma":
+				out.Audio = true
+			}
+		}
+	}
+	return out
+}
+
 func claudeAttachments(msg *claudeMessage, index *Index) []Attachment {
 	var out []Attachment
 	for _, a := range msg.Attachments {
 		switch {
-		case a.Type == "image":
-			att := Attachment{ID: a.ID, Image: true, FileName: a.Name, MimeType: a.MimeType, Size: a.Size}
-			if name, ok := index.Exact(a.ExportPath); ok && a.ExportPath != "" {
-				att.Entry = name
-				if att.FileName == "" {
-					att.FileName = path.Base(name)
-				}
-			}
-			out = append(out, att)
 		case a.Type != "" || a.TextContent != "":
-			out = append(out, Attachment{ID: a.ID, FileName: a.Name, MimeType: a.MimeType, Size: a.Size, TextContent: a.TextContent})
+			out = append(out, exportedAttachment(a, index))
 		case a.ExtractedContent != "":
 			out = append(out, Attachment{FileName: a.FileName, Size: a.FileSize, TextContent: a.ExtractedContent})
 		}

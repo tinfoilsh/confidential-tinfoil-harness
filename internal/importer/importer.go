@@ -65,7 +65,13 @@ type Attachment struct {
 	Size        int64
 	TextContent string
 	// Entry is the archive entry that holds an image's bytes.
-	Entry string
+	Entry            string
+	Audio            bool
+	Pages            json.RawMessage
+	PageEntry        string
+	OriginalPath     string
+	OriginalFileName string
+	OriginalMimeType string
 }
 
 // Project is a Claude project: its instructions and its documents' text.

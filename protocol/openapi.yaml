@@ -2011,7 +2011,7 @@ paths:
       operationId: export
       summary: Export chats as an archive
       tags: [archives]
-      description: Exports the account's stored chats and the device chats the client sends, as an archive. A stored attachment the storage services do not serve is left out, and the archive's manifest lists it, as it lists a stored chat that cannot be read. A signed-out caller exports device chats only, of at most 32 MiB, one archive at a time.
+      description: Exports the account's stored chats and the device chats the client sends, as an archive. Chat ZIPs preserve available uploaded originals and scanned pages. Native backups also preserve available project document files. A stored attachment the storage services do not serve is left out, and the archive's manifest lists it, as it lists a stored chat that cannot be read. A signed-out caller exports device chats only, of at most 32 MiB, one archive at a time.
       requestBody:
         required: true
         content:
@@ -2028,7 +2028,7 @@ paths:
                       key: {type: string, description: "The account's content key, base64. Absent for device chats and signed-out callers."}
                       format: {type: string, enum: [native, conversations]}
                 thread: {type: array, items: {type: string, contentMediaType: application/json}, description: "Device chats, one per part."}
-                file: {type: array, items: {type: string, contentMediaType: application/octet-stream}, description: "The originals of the device chats' images."}
+                file: {type: array, items: {type: string, contentMediaType: application/octet-stream}, description: "Original files of device attachments, named by attachment id."}
       responses:
         "200":
           description: The archive.
@@ -3673,7 +3673,7 @@ components:
         description: {type: string}
         pages: {type: array, items: {$ref: "#/components/schemas/DocumentPage"}}
         base64: {type: string, description: "The copy of an image models read."}
-        originalBase64: {type: string, description: "An imported image's original, only in an import's lines. A client keeps it apart from the chat."}
+        originalBase64: {type: string, description: "An imported attachment's original, only in an import's lines. A client keeps it apart from the chat."}
         original: {$ref: "#/components/schemas/OriginalFile"}
 
     OriginalFile:
@@ -4169,7 +4169,7 @@ components:
         sizeBytes: {type: integer}
         content: {type: string}
         thumbnailBase64: {type: string}
-        hasFile: {type: boolean, description: "Whether the uploaded file is kept, which /v1/projects/documents/download returns. A document stored before files were kept, or restored from a backup, has only its text."}
+        hasFile: {type: boolean, description: "Whether the uploaded file is kept, which /v1/projects/documents/download returns. A document stored or backed up without its file has only its text."}
         createdAt: {$ref: "#/components/schemas/Timestamp"}
         updatedAt: {$ref: "#/components/schemas/Timestamp"}
 
@@ -4295,7 +4295,7 @@ components:
       type: object
       properties:
         thread:
-          description: A device chat. Its images' attachments carry the archive's original as originalBase64.
+          description: A device chat. Attachments carry available originals as originalBase64.
           $ref: "#/components/schemas/ThreadRecord"
         done:
           type: object
