@@ -13,6 +13,12 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
+const freePromptTokens = 16_384
+
+func freeContextTooLarge() error {
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE", "This chat is too long for the free plan. Shorten your message, remove a file, or start a new chat.")
+}
+
 // Reserve only when the turn starts: a queued turn can outlive the
 // allowance it saw, and following an existing run must not spend a turn.
 func (eng *Engine) reserveFreeTurn(ctx context.Context, r *Run, p *auth.Principal) error {

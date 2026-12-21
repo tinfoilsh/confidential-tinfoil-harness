@@ -111,6 +111,9 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		// model already answered, then compacts the history before it, if the
 		// run has not yet.
 		if !fits(req, conversation, tools) && (!clearAnswered(conversation[history:]) || !fits(req, conversation, tools)) {
+			if req.freeChat {
+				return freeContextTooLarge()
+			}
 			exchange := slices.Clone(conversation[history:])
 			if err := compactHistory(ctx, req, fixedCost(req, searching, tools)+req.tokensOf(exchange)); err != nil {
 				return err

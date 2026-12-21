@@ -144,6 +144,10 @@ func (c *Catalog) Definition(name string) api.Object {
 	return named(c.Models, name)
 }
 
+func (c *Catalog) FreeChatRestricted(name string) bool {
+	return api.Bool(c.Definition(name)["freeChatRestricted"], false)
+}
+
 // TaskDefinition is how the catalog describes a model the harness's own
 // tasks run on, offered to chats or not.
 func (c *Catalog) TaskDefinition(name string) api.Object {
@@ -333,10 +337,10 @@ const (
 )
 
 // DisplayModels are the models a client offers, Auto first.
-func (c *Catalog) DisplayModels() []SessionModel {
+func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
 	models := []SessionModel{{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true}}
 	for _, m := range append(slices.Clone(c.Models), c.Deprecated...) {
-		if autoOnly(m) {
+		if autoOnly(m) || freeChat && api.Bool(m["freeChatRestricted"], false) {
 			continue
 		}
 		var config modelConfig
