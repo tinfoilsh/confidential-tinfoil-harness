@@ -81,15 +81,22 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		widgets = []string{}
 	}
 	models := c.DisplayModels(freeChat)
+	defaultModel := domain.DefaultModel(models)
+	profileDefaults := domain.DefaultProfile()
+	// A free session offers no Auto, so a client that starts new chats on
+	// the profile's pick starts them on the model the session offers first.
+	if freeChat {
+		profileDefaults.SelectedModel = new(defaultModel)
+	}
 	session := sessionView{
 		Protocol:        protocolView{Version: protocolVersion, Minimum: minimumProtocolVersion},
 		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous, Org: p.Org},
 		RateLimit:       credential.Limit,
 		Models:          models,
 		Auto:            autoView{Default: domain.DefaultIntelligence, Levels: domain.AutoLevels()},
-		DefaultModel:    domain.DefaultModel(models),
+		DefaultModel:    defaultModel,
 		Widgets:         widgets,
-		ProfileDefaults: domain.DefaultProfile(),
+		ProfileDefaults: profileDefaults,
 		Composer:        attach.Composer(freeChat),
 		Presets:         presets,
 		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "promptInjectionCheck": true, "webFetchMaxChars": true, "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "promptCacheSecret": !p.Anonymous, "writtenAnswers": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty, "bunker": h.bunker != nil && !p.Anonymous, "voice": h.engine.Voice != nil, "voiceStored": h.engine.Voice != nil && !p.Anonymous},
