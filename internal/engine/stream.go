@@ -275,7 +275,7 @@ func (s *Stream) write(e domain.Event, kind frameKind, key, at string) {
 		s.lastDelta, s.lastAt = key, time.Now()
 	}
 	s.track(e)
-	if s.Observe != nil {
+	if s.Observe != nil && kind != frameVoice {
 		s.Observe(e, at)
 		if s.thoughts != nil {
 			s.thoughts.follow(e)

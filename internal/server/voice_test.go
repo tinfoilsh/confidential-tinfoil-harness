@@ -553,6 +553,34 @@ func checkNoVoiceCalls(t *testing.T, events []event) {
 	}
 }
 
+func TestVoiceChangeBeforeSpeechDoesNotStoreAnEmptyMessage(t *testing.T) {
+	const question = "Please speak faster."
+	h, rows, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		messages := lastRequest(r)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if api.Obj(messages[len(messages)-1])["role"] == "tool" {
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"How is this?\"}}]}\n\n")
+		} else {
+			io.WriteString(w, toolCallChunk(0, "change-pace", domain.VoiceTool, `{"pace":"faster"}`))
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	catalog := domain.BuiltInVoices()
+	initial := domain.Voice{Model: catalog.Model, Voice: catalog.DefaultVoice, Speed: catalog.DefaultSpeed}
+	options := api.Object{"model": "kimi-k3", "webSearch": false}
+	session := openVoice(t, h, api.Object{"threadId": domain.RowID(), "key": keyBase64(rows.key), "options": options}, "alice")
+	_, _, w := spokenReply(h, session.Ticket, readWith(initial, question))
+	faster := initial
+	faster.Speed = 1.38
+	if read := asRead(t, w); !slices.Equal(read, []any{faster, "How is this?"}) {
+		t.Fatalf("the voice harness received %#v", read)
+	}
+	messages, words := storedWords(t, h, rows.key, session.ThreadID)
+	if words != "user:"+question+"|assistant:How is this?" || strings.Contains(string(api.Raw(messages)), domain.VoiceTool) {
+		t.Fatalf("stored chat: %s", api.Raw(messages))
+	}
+}
+
 func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 	var mu sync.Mutex
 	offered, answers, told := [][]string{}, []string{}, ""
