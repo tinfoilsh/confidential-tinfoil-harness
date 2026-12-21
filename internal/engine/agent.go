@@ -36,6 +36,9 @@ const (
 	// whose instructions ask for a link to each source.
 	SpokenInstruction        = "The user is talking with you by voice, and your reply is read aloud to them. Answer in plain spoken sentences, briefly unless they ask for more, without Markdown, lists, tables, code blocks, links or emoji, and write numbers, dates and symbols as they are said."
 	SpokenSourcesInstruction = "Write none of the link citations asked for above: where a fact comes from a source, say the source's name in words."
+	// SpokenVoiceInstruction follows them when the voice harness told what
+	// voice the reply is read with: it says how that voice sounds.
+	SpokenVoiceInstruction = "You speak %s."
 	// ClearedResult is what the model reads in place of a tool result it
 	// already answered, once the run's exchange outgrows the window, and in
 	// place of a page an earlier reply observed.
@@ -60,6 +63,9 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		set.Widgets[w.Name] = w
 	}
 	set.Local = eng.widgetResult
+	if req.voice != nil {
+		set.voice = new(*req.voice)
+	}
 	set.browser, set.vision = req.browser, req.vision
 	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
 	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
@@ -308,22 +314,29 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 	}
 	// A turn's Bunker calls run one after another, in the order the model
 	// made them, since each may read what the one before wrote in the
-	// chat's directory; its other calls run beside them.
+	// chat's directory. So do its calls of the voice tool, each of which
+	// starts from the voice the one before left. Its other calls run beside
+	// them.
 	var wg sync.WaitGroup
-	var commands []int
+	var commands, revoices []int
 	for i, call := range calls {
-		if set.usesBunker(call) {
+		switch {
+		case set.usesBunker(call):
 			commands = append(commands, i)
-			continue
+		case call.Name == domain.VoiceTool:
+			revoices = append(revoices, i)
+		default:
+			wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
 		}
-		wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
 	}
-	if len(commands) > 0 {
-		wg.Go(func() {
-			for _, i := range commands {
-				messages[i] = Invoke(ctx, out, set, calls[i])
-			}
-		})
+	for _, ordered := range [][]int{commands, revoices} {
+		if len(ordered) > 0 {
+			wg.Go(func() {
+				for _, i := range ordered {
+					messages[i] = Invoke(ctx, out, set, calls[i])
+				}
+			})
+		}
 	}
 	wg.Wait()
 	return messages
@@ -395,6 +408,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 				return answered(call.ID, string(refused))
 			}
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown)})
+			return answered(call.ID, read)
+		}
+		if call.Name == domain.VoiceTool {
+			result, read := set.revoice(call.Args)
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
 			return answered(call.ID, read)
 		}
 		content, err := set.Local(ctx, call)
@@ -637,6 +655,11 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 	}
 	call.Name += delta.Function.Name
 	call.Args += delta.Function.Arguments
+	// Wait for the complete name and ID before routing a voice control.
+	if !call.open && call.Name != "" && strings.HasPrefix(domain.VoiceTool, call.Name) {
+		_, call.held = widgets[call.Name]
+		return calls
+	}
 	if !call.open && call.Name != "" {
 		_, call.held = widgets[call.Name]
 		call.open = true

@@ -75,6 +75,8 @@ const (
 	// frameActivity reports a tool's activity, which a checkpoint sends as
 	// it stands in the place of the activity's first frame.
 	frameActivity
+	// Voice controls are ordered with speech but have no chat cursor.
+	frameVoice
 )
 
 type entry struct {
@@ -95,6 +97,8 @@ type FrameLog struct {
 	budget     int // the size of frames past which they are folded
 	closed     error
 	wake       chan struct{}
+	// Absolute positions of voice controls, including those in a checkpoint.
+	voiceFrames []int
 	// ended marks the run as ended and no longer registered, so nothing
 	// more attaches; a log that is ended and that its last reader has left
 	// is wiped.
@@ -135,6 +139,9 @@ func (l *FrameLog) grow(frame []byte, kind frameKind, key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed == nil {
+		if kind == frameVoice {
+			l.voiceFrames = append(l.voiceFrames, l.base+len(l.frames))
+		}
 		l.frames, l.bytes = append(l.frames, entry{frame, kind, key}), l.bytes+len(frame)
 		l.signal()
 	}
@@ -185,7 +192,7 @@ func (l *FrameLog) fold(merge func(deltas [][]byte) []byte, activity func(key st
 		case frameDelta:
 			run, size = []entry{e}, len(e.data)
 			continue
-		case frameKept:
+		case frameKept, frameVoice:
 			checkpoint = append(checkpoint, e)
 			continue
 		case frameActivity:
@@ -259,6 +266,7 @@ func (l *FrameLog) wipe() {
 		}
 	}
 	l.checkpoint, l.frames, l.retired = nil, nil, nil
+	l.voiceFrames = nil
 }
 
 // size is how many bytes the log's frames and their checkpoint hold.
@@ -308,16 +316,37 @@ func (l *FrameLog) close(err error) {
 // holds is sent their checkpoint first. The frames stay intact until the
 // follower calls done, as it does once it has sent them.
 func (l *FrameLog) Read(from int) (checkpoint, frames [][]byte, first int, wake <-chan struct{}, closed error, done func()) {
+	return l.read(from, false)
+}
+
+func (l *FrameLog) read(from int, voice bool) (checkpoint, frames [][]byte, first int, wake <-chan struct{}, closed error, done func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if from < l.base {
-		for _, e := range l.checkpoint {
-			checkpoint = append(checkpoint, e.data)
+	// A chat client counts only visible frames. Translate its cursor back
+	// to a log position, even when it resumes in the middle of a tool call.
+	base, position := l.base, from
+	if !voice {
+		for _, hidden := range l.voiceFrames {
+			if hidden < l.base {
+				base--
+			}
+			if hidden <= position {
+				position++
+			}
 		}
-		from = l.base
 	}
-	for _, e := range l.frames[min(from-l.base, len(l.frames)):] {
-		frames = append(frames, e.data)
+	if from < base {
+		for _, e := range l.checkpoint {
+			if voice || e.kind != frameVoice {
+				checkpoint = append(checkpoint, e.data)
+			}
+		}
+		from, position = base, l.base
+	}
+	for _, e := range l.frames[min(position-l.base, len(l.frames)):] {
+		if voice || e.kind != frameVoice {
+			frames = append(frames, e.data)
+		}
 	}
 	folds := l.folds
 	l.lent[folds]++
@@ -336,7 +365,7 @@ func (l *FrameLog) Read(from int) (checkpoint, frames [][]byte, first int, wake 
 func (l *FrameLog) sent() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.base + len(l.frames)
+	return l.base + len(l.frames) - len(l.voiceFrames)
 }
 
 type Log struct {

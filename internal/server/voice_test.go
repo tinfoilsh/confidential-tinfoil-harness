@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -461,6 +462,276 @@ func TestSpokenTurnThatSearchesNamesItsSourcesInWords(t *testing.T) {
 	system, last := api.Str(api.Obj(prompt[0])["content"]), api.Str(api.Obj(prompt[len(prompt)-1])["content"])
 	if !strings.Contains(system, "clickable markdown link") || !strings.HasSuffix(last, engine.SpokenInstruction+" "+engine.SpokenSourcesInstruction) {
 		t.Fatalf("a spoken turn that searches was told %q after a system prompt that asks for links: %v", last, strings.Contains(system, "clickable markdown link"))
+	}
+}
+
+// readWith is a conversation as a voice harness sends it that can change the
+// voice on the reply's word: with the voice the reply is read with, as its
+// session's settings hold it.
+func readWith(voice domain.Voice, words ...string) api.Object {
+	in := heard(words...)
+	in["audio"] = api.Object{"output": api.Object{"format": api.Object{"type": "audio/pcm", "rate": 24000}, "model": voice.Model, "voice": voice.Voice, "speed": voice.Speed}}
+	return in
+}
+
+// asRead is a reply as the voice harness reads it, in order: each piece of
+// text as it is, and each change of the voice as the voice it names.
+func asRead(t *testing.T, w *httptest.ResponseRecorder) []any {
+	t.Helper()
+	var read []any
+	for line := range strings.SplitSeq(w.Body.String(), "\n") {
+		data, found := strings.CutPrefix(line, "data: ")
+		if !found {
+			continue
+		}
+		var event struct {
+			Choices []struct{ Delta struct{ Content string } }
+			Audio   *struct{ Output domain.Voice }
+		}
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Audio != nil {
+			read = append(read, event.Audio.Output)
+		}
+		for _, choice := range event.Choices {
+			if choice.Delta.Content != "" {
+				read = append(read, choice.Delta.Content)
+			}
+		}
+	}
+	return read
+}
+
+func TestLiveChatSkipsVoiceControls(t *testing.T) {
+	const caller = "alice"
+	const target = "neutral_female"
+	resume := make(chan struct{})
+	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		messages := api.Arr(body["messages"])
+		w.Header().Set("Content-Type", "text/event-stream")
+		if api.Obj(messages[len(messages)-1])["role"] == "tool" {
+			select {
+			case <-resume:
+			case <-r.Context().Done():
+			}
+		} else {
+			call := toolCallChunk(0, "", "set_", "") + toolCallChunk(0, "voice-call", "voice", `{"voice":"female"}`)
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Of course. \"}}]}\n\n"+call)
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	defer close(resume)
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, caller)
+	catalog := domain.BuiltInVoices()
+	initial := domain.Voice{Model: catalog.Model, Voice: catalog.DefaultVoice, Speed: catalog.DefaultSpeed}
+	ctx, cancel := context.WithTimeout(t.Context(), voiceWait)
+	defer cancel()
+	beginReply(ctx, t, address, session.Ticket, target, readWith(initial, "Switch to Iris."))
+	run, _ := latestRun(h, session.Ticket, "", caller)
+	if run == nil {
+		t.Fatal("the reply has no run")
+	}
+	in := api.Object{"threadId": spokenChat, "runId": *run}
+	req := httptest.NewRequest(http.MethodPost, "/v1/threads/follow", bytes.NewReader(api.Raw(in)))
+	signIn(req, caller)
+	events := eventsIn(t, replayOf(h, req))
+	if text := eventOfType(events, "TEXT_MESSAGE_CHUNK"); text == nil || text.Delta != "Of course. " {
+		t.Fatalf("missing live text: %+v", text)
+	}
+	checkNoVoiceCalls(t, events)
+}
+
+func checkNoVoiceCalls(t *testing.T, events []event) {
+	t.Helper()
+	for _, e := range events {
+		if e.ToolName == domain.VoiceTool || e.ToolCallID != "" || strings.Contains(string(e.Metadata), domain.VoiceTool) {
+			t.Fatalf("voice control reached the chat: %+v", e)
+		}
+	}
+}
+
+func TestVoiceChangeBeforeSpeechDoesNotStoreAnEmptyMessage(t *testing.T) {
+	const question = "Please speak faster."
+	h, rows, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		messages := lastRequest(r)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if api.Obj(messages[len(messages)-1])["role"] == "tool" {
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"How is this?\"}}]}\n\n")
+		} else {
+			io.WriteString(w, toolCallChunk(0, "change-pace", domain.VoiceTool, `{"pace":"faster"}`))
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	catalog := domain.BuiltInVoices()
+	initial := domain.Voice{Model: catalog.Model, Voice: catalog.DefaultVoice, Speed: catalog.DefaultSpeed}
+	options := api.Object{"model": "kimi-k3", "webSearch": false}
+	session := openVoice(t, h, api.Object{"threadId": domain.RowID(), "key": keyBase64(rows.key), "options": options}, "alice")
+	_, _, w := spokenReply(h, session.Ticket, readWith(initial, question))
+	faster := initial
+	faster.Speed = 1.38
+	if read := asRead(t, w); !slices.Equal(read, []any{faster, "How is this?"}) {
+		t.Fatalf("the voice harness received %#v", read)
+	}
+	messages, words := storedWords(t, h, rows.key, session.ThreadID)
+	if words != "user:"+question+"|assistant:How is this?" || strings.Contains(string(api.Raw(messages)), domain.VoiceTool) {
+		t.Fatalf("stored chat: %s", api.Raw(messages))
+	}
+}
+
+func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
+	var mu sync.Mutex
+	offered, answers, told := [][]string{}, []string{}, ""
+	// The model's call, and a second one it makes in the same turn.
+	arguments, second := `{"pace":"slower","voice":"female"}`, ""
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		tools, answered := []string{}, false
+		for _, tool := range api.Arr(body["tools"]) {
+			tools = append(tools, api.Str(api.Obj(api.Obj(tool)["function"])["name"]))
+		}
+		mu.Lock()
+		offered = append(offered, tools)
+		// A request that ends with a tool's answer is the model reading it.
+		messages := api.Arr(body["messages"])
+		if last := api.Obj(messages[len(messages)-1]); last["role"] == "tool" {
+			answers, answered = append(answers, api.Str(last["content"])), true
+		} else {
+			told = api.Str(last["content"])
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		// The model agrees, changes its voice where it may, then says so.
+		if slices.Contains(tools, domain.VoiceTool) && !answered {
+			calls := toolCallChunk(0, "voice-call", domain.VoiceTool, arguments)
+			if second != "" {
+				calls += toolCallChunk(1, "second-call", domain.VoiceTool, second)
+			}
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Of course. \"}}]}\n\n"+calls+"data: [DONE]\n\n")
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Is this better?\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	catalog := domain.BuiltInVoices()
+	reed := domain.Voice{Model: catalog.Model, Voice: "neutral_male", Speed: catalog.DefaultSpeed}
+	iris := domain.Voice{Model: catalog.Model, Voice: "neutral_female", Speed: 1.04}
+	options := api.Object{"model": "kimi-k3", "webSearch": false}
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": options}, "alice")
+	_, _, w := spokenReply(h, session.Ticket, readWith(reed, "Please speak more slowly, as a woman."))
+	if strings.Contains(w.Body.String(), domain.VoiceTool) || strings.Contains(w.Body.String(), "voice-call") {
+		t.Fatalf("the voice harness received the tool call: %s", w.Body.String())
+	}
+	// The voice harness reads the new voice where the model changed it, so
+	// that what the reply says next is already read with it.
+	if read := asRead(t, w); w.Code != http.StatusOK || !slices.Equal(read, []any{"Of course. ", iris, "Is this better?"}) {
+		t.Fatalf("HTTP %d, the reply read as %#v: %s", w.Code, read, w.Body.String())
+	}
+	// The model knew the voice it had, and read the one it has now.
+	if !strings.HasSuffix(told, " You speak as Reed (English, neutral, male), at the usual pace.") {
+		t.Fatalf("the model was told %q", told)
+	}
+	if want := "[Done: from your next sentence on you speak as Iris (English, neutral, female), slower than usual, for the rest of this conversation.]"; len(answers) != 1 || answers[0] != want {
+		t.Fatalf("the model read %q of its call", answers)
+	}
+	// The chat the run returns keeps the reply and nothing of the call,
+	// which no client has a view for.
+	run, _ := latestRun(h, session.Ticket, "", "alice")
+	if run == nil {
+		t.Fatal("the reply has no run")
+	}
+	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": spokenChat, "runId": *run}, "alice"))
+	checkNoVoiceCalls(t, events)
+	if left := string(events[len(events)-1].Metadata); !strings.Contains(left, "Is this better?") || strings.Contains(left, domain.VoiceTool) {
+		t.Fatalf("the run left the chat as %s", left)
+	}
+
+	// A call that asks for no voice the tool knows changes nothing: the
+	// model reads why, and the voice harness reads no voice.
+	said := []string{"Please speak more slowly, as a woman.", "Of course. Is this better?"}
+	for _, refused := range []string{`{"pace":"twice as fast"}`, `{}`} {
+		arguments, answers = refused, answers[:0]
+		said = append(said, "And now otherwise.")
+		_, _, w := spokenReply(h, session.Ticket, readWith(iris, said...))
+		if read := asRead(t, w); w.Code != http.StatusOK || !slices.Equal(read, []any{"Of course. ", "Is this better?"}) {
+			t.Fatalf("HTTP %d, the reply with the call %s read as %#v", w.Code, refused, read)
+		}
+		said = append(said, "Of course. Is this better?")
+		if len(answers) == 0 || !strings.Contains(answers[len(answers)-1], `"status":"error"`) {
+			t.Fatalf("the model read %q of the call %s", answers, refused)
+		}
+	}
+
+	// What a call leaves depends on the voice it starts from.
+	voice := func(id string, speed float64) domain.Voice {
+		return domain.Voice{Model: catalog.Model, Voice: id, Speed: speed}
+	}
+	arabic := openVoice(t, h, api.Object{"options": options}, "arabic")
+	sami := voice("ar_male", catalog.DefaultSpeed)
+	arguments, answers = `{"voice":"female"}`, answers[:0]
+	_, _, w = spokenReply(h, arabic.Ticket, readWith(sami, "Use a female voice."))
+	if read := asRead(t, w); !slices.Equal(read, []any{"Of course. ", "Is this better?"}) || len(answers) != 1 || !strings.Contains(answers[0], "No female voice") {
+		t.Fatalf("unavailable voice: sent %#v, model read %q", read, answers)
+	}
+	arguments = `{"voice":"female","pace":"faster"}`
+	_, _, w = spokenReply(h, arabic.Ticket, readWith(sami, "Use a female voice.", "Of course. Is this better?", "And speak faster."))
+	if read := asRead(t, w); !slices.Equal(read, []any{"Of course. ", voice("ar_male", 1.38), "Is this better?"}) {
+		t.Fatalf("a pace change switched language: %#v", read)
+	}
+	for index, tc := range []struct {
+		name string
+		from domain.Voice
+		call string
+		want domain.Voice
+	}{
+		{"a pace stays within the catalog's bounds", voice("neutral_male", 1.5), `{"pace":"faster"}`, voice("neutral_male", catalog.MaxSpeed)},
+		{"the slowest pace is the catalog's", voice("neutral_female", 0.82), `{"pace":"slower"}`, voice("neutral_female", catalog.MinSpeed)},
+		{"the fastest pace cannot grow", voice("neutral_male", catalog.MaxSpeed), `{"pace":"faster"}`, domain.Voice{}},
+		{"the usual pace is the catalog's", voice("neutral_male", 0.9), `{"pace":"usual"}`, voice("neutral_male", catalog.DefaultSpeed)},
+		{"a gender keeps the language", voice("fr_male", 1), `{"voice":"female"}`, voice("fr_female", 1)},
+		{"a gender keeps the language where no voice has the style", voice("cheerful_female", 1), `{"voice":"male"}`, voice("neutral_male", 1)},
+		{"a voice of the gender asked for stays", voice("casual_female", 1), `{"voice":"female"}`, domain.Voice{}},
+		{"a voice by its id is one of the catalog's model", domain.Voice{Model: "qwen3-tts", Voice: "serena", Speed: 1}, `{"voice":"de_male"}`, voice("de_male", 1)},
+		{"a voice alone leaves the pace as it is, even one the catalog does not have", voice("neutral_male", 0.5), `{"voice":"female"}`, voice("neutral_female", 0.5)},
+	} {
+		arguments, answers = tc.call, answers[:0]
+		caller := openVoice(t, h, api.Object{"options": options}, fmt.Sprintf("caller-%d", index))
+		_, _, w := spokenReply(h, caller.Ticket, readWith(tc.from, "Change your voice."))
+		want := []any{"Of course. ", tc.want, "Is this better?"}
+		if tc.want == (domain.Voice{}) {
+			want = []any{"Of course. ", "Is this better?"}
+		}
+		if read := asRead(t, w); w.Code != http.StatusOK || !slices.Equal(read, want) {
+			t.Fatalf("%s: HTTP %d, the reply read as %#v", tc.name, w.Code, read)
+		}
+		if unchanged := strings.HasPrefix(answers[0], "[Nothing changed"); unchanged != (tc.want == domain.Voice{}) {
+			t.Fatalf("%s: the model read %q", tc.name, answers)
+		}
+	}
+
+	// Calls of one turn are carried out in the order the model made them:
+	// each starts from the voice the one before left.
+	arguments, second, answers = `{"voice":"female"}`, `{"voice":"male"}`, answers[:0]
+	twice := openVoice(t, h, api.Object{"options": options}, "carol")
+	_, _, w = spokenReply(h, twice.Ticket, readWith(voice("fr_male", 1), "A woman's voice. No, a man's."))
+	if read := asRead(t, w); w.Code != http.StatusOK || !slices.Equal(read, []any{"Of course. ", voice("fr_female", 1), voice("fr_male", 1), "Is this better?"}) {
+		t.Fatalf("HTTP %d, the reply with two calls read as %#v", w.Code, read)
+	}
+	second = ""
+
+	// A voice harness that does not tell the voice cannot change it either:
+	// its replies' model is offered no such tool.
+	offered = offered[:0]
+	plain := openVoice(t, h, api.Object{"options": options}, "bob")
+	if text, _, w := spokenReply(h, plain.Ticket, heard("Please speak more slowly.")); w.Code != http.StatusOK || text != "Is this better?" {
+		t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+	}
+	for _, tools := range offered {
+		if slices.Contains(tools, domain.VoiceTool) {
+			t.Fatalf("a reply whose voice is not known offered %q", tools)
+		}
 	}
 }
 

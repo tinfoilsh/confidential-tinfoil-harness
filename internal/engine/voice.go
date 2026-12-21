@@ -519,8 +519,22 @@ func (eng *Engine) stopRun(r *Run) {
 
 // voiceReplyRequest is how the voice harness asks for a reply: a chat
 // completions request whose messages are the conversation as it was heard.
+// One that can change the voice on the reply's word also tells the voice
+// the reply is read with, as a session's settings name it.
 type voiceReplyRequest struct {
 	Messages []spokenMessage `json:"messages"`
+	Audio    *struct {
+		Output *domain.Voice `json:"output"`
+	} `json:"audio"`
+}
+
+// voice is the voice the reply is read with, or nil when the voice harness
+// did not tell it whole.
+func (in *voiceReplyRequest) voice() *domain.Voice {
+	if in.Audio == nil || in.Audio.Output == nil || in.Audio.Output.Model == "" || in.Audio.Output.Voice == "" || in.Audio.Output.Speed <= 0 {
+		return nil
+	}
+	return in.Audio.Output
 }
 
 // spokenMessage is a message of a chat completions request, as far as a
@@ -550,6 +564,7 @@ func (s *voiceSession) spokenTurn(in *voiceReplyRequest, before *Run) (turn *Tur
 	next := s.turn
 	next.ClientRequestID = uuid.NewString()
 	next.Content = said[last].Content
+	next.voice = in.voice()
 	written := ""
 	if before != nil {
 		written = before.written
@@ -851,59 +866,125 @@ func (eng *Engine) HandleVoiceRuns(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// unsent is what a reader that sent written bytes of a reply has yet to send
-// of it, in what the run's log gives it next, and the error the run ended
-// with if that holds it. A reader behind a fold of the log is given the run
-// from its start again, as a checkpoint with its deltas merged: what it has
-// yet to send is what follows the text it sent. whole is false when the
-// checkpoint holds less of the reply than was sent.
-func unsent(checkpoint, frames [][]byte, written int) (text string, failure *replyFrame, whole bool) {
-	if len(checkpoint) > 0 {
-		before, failed := spokenText(checkpoint)
-		if len(before) < written {
-			return "", nil, false
+// Classify each event when written so a resumed follower need not have
+// seen the start of a call to know whether its arguments and result are private.
+func (s *Stream) voiceEvent(event domain.Event) bool {
+	switch e := event.(type) {
+	case domain.ToolCallStart:
+		if e.ToolCallName != domain.VoiceTool {
+			delete(s.voiceCalls, e.ToolCallID)
+			return false
 		}
-		text, failure = before[written:], failed
+		if s.voiceCalls == nil {
+			s.voiceCalls = make(map[string]bool)
+		}
+		s.voiceCalls[e.ToolCallID] = true
+		return true
+	case domain.ToolCallArgs:
+		return s.voiceCalls[e.ToolCallID]
+	case domain.ToolCallEnd:
+		return s.voiceCalls[e.ToolCallID]
+	case domain.ToolCallResult:
+		if s.voiceCalls[e.ToolCallID] {
+			delete(s.voiceCalls, e.ToolCallID)
+			return true
+		}
 	}
-	after, failed := spokenText(frames)
+	return false
+}
+
+// spokenPart is a piece of a reply as its stream sends it: text the model
+// wrote, or the voice that what follows it is read with.
+type spokenPart struct {
+	text  string
+	voice *domain.Voice
+}
+
+// unsent is what a reader that sent written bytes of a reply's text, and
+// revoiced changes of its voice, has yet to send of it, in what the run's
+// log gives it next, and the error the run ended with if that holds it. A
+// reader behind a fold of the log is given the run from its start again, as
+// a checkpoint with its deltas merged: what it has yet to send is what
+// follows the parts it sent. whole is false when the checkpoint holds less
+// of the reply than was sent.
+func unsent(checkpoint, frames [][]byte, calls map[string]bool, written, revoiced int) (parts []spokenPart, failure *replyFrame, whole bool) {
+	if len(checkpoint) > 0 {
+		before, failed := spokenParts(checkpoint, calls)
+		for _, part := range before {
+			switch {
+			case part.voice != nil && revoiced > 0:
+				revoiced--
+			case part.voice != nil:
+				parts = append(parts, part)
+			default:
+				sent := min(written, len(part.text))
+				written -= sent
+				if part.text = part.text[sent:]; part.text != "" {
+					parts = append(parts, part)
+				}
+			}
+		}
+		if written > 0 || revoiced > 0 {
+			return nil, nil, false
+		}
+		failure = failed
+	}
+	after, failed := spokenParts(frames, calls)
 	if failed != nil {
 		failure = failed
 	}
-	return text + after, failure, true
+	return append(parts, after...), failure, true
 }
 
-// spokenText is the text of the reply in a run's frames, and the error the
-// run ended with if they hold it.
-func spokenText(frames [][]byte) (string, *replyFrame) {
-	var text strings.Builder
+// spokenParts is the reply in a run's frames, in order, and the error the
+// run ended with if they hold it: the text the model wrote, and the voice
+// each call of the voice tool left, which the call's result tells. calls
+// holds the calls of the voice tool that the frames read so far opened.
+func spokenParts(frames [][]byte, calls map[string]bool) ([]spokenPart, *replyFrame) {
+	var parts []spokenPart
 	var failure *replyFrame
 	for _, data := range frames {
 		var frame replyFrame
 		json.Unmarshal(data, &frame)
 		switch {
 		case frame.Type == "TEXT_MESSAGE_CHUNK" && frame.Role == "assistant":
-			text.WriteString(frame.Delta)
+			parts = append(parts, spokenPart{text: frame.Delta})
+		case frame.Type == "TOOL_CALL_START":
+			calls[frame.ToolCallID] = frame.ToolCallName == domain.VoiceTool
+		case frame.Type == "TOOL_CALL_RESULT" && calls[frame.ToolCallID]:
+			delete(calls, frame.ToolCallID)
+			// A call that was refused, or asked for the voice in place, left
+			// the voice as it was, and results in no voice.
+			var voice domain.Voice
+			if json.Unmarshal(frame.Content, &voice) == nil && voice.Voice != "" {
+				parts = append(parts, spokenPart{voice: &voice})
+			}
 		case frame.Type == "RUN_ERROR":
 			failure = &frame
 		}
 	}
-	return text.String(), failure
+	return parts, failure
 }
 
 // replyFrame is what a reply's stream reads of a run's frame.
 type replyFrame struct {
-	Type    string `json:"type"`
-	Role    string `json:"role"`
-	Delta   string `json:"delta"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
-	Action  string `json:"action"`
+	Type         string          `json:"type"`
+	Role         string          `json:"role"`
+	Delta        string          `json:"delta"`
+	ToolCallID   string          `json:"toolCallId"`
+	ToolCallName string          `json:"toolCallName"`
+	Content      json.RawMessage `json:"content"`
+	Code         string          `json:"code"`
+	Message      string          `json:"message"`
+	Action       string          `json:"action"`
 }
 
 // streamReply sends a run's reply as a chat completions stream: the text
-// the model writes, and nothing of its reasoning, tools or widgets. It
-// reports whether it sent the run to its end, and whether that end was a
-// failure.
+// the model writes, and nothing of its reasoning, tools or widgets. A voice
+// the model changed its own to is sent where the change was made, as the
+// voice harness names a session's voice, so that what follows is read with
+// it. It reports whether it sent the run to its end, and whether that end
+// was a failure.
 func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run) (bool, bool) {
 	flush := http.NewResponseController(w)
 	heartbeat := time.NewTicker(voiceHeartbeat)
@@ -933,10 +1014,13 @@ func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run)
 		written += len(text)
 		return chunk(api.Object{"choices": []any{api.Object{"delta": api.Object{"content": text}}}})
 	}
+	// revoiced is how many changes of the voice were sent, and calls the
+	// calls of the voice tool the run has opened.
+	revoiced, calls := 0, map[string]bool{}
 	var failure *replyFrame
 	for from := 0; ; {
-		checkpoint, frames, first, wake, closed, done := run.Log.Frames.Read(from)
-		text, failed, whole := unsent(checkpoint, frames, written)
+		checkpoint, frames, first, wake, closed, done := run.Log.Frames.read(from, true)
+		parts, failed, whole := unsent(checkpoint, frames, calls, written, revoiced)
 		done()
 		if !whole {
 			return false, false
@@ -944,9 +1028,15 @@ func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run)
 		if failed != nil {
 			failure = failed
 		}
-		err := write(text)
-		if err != nil {
-			return false, false
+		for _, part := range parts {
+			err := write(part.text)
+			if part.voice != nil {
+				revoiced++
+				err = chunk(api.Object{"audio": api.Object{"output": part.voice}})
+			}
+			if err != nil {
+				return false, false
+			}
 		}
 		from = first + len(frames)
 		if opened {

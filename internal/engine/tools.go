@@ -90,6 +90,11 @@ type Toolset struct {
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
 
+	// voice is the voice a spoken turn's reply is read with as the run's
+	// calls of the voice tool have left it, which run one after another;
+	// nil unless the turn offers the tool.
+	voice *domain.Voice
+
 	// artifacts are the caller's artifacts the run's drawings make or
 	// revise, nil unless it is a run of a stored chat; artifactTools has
 	// the model find and read them too.
@@ -104,6 +109,19 @@ type Toolset struct {
 
 // retry counts a widget call whose arguments failed validation, reporting
 // whether the model is still told so: past the cap it is told the call ran.
+// revoice carries out a call of the voice tool: it returns what the caller
+// is sent as the call's result, and what the model reads of it. A call that
+// changes the voice results in the voice the reply is read with from then
+// on, which the reply's answer tells the voice harness.
+func (t *Toolset) revoice(args string) (result any, read string) {
+	voice, read := domain.BuiltInVoices().Revoice(*t.voice, args)
+	if voice == *t.voice {
+		return read, read
+	}
+	*t.voice = voice
+	return voice, read
+}
+
 func (t *Toolset) retry(name string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
