@@ -31,6 +31,7 @@ const (
 	connectorIssuer       = "https://auth.example.test"
 	testConnectorClientID = "https://chat.example.test/oauth/client-metadata.json"
 	testConnectorRedirect = "https://chat.example.test/connectors/callback"
+	testConnectorLogo     = "https://chat.tinfoil.sh/oauth/tinfoil-icon-padded.png"
 	registeredClient      = "registered-client"
 	consentCode           = "code-from-consent"
 )
@@ -149,6 +150,12 @@ func serveConnector(t *testing.T, f *fakeConnector) *fakeConnector {
 			}
 			writeJSON(w, metadata)
 		case "auth.example.test/register":
+			var registration api.Object
+			if err := json.NewDecoder(r.Body).Decode(&registration); err != nil {
+				t.Errorf("reading client registration: %v", err)
+			} else if registration["logo_uri"] != testConnectorLogo {
+				t.Errorf("registered logo %v, want the padded Tinfoil Chat icon", registration["logo_uri"])
+			}
 			f.mu.Lock()
 			f.registered++
 			f.mu.Unlock()
