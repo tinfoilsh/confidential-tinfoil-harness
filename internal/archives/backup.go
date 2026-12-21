@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"regexp"
@@ -23,10 +24,13 @@ import (
 // version 3 holds them in the thread format. The legacy reader reads both.
 
 const (
-	NativeBackupFormat  = "tinfoil-native-backup"
-	nativeBackupVersion = 3
-	ManifestPath        = "manifest.json"
-	relationshipsPath   = "relationships.json"
+	NativeBackupFormat     = "tinfoil-native-backup"
+	nativeBackupVersion    = 4
+	backupWithoutOriginals = 3
+	originalsDir           = "originals/"
+	originalKind           = "originals"
+	ManifestPath           = "manifest.json"
+	relationshipsPath      = "relationships.json"
 )
 
 // Limits a backup is read and written within. A backup holds any image
@@ -145,6 +149,7 @@ type backupProject struct {
 
 // BackupDocument is a project document; its text is extractedText.
 type BackupDocument struct {
+	OriginalPath  string           `json:"originalPath,omitempty"`
 	ID            string           `json:"id"`
 	ProjectID     string           `json:"projectId"`
 	Filename      string           `json:"filename"`
@@ -169,8 +174,23 @@ type backupMessage struct {
 
 type backupAttachment struct {
 	domain.Attachment
+	archiveFile
 	ImageID string       `json:"imageId,omitempty"`
 	Pages   []backupPage `json:"pages,omitempty"`
+}
+
+// Original uploads have their own archive entries. Storage coordinates and
+// keys never travel with the bytes.
+type archiveFile struct {
+	OriginalPath     string `json:"originalPath,omitempty"`
+	OriginalFileName string `json:"originalFileName,omitempty"`
+	OriginalMimeType string `json:"originalMimeType,omitempty"`
+}
+
+func originalPath(id string) string { return originalsDir + idComponent(id) + ".bin" }
+
+func chatOriginalPath(kind, chat string, message, attachment int) string {
+	return originalPath(fmt.Sprintf("%s/%s/%d/%d", kind, chat, message, attachment))
 }
 
 type backupPage struct {
@@ -191,7 +211,7 @@ func BackupDocumentPath(projectID, id string) string {
 func BackupImagePath(id, extension string) string { return "images/" + idComponent(id) + extension }
 
 // backupPaths are the entries a native backup may hold.
-var backupPaths = regexp.MustCompile(`^(manifest\.json|relationships\.json|(projects|cloud_chats|local_chats)/id-[0-9a-f]+\.json|project_documents/id-[0-9a-f]+/id-[0-9a-f]+\.json|images/id-[0-9a-f]+\.(json|bin))$`)
+var backupPaths = regexp.MustCompile(`^(manifest\.json|relationships\.json|(projects|cloud_chats|local_chats)/id-[0-9a-f]+\.json|project_documents/id-[0-9a-f]+/id-[0-9a-f]+\.json|images/id-[0-9a-f]+\.(json|bin)|originals/id-[0-9a-f]+\.bin)$`)
 
 // BackupKind is the kind the manifest must list an entry under.
 func BackupKind(name string) string {
@@ -239,7 +259,7 @@ type BackupWriter struct {
 }
 
 func NewBackupWriter(w io.Writer) *BackupWriter {
-	return &BackupWriter{zip: zip.NewWriter(w), manifest: BackupManifest{Format: NativeBackupFormat, Version: nativeBackupVersion, Notices: backupNotices{true, true}, Files: []backupFile{}, Omissions: []BackupOmission{}}, written: map[string]bool{}}
+	return &BackupWriter{zip: zip.NewWriter(w), manifest: BackupManifest{Format: NativeBackupFormat, Version: backupWithoutOriginals, Notices: backupNotices{true, true}, Files: []backupFile{}, Omissions: []BackupOmission{}}, written: map[string]bool{}}
 }
 
 // Add writes an entry, refusing one the backup already holds, as a restore
@@ -251,7 +271,11 @@ func (b *BackupWriter) Add(kind, name string, data []byte) error {
 	if b.written[name] {
 		return errors.New("the backup already holds an entry it was given again")
 	}
-	if err := b.write(name, data, backupEntryLimit(name), kind != "images" || path.Ext(name) == ".json"); err != nil {
+	if kind == originalKind {
+		b.manifest.Version = nativeBackupVersion
+		b.manifest.Notices.DocumentsAreExtractedTextOnly = false
+	}
+	if err := b.write(name, data, backupEntryLimit(name), path.Ext(name) == ".json"); err != nil {
 		return err
 	}
 	b.written[name] = true

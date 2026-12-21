@@ -289,6 +289,9 @@ type Attachment struct {
 // chat: its id, the key that opens it, base64, and the chat it is stored
 // under.
 type OriginalFile struct {
+	// Present only while importing a file from an archive, before storage
+	// assigns its own id and key. Never accepted from a client or persisted.
+	ArchiveBytes    []byte `json:"-"`
 	ID              string `json:"id"`
 	EncryptionKey   string `json:"encryptionKey"`
 	StorageThreadID string `json:"storageThreadId"`

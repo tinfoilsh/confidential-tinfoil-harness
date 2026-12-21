@@ -357,8 +357,11 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 	var names []string
 	expanded := uint64(0)
 	for _, f := range zr.File {
-		if !safeEntryName(f) || files[f.Name] != nil {
+		if !safeEntryName(f) {
 			continue
+		}
+		if files[f.Name] != nil {
+			return api.Err(400, "IMPORT_INVALID", "The archive repeats a file name")
 		}
 		if expanded += f.UncompressedSize64; f.UncompressedSize64 > MaxArchiveExpansion || expanded > MaxArchiveExpansion {
 			return api.Err(413, "IMPORT_TOO_LARGE", "The archive expands past the size limit")
@@ -456,7 +459,7 @@ func (j *importRun) conversation(ctx context.Context, c *importer.Conversation, 
 		return nil
 	}
 	j.seen[c.Key] = true
-	t, err := conversationThread(c, read)
+	t, err := j.conversationThread(c, read)
 	if err != nil {
 		return err
 	}
@@ -470,7 +473,7 @@ func (j *importRun) conversation(ctx context.Context, c *importer.Conversation, 
 // Its message ids derive from the conversation, so the cloud and the
 // device get the same thread. An image is read once however many of its
 // attachments name it.
-func conversationThread(c *importer.Conversation, read func(string) ([]byte, error)) (domain.Thread, error) {
+func (j *importRun) conversationThread(c *importer.Conversation, read func(string) ([]byte, error)) (domain.Thread, error) {
 	held, loaded := map[string]domain.HeldImage{}, 0
 	image := func(entry string) (domain.HeldImage, error) {
 		if image, ok := held[entry]; ok {
@@ -508,6 +511,42 @@ func conversationThread(c *importer.Conversation, read func(string) ([]byte, err
 			attachment := domain.Attachment{ID: cmp.Or(a.ID, id+"-attachment-"+strconv.Itoa(k)), Kind: "document", FileName: a.FileName, MimeType: a.MimeType, TextContent: a.TextContent}
 			if a.Size > 0 {
 				attachment.Size = new(a.Size)
+			}
+			if a.Audio {
+				attachment.Kind = "audio"
+			}
+			if a.OriginalPath != "" {
+				if read == nil || !strings.HasPrefix(a.OriginalPath, originalsDir) || path.Clean(a.OriginalPath) != a.OriginalPath {
+					j.warnings.filesLeftOut++
+				} else if data, err := read(a.OriginalPath); err != nil || len(data) == 0 {
+					j.warnings.filesLeftOut++
+				} else {
+					if loaded += len(data); loaded > maxChatContent {
+						return domain.Thread{}, errContentTooLarge
+					}
+					attachment.Original = &domain.OriginalFile{ArchiveBytes: data, FileName: a.OriginalFileName, MimeType: a.OriginalMimeType}
+				}
+			}
+			if !a.Image {
+				if len(a.Pages) > 0 {
+					if err := json.Unmarshal(a.Pages, &attachment.Pages); err != nil {
+						return domain.Thread{}, errInvalidBackup("invalid document pages")
+					}
+				} else if a.PageEntry != "" && read != nil {
+					data, err := read(a.PageEntry)
+					if err != nil {
+						return domain.Thread{}, err
+					}
+					if loaded += len(data); loaded > maxChatContent {
+						return domain.Thread{}, errContentTooLarge
+					}
+					doc, err := attach.DecodeDocument(data)
+					if err != nil {
+						return domain.Thread{}, errInvalidBackup("invalid document pages")
+					}
+					attachment.Pages = doc.Pages
+					attachment.TextContent = cmp.Or(doc.TextContent, attachment.TextContent)
+				}
 			}
 			if a.Image {
 				attachment.Kind = "image"
@@ -575,6 +614,7 @@ func (j *importRun) prepare(t *domain.Thread) error {
 		t.UpdatedAt = t.CreatedAt
 	}
 	messages, content := t.Messages[:0], 0
+	attachmentIDs := map[string]bool{}
 	for _, m := range t.Messages {
 		if !slices.Contains(domain.MessageRoles, m.Role) {
 			continue
@@ -583,13 +623,41 @@ func (j *importRun) prepare(t *domain.Thread) error {
 			m.CreatedAt = t.CreatedAt
 		}
 		var attachments []domain.Attachment
-		for _, a := range m.Attachments {
+		for position, a := range m.Attachments {
+			// The device indexes original uploads by chat and attachment id.
+			// Two occurrences with the same id can carry different files.
+			if !api.IsIdentifier(a.ID) || attachmentIDs[a.ID] {
+				a.ID = uuid.NewSHA1(importNamespace, fmt.Appendf(nil, "%s:%s:%d:%d", t.ID, a.ID, len(messages), position)).String()
+			}
+			attachmentIDs[a.ID] = true
 			a.EncryptionKey, a.Key, a.StorageThreadID = "", "", ""
+			if a.Original != nil && len(a.Original.ArchiveBytes) == 0 {
+				a.Original = nil
+			}
+			if a.Original != nil {
+				content += len(a.Original.ArchiveBytes)
+			}
+			for i, page := range a.Pages {
+				if page.Image == "" {
+					continue
+				}
+				_, encoded, ok := strings.Cut(page.Image, ",")
+				if !ok || !strings.HasPrefix(page.Image, "data:") {
+					encoded = page.Image
+				}
+				bytes, err := base64.StdEncoding.DecodeString(encoded)
+				if err != nil || len(bytes) > maxArchiveImage || !slices.Contains(sniffedImages, http.DetectContentType(bytes)) {
+					j.warnings.imagesLeftOut++
+					a.Pages[i].Image = ""
+				} else {
+					a.Pages[i].Image = encoded
+				}
+			}
 			a.FileName = cmp.Or(a.FileName, "attachment")
 			switch {
 			case a.IsImage() && a.Base64 == "":
 				j.warnings.imagesLeftOut++
-			case !a.IsImage() && !a.HasContent():
+			case !a.IsImage() && !a.HasContent() && a.Original == nil:
 				j.warnings.documentsLeftOut++
 			default:
 				attachments = append(attachments, a)
@@ -657,6 +725,12 @@ func withOriginals(ctx context.Context, t *domain.Thread) *ImportThread {
 				attachment.OriginalBase64 = a.Base64
 				attach.ModelImageCopy(ctx, &attachment.Attachment)
 			}
+			if original := a.Original; original != nil {
+				attachment.OriginalBase64 = base64.StdEncoding.EncodeToString(original.ArchiveBytes)
+				attachment.FileName = cmp.Or(original.FileName, a.FileName)
+				attachment.MimeType = cmp.Or(original.MimeType, a.MimeType)
+				attachment.Original = nil
+			}
 			message.Attachments = append(message.Attachments, attachment)
 		}
 		line.Messages[i] = message
@@ -689,6 +763,7 @@ func (j *importRun) cloudArchive() (*cloudArchive, error) {
 // importWarnings count what an import left out.
 type importWarnings struct {
 	imagesLeftOut, documentsLeftOut, projectsSkipped, projectLinksDropped, backupOmissions int
+	filesLeftOut                                                                           int
 }
 
 func (w importWarnings) list() []string {
@@ -698,6 +773,7 @@ func (w importWarnings) list() []string {
 		text  string
 	}{
 		{w.imagesLeftOut, "%d images were left out: the archive does not hold them, or they are not supported images."},
+		{w.filesLeftOut, "%d original files were missing or unreadable."},
 		{w.documentsLeftOut, "%d documents were left out: the archive holds no text for them."},
 		{w.projectsSkipped, "%d projects were not imported: projects are kept in the cloud."},
 		{w.projectLinksDropped, "%d chats were imported without their project."},
@@ -806,6 +882,7 @@ type cloudDocument struct {
 	ContentType string `json:"contentType"`
 	SizeBytes   int    `json:"sizeBytes"`
 	Content     string `json:"content"`
+	FilePath    string `json:"filePath,omitempty"`
 }
 
 // cloudChat is a prepared thread with each image's bytes in a blob of the
@@ -822,7 +899,8 @@ type cloudMessage struct {
 
 type cloudAttachment struct {
 	domain.Attachment
-	ArchivePath string `json:"archivePath,omitempty"`
+	ArchivePath  string `json:"archivePath,omitempty"`
+	OriginalPath string `json:"originalPath,omitempty"`
 }
 
 func newCloudArchive(file *scratchFile, source string) *cloudArchive {
@@ -838,6 +916,15 @@ func (c *cloudArchive) entity(kind, sourceID, projectSourceID string, payload an
 	return nil
 }
 
+func (c *cloudArchive) blob(data []byte) (string, error) {
+	name := "blobs/" + strconv.Itoa(c.blobs) + ".bin"
+	if err := writeEntry(c.zip, name, data, false); err != nil {
+		return "", err
+	}
+	c.blobs++
+	return name, nil
+}
+
 // chat writes a prepared thread, its images as blobs.
 func (c *cloudArchive) chat(sourceID, projectSourceID string, t *domain.Thread) error {
 	payload := cloudChat{Thread: *t, Messages: make([]cloudMessage, 0, len(t.Messages))}
@@ -851,12 +938,18 @@ func (c *cloudArchive) chat(sourceID, projectSourceID string, t *domain.Thread) 
 				if err != nil {
 					return api.Err(400, "IMPORT_INVALID", "An image is not valid base64")
 				}
-				name := "blobs/" + strconv.Itoa(c.blobs) + ".bin"
-				if err := writeEntry(c.zip, name, data, false); err != nil {
+				name, err := c.blob(data)
+				if err != nil {
 					return err
 				}
-				c.blobs++
 				attachment.ArchivePath, attachment.Base64 = name, ""
+			}
+			if original := a.Original; original != nil {
+				name, err := c.blob(original.ArchiveBytes)
+				if err != nil {
+					return err
+				}
+				attachment.OriginalPath = name
 			}
 			message.Attachments = append(message.Attachments, attachment)
 		}

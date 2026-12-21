@@ -191,7 +191,37 @@ func (b *nativeBackup) chat(f *zip.File, warnings *importWarnings) (string, doma
 			warnings.imagesLeftOut++
 		}
 	}
-	return chatID, domain.ReadBackupThread(chatID, data, images), nil
+	thread := domain.ReadBackupThread(chatID, data, images)
+	if b.manifest.Version > backupWithoutOriginals {
+		var links struct {
+			Messages []struct {
+				Attachments []archiveFile `json:"attachments"`
+			} `json:"messages"`
+		}
+		if json.Unmarshal(data, &links) != nil || len(links.Messages) != len(thread.Messages) {
+			return "", domain.Thread{}, errInvalidBackup("invalid original file references")
+		}
+		for i, m := range links.Messages {
+			for k, link := range m.Attachments {
+				if link.OriginalPath == "" {
+					continue
+				}
+				original := b.entries[link.OriginalPath]
+				if original == nil || link.OriginalPath != chatOriginalPath(BackupKind(f.Name), chatID, i, k) || k >= len(thread.Messages[i].Attachments) {
+					return "", domain.Thread{}, errInvalidBackup("missing attachment original")
+				}
+				if loaded += int(original.UncompressedSize64); loaded > maxChatContent {
+					return "", domain.Thread{}, errContentTooLarge
+				}
+				file, err := readEntry(original, maxArchiveImage)
+				if err != nil {
+					return "", domain.Thread{}, err
+				}
+				thread.Messages[i].Attachments[k].Original = &domain.OriginalFile{ArchiveBytes: file, FileName: link.OriginalFileName, MimeType: link.OriginalMimeType}
+			}
+		}
+	}
+	return chatID, thread, nil
 }
 
 // native restores a backup. With cloud storage its projects, documents and
@@ -266,7 +296,21 @@ func (j *importRun) nativeCloud(b *nativeBackup) error {
 		if !projects[doc.ProjectID] || BackupDocumentPath(doc.ProjectID, doc.ID) != f.Name {
 			return errInvalidBackup("a document is filed apart from its project")
 		}
-		if err := j.cloud.entity("document", doc.ProjectID+"/"+doc.ID, doc.ProjectID, cloudDocument{Filename: cmp.Or(doc.Filename, "document"), ContentType: cmp.Or(doc.ContentType, "text/plain"), SizeBytes: max(doc.SizeBytes, 0), Content: doc.ExtractedText}); err != nil {
+		stored := cloudDocument{Filename: cmp.Or(doc.Filename, "document"), ContentType: cmp.Or(doc.ContentType, "text/plain"), SizeBytes: max(doc.SizeBytes, 0), Content: doc.ExtractedText}
+		if doc.OriginalPath != "" {
+			if doc.OriginalPath != originalPath(f.Name) || b.entries[doc.OriginalPath] == nil {
+				return errInvalidBackup("a project document is missing its file")
+			}
+			data, err := readEntry(b.entries[doc.OriginalPath], maxArchiveImage)
+			if err != nil {
+				return err
+			}
+			stored.FilePath, err = j.cloud.blob(data)
+			if err != nil {
+				return err
+			}
+		}
+		if err := j.cloud.entity("document", doc.ProjectID+"/"+doc.ID, doc.ProjectID, stored); err != nil {
 			return err
 		}
 	}

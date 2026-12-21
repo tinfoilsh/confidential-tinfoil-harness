@@ -249,6 +249,16 @@ func (j *cloudImport) store(ctx context.Context, entities []cloudEntity) error {
 			now := api.Timestamp()
 			stored := domain.StoredDocument{ProjectDocument: domain.ProjectDocument{ID: id, ProjectID: projectID, Filename: doc.Filename, ContentType: doc.ContentType, SizeBytes: doc.SizeBytes, Content: doc.Content, CreatedAt: now, UpdatedAt: now},
 				RecordVersion: domain.RecordVersion, ImportedFrom: origin}
+			if doc.FilePath != "" {
+				data, err := j.blob(doc.FilePath)
+				if err != nil {
+					return nil, nil, err
+				}
+				stored.File, err = j.ar.Store.PutDocumentFile(ctx, j.p, projectID, id, data)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 			return &domain.StoredRow{Data: api.Raw(stored), Project: &projectID, ProjectSet: true}, nil, nil
 		})
 		if stop := j.count(ctx, entity.Kind, outcome, err); stop != nil {
@@ -276,7 +286,11 @@ func (j *cloudImport) store(ctx context.Context, entities []cloudEntity) error {
 			if err := j.entity(entity.Path, &chat); err != nil {
 				return nil, nil, err
 			}
-			thread, images := j.chat(ctx, id, projectID, origin, &chat)
+			thread, images, err := j.chat(ctx, id, projectID, origin, &chat)
+			if err != nil {
+				j.ar.Store.RetireAttachments(ctx, j.p, images)
+				return nil, nil, err
+			}
 			row := &domain.StoredRow{Data: api.Raw(thread), ProjectSet: true}
 			if projectID != "" {
 				row.Project = &projectID
@@ -475,7 +489,7 @@ func importedImage(chatID, blobPath string, index int) string {
 // as attachments of the chat, under keys the chat embeds, each with the
 // thumbnail an upload makes unless it came with one, and documents
 // without any content left out. It names the attachments stored.
-func (j *cloudImport) chat(ctx context.Context, id, projectID string, origin *domain.ImportOrigin, chat *cloudChat) (*domain.Thread, []string) {
+func (j *cloudImport) chat(ctx context.Context, id, projectID string, origin *domain.ImportOrigin, chat *cloudChat) (*domain.Thread, []string, error) {
 	t := chat.Thread
 	t.ID, t.ImportedFrom, t.RecordVersion, t.ProjectID = id, origin, domain.RecordVersion, nil
 	if projectID != "" {
@@ -515,15 +529,40 @@ func (j *cloudImport) chat(ctx context.Context, id, projectID string, origin *do
 						j.warn("image attachment stored without a thumbnail")
 					}
 				}
-			} else if !documentHasContent(&a) {
+			} else if !documentHasContent(&a) && attachment.OriginalPath == "" {
 				j.warn("document attachment without content skipped")
 				continue
+			} else if len(a.Pages) > 0 {
+				// Keep scans out of the size-limited encrypted chat row.
+				attID, attKey, err := j.ar.Store.PutAttachment(ctx, j.p, j.key, id, importedImage(id, "pages", uploads), api.Raw(attach.Content(&a)))
+				if err != nil {
+					return nil, stored, err
+				}
+				uploads++
+				stored = append(stored, attID)
+				a.ID, a.EncryptionKey, a.StorageThreadID = attID, attKey, id
+				a.Pages, a.TextContent = nil, ""
+			}
+			original := a.Original
+			a.Original = nil
+			if attachment.OriginalPath != "" {
+				data, err := j.blob(attachment.OriginalPath)
+				if err != nil {
+					return nil, stored, err
+				}
+				fileID, fileKey, err := j.ar.Store.PutAttachment(ctx, j.p, j.key, id, importedImage(id, attachment.OriginalPath, uploads), data)
+				if err != nil {
+					return nil, stored, err
+				}
+				uploads++
+				stored = append(stored, fileID)
+				a.Original = &domain.OriginalFile{ID: fileID, EncryptionKey: fileKey, StorageThreadID: id, FileName: original.FileName, MimeType: original.MimeType}
 			}
 			m.Attachments = append(m.Attachments, a)
 		}
 		t.Messages = append(t.Messages, m)
 	}
-	return &t, stored
+	return &t, stored, nil
 }
 
 // documentHasContent is whether a document attachment holds any text, or
