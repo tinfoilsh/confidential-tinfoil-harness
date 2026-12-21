@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -107,13 +108,18 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
 		}
+		// A free reply reads less of what its tools returned rather than
+		// ending, since its turn and searches are already spent.
+		if req.freeChat && !fits(req, conversation, tools) {
+			clearAnswered(conversation[history:])
+			if !shortenResults(req, conversation, history, tools) {
+				return freeChatTooLong()
+			}
+		}
 		// An exchange that outgrows the window first drops the results the
 		// model already answered, then compacts the history before it, if the
 		// run has not yet.
 		if !fits(req, conversation, tools) && (!clearAnswered(conversation[history:]) || !fits(req, conversation, tools)) {
-			if req.freeChat {
-				return freeContextTooLarge()
-			}
 			exchange := slices.Clone(conversation[history:])
 			if err := compactHistory(ctx, req, fixedCost(req, searching, tools)+req.tokensOf(exchange)); err != nil {
 				return err
@@ -454,9 +460,45 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 	return answered(call.ID, clip(read, limit))
 }
 
+// shortenResults halves the longest tool result of the exchange from
+// history on until the prompt fits, and reports whether it does. A result
+// too short to shorten further leaves only the model's own messages, which
+// it cannot shorten.
+func shortenResults(req *Request, conversation []json.RawMessage, history int, tools json.RawMessage) bool {
+	for !fits(req, conversation, tools) {
+		longest, id, kept := -1, "", ""
+		for i := history; i < len(conversation); i++ {
+			var m outMessage
+			var content string
+			if json.Unmarshal(conversation[i], &m) != nil || m.Role != "tool" || json.Unmarshal(m.Content, &content) != nil {
+				continue
+			}
+			if content = strings.TrimSuffix(content, truncatedMarker); len(content) > len(kept) {
+				longest, id, kept = i, m.ToolCallID, content
+			}
+		}
+		if longest < 0 || len(kept) < minShortenedResult {
+			return false
+		}
+		cut := len(kept) / 2
+		for cut > 0 && !utf8.RuneStart(kept[cut]) {
+			cut--
+		}
+		conversation[longest] = answered(id, clip(kept, cut))
+	}
+	return true
+}
+
+// minShortenedResult is the length below which a tool result is not cut
+// further: halving it would leave the model nothing to read.
+const minShortenedResult = 256
+
+// truncatedMarker ends a tool result clip cut short.
+const truncatedMarker = "\n[truncated]"
+
 func clip(out string, limit int) string {
 	if len(out) > limit {
-		return out[:limit] + "\n[truncated]"
+		return out[:limit] + truncatedMarker
 	}
 	if out == "" {
 		return "[no output]"

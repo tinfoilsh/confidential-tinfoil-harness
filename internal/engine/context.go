@@ -695,14 +695,14 @@ func promptOf(req *Request, searching bool) []json.RawMessage {
 func BudgetConversation(req *Request, searching bool, definitions json.RawMessage) ([]json.RawMessage, error) {
 	if fixedCost(req, searching, definitions) > req.limit() {
 		if req.freeChat {
-			return nil, freeContextTooLarge()
+			return nil, freeChatTooLong()
 		}
 		return nil, api.Err(413, "CONTEXT_TOO_LARGE", "The system and tools exceed the context window")
 	}
 	messages := promptOf(req, searching)
 	if !fits(req, messages, definitions) {
 		if req.freeChat {
-			return nil, freeContextTooLarge()
+			return nil, freePromptTooLarge(req, fixedCost(req, searching, definitions))
 		}
 		return nil, api.Err(413, "CONTEXT_TOO_LARGE", "The conversation exceeds the context window")
 	}
@@ -754,6 +754,16 @@ func englishTime(now time.Time, zone string) string {
 	return now.Format("Monday, January 2, 2006 at 03:04 PM ") + name
 }
 
+// latestQuestion is the index of the group that asks the chat's latest
+// question; what follows it answers that question.
+func (req *Request) latestQuestion() int {
+	question := len(req.Groups) - 1
+	for question > 0 && role(req.Groups[question][0]) != "user" {
+		question--
+	}
+	return question
+}
+
 // summaryReserve is the room a compaction marker's summary takes in a
 // prompt: about the 2,500 words its task asks for at most.
 const summaryReserve = 4096
@@ -771,10 +781,7 @@ func preflightBudget(req *Request) error {
 	if fixed > req.limit() {
 		return api.Err(413, "CONTEXT_TOO_LARGE", "The system and tools exceed the context window")
 	}
-	question := len(req.Groups) - 1
-	for question > 0 && role(req.Groups[question][0]) != "user" {
-		question--
-	}
+	question := req.latestQuestion()
 	kept := fixed
 	if question > 0 {
 		kept += summaryReserve

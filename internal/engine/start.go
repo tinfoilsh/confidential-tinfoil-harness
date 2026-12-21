@@ -133,10 +133,10 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
 	freeChat := r.credential.FreeKey != ""
 	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {
-		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model requires a subscription. Choose another model to continue for free.")
+		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model needs Premium. Choose another model to keep going for free.")
 	}
 	if freeChat && turn.Kind == "compact" {
-		return nil, api.FreeChatError(403, "SUBSCRIPTION_REQUIRED", "Compacting a chat requires a subscription. Start a new chat to continue for free.").WithAction(api.ActionRevise)
+		return nil, api.FreeChatError(403, "SUBSCRIPTION_REQUIRED", "Compacting chats needs Premium. Start a new chat to keep going for free.").WithAction(api.ActionRevise)
 	}
 	// A chat is stored only if every attachment it names is stored under the
 	// chat. An ask's stored source has attachments in buckets; a keyless thread

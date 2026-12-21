@@ -173,6 +173,11 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	}
 	if runErr != nil && api.AsError(runErr).Code == "QUOTA_EXHAUSTED" {
 		limit = auth.Exhausted(p, held)
+		// A free reply cut off by its key's daily spend ends as a new turn
+		// would be refused, with the quota's reset.
+		if r.credential.FreeKey != "" {
+			runErr = api.QuotaExhausted(limit)
+		}
 	}
 	summary := domain.Summarize(&r.row.Thread)
 	metadata := domain.RunMetadata{Messages: committed}

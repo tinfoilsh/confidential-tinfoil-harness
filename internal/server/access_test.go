@@ -23,6 +23,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
 
 // renewal is a chat token the control plane was asked to renew, and for whom.
@@ -165,11 +167,28 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	api.Obj(auto["options"])["model"] = domain.AutoModelName
 	assertRefused(postRoute(h, "/v1/threads/turn", auto, ""), http.StatusForbidden, "MODEL_UNAVAILABLE")
 	assertRefused(turnWith(h, auto, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
+	// A prompt over the cap is refused for the message that alone does not
+	// fit, or for the chat whose earlier messages fill it.
+	assertTooLarge := func(w *httptest.ResponseRecorder, opening string) {
+		t.Helper()
+		assertRefused(w, http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+		if message := refusalOf(w).Message; !strings.HasPrefix(message, opening) {
+			t.Fatalf("refused with %q", message)
+		}
+	}
 	attached := localInput("", nil)
 	attached["attachments"] = []any{api.Object{"id": "att_notes", "kind": "document", "fileName": "notes.txt", "mimeType": "text/plain", "textContent": strings.Repeat(" word", 17_000)}}
-	assertRefused(postRoute(h, "/v1/threads/turn", attached, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", attached, ""), "This message is too long")
 	api.Obj(api.Arr(thread["messages"])[0])["content"] = strings.Repeat(" word", 17_000)
-	assertRefused(postRoute(h, "/v1/threads/turn", in, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", in, ""), "This chat is too long")
+	long := priorThread()
+	answer := api.Obj(api.Arr(long["messages"])[1])
+	answer["content"] = strings.Repeat(" word", 17_000)
+	api.Obj(api.Arr(answer["timeline"])[0])["content"] = answer["content"]
+	continued := localInput("", long)
+	continued["kind"], continued["messageId"] = "continue", "m2"
+	delete(continued, "content")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", continued, ""), "This chat is too long")
 	for _, tc := range []struct {
 		user string
 		in   api.Object
@@ -197,6 +216,58 @@ func TestFreeChatStopsBeforeSendingAnOversizedToolExchange(t *testing.T) {
 	last := events[len(events)-1]
 	if last.Type != "RUN_ERROR" || last.Code != "CONTEXT_TOO_LARGE" || last.Kind != "free_chat" || last.Action != "revise" || len(sent) != 0 {
 		t.Fatalf("run ended with %s %s after %d follow-up prompts", last.Type, last.Code, len(sent))
+	}
+}
+
+// Pages a free reply fetched that leave its prompt no room are read in part,
+// and the reply goes on: its turn and search are already spent.
+func TestFreeChatReadsPartOfPagesThatOutgrowThePromptCap(t *testing.T) {
+	// Dense text, about two bytes a token, so two clipped pages pass the free
+	// prompt cap.
+	page := strings.TrimSpace(strings.Repeat("a ", engine.MaxToolOutput))
+	serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+		return nil, api.Object{
+			"pages":   []api.Object{{"url": "https://a.test", "content": page, "injection_check": "passed"}},
+			"results": []api.Object{{"url": "https://a.test", "status": "completed", "content": page, "injection_check": "passed"}},
+		}
+	})
+	sent := make(chan []any, 1)
+	fetch := func(index int, id string) string {
+		return toolCallChunk(index, id, "web_fetch", `{"urls":["https://`+id+`.test"]}`)
+	}
+	h, _, _ := testChatHarness(t, toolTurns(fetch(0, "f")+fetch(1, "g"), sent))
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 20
+	in := localInput("", nil)
+	in["options"] = api.Object{"model": "kimi-k3", "webSearch": true}
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, ""))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(sent) != 1 {
+		t.Fatalf("free reply ended with %s %s", last.Type, last.Code)
+	}
+	prompt := <-sent
+	read := 0
+	for _, id := range []string{"f", "g"} {
+		result := toolMessage(prompt, id)
+		if !strings.Contains(result, page[:1000]) {
+			t.Fatalf("the model read %q of page %s", result[:min(len(result), 80)], id)
+		}
+		read += inference.Tokens(result)
+	}
+	if read >= 16_384 {
+		t.Fatalf("the model read %d tokens of pages, past the free prompt cap", read)
+	}
+}
+
+// A free reply cut off by its key's daily spend ends as a new turn would be
+// refused, with the free daily quota, not the spend limit's own message.
+func TestAFreeReplyOutOfDailySpendEndsWithTheFreeQuota(t *testing.T) {
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"Spend limit reached for this API key.","type":"insufficient_quota","code":"insufficient_quota"}}`)
+	})
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", nil), ""))
+	last := events[len(events)-1]
+	if last.Type != "RUN_ERROR" || last.Code != "QUOTA_EXHAUSTED" || last.Kind != "free_daily" || last.Action != "wait" || strings.Contains(last.Message, "API key") {
+		t.Fatalf("free reply ended with %s %s kind=%q action=%q: %s", last.Type, last.Code, last.Kind, last.Action, last.Message)
 	}
 }
 
