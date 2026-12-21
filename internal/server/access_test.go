@@ -118,14 +118,26 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	c := h.models.Catalog.Get()
 	c.Models[0]["budgetWindow"] = 1 << 20
 	c.Models[0]["freeChatRestricted"] = true
-	session := func(user string) []any {
-		return api.Arr(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, user).Body.Bytes()))["models"])
+	// A signed-in caller without a subscription holds a free key, as a
+	// signed-out one does.
+	session := func(user, key string) ([]any, string) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/session", bytes.NewReader(api.Raw(api.Object{})))
+		signIn(r, user)
+		if key != "" {
+			r.Header.Set(auth.InferenceKeyHeader, key)
+		}
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		view := api.Obj(api.Parsed(w.Body.Bytes()))
+		return api.Arr(view["models"]), api.Str(view["defaultModel"])
 	}
-	if models := session(""); len(models) != 1 || api.Obj(models[0])["id"] != domain.AutoModelName {
-		t.Fatalf("free models: %v", models)
+	for _, caller := range [][2]string{{"", ""}, {"alice", "free_anonymous-key"}} {
+		if models, def := session(caller[0], caller[1]); len(models) != 0 || def != "" {
+			t.Fatalf("free models for %q: %v, default %q", caller[0], models, def)
+		}
 	}
-	if models := session("alice"); len(models) != 2 || api.Obj(models[1])["id"] != "kimi-k3" {
-		t.Fatalf("subscriber models: %v", models)
+	if models, def := session("alice", ""); len(models) != 2 || api.Obj(models[1])["id"] != "kimi-k3" || def != domain.AutoModelName {
+		t.Fatalf("subscriber models: %v, default %q", models, def)
 	}
 	thread := priorThread()
 	thread["model"] = "kimi-k3"
@@ -140,6 +152,13 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	}
 	assertRefused(turnWith(h, in, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
 	delete(c.Models[0], "freeChatRestricted")
+	if models, def := session("", ""); len(models) != 1 || api.Obj(models[0])["id"] != "kimi-k3" || def != "kimi-k3" {
+		t.Fatalf("free models: %v, default %q", models, def)
+	}
+	auto := localInput("", nil)
+	api.Obj(auto["options"])["model"] = domain.AutoModelName
+	assertRefused(postRoute(h, "/v1/threads/turn", auto, ""), http.StatusForbidden, "MODEL_UNAVAILABLE")
+	assertRefused(turnWith(h, auto, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
 	attached := localInput("", nil)
 	attached["attachments"] = []any{api.Object{"id": "att_notes", "kind": "document", "fileName": "notes.txt", "mimeType": "text/plain", "textContent": strings.Repeat(" word", 17_000)}}
 	assertRefused(postRoute(h, "/v1/threads/turn", attached, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
@@ -188,7 +207,7 @@ func TestFreeChatOmitsWidgetsAndFitsSearchWithinThePromptCap(t *testing.T) {
 		t.Fatalf("paid session widgets = %v, want %v", paidSession["widgets"], c.EnabledWidgets)
 	}
 	in := localInput("", nil)
-	in["options"] = api.Object{"model": "auto", "webSearch": true}
+	in["options"] = api.Object{"model": "kimi-k3", "webSearch": true}
 	in["widgets"] = c.EnabledWidgets
 	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, ""))
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(model.sent()) != 1 {

@@ -80,13 +80,14 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	if widgets == nil || freeChat {
 		widgets = []string{}
 	}
+	models := c.DisplayModels(freeChat)
 	session := sessionView{
 		Protocol:        protocolView{Version: protocolVersion, Minimum: minimumProtocolVersion},
 		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous, Org: p.Org},
 		RateLimit:       credential.Limit,
-		Models:          c.DisplayModels(freeChat),
+		Models:          models,
 		Auto:            autoView{Default: domain.DefaultIntelligence, Levels: domain.AutoLevels()},
-		DefaultModel:    domain.AutoModelName,
+		DefaultModel:    domain.DefaultModel(models),
 		Widgets:         widgets,
 		ProfileDefaults: domain.DefaultProfile(),
 		Composer:        attach.Composer(freeChat),
