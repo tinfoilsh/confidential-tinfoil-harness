@@ -2457,7 +2457,9 @@ components:
                   displayLabel: {type: string}
         defaultModel: {type: string, description: "The model a new chat runs on: the first of models that is not deprecated."}
         widgets: {type: array, items: {type: string}, description: "The widgets a turn may offer the model."}
-        profileDefaults: {$ref: "#/components/schemas/Profile"}
+        profileDefaults:
+          $ref: "#/components/schemas/Profile"
+          description: "The value of each field a profile leaves out. A session without a subscription picks its defaultModel, as it offers no Auto."
         composer: {$ref: "#/components/schemas/Composer"}
         presets: {type: array, items: {$ref: "#/components/schemas/Preset"}}
         voiceCatalog: {$ref: "#/components/schemas/VoiceCatalog"}

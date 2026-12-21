@@ -253,13 +253,19 @@ func TestAPromptUpdateChangesOnlyWhatItNames(t *testing.T) {
 // fields are dropped rather than refusing the request.
 func TestADeviceProfileUpgradesAsAStoredOneReads(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
-	var session struct {
+	var session, free struct {
 		ProfileDefaults api.Object `json:"profileDefaults"`
+		DefaultModel    string     `json:"defaultModel"`
 	}
-	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session)
 	// Thinking left unset follows each model's default, so it has none here.
 	if _, thinking := session.ProfileDefaults["thinkingEnabled"]; thinking || session.ProfileDefaults["piiCheckEnabled"] != true || session.ProfileDefaults["selectedModel"] != "auto" {
 		t.Fatalf("the session defaults are %v", session.ProfileDefaults)
+	}
+	// A free session offers no Auto, so its pick defaults to a model it offers.
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &free)
+	if free.DefaultModel == "" || free.ProfileDefaults["selectedModel"] != free.DefaultModel {
+		t.Fatalf("a free session defaults to %q and picks %v", free.DefaultModel, free.ProfileDefaults["selectedModel"])
 	}
 	if empty := profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice")); !reflect.DeepEqual(empty, session.ProfileDefaults) {
 		t.Fatalf("an empty profile reads as\n%v\nnot the session's defaults\n%v", empty, session.ProfileDefaults)
