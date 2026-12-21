@@ -240,6 +240,20 @@ func TestFreeChatReadsPartOfPagesThatOutgrowThePromptCap(t *testing.T) {
 	}
 }
 
+// A free reply cut off by its key's daily spend ends as a new turn would be
+// refused, with the free daily quota, not the spend limit's own message.
+func TestAFreeReplyOutOfDailySpendEndsWithTheFreeQuota(t *testing.T) {
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"Spend limit reached for this API key.","type":"insufficient_quota","code":"insufficient_quota"}}`)
+	})
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", nil), ""))
+	last := events[len(events)-1]
+	if last.Type != "RUN_ERROR" || last.Code != "QUOTA_EXHAUSTED" || last.Kind != "free_daily" || last.Action != "wait" || strings.Contains(last.Message, "API key") {
+		t.Fatalf("free reply ended with %s %s kind=%q action=%q: %s", last.Type, last.Code, last.Kind, last.Action, last.Message)
+	}
+}
+
 func TestFreeChatOmitsWidgetsAndFitsSearchWithinThePromptCap(t *testing.T) {
 	serveWebsearch(t, nil)
 	model := scripted(contentChunk("answer"))
