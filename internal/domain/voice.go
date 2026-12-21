@@ -72,7 +72,7 @@ var VoiceWidget = sync.OnceValue(func() Widget {
 	schema := api.Raw(api.Object{"type": "object", "additionalProperties": false, "properties": api.Object{
 		"pace": api.Object{"type": "string", "enum": []string{paceSlower, paceFaster, paceUsual}, "description": voicePaceDescription},
 		"voice": api.Object{"type": "string", "enum": voices, "description": genderMale + " or " + genderFemale +
-			" for the voice of that gender nearest to the one you have, or one voice: " + strings.Join(known, "; ") + "."},
+			" for a voice of that gender in the current language, or one voice by ID: " + strings.Join(known, "; ") + "."},
 	}})
 	resolved, err := resolveSchema(schema)
 	if err != nil {
@@ -154,23 +154,21 @@ func (c *VoiceCatalog) Revoice(now Voice, args string) (Voice, string) {
 		}
 		nearest, likeness := -1, -1
 		for index, preset := range c.Voices {
-			if preset.Gender != call.Voice {
+			if preset.Gender != call.Voice || (known && preset.Language != current.Language) {
 				continue
 			}
 			like := 0
-			if known && preset.Language == current.Language {
+			if known && preset.Style == current.Style {
 				like = 1
-				if preset.Style == current.Style {
-					like = 2
-				}
 			}
 			if like > likeness {
 				nearest, likeness = index, like
 			}
 		}
-		if nearest >= 0 {
-			next.Model, next.Voice = c.Model, c.Voices[nearest].ID
+		if nearest < 0 {
+			return next, fmt.Sprintf("[No %s voice is available in this language. You speak %s. Ask before switching languages.]", call.Voice, c.Describe(next))
 		}
+		next.Model, next.Voice = c.Model, c.Voices[nearest].ID
 	case call.Voice != "":
 		next.Model, next.Voice = c.Model, call.Voice
 	}

@@ -668,6 +668,18 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 	voice := func(id string, speed float64) domain.Voice {
 		return domain.Voice{Model: catalog.Model, Voice: id, Speed: speed}
 	}
+	arabic := openVoice(t, h, api.Object{"options": options}, "arabic")
+	sami := voice("ar_male", catalog.DefaultSpeed)
+	arguments, answers = `{"voice":"female"}`, answers[:0]
+	_, _, w = spokenReply(h, arabic.Ticket, readWith(sami, "Use a female voice."))
+	if read := asRead(t, w); !slices.Equal(read, []any{"Of course. ", "Is this better?"}) || len(answers) != 1 || !strings.Contains(answers[0], "No female voice") {
+		t.Fatalf("unavailable voice: sent %#v, model read %q", read, answers)
+	}
+	arguments = `{"voice":"female","pace":"faster"}`
+	_, _, w = spokenReply(h, arabic.Ticket, readWith(sami, "Use a female voice.", "Of course. Is this better?", "And speak faster."))
+	if read := asRead(t, w); !slices.Equal(read, []any{"Of course. ", voice("ar_male", 1.38), "Is this better?"}) {
+		t.Fatalf("a pace change switched language: %#v", read)
+	}
 	for index, tc := range []struct {
 		name string
 		from domain.Voice
@@ -675,6 +687,7 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 		want domain.Voice
 	}{
 		{"a pace stays within the catalog's bounds", voice("neutral_male", 1.5), `{"pace":"faster"}`, voice("neutral_male", catalog.MaxSpeed)},
+		{"the slowest pace is the catalog's", voice("neutral_female", 0.82), `{"pace":"slower"}`, voice("neutral_female", catalog.MinSpeed)},
 		{"the fastest pace cannot grow", voice("neutral_male", catalog.MaxSpeed), `{"pace":"faster"}`, domain.Voice{}},
 		{"the usual pace is the catalog's", voice("neutral_male", 0.9), `{"pace":"usual"}`, voice("neutral_male", catalog.DefaultSpeed)},
 		{"a gender keeps the language", voice("fr_male", 1), `{"voice":"female"}`, voice("fr_female", 1)},

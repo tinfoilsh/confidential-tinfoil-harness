@@ -1896,7 +1896,10 @@ paths:
         male, female and the ids of the voiceCatalog, at least one of them.
         The harness works out the voice a call leaves and sends it in the
         answer where the call was made, for the voice harness to read what
-        follows with. A request the voice harness abandons, as it does when
+        follows with. A gender choice keeps the current catalog language;
+        an unavailable choice leaves the voice in place and still applies a
+        requested pace. A named voice can switch languages.
+        A request the voice harness abandons, as it does when
         the caller speaks on, stops the reply's run, and so does the request
         for the next reply.
       requestBody:
