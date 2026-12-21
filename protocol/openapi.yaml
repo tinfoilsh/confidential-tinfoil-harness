@@ -1800,7 +1800,8 @@ paths:
         it searches and reads, its sources, and how it ends. A reply the voice
         harness dropped, because the caller spoke on, ends cancelled. Once the
         session is over the answer is the error VOICE_SESSION_ENDED, and the
-        client asks no more.
+        client asks no more. Voice controls are internal to the spoken reply:
+        neither following a live run nor replaying one returns their tool events.
       requestBody:
         required: true
         content:

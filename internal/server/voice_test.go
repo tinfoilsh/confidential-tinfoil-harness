@@ -503,6 +503,56 @@ func asRead(t *testing.T, w *httptest.ResponseRecorder) []any {
 	return read
 }
 
+func TestLiveChatSkipsVoiceControls(t *testing.T) {
+	const caller = "alice"
+	const target = "neutral_female"
+	resume := make(chan struct{})
+	h, _, _, address := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		messages := api.Arr(body["messages"])
+		w.Header().Set("Content-Type", "text/event-stream")
+		if api.Obj(messages[len(messages)-1])["role"] == "tool" {
+			select {
+			case <-resume:
+			case <-r.Context().Done():
+			}
+		} else {
+			call := toolCallChunk(0, "", "set_", "") + toolCallChunk(0, "voice-call", "voice", `{"voice":"female"}`)
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Of course. \"}}]}\n\n"+call)
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	defer close(resume)
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, caller)
+	catalog := domain.BuiltInVoices()
+	initial := domain.Voice{Model: catalog.Model, Voice: catalog.DefaultVoice, Speed: catalog.DefaultSpeed}
+	ctx, cancel := context.WithTimeout(t.Context(), voiceWait)
+	defer cancel()
+	beginReply(ctx, t, address, session.Ticket, target, readWith(initial, "Switch to Iris."))
+	run, _ := latestRun(h, session.Ticket, "", caller)
+	if run == nil {
+		t.Fatal("the reply has no run")
+	}
+	in := api.Object{"threadId": spokenChat, "runId": *run}
+	req := httptest.NewRequest(http.MethodPost, "/v1/threads/follow", bytes.NewReader(api.Raw(in)))
+	signIn(req, caller)
+	events := eventsIn(t, replayOf(h, req))
+	if text := eventOfType(events, "TEXT_MESSAGE_CHUNK"); text == nil || text.Delta != "Of course. " {
+		t.Fatalf("missing live text: %+v", text)
+	}
+	checkNoVoiceCalls(t, events)
+}
+
+func checkNoVoiceCalls(t *testing.T, events []event) {
+	t.Helper()
+	for _, e := range events {
+		if e.ToolName == domain.VoiceTool || e.ToolCallID != "" || strings.Contains(string(e.Metadata), domain.VoiceTool) {
+			t.Fatalf("voice control reached the chat: %+v", e)
+		}
+	}
+}
+
 func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 	var mu sync.Mutex
 	offered, answers, told := [][]string{}, []string{}, ""
@@ -543,6 +593,9 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 	options := api.Object{"model": "kimi-k3", "webSearch": false}
 	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": options}, "alice")
 	_, _, w := spokenReply(h, session.Ticket, readWith(reed, "Please speak more slowly, as a woman."))
+	if strings.Contains(w.Body.String(), domain.VoiceTool) || strings.Contains(w.Body.String(), "voice-call") {
+		t.Fatalf("the voice harness received the tool call: %s", w.Body.String())
+	}
 	// The voice harness reads the new voice where the model changed it, so
 	// that what the reply says next is already read with it.
 	if read := asRead(t, w); w.Code != http.StatusOK || !slices.Equal(read, []any{"Of course. ", iris, "Is this better?"}) {
@@ -562,6 +615,7 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 		t.Fatal("the reply has no run")
 	}
 	events := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"threadId": spokenChat, "runId": *run}, "alice"))
+	checkNoVoiceCalls(t, events)
 	if left := string(events[len(events)-1].Metadata); !strings.Contains(left, "Is this better?") || strings.Contains(left, domain.VoiceTool) {
 		t.Fatalf("the run left the chat as %s", left)
 	}

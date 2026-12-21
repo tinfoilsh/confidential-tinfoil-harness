@@ -146,7 +146,7 @@ func TestSpokenReplyGoesOnAcrossAFoldOfItsLog(t *testing.T) {
 	calls := map[string]bool{}
 	say("One ")
 	revoice("first", "iris")
-	checkpoint, frames, first, _, _, done := log.Frames.Read(0)
+	checkpoint, frames, first, _, _, done := log.Frames.read(0, true)
 	parts, _, whole := unsent(checkpoint, frames, calls, 0, 0)
 	done()
 	if asSent(parts) != "One [iris]" || !whole {
@@ -157,12 +157,27 @@ func TestSpokenReplyGoesOnAcrossAFoldOfItsLog(t *testing.T) {
 	// The reader is behind when the log folds what came after those words:
 	// it goes on after what it sent, and sends each change where it was made.
 	say("two ")
+	_, visible, cursor, _, _, release := log.Frames.Read(1)
+	if cursor != 1 || len(visible) != 1 || !strings.Contains(string(visible[0]), "two ") {
+		t.Fatalf("chat resumed at %d with %s", cursor, visible)
+	}
+	release()
 	say("three ")
 	revoice("second", "reed")
 	say("four")
 	log.Frames.fold(merged, s.activityFrame)
 	say(" five")
-	checkpoint, frames, _, _, _, done = log.Frames.Read(from)
+	snapshot, visible, cursor, _, _, release := log.Frames.Read(1)
+	if cursor != 4 || len(visible) != 1 || !strings.Contains(string(visible[0]), " five") || len(snapshot) == 0 {
+		t.Fatalf("chat resumed after fold at %d with %s and %s", cursor, snapshot, visible)
+	}
+	for _, frame := range snapshot {
+		if strings.Contains(string(frame), "TOOL_CALL") {
+			t.Fatalf("voice control reached the chat checkpoint: %s", frame)
+		}
+	}
+	release()
+	checkpoint, frames, _, _, _, done = log.Frames.read(from, true)
 	parts, _, whole = unsent(checkpoint, frames, calls, written, revoiced)
 	done()
 	if len(checkpoint) == 0 {

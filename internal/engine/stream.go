@@ -43,6 +43,7 @@ type Stream struct {
 	// activities is each tool's activity as its events have left it, which
 	// a checkpoint sends in their place.
 	activities []*domain.ActivitySnapshot
+	voiceCalls map[string]bool
 	// pending is the deltas held back to leave as one frame; lastDelta is
 	// what the log's last frame extends, when it is a delta, and lastAt
 	// when it was framed.
@@ -264,6 +265,9 @@ func (s *Stream) write(e domain.Event, kind frameKind, key, at string) {
 	encoded, err := domain.EncodeEvent(e, at)
 	if err != nil {
 		return
+	}
+	if s.voiceEvent(e) {
+		kind = frameVoice
 	}
 	full := s.Run.Frames.grow(encoded, kind, key)
 	s.lastDelta = ""

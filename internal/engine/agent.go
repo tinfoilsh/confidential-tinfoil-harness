@@ -655,6 +655,11 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 	}
 	call.Name += delta.Function.Name
 	call.Args += delta.Function.Arguments
+	// Wait for the complete name and ID before routing a voice control.
+	if !call.open && call.Name != "" && strings.HasPrefix(domain.VoiceTool, call.Name) {
+		_, call.held = widgets[call.Name]
+		return calls
+	}
 	if !call.open && call.Name != "" {
 		_, call.held = widgets[call.Name]
 		call.open = true

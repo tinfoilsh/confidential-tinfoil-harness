@@ -866,6 +866,33 @@ func (eng *Engine) HandleVoiceRuns(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Classify each event when written so a resumed follower need not have
+// seen the start of a call to know whether its arguments and result are private.
+func (s *Stream) voiceEvent(event domain.Event) bool {
+	switch e := event.(type) {
+	case domain.ToolCallStart:
+		if e.ToolCallName != domain.VoiceTool {
+			delete(s.voiceCalls, e.ToolCallID)
+			return false
+		}
+		if s.voiceCalls == nil {
+			s.voiceCalls = make(map[string]bool)
+		}
+		s.voiceCalls[e.ToolCallID] = true
+		return true
+	case domain.ToolCallArgs:
+		return s.voiceCalls[e.ToolCallID]
+	case domain.ToolCallEnd:
+		return s.voiceCalls[e.ToolCallID]
+	case domain.ToolCallResult:
+		if s.voiceCalls[e.ToolCallID] {
+			delete(s.voiceCalls, e.ToolCallID)
+			return true
+		}
+	}
+	return false
+}
+
 // spokenPart is a piece of a reply as its stream sends it: text the model
 // wrote, or the voice that what follows it is read with.
 type spokenPart struct {
@@ -922,9 +949,10 @@ func spokenParts(frames [][]byte, calls map[string]bool) ([]spokenPart, *replyFr
 		switch {
 		case frame.Type == "TEXT_MESSAGE_CHUNK" && frame.Role == "assistant":
 			parts = append(parts, spokenPart{text: frame.Delta})
-		case frame.Type == "TOOL_CALL_START" && frame.ToolCallName == domain.VoiceTool:
-			calls[frame.ToolCallID] = true
+		case frame.Type == "TOOL_CALL_START":
+			calls[frame.ToolCallID] = frame.ToolCallName == domain.VoiceTool
 		case frame.Type == "TOOL_CALL_RESULT" && calls[frame.ToolCallID]:
+			delete(calls, frame.ToolCallID)
 			// A call that was refused, or asked for the voice in place, left
 			// the voice as it was, and results in no voice.
 			var voice domain.Voice
@@ -991,7 +1019,7 @@ func (eng *Engine) streamReply(w http.ResponseWriter, r *http.Request, run *Run)
 	revoiced, calls := 0, map[string]bool{}
 	var failure *replyFrame
 	for from := 0; ; {
-		checkpoint, frames, first, wake, closed, done := run.Log.Frames.Read(from)
+		checkpoint, frames, first, wake, closed, done := run.Log.Frames.read(from, true)
 		parts, failed, whole := unsent(checkpoint, frames, calls, written, revoiced)
 		done()
 		if !whole {
