@@ -167,11 +167,20 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	api.Obj(auto["options"])["model"] = domain.AutoModelName
 	assertRefused(postRoute(h, "/v1/threads/turn", auto, ""), http.StatusForbidden, "MODEL_UNAVAILABLE")
 	assertRefused(turnWith(h, auto, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
+	// A prompt over the cap is refused for the message that alone does not
+	// fit, or for the chat whose earlier messages fill it.
+	assertTooLarge := func(w *httptest.ResponseRecorder, opening string) {
+		t.Helper()
+		assertRefused(w, http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+		if message := refusalOf(w).Message; !strings.HasPrefix(message, opening) {
+			t.Fatalf("refused with %q", message)
+		}
+	}
 	attached := localInput("", nil)
 	attached["attachments"] = []any{api.Object{"id": "att_notes", "kind": "document", "fileName": "notes.txt", "mimeType": "text/plain", "textContent": strings.Repeat(" word", 17_000)}}
-	assertRefused(postRoute(h, "/v1/threads/turn", attached, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", attached, ""), "This message is too long")
 	api.Obj(api.Arr(thread["messages"])[0])["content"] = strings.Repeat(" word", 17_000)
-	assertRefused(postRoute(h, "/v1/threads/turn", in, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", in, ""), "This chat is too long")
 	for _, tc := range []struct {
 		user string
 		in   api.Object

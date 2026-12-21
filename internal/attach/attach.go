@@ -46,11 +46,11 @@ const (
 )
 
 func freeFileTooLarge() error {
-	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "Free chat accepts files up to 1 MB. Choose a smaller file or paste a short excerpt.")
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "Free plan files can be up to 1 MB. Choose a smaller file or paste a short excerpt.")
 }
 
 func freeDocumentTooLong() error {
-	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "This file has too much content for free chat. Try fewer pages or paste a short excerpt.")
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "This file has too much content for the free plan. Try fewer pages or paste a short excerpt.")
 }
 
 // A small compressed upload can expand into a long document. Check both

@@ -113,7 +113,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		if req.freeChat && !fits(req, conversation, tools) {
 			clearAnswered(conversation[history:])
 			if !shortenResults(req, conversation, history, tools) {
-				return freeContextTooLarge()
+				return freeChatTooLong()
 			}
 		}
 		// An exchange that outgrows the window first drops the results the

@@ -20,8 +20,21 @@ const (
 	freeCompletionTokens = 8_192
 )
 
-func freeContextTooLarge() error {
-	return api.FreeChatError(http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE", "This chat is too long for the free plan. Shorten your message, remove a file, or start a new chat.")
+func freeChatTooLong() error {
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE", "This chat is too long for the free plan. Start a new chat to keep going for free.")
+}
+
+// freePromptTooLarge refuses a free prompt over the free cap for its latest
+// message, when that alone does not fit, and otherwise for the chat.
+func freePromptTooLarge(req *Request, fixed int) error {
+	latest := fixed
+	for _, cost := range req.groupCosts()[max(0, req.latestQuestion()):] {
+		latest += cost
+	}
+	if latest > req.limit() {
+		return api.FreeChatError(http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE", "This message is too long for the free plan. Send a shorter message or a smaller file.")
+	}
+	return freeChatTooLong()
 }
 
 // Reserve only when the turn starts: a queued turn can outlive the
