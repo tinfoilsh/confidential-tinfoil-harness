@@ -181,6 +181,14 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	assertTooLarge(postRoute(h, "/v1/threads/turn", attached, ""), "This message is too long")
 	api.Obj(api.Arr(thread["messages"])[0])["content"] = strings.Repeat(" word", 17_000)
 	assertTooLarge(postRoute(h, "/v1/threads/turn", in, ""), "This chat is too long")
+	long := priorThread()
+	answer := api.Obj(api.Arr(long["messages"])[1])
+	answer["content"] = strings.Repeat(" word", 17_000)
+	api.Obj(api.Arr(answer["timeline"])[0])["content"] = answer["content"]
+	continued := localInput("", long)
+	continued["kind"], continued["messageId"] = "continue", "m2"
+	delete(continued, "content")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", continued, ""), "This chat is too long")
 	for _, tc := range []struct {
 		user string
 		in   api.Object

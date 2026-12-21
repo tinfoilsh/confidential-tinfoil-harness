@@ -25,11 +25,12 @@ func freeChatTooLong() error {
 }
 
 // freePromptTooLarge refuses a free prompt over the free cap for its latest
-// message, when that alone does not fit, and otherwise for the chat.
+// question, when that alone does not fit, and otherwise for the chat, as when
+// a reply being continued fills it.
 func freePromptTooLarge(req *Request, fixed int) error {
 	latest := fixed
-	for _, cost := range req.groupCosts()[max(0, req.latestQuestion()):] {
-		latest += cost
+	if question := req.latestQuestion(); question >= 0 {
+		latest += req.groupCosts()[question]
 	}
 	if latest > req.limit() {
 		return api.FreeChatError(http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE", "This message is too long for the free plan. Send a shorter message or a smaller file.")
