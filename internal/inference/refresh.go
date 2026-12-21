@@ -60,7 +60,7 @@ func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Mod
 	prompt := domain.BuiltInPrompt()
 	c := &domain.Catalog{Prompt: prompt.SystemPrompt, Rules: prompt.Rules, WidgetHeader: prompt.GenUI.Header, EnabledWidgets: slices.Clone(prompt.GenUI.EnabledWidgets), Models: []api.Object{}, Presets: domain.BuiltInPresets()}
 	var unsized []string
-	var models []*Model
+	var models, deprecated []*Model
 	for _, definition := range config {
 		if api.Str(definition["type"]) != "chat" {
 			continue
@@ -77,10 +77,6 @@ func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Mod
 		}
 		name := api.Str(definition["modelName"])
 		c.Listed = append(c.Listed, name)
-		if api.Bool(definition["deprecated"], false) {
-			c.Deprecated = append(c.Deprecated, definition)
-			continue
-		}
 		// The configured window is the only prompt budget a model has.
 		configured := api.Int(api.Obj(definition["chatConfig"])["contextWindowTokens"])
 		if configured <= 0 {
@@ -89,11 +85,19 @@ func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Mod
 		}
 		def := maps.Clone(definition)
 		def["budgetWindow"] = configured
+		model := &Model{Name: name, Vision: api.Bool(definition["multimodal"], false), Endpoint: router.URL + chatCompletionsPath, Client: router.Client}
+		// A deprecated model still runs the chats that choose it, and is
+		// served after every other, which the harness's own tasks take first.
+		if api.Bool(definition["deprecated"], false) {
+			c.Deprecated = append(c.Deprecated, def)
+			deprecated = append(deprecated, model)
+			continue
+		}
 		c.Models = append(c.Models, def)
-		models = append(models, &Model{Name: name, Vision: api.Bool(definition["multimodal"], false), Endpoint: router.URL + chatCompletionsPath, Client: router.Client})
+		models = append(models, model)
 	}
 	if len(unsized) > 0 {
 		slog.Warn("skipping controlplane chat models without a context window", "models", strings.Join(unsized, ", "))
 	}
-	return c, models
+	return c, append(models, deprecated...)
 }

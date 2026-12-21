@@ -132,7 +132,7 @@ func (w Widget) Declaration() json.RawMessage {
 
 type Catalog struct {
 	Models                      []api.Object
-	Deprecated                  []api.Object
+	Deprecated                  []api.Object // the chat models offered until they go offline, which Auto and the default model leave out
 	Listed                      []string     // every chat model the control plane lists, offered or not
 	Unlisted                    []api.Object // the chat models kept off the chat list, which the harness's own tasks still run on
 	Prompt, Rules, WidgetHeader string
@@ -140,8 +140,13 @@ type Catalog struct {
 	Presets                     []Preset
 }
 
+// Definition is how the catalog describes a chat model it offers, deprecated
+// or not.
 func (c *Catalog) Definition(name string) api.Object {
-	return named(c.Models, name)
+	if definition := named(c.Models, name); definition != nil {
+		return definition
+	}
+	return named(c.Deprecated, name)
 }
 
 func (c *Catalog) FreeChatRestricted(name string) bool {
