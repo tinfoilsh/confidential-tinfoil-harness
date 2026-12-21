@@ -25,7 +25,8 @@ const (
 	// pendingLifetime is how long a user has to finish signing in.
 	pendingLifetime = 15 * time.Minute
 	// clientURI is the page a server shows users for the harness's client.
-	clientURI = "https://tinfoil.sh"
+	clientURI     = "https://tinfoil.sh"
+	clientLogoURI = "https://chat.tinfoil.sh/oauth/tinfoil-icon-padded.png"
 	// The ways a client registered dynamically authenticates to the token
 	// endpoint.
 	authNone       = "none"
@@ -103,6 +104,7 @@ func (c *Client) registerDynamically(ctx context.Context, a *domain.ConnectorAut
 	body, _ := json.Marshal(map[string]any{
 		"client_name":                clientName,
 		"client_uri":                 clientURI,
+		"logo_uri":                   clientLogoURI,
 		"redirect_uris":              []string{c.redirectURL},
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
