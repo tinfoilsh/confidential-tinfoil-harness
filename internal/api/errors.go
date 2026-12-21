@@ -105,6 +105,14 @@ func Err(status int, code, message string) *Error {
 	return &Error{HTTP: status, Code: code, Message: message, Action: Actions[code]}
 }
 
+const FreeChatKind = "free_chat"
+
+func FreeChatError(status int, code, message string) *Error {
+	e := Err(status, code, message)
+	e.Kind = FreeChatKind
+	return e
+}
+
 // withAction has a client take another action about a new error than its
 // code's.
 func (e *Error) WithAction(action string) *Error {

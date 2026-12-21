@@ -137,7 +137,7 @@ func TestHarnessStartsBeforeTheControlplaneListsAModel(t *testing.T) {
 		DefaultModel string       `json:"defaultModel"`
 		Models       []api.Object `json:"models"`
 	}
-	response := postRoute(h, "/v1/session", api.Object{}, "")
+	response := postRoute(h, "/v1/session", api.Object{}, "alice")
 	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || response.Code != 200 || session.DefaultModel != "auto" || len(session.Models) != 1 || session.Models[0]["auto"] != true {
 		t.Fatalf("session without offered models: HTTP %d %s", response.Code, response.Body.String())
 	}
@@ -147,8 +147,8 @@ func TestHarnessStartsBeforeTheControlplaneListsAModel(t *testing.T) {
 	}
 }
 
-// The session lists Auto first and every model in the fields a client shows,
-// and nothing else of the control plane's configuration.
+// A subscriber's session lists Auto first and every model in the fields a
+// client shows, and nothing else of the control plane's configuration.
 func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	c := h.models.Catalog.Get()
@@ -162,7 +162,7 @@ func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 		Models json.RawMessage `json:"models"`
 		Auto   json.RawMessage `json:"auto"`
 	}
-	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session)
 	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"multimodal":true,"auto":true},` +
 		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false,"multimodal":true},` +
 		`{"id":"old","label":"Old","shortLabel":"O","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true,"multimodal":false}]`

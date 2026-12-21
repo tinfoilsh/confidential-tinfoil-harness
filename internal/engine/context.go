@@ -32,6 +32,7 @@ type Request struct {
 	params                     api.Object
 	System, widgetHint, policy string
 	window                     int
+	freeChat                   bool
 	Groups                     [][]json.RawMessage
 	costs                      []int // each group's tokens, counted once a turn
 	// The tokens of each text and model message the turn has counted, by its
@@ -102,7 +103,7 @@ func cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 }
 
 // imageTokens is what one image costs; sizing its base64 as text fits nothing.
-const imageTokens = 1500
+const imageTokens = inference.ImageTokens
 
 // imagePartsNote introduces the parts a long image is read in, which follow it.
 const imagePartsNote = "[%s: one image in %d parts, in order, each overlapping the next]"
@@ -252,11 +253,11 @@ func sentReminder(createdAt string, loc *time.Location) string {
 	return "<system-reminder>Sent: " + englishTime(sent.In(loc), loc.String()) + "</system-reminder>"
 }
 
-func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, project *domain.Project, documents []domain.ProjectDocument, in *TurnRequest, usageID string) (*Request, *inference.Model, error) {
+func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, project *domain.Project, documents []domain.ProjectDocument, in *TurnRequest, usageID string, freeChat bool) (*Request, *inference.Model, error) {
 	c := eng.Models.Catalog.Get()
 	options := in.Options
 	name := cmp.Or(thread.Model, "auto")
-	req := &Request{threadID: thread.ID, usageID: usageID, model: name}
+	req := &Request{threadID: thread.ID, usageID: usageID, model: name, freeChat: freeChat}
 	req.conversation = req.threadID
 	if in.Kind == "ask" {
 		req.conversation = in.ThreadID
@@ -298,6 +299,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		}
 		req.params = domain.ModelParams(def, domain.ValueOr(options.Thinking, domain.ValueOr(profile.ThinkingEnabled, api.Bool(reason["defaultEnabled"], true))), effort)
 	}
+	if freeChat {
+		req.params["max_completion_tokens"] = freeCompletionTokens
+	}
 	if picked == nil || picked.Client == nil {
 		return nil, nil, api.Err(404, "MODEL_UNAVAILABLE", "The selected model has no attested transport")
 	}
@@ -306,7 +310,7 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if err != nil {
 		return nil, nil, api.Err(400, "BAD_REQUEST", "Unknown timezone")
 	}
-	req.clock, req.compacts = timeReminder(api.Now(), loc), eng.Summaries.Ready(summarize.Compaction)
+	req.clock, req.compacts = timeReminder(api.Now(), loc), !freeChat && eng.Summaries.Ready(summarize.Compaction)
 	// As the web client does, the continue instruction shares the reminder's
 	// turn: some chat templates refuse two user messages in a row.
 	if in.Kind == "continue" {
@@ -354,7 +358,10 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		req.voice, req.widgets, req.rendered = in.voice, append(req.widgets, w), append(req.rendered, w.Declaration())
 		req.instruction += " " + fmt.Sprintf(SpokenVoiceInstruction, domain.BuiltInVoices().Describe(*in.voice))
 	}
-	widgets := c.SelectedWidgets(in.Widgets, domain.ValueOr(options.GenUI, domain.ValueOr(profile.GenUIEnabled, true)))
+	var widgets []domain.Widget
+	if !freeChat {
+		widgets = c.SelectedWidgets(in.Widgets, domain.ValueOr(options.GenUI, domain.ValueOr(profile.GenUIEnabled, true)))
+	}
 	// A research offers no widget but the questions it may ask first and the
 	// artifact it writes its report in.
 	if req.research {
@@ -622,7 +629,13 @@ func (req *Request) groupCosts() []int {
 
 // limit is the share of the model's window a prompt may fill, which leaves
 // the rest to the reply.
-func (req *Request) limit() int { return req.window * 4 / 5 }
+func (req *Request) limit() int {
+	limit := req.window * 4 / 5
+	if req.freeChat {
+		return min(limit, freePromptTokens)
+	}
+	return limit
+}
 
 // toolInstructions are what a turn's system prompt says of the web search
 // it offers: how to research, for a research.
@@ -681,10 +694,16 @@ func promptOf(req *Request, searching bool) []json.RawMessage {
 // window than a prompt may.
 func BudgetConversation(req *Request, searching bool, definitions json.RawMessage) ([]json.RawMessage, error) {
 	if fixedCost(req, searching, definitions) > req.limit() {
+		if req.freeChat {
+			return nil, freeContextTooLarge()
+		}
 		return nil, api.Err(413, "CONTEXT_TOO_LARGE", "The system and tools exceed the context window")
 	}
 	messages := promptOf(req, searching)
 	if !fits(req, messages, definitions) {
+		if req.freeChat {
+			return nil, freeContextTooLarge()
+		}
 		return nil, api.Err(413, "CONTEXT_TOO_LARGE", "The conversation exceeds the context window")
 	}
 	return messages, nil
@@ -745,8 +764,8 @@ const summaryReserve = 4096
 // the window than a prompt may.
 func preflightBudget(req *Request) error {
 	definitions := api.Raw(req.rendered)
-	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil {
-		return nil
+	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil || req.freeChat {
+		return err
 	}
 	fixed := fixedCost(req, req.webSearch, definitions)
 	if fixed > req.limit() {

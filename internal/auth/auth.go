@@ -443,7 +443,7 @@ func readKeyValidation(resp *http.Response, p *Principal, traded bool) (Credenti
 	if resp.StatusCode == http.StatusTooManyRequests && api.Str(api.Obj(detail["error"])["code"]) == "insufficient_quota" && !isKey(string(p.InferenceKey), apiKeyPrefix) {
 		// An exhausted free key may still open the session and show the quota
 		// banner. acceptTurn refuses to start work with this zero balance.
-		return Credential{Key: p.InferenceKey, Limit: api.ExhaustedLimit("free_daily")}, nil
+		return Credential{Key: p.InferenceKey, FreeKey: p.InferenceKey, Limit: api.ExhaustedLimit("free_daily")}, nil
 	}
 	switch {
 	case resp.StatusCode/100 == 2:

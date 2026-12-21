@@ -131,6 +131,13 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	options := r.input.Options
 	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
+	freeChat := r.credential.FreeKey != ""
+	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {
+		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model requires a subscription. Choose another model to continue for free.")
+	}
+	if freeChat && turn.Kind == "compact" {
+		return nil, api.FreeChatError(403, "SUBSCRIPTION_REQUIRED", "Compacting a chat requires a subscription. Start a new chat to continue for free.").WithAction(api.ActionRevise)
+	}
 	// A chat is stored only if every attachment it names is stored under the
 	// chat. An ask's stored source has attachments in buckets; a keyless thread
 	// carries its own. Image descriptions are stored, image bytes are not.
@@ -139,7 +146,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless); err != nil {
+	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless, freeChat); err != nil {
 		return nil, err
 	}
 	// Offloaded documents are read back for the prompt alone.
@@ -158,7 +165,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		reached.files = bunkerFiles(t)
 		noteBunkerFiles(&working, reached.files)
 	}
-	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID)
+	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID, freeChat)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +299,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	if eng.offersApps(r, request) {
 		request.apps = eng.apps(ctx, r, p)
 	}
-	request.compact = func(ctx context.Context, reserved int) error { return eng.compact(ctx, r, request, reserved) }
+	if !request.freeChat {
+		request.compact = func(ctx context.Context, reserved int) error { return eng.compact(ctx, r, request, reserved) }
+	}
 	// A continuation streams into the reply it extends, which RUN_STARTED names.
 	if r.turn.Kind == "continue" {
 		reply := row.Messages[len(row.Messages)-1]

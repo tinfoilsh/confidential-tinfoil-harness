@@ -144,6 +144,16 @@ func (c *Catalog) Definition(name string) api.Object {
 	return named(c.Models, name)
 }
 
+func (c *Catalog) FreeChatRestricted(name string) bool {
+	return api.Bool(c.Definition(name)["freeChatRestricted"], false)
+}
+
+// OffersFreeChat reports whether a chat without a subscription may run on a
+// model: Auto routes some turns to the models reserved for subscribers.
+func (c *Catalog) OffersFreeChat(name string) bool {
+	return name != AutoModelName && !c.FreeChatRestricted(name)
+}
+
 // TaskDefinition is how the catalog describes a model the harness's own
 // tasks run on, offered to chats or not.
 func (c *Catalog) TaskDefinition(name string) api.Object {
@@ -332,11 +342,15 @@ const (
 	deprecatedDateTooltip = "This model will be taken offline on %s."
 )
 
-// DisplayModels are the models a client offers, Auto first.
-func (c *Catalog) DisplayModels() []SessionModel {
-	models := []SessionModel{{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true}}
+// DisplayModels are the models a client offers, Auto first. Free chat is
+// offered only the models OffersFreeChat allows.
+func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
+	models := []SessionModel{}
+	if !freeChat {
+		models = append(models, SessionModel{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true})
+	}
 	for _, m := range append(slices.Clone(c.Models), c.Deprecated...) {
-		if autoOnly(m) {
+		if autoOnly(m) || freeChat && api.Bool(m["freeChatRestricted"], false) {
 			continue
 		}
 		var config modelConfig
@@ -359,6 +373,17 @@ func (c *Catalog) DisplayModels() []SessionModel {
 		models = append(models, display)
 	}
 	return models
+}
+
+// DefaultModel is the model a new chat runs on: the first of models that is
+// not deprecated, which is Auto where it is offered.
+func DefaultModel(models []SessionModel) string {
+	for _, m := range models {
+		if !m.Deprecated {
+			return m.ID
+		}
+	}
+	return ""
 }
 func (c *Catalog) SelectedWidgets(requested []string, enabled bool) []Widget {
 	result := []Widget{}

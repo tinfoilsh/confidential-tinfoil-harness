@@ -1623,6 +1623,8 @@ paths:
         after one hour; if the original is no longer available, attach the file
         again. Without the key, as for a device
         chat or a signed-out caller, the harness keeps nothing of the file.
+        Free chat limits both file size and extracted content. A file over
+        either limit returns ATTACHMENT_TOO_LARGE with kind free_chat.
       requestBody:
         required: true
         content:
@@ -2313,7 +2315,7 @@ components:
         code: {$ref: "#/components/schemas/ErrorCode"}
         message: {type: string, description: "A description for logs and developers, in English. Clients choose what to show from the code and action."}
         action: {$ref: "#/components/schemas/ErrorAction"}
-        kind: {type: string, description: "For QUOTA_EXHAUSTED, the kind of quota: free_daily, hourly, or credits for a chat paid with API credits that can no longer pay."}
+        kind: {type: string, description: "For QUOTA_EXHAUSTED, the kind of quota: free_daily, hourly, or credits for a chat paid with API credits that can no longer pay. For CONTEXT_TOO_LARGE, ATTACHMENT_TOO_LARGE, MODEL_UNAVAILABLE or SUBSCRIPTION_REQUIRED, free_chat identifies a free plan restriction. Shorten the full prompt (including history, attachments and tools), choose a model the session offers, or start a new chat instead of compacting."}
         retryAfter: {type: integer, description: "Seconds to wait before retrying."}
         resetsAt: {$ref: "#/components/schemas/Timestamp"}
         status: {type: integer, description: "The status a downstream service answered with."}
@@ -2437,7 +2439,7 @@ components:
             anonymous: {type: boolean}
             org: {type: string, description: "The organization whose workspace the session serves, as X-Tinfoil-Workspace named it. Absent in the personal workspace."}
         rateLimit: {$ref: "#/components/schemas/RateLimit"}
-        models: {type: array, items: {$ref: "#/components/schemas/SessionModel"}}
+        models: {type: array, items: {$ref: "#/components/schemas/SessionModel"}, description: "The models a turn may run on, Auto first. A caller without a subscription is offered neither Auto nor the models reserved for subscribers."}
         auto:
           description: How hard Auto works, its default level, and each level's labels.
           type: object
@@ -2453,7 +2455,7 @@ components:
                   id: {type: string}
                   label: {type: string}
                   displayLabel: {type: string}
-        defaultModel: {type: string}
+        defaultModel: {type: string, description: "The model a new chat runs on: the first of models that is not deprecated."}
         widgets: {type: array, items: {type: string}, description: "The widgets a turn may offer the model."}
         profileDefaults: {$ref: "#/components/schemas/Profile"}
         composer: {$ref: "#/components/schemas/Composer"}
@@ -3228,7 +3230,7 @@ components:
         code: {$ref: "#/components/schemas/ErrorCode"}
         message: {type: string}
         action: {$ref: "#/components/schemas/ErrorAction"}
-        kind: {type: string}
+        kind: {type: string, description: "As on a refusal, free_chat identifies a free plan restriction."}
         retryAfter: {type: integer}
         resetsAt: {$ref: "#/components/schemas/Timestamp"}
         status: {type: integer}

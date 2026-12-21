@@ -16,6 +16,8 @@ var encoder = sync.OnceValue(func() tokenizer.Codec {
 	return enc
 })
 
+const ImageTokens = 1500
+
 // tokenizedPiece is the most text the tokenizer reads at once. It reads a
 // word in time that grows with the square of the word's length, so text is
 // read in pieces, each cut before a space where one can be: a word longer

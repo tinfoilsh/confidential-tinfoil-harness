@@ -40,6 +40,38 @@ type Service struct {
 const MaxUploadBytes = 33 << 20
 const maxTextBytes = 50 << 20
 
+const (
+	freeUploadBytes  = 1 << 20
+	freeUploadTokens = 4096
+)
+
+func freeFileTooLarge() error {
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "Free chat accepts files up to 1 MB. Choose a smaller file or paste a short excerpt.")
+}
+
+func freeDocumentTooLong() error {
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "This file has too much content for free chat. Try fewer pages or paste a short excerpt.")
+}
+
+// A small compressed upload can expand into a long document. Check both
+// representations: vision models read pages and text models read Markdown.
+func fitsFreeUpload(a *domain.Attachment) bool {
+	if len(inference.Prefix(a.TextContent, freeUploadTokens)) != len(a.TextContent) {
+		return false
+	}
+	left := freeUploadTokens
+	for _, page := range a.Pages {
+		if page.Image != "" {
+			left -= inference.ImageTokens
+		}
+		if left < 0 || len(inference.Prefix(page.Text, left)) != len(page.Text) {
+			return false
+		}
+		left -= inference.Tokens(page.Text)
+	}
+	return true
+}
+
 // Resizing decodes an image whole, so the images a turn sends larger than
 // the copy models read hold together no more pixels than one image may.
 const MaxTurnResizePixels = convert.MaxImagePixels
@@ -149,11 +181,15 @@ type ComposerView struct {
 	DictationSegmentSeconds int           `json:"dictationSegmentSeconds"`
 }
 
-func Composer() ComposerView {
+func Composer(freeChat bool) ComposerView {
 	shown := func(groups []*UploadGroup) []UploadGroup {
 		out := []UploadGroup{}
 		for _, g := range groups {
-			out = append(out, *g)
+			group := *g
+			if freeChat {
+				group.MaxBytes = min(group.MaxBytes, freeUploadBytes)
+			}
+			out = append(out, group)
 		}
 		return out
 	}
@@ -182,6 +218,11 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	if cred.Limit.Exhausted() {
 		api.Respond(w, nil, api.QuotaExhausted(cred.Limit))
 		return
+	}
+	freeFile := cred.FreeKey != "" && r.URL.Path != "/v1/transcriptions"
+	fileLimit, originalLimit := maxTextBytes, ImageUploads.MaxBytes
+	if freeFile {
+		fileLimit, originalLimit = freeUploadBytes, freeUploadBytes
 	}
 	lift := api.IdleBody(w, r, UploadIdle)
 	r.Body = http.MaxBytesReader(w, r.Body, int64(max(maxTextBytes, 2*ImageUploads.MaxBytes))+(1<<20))
@@ -228,7 +269,11 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			filename = filepath.Base(part.FileName())
-			file, err = io.ReadAll(io.LimitReader(part, maxTextBytes+1))
+			file, err = io.ReadAll(io.LimitReader(part, int64(fileLimit)+1))
+			if freeFile && len(file) > fileLimit {
+				api.Respond(w, nil, freeFileTooLarge())
+				return
+			}
 			if err != nil || len(file) > maxTextBytes {
 				api.Respond(w, nil, partError(err, api.Err(413, "ATTACHMENT_TOO_LARGE", "The upload exceeds the size limit")))
 				return
@@ -244,7 +289,11 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 			if kind, _, err := mime.ParseMediaType(part.Header.Get("Content-Type")); err == nil && strings.HasPrefix(kind, "image/") {
 				originalType = kind
 			}
-			original, err = io.ReadAll(io.LimitReader(part, int64(ImageUploads.MaxBytes)+1))
+			original, err = io.ReadAll(io.LimitReader(part, int64(originalLimit)+1))
+			if freeFile && len(original) > originalLimit {
+				api.Respond(w, nil, freeFileTooLarge())
+				return
+			}
 			if err != nil || len(original) > ImageUploads.MaxBytes {
 				api.Respond(w, nil, partError(err, api.Err(413, "ATTACHMENT_TOO_LARGE", "The original image exceeds the size limit")))
 				return
@@ -296,6 +345,10 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 	defer clear(kept)
 	if err != nil {
 		api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
+		return
+	}
+	if freeFile && !fitsFreeUpload(&descriptor) {
+		api.Respond(w, nil, freeDocumentTooLong())
 		return
 	}
 	source, sourceName, sourceType := kept, descriptor.FileName, descriptor.MimeType
@@ -354,7 +407,7 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		if descriptor.IsImage() {
 			var tiles []string
 			if tiles, err = imageTiles(ctx, kept); err == nil {
-				descriptor.TextContent, err = at.describeImage(ctx, tiles)
+				descriptor.TextContent, err = at.describeImage(ctx, tiles, freeFile)
 			}
 			if err != nil {
 				api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
@@ -932,7 +985,7 @@ func OfTurn(ctx context.Context, attachments []Sent, t *domain.Thread) ([]domain
 // A local transcript may omit older images' bytes to stay small. The model
 // then reads such an image through its description, or not at all. Only
 // the questions' images are read: a prompt shows no reply's attachments.
-func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *domain.Thread, keyless bool) error {
+func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *domain.Thread, keyless, freeChat bool) error {
 	vision := at.Models.Catalog.Get().Vision(t.Model)
 	return eachQuestionAttachment(t, func(a *domain.Attachment) error {
 		if !a.IsImage() || !vision && a.Description != "" {
@@ -958,7 +1011,7 @@ func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *dom
 			a.Tiles, a.InferenceMimeType = tiles, "image/jpeg"
 			return nil
 		}
-		response, err := at.describeImage(ctx, tiles)
+		response, err := at.describeImage(ctx, tiles, freeChat)
 		if err != nil {
 			return err
 		}
@@ -1004,7 +1057,7 @@ const imageDescriptionTokens = 2048
 
 // describeImage is a vision model's description of an image, from the images
 // models read of it.
-func (at *Service) describeImage(ctx context.Context, tiles []string) (string, error) {
+func (at *Service) describeImage(ctx context.Context, tiles []string, freeChat bool) (string, error) {
 	prompt := "Describe this image faithfully for a text-only assistant. Include visible text and details relevant to understanding it."
 	if len(tiles) > 1 {
 		prompt += fmt.Sprintf(" The image is sent in %d parts, in order, each overlapping the next.", len(tiles))
@@ -1014,7 +1067,7 @@ func (at *Service) describeImage(ctx context.Context, tiles []string) (string, e
 		content = append(content, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/jpeg;base64," + tile}})
 	}
 	for _, m := range at.Models.Offer.Get() {
-		if m.Vision {
+		if m.Vision && !(freeChat && at.Models.Catalog.Get().FreeChatRestricted(m.Name)) {
 			return at.Models.Completion(ctx, m, api.Object{"model": m.Name, "messages": []api.Object{{"role": "user", "content": content}}, "max_tokens": imageDescriptionTokens * len(tiles)})
 		}
 	}
