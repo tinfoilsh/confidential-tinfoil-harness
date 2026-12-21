@@ -346,7 +346,7 @@ func readThreadWith(id string, data []byte, created string, images BackupImages)
 			t.TitleState = "placeholder"
 		}
 	}
-	t.Model = normalizeModel(t.Model)
+	t.Model = cmp.Or(t.Model, AutoModelName)
 	t.WebSearchEnabled = ValueOr(stored.WebSearchEnabled, true)
 	t.Messages = make([]Message, len(stored.Messages))
 	for i, item := range stored.Messages {
@@ -646,20 +646,11 @@ const MigratedPromptPresetID = "user:migrated-custom-prompt"
 // systemTags are the tags old clients wrapped a custom prompt in.
 var systemTags = regexp.MustCompile(`^<system>\s*\n?|\n?</system>\s*$`)
 
-// upgradeProfile reads settings old clients wrote as current ones: Auto's
-// earlier tiers are Auto, and an enabled custom default prompt becomes a
-// saved prompt that new chats start with, unless another default was
-// chosen. The old setting is turned off either way.
+// upgradeProfile reads settings old clients wrote as current ones: an
+// enabled custom default prompt becomes a saved prompt that new chats start
+// with, unless another default was chosen. The old setting is turned off
+// either way.
 func upgradeProfile(p *Profile, now time.Time) {
-	if p.SelectedModel != nil {
-		p.SelectedModel = new(normalizeModel(*p.SelectedModel))
-	}
-	p.CustomPromptPresets = slices.Clone(p.CustomPromptPresets)
-	for i := range p.CustomPromptPresets {
-		if model := p.CustomPromptPresets[i].Model; model != nil {
-			p.CustomPromptPresets[i].Model = new(normalizeModel(*model))
-		}
-	}
 	if !ValueOr(p.IsUsingCustomPrompt, false) {
 		return
 	}
