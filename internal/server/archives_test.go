@@ -437,8 +437,10 @@ func TestBackupsHoldWhatRestoresTake(t *testing.T) {
 func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-1")] = domain.StoredRow{ID: "chat-1", ETag: "1", Data: api.Raw(api.Object{"title": "Stored", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hi"}}})}
-	device := api.Object{"id": "local-chat", "title": "On my device", "messages": []any{api.Object{"id": "d", "role": "user", "content": "hello"}}}
-	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native", "key": keyBase64(key)}), threadPart(device))
+	device := api.Object{"id": "local-chat", "title": "On my device", "messages": []any{api.Object{"id": "d", "role": "user", "content": "hello", "attachments": []api.Object{
+		{"id": "notes", "kind": "document", "fileName": "notes.pdf", "mimeType": "application/pdf", "textContent": "notes"},
+	}}}}
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native", "key": keyBase64(key)}), threadPart(device), formPart{name: "file", filename: "notes", data: []byte("original")})
 	if w.Code != 200 {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
@@ -447,6 +449,7 @@ func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 		chat   []byte
 	}{
 		"a chat is filed under another id": {http.StatusBadRequest, api.Raw(api.Object{"id": "another-chat", "title": "On my device"})},
+		"missing attachment original":      {http.StatusBadRequest, []byte(`{"id":"local-chat","messages":[{"role":"user","attachments":[{"originalPath":"originals/id-00.bin"}]}]}`)},
 		"IMPORT_TOO_LARGE":                 {http.StatusRequestEntityTooLarge, []byte(`{"id":"local-chat","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`)},
 	} {
 		archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): tc.chat})
@@ -885,9 +888,14 @@ func TestNativeBackupKeepsProjectAndLocalOriginals(t *testing.T) {
 	if uploaded.Code != 200 {
 		t.Fatal(uploaded.Body.String())
 	}
-	device := api.Object{"id": "device", "title": "Local", "messages": []api.Object{{"id": "m", "role": "user", "content": "read", "attachments": []api.Object{{"id": "local-file", "kind": "document", "fileName": "notes.pdf", "textContent": "Local notes"}}}}}
+	device := api.Object{"id": "device", "title": "Local", "messages": []api.Object{{"id": "m", "role": "user", "content": "read", "attachments": []api.Object{{"id": "local-file", "kind": "document", "fileName": "notes.pdf", "mimeType": "application/pdf", "textContent": "Local notes"}}}}}
 	local := []byte("%PDF-1.7\nlocal")
 	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native", "key": keyBase64(key)}), threadPart(device), formPart{name: "file", filename: "local-file", data: local})
+	files, _ := unzipped(t, w.Body.Bytes())
+	metadata := files[archives.BackupEntityPath("local_chats", "device")]
+	if !bytes.Contains(metadata, []byte(`"originalFileName":"notes.pdf"`)) || !bytes.Contains(metadata, []byte(`"originalMimeType":"application/pdf"`)) {
+		t.Fatalf("missing original file metadata: %s", metadata)
+	}
 	restored, rr, rk := cloudImportHarness(t)
 	result := importOf(t, restored, "alice", w.Body.Bytes(), "backup.zip", api.Object{"target": "cloud", "key": keyBase64(rk)})
 	status := importEnded(t, restored, "alice", result.done)

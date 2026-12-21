@@ -842,10 +842,11 @@ func originalBlob(o *domain.OriginalFile) *domain.Attachment {
 }
 
 func fileMetadata(a *domain.Attachment, name string, data []byte) archiveFile {
-	f := archiveFile{OriginalPath: name, OriginalFileName: a.Original.FileName, OriginalMimeType: a.Original.MimeType}
+	f := archiveFile{OriginalPath: name, OriginalFileName: cmp.Or(a.Original.FileName, a.FileName), OriginalMimeType: a.Original.MimeType}
 	if a.IsImage() && f.OriginalMimeType == "" {
 		f.OriginalMimeType = http.DetectContentType(data)
 	}
+	f.OriginalMimeType = cmp.Or(f.OriginalMimeType, a.MimeType)
 	return f
 }
 

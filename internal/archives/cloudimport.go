@@ -251,12 +251,14 @@ func (j *cloudImport) store(ctx context.Context, entities []cloudEntity) error {
 				RecordVersion: domain.RecordVersion, ImportedFrom: origin}
 			if doc.FilePath != "" {
 				data, err := j.blob(doc.FilePath)
-				if err != nil {
-					return nil, nil, err
+				if err == nil {
+					stored.File, err = j.ar.Store.PutDocumentFile(ctx, j.p, projectID, id, data)
 				}
-				stored.File, err = j.ar.Store.PutDocumentFile(ctx, j.p, projectID, id, data)
 				if err != nil {
-					return nil, nil, err
+					if ctx.Err() != nil || accessRefused(err) {
+						return nil, nil, err
+					}
+					j.warn("project document original could not be restored")
 				}
 			}
 			return &domain.StoredRow{Data: api.Raw(stored), Project: &projectID, ProjectSet: true}, nil, nil
@@ -543,26 +545,44 @@ func (j *cloudImport) chat(ctx context.Context, id, projectID string, origin *do
 				a.ID, a.EncryptionKey, a.StorageThreadID = attID, attKey, id
 				a.Pages, a.TextContent = nil, ""
 			}
-			original := a.Original
 			a.Original = nil
 			if attachment.OriginalPath != "" {
-				data, err := j.blob(attachment.OriginalPath)
-				if err != nil {
-					return nil, stored, err
-				}
-				fileID, fileKey, err := j.ar.Store.PutAttachment(ctx, j.p, j.key, id, importedImage(id, attachment.OriginalPath, uploads), data)
-				if err != nil {
-					return nil, stored, err
-				}
+				original, err := j.storeOriginal(ctx, id, attachment, uploads)
 				uploads++
-				stored = append(stored, fileID)
-				a.Original = &domain.OriginalFile{ID: fileID, EncryptionKey: fileKey, StorageThreadID: id, FileName: original.FileName, MimeType: original.MimeType}
+				if err != nil {
+					if ctx.Err() != nil || accessRefused(err) {
+						return nil, stored, err
+					}
+					j.warn("attachment original could not be restored")
+					if !a.IsImage() && a.StorageKey() == "" && !documentHasContent(&a) {
+						continue
+					}
+				} else {
+					a.Original = original
+					stored = append(stored, original.ID)
+				}
 			}
 			m.Attachments = append(m.Attachments, a)
 		}
 		t.Messages = append(t.Messages, m)
 	}
 	return &t, stored, nil
+}
+
+func (j *cloudImport) storeOriginal(ctx context.Context, chatID string, a cloudAttachment, index int) (*domain.OriginalFile, error) {
+	data, err := j.blob(a.OriginalPath)
+	if err != nil {
+		return nil, err
+	}
+	id, key, err := j.ar.Store.PutAttachment(ctx, j.p, j.key, chatID, importedImage(chatID, a.OriginalPath, index), data)
+	if err != nil {
+		return nil, err
+	}
+	o := &domain.OriginalFile{ID: id, EncryptionKey: key, StorageThreadID: chatID}
+	if a.Original != nil {
+		o.FileName, o.MimeType = a.Original.FileName, a.Original.MimeType
+	}
+	return o, nil
 }
 
 // documentHasContent is whether a document attachment holds any text, or

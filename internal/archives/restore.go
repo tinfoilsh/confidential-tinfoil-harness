@@ -240,7 +240,12 @@ func (j *importRun) native(ctx context.Context, b *nativeBackup) error {
 		// A device chat that cannot be read fails the restore before the
 		// cloud's part is stored.
 		for _, f := range device {
-			if _, _, err := chatData(f); err != nil {
+			if b.manifest.Version > backupWithoutOriginals {
+				// Discard preflight warnings. The streaming pass counts them once.
+				if _, _, err := b.chat(f, &importWarnings{}); err != nil {
+					return err
+				}
+			} else if _, _, err := chatData(f); err != nil {
 				return err
 			}
 		}
