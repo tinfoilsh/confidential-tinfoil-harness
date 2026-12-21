@@ -630,10 +630,10 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 		t.Fatalf("HTTP %d, the reply read as %#v: %s", w.Code, read, w.Body.String())
 	}
 	// The model knew the voice it had, and read the one it has now.
-	if !strings.HasSuffix(told, " You speak as Reed (English, neutral, male), at the usual pace.") {
+	if !strings.Contains(told, "You speak as Reed (English, neutral, male), at the usual pace (1.2x; range 0.8x to 1.6x).") {
 		t.Fatalf("the model was told %q", told)
 	}
-	if want := "[Done: from your next sentence on you speak as Iris (English, neutral, female), slower than usual, for the rest of this conversation.]"; len(answers) != 1 || answers[0] != want {
+	if want := "[Done: from your next sentence on you speak as Iris (English, neutral, female), slower than usual (1.04x; range 0.8x to 1.6x), for the rest of this conversation.]"; len(answers) != 1 || answers[0] != want {
 		t.Fatalf("the model read %q of its call", answers)
 	}
 	// The chat the run returns keeps the reply and nothing of the call,
@@ -667,6 +667,26 @@ func TestSpokenReplyChangesItsVoiceWhenItsModelAsks(t *testing.T) {
 	// What a call leaves depends on the voice it starts from.
 	voice := func(id string, speed float64) domain.Voice {
 		return domain.Voice{Model: catalog.Model, Voice: id, Speed: speed}
+	}
+	arguments = `{"pace":"faster"}`
+	repeated := openVoice(t, h, api.Object{"options": options}, "repeated")
+	var history []string
+	current := reed
+	for _, speed := range []float64{1.38, 1.59, catalog.MaxSpeed} {
+		history = append(history, "One more step faster, please.")
+		answers = answers[:0]
+		_, _, w = spokenReply(h, repeated.Ticket, readWith(current, history...))
+		next := voice(current.Voice, speed)
+		if read := asRead(t, w); !slices.Equal(read, []any{"Of course. ", next, "Is this better?"}) {
+			t.Fatalf("after %v, the voice harness received %#v", current.Speed, read)
+		}
+		if !strings.Contains(told, fmt.Sprintf("(%gx; range 0.8x to 1.6x)", current.Speed)) || len(answers) != 1 ||
+			!strings.Contains(answers[0], fmt.Sprintf("(%gx; range 0.8x to 1.6x)", speed)) ||
+			strings.Contains(answers[0], "fastest pace") != (speed == catalog.MaxSpeed) {
+			t.Fatalf("pace %v to %v: model saw %q and %q", current.Speed, speed, told, answers)
+		}
+		history = append(history, "Of course. Is this better?")
+		current = next
 	}
 	arabic := openVoice(t, h, api.Object{"options": options}, "arabic")
 	sami := voice("ar_male", catalog.DefaultSpeed)

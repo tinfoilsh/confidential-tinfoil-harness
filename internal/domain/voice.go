@@ -32,8 +32,10 @@ const (
 	genderFemale = "female"
 
 	voiceToolDescription = "Changes how your own voice sounds in this spoken conversation, when the user asks for it: " +
-		"its pace, or the voice itself. The change is heard from your next sentence on, so say in a few words that it is made."
-	voicePaceDescription = "A step slower or faster than now, or back to the usual pace."
+		"its pace, or the voice itself. Call this tool before replying to each request, even when the user asks again. " +
+		"The change is heard from your next sentence on. Confirm the result briefly and only report a limit when the result says you reached it."
+	voicePaceDescription = "One step slower or faster than the current speed, or back to the usual pace. Several steps may be available in either direction."
+	voicePaceFormat      = "%s (%gx; range %gx to %gx)"
 )
 
 // Voice is the voice a spoken reply is read with, as the voice harness names
@@ -118,6 +120,7 @@ func (c *VoiceCatalog) Describe(v Voice) string {
 	case v.Speed > c.DefaultSpeed:
 		pace = "faster than usual"
 	}
+	pace = fmt.Sprintf(voicePaceFormat, pace, v.Speed, c.MinSpeed, c.MaxSpeed)
 	if preset, known := c.preset(v); known {
 		return "as " + preset.described() + ", " + pace
 	}
