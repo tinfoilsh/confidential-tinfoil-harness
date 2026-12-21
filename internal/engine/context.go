@@ -299,6 +299,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		}
 		req.params = domain.ModelParams(def, domain.ValueOr(options.Thinking, domain.ValueOr(profile.ThinkingEnabled, api.Bool(reason["defaultEnabled"], true))), effort)
 	}
+	if freeChat {
+		req.params["max_completion_tokens"] = freeCompletionTokens
+	}
 	if picked == nil || picked.Client == nil {
 		return nil, nil, api.Err(404, "MODEL_UNAVAILABLE", "The selected model has no attested transport")
 	}

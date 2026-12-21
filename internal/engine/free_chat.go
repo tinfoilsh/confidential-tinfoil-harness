@@ -13,7 +13,12 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
-const freePromptTokens = 16_384
+// A free model call is bounded on both sides, so the call that crosses the
+// free key's daily spend limit cannot run far past it.
+const (
+	freePromptTokens     = 16_384
+	freeCompletionTokens = 8_192
+)
 
 func freeContextTooLarge() error {
 	return api.FreeChatError(http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE", "This chat is too long for the free plan. Shorten your message, remove a file, or start a new chat.")

@@ -103,8 +103,14 @@ func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 
 func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing.T) {
 	var calls, charged atomic.Int32
+	var mu sync.Mutex
+	var replyLimits []any
 	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		replyLimits = append(replyLimits, api.Obj(api.Parsed(body))["max_completion_tokens"])
+		mu.Unlock()
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
 	})
 	rows.cp.FreeChatTurn = func(_, _, _ string, release bool) (int, *controlplane.Error) {
@@ -175,6 +181,10 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	}
 	if charged.Load() != 1 || calls.Load() != 2 {
 		t.Fatalf("got %d free charges and %d calls", charged.Load(), calls.Load())
+	}
+	// Only the free reply's length is capped.
+	if want := []any{nil, float64(8192)}; !reflect.DeepEqual(replyLimits, want) {
+		t.Fatalf("reply limits %v, want %v", replyLimits, want)
 	}
 }
 
