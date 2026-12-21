@@ -16,10 +16,10 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
-// oldProfile is settings an old client stored: a custom default prompt, an
-// earlier Auto tier, and a saved prompt naming a model since retired.
+// oldProfile is settings an old client stored: a custom default prompt, and
+// a selected model and a saved prompt naming models since retired.
 func oldProfile() api.Object {
-	return api.Object{"isUsingCustomPrompt": true, "customSystemPrompt": "<system>\nAnswer in French.\n</system>", "selectedModel": "auto-smart", "nickname": "Sam",
+	return api.Object{"isUsingCustomPrompt": true, "customSystemPrompt": "<system>\nAnswer in French.\n</system>", "selectedModel": "retired-model", "nickname": "Sam",
 		"customPromptPresets": []any{api.Object{"id": "user:old", "name": "Old", "model": "retired-model"}, api.Object{"id": "user:kept", "name": "Kept", "model": "kimi-k3", "webSearchEnabled": false}}}
 }
 
@@ -246,18 +246,6 @@ func TestAPromptUpdateChangesOnlyWhatItNames(t *testing.T) {
 		if kept := presetsByID(rowJSON(row))["user:a"]; kept["name"] != "A2" || kept["webSearchEnabled"] != true {
 			t.Fatalf("the refused update %v stored %v", refused, kept)
 		}
-	}
-}
-
-// A saved prompt naming an earlier design's Auto tier, as an older client may
-// still write one, reads as Auto rather than as a retired model.
-func TestASavedPromptOnAnEarlierAutoTierReadsAsAuto(t *testing.T) {
-	h, rows, key := testChatHarness(t, nil)
-	p := &auth.Principal{ID: "alice"}
-	stored := api.Object{"recordVersion": domain.RecordVersion, "customPromptPresets": []any{api.Object{"id": "user:a", "name": "A", "model": "auto-smart", "createdAt": 1, "updatedAt": 1}}}
-	rows.rows[rowMapKey(p, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(stored)}
-	if preset := presetsByID(profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice")))["user:a"]; preset["model"] != domain.AutoModelName {
-		t.Fatalf("the prompt read as %v", preset)
 	}
 }
 

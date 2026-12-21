@@ -200,7 +200,7 @@ func (c *Catalog) ApplyPreset(t *Thread, profile *Profile, id *string) {
 	if saved == nil {
 		return
 	}
-	if model := presetModel(ValueOr(saved.Model, "")); model != "" && c.Offers(model) {
+	if model := ValueOr(saved.Model, ""); model != "" && c.Offers(model) {
 		t.Model = model
 	}
 	t.WebSearchEnabled = ValueOr(saved.WebSearchEnabled, t.WebSearchEnabled)
@@ -213,26 +213,6 @@ func (c *Catalog) retired(name string) bool {
 
 // AutoModelName is the model that has the router choose one per turn.
 const AutoModelName = "auto"
-
-// legacyAutoModels are the Auto tiers of an earlier design, which old chats
-// and settings name.
-var legacyAutoModels = []string{"auto-smart", "auto-fast"}
-
-// presetModel is the model a saved prompt names: an earlier design's Auto
-// tier, as an older client may still write one, is Auto.
-func presetModel(name string) string {
-	if slices.Contains(legacyAutoModels, name) {
-		return AutoModelName
-	}
-	return name
-}
-
-func normalizeModel(name string) string {
-	if name == "" || slices.Contains(legacyAutoModels, name) {
-		return AutoModelName
-	}
-	return name
-}
 
 var ReasoningEfforts = []string{"low", "medium", "high"}
 

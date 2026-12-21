@@ -566,15 +566,8 @@ func LocalProfile(data []byte) *Profile {
 func (c *Catalog) EffectiveProfile(p Profile) Profile {
 	p.CustomPromptPresets = slices.Clone(p.CustomPromptPresets)
 	for i := range p.CustomPromptPresets {
-		model := p.CustomPromptPresets[i].Model
-		if model == nil {
-			continue
-		}
-		name := presetModel(*model)
-		if c.retired(name) {
+		if model := p.CustomPromptPresets[i].Model; model != nil && c.retired(*model) {
 			p.CustomPromptPresets[i].Model = nil
-		} else {
-			p.CustomPromptPresets[i].Model = new(name)
 		}
 	}
 	p.SelectedModel = new(c.SelectedModel(&p))
