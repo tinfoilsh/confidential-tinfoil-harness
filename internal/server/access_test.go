@@ -23,6 +23,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
 
 // renewal is a chat token the control plane was asked to renew, and for whom.
@@ -197,6 +199,44 @@ func TestFreeChatStopsBeforeSendingAnOversizedToolExchange(t *testing.T) {
 	last := events[len(events)-1]
 	if last.Type != "RUN_ERROR" || last.Code != "CONTEXT_TOO_LARGE" || last.Kind != "free_chat" || last.Action != "revise" || len(sent) != 0 {
 		t.Fatalf("run ended with %s %s after %d follow-up prompts", last.Type, last.Code, len(sent))
+	}
+}
+
+// Pages a free reply fetched that leave its prompt no room are read in part,
+// and the reply goes on: its turn and search are already spent.
+func TestFreeChatReadsPartOfPagesThatOutgrowThePromptCap(t *testing.T) {
+	// Dense text, about two bytes a token, so two clipped pages pass the free
+	// prompt cap.
+	page := strings.TrimSpace(strings.Repeat("a ", engine.MaxToolOutput))
+	serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+		return nil, api.Object{
+			"pages":   []api.Object{{"url": "https://a.test", "content": page, "injection_check": "passed"}},
+			"results": []api.Object{{"url": "https://a.test", "status": "completed", "content": page, "injection_check": "passed"}},
+		}
+	})
+	sent := make(chan []any, 1)
+	fetch := func(index int, id string) string {
+		return toolCallChunk(index, id, "web_fetch", `{"urls":["https://`+id+`.test"]}`)
+	}
+	h, _, _ := testChatHarness(t, toolTurns(fetch(0, "f")+fetch(1, "g"), sent))
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 20
+	in := localInput("", nil)
+	in["options"] = api.Object{"model": "kimi-k3", "webSearch": true}
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, ""))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(sent) != 1 {
+		t.Fatalf("free reply ended with %s %s", last.Type, last.Code)
+	}
+	prompt := <-sent
+	read := 0
+	for _, id := range []string{"f", "g"} {
+		result := toolMessage(prompt, id)
+		if !strings.Contains(result, page[:1000]) {
+			t.Fatalf("the model read %q of page %s", result[:min(len(result), 80)], id)
+		}
+		read += inference.Tokens(result)
+	}
+	if read >= 16_384 {
+		t.Fatalf("the model read %d tokens of pages, past the free prompt cap", read)
 	}
 }
 
