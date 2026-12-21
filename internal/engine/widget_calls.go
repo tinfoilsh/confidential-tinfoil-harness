@@ -36,9 +36,6 @@ func (eng *Engine) retryWidget(ctx context.Context, r *Run, req *Request, m *inf
 	}
 	conversation = append(conversation, api.Raw(api.Object{"role": "user", "content": "Regenerate the arguments for the " + declaration.Name + " widget. Preserve the user's intent and return only JSON matching its schema."}))
 	payload := api.Object{"model": req.model, "messages": conversation, "user_cache_secret": req.cacheScope, "response_format": api.Object{"type": "json_schema", "json_schema": api.Object{"name": "widget_arguments", "strict": true, "schema": declaration.Schema}}}
-	if req.freeChat && !fits(req, conversation, api.Raw(payload["response_format"])) {
-		return freeContextTooLarge()
-	}
 	for k, v := range req.params {
 		payload[k] = v
 	}

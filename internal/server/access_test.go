@@ -141,8 +141,8 @@ func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing
 	assertRefused(turnWith(h, in, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
 	delete(c.Models[0], "freeChatRestricted")
 	attached := localInput("", nil)
-	attached["attachments"] = []any{api.Object{"id": "att_notes", "kind": "document", "fileName": "notes.txt", "mimeType": "text/plain", "textContent": strings.Repeat(" word", 4097)}}
-	assertRefused(postRoute(h, "/v1/threads/turn", attached, ""), http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE")
+	attached["attachments"] = []any{api.Object{"id": "att_notes", "kind": "document", "fileName": "notes.txt", "mimeType": "text/plain", "textContent": strings.Repeat(" word", 17_000)}}
+	assertRefused(postRoute(h, "/v1/threads/turn", attached, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
 	api.Obj(api.Arr(thread["messages"])[0])["content"] = strings.Repeat(" word", 17_000)
 	assertRefused(postRoute(h, "/v1/threads/turn", in, ""), http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
 	for _, tc := range []struct {
@@ -171,7 +171,7 @@ func TestFreeChatStopsBeforeSendingAnOversizedToolExchange(t *testing.T) {
 	}
 }
 
-func TestFreeChatFitsTheBuiltInPromptWithWidgetsAndSearch(t *testing.T) {
+func TestFreeChatOmitsWidgetsAndFitsSearchWithinThePromptCap(t *testing.T) {
 	serveWebsearch(t, nil)
 	model := scripted(contentChunk("answer"))
 	h, _, _ := testChatHarness(t, model.ServeHTTP)
@@ -179,12 +179,24 @@ func TestFreeChatFitsTheBuiltInPromptWithWidgetsAndSearch(t *testing.T) {
 	c.Prompt, c.Rules = prompt.SystemPrompt, prompt.Rules
 	c.WidgetHeader, c.EnabledWidgets = prompt.GenUI.Header, prompt.GenUI.EnabledWidgets
 	c.Models[0]["budgetWindow"] = 1 << 20
+	freeSession := api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes()))
+	if len(api.Arr(freeSession["widgets"])) != 0 {
+		t.Fatalf("free session offered widgets: %v", freeSession["widgets"])
+	}
+	paidSession := api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))
+	if len(api.Arr(paidSession["widgets"])) != len(c.EnabledWidgets) {
+		t.Fatalf("paid session widgets = %v, want %v", paidSession["widgets"], c.EnabledWidgets)
+	}
 	in := localInput("", nil)
 	in["options"] = api.Object{"model": "auto", "webSearch": true}
 	in["widgets"] = c.EnabledWidgets
 	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, ""))
-	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(model.sent()) != 1 || !slices.Contains(offered(model.sent()[0]), "web_search") {
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(model.sent()) != 1 {
 		t.Fatalf("short free turn ended with %s %s", last.Type, last.Code)
+	}
+	tools := offered(model.sent()[0])
+	if !slices.Contains(tools, "web_search") || slices.Contains(tools, "render_weather") {
+		t.Fatalf("free turn offered unexpected tools: %v", tools)
 	}
 }
 

@@ -75,11 +75,11 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	if presets == nil {
 		presets = []domain.Preset{}
 	}
+	freeChat := credential.FreeKey != ""
 	widgets := c.EnabledWidgets
-	if widgets == nil {
+	if widgets == nil || freeChat {
 		widgets = []string{}
 	}
-	freeChat := credential.FreeKey != ""
 	session := sessionView{
 		Protocol:        protocolView{Version: protocolVersion, Minimum: minimumProtocolVersion},
 		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous, Org: p.Org},

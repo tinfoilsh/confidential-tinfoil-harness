@@ -988,9 +988,6 @@ func OfTurn(ctx context.Context, attachments []Sent, t *domain.Thread) ([]domain
 func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *domain.Thread, keyless, freeChat bool) error {
 	vision := at.Models.Catalog.Get().Vision(t.Model)
 	return eachQuestionAttachment(t, func(a *domain.Attachment) error {
-		if freeChat && !fitsFreeUpload(a) {
-			return freeDocumentTooLong()
-		}
 		if !a.IsImage() || !vision && a.Description != "" {
 			return nil
 		}
