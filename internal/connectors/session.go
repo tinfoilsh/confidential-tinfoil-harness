@@ -57,9 +57,15 @@ func (t *refusals) RoundTrip(r *http.Request) (*http.Response, error) {
 // is asked again with a new one; a connector whose token it cannot renew is
 // signed out. The session lasts until it is closed or ctx ends.
 func (c *Client) Open(ctx context.Context, conn *domain.Connector, creds Credentials, progress Progress) (*Session, error) {
+	if !c.validRegistration(conn.URL, conn.Auth) {
+		return nil, ErrSignedOut
+	}
 	s := &Session{}
 	client := c.http.direct
 	seen := &refusals{inner: c.http.direct.Transport}
+	if conn.URL == domain.GitHubServer {
+		seen.inner = githubTransport{inner: seen.inner}
+	}
 	if conn.Auth != nil {
 		s.source = &keptSource{ctx: ctx, client: c.http.direct, config: c.config, auth: *conn.Auth, creds: creds}
 		if _, err := s.source.Token(); err != nil {
@@ -91,6 +97,9 @@ func (c *Client) Open(ctx context.Context, conn *domain.Connector, creds Credent
 			if err != nil {
 				opened.Close()
 				return err
+			}
+			if conn.URL == domain.GitHubServer && !githubTool(tool) {
+				continue
 			}
 			if len(s.Tools) == MaxTools {
 				break

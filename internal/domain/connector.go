@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -11,6 +12,22 @@ import (
 // ConnectorRecordVersion is the version of the connector rows this harness
 // writes.
 const ConnectorRecordVersion = 1
+
+const (
+	githubOrigin = "https://api.githubcopilot.com"
+	githubPath   = "/mcp"
+	GitHubServer = githubOrigin + githubPath + "/"
+)
+
+// Addresses have already passed HTTPS validation. Only the root MCP
+// endpoint uses our registration, never another path or a query.
+func CanonicalConnectorURL(server string) string {
+	switch strings.TrimSuffix(server, "/") {
+	case githubOrigin + githubPath, githubOrigin + ":443" + githubPath:
+		return GitHubServer
+	}
+	return server
+}
 
 // What a connector's tool may do in a chat: run when the model calls it,
 // run once the user approves the call, or not be offered at all.
@@ -132,6 +149,14 @@ func ReadConnector(row *StoredRow) (Connector, error) {
 	if stored.Tools == nil {
 		stored.Tools = []ConnectorTool{}
 	}
+	stored.URL = CanonicalConnectorURL(stored.URL)
+	if stored.URL == GitHubServer {
+		for i, tool := range stored.Tools {
+			if !tool.ReadOnly && tool.Permission == ToolAllow {
+				stored.Tools[i].Permission = ToolAsk
+			}
+		}
+	}
 	return stored.Connector, nil
 }
 
@@ -154,6 +179,9 @@ func (c *Connector) Usable() bool { return c.Enabled && c.Signed() }
 func (c *Connector) Permission(name string, readOnly bool) string {
 	for _, t := range c.Tools {
 		if t.Name == name {
+			if c.URL == GitHubServer && !readOnly && t.Permission != ToolOff {
+				return ToolAsk
+			}
 			return t.permissionNow(readOnly)
 		}
 	}

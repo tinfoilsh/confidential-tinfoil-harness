@@ -47,7 +47,7 @@ func (in *connectorAddRequest) Validate() error {
 	if err != nil {
 		return api.Err(400, "BAD_REQUEST", "A connector's address must be a public HTTPS address")
 	}
-	in.URL = server
+	in.URL = domain.CanonicalConnectorURL(server)
 	return nil
 }
 
@@ -233,7 +233,7 @@ func (h *harness) completeConnector(ctx context.Context, p *auth.Principal, key 
 	if err != nil {
 		return nil, err
 	}
-	signed, err := client.Complete(ctx, conn.Pending, in.Code, in.State, in.Issuer)
+	signed, err := client.Complete(ctx, &conn, in.Code, in.State, in.Issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +271,9 @@ func (h *harness) updateConnector(ctx context.Context, p *auth.Principal, key au
 			i := slices.IndexFunc(c.Tools, func(t domain.ConnectorTool) bool { return t.Name == name })
 			if i < 0 {
 				return api.Err(409, "REVISION_CONFLICT", "The connector no longer offers that tool")
+			}
+			if c.URL == domain.GitHubServer && !c.Tools[i].ReadOnly && permission == domain.ToolAllow {
+				return api.Err(400, "BAD_REQUEST", "GitHub changes require approval")
 			}
 			c.Tools[i].Permission = permission
 		}

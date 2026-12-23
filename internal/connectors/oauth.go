@@ -43,6 +43,7 @@ type Client struct {
 	http        clients
 	clientID    string
 	redirectURL string
+	github      oauth2.Config
 }
 
 // New is a client that reaches servers over the public internet.
@@ -85,6 +86,9 @@ func errSignIn(reason string) error {
 // previous already registered one there.
 func (c *Client) Register(ctx context.Context, ins *Inspection, previous *domain.ConnectorAuth) error {
 	a := ins.Auth
+	if a.ClientID != "" {
+		return nil
+	}
 	if ins.metadataDocument {
 		a.ClientID, a.TokenAuthMethod = c.clientID, authNone
 		return nil
@@ -154,7 +158,8 @@ func (c *Client) Begin(a *domain.ConnectorAuth) (*domain.ConnectorPending, strin
 // Complete trades the code the user came back with for tokens, once it has
 // checked the sign-in is the one pending and the authorization server the
 // one it went through, and returns the sign-in with them.
-func (c *Client) Complete(ctx context.Context, pending *domain.ConnectorPending, code, state, issuer string) (*domain.ConnectorAuth, error) {
+func (c *Client) Complete(ctx context.Context, conn *domain.Connector, code, state, issuer string) (*domain.ConnectorAuth, error) {
+	pending := conn.Pending
 	if pending == nil || pending.Auth == nil {
 		return nil, errSignIn("No sign-in is pending")
 	}
@@ -166,6 +171,9 @@ func (c *Client) Complete(ctx context.Context, pending *domain.ConnectorPending,
 		return nil, errSignIn("The sign-in does not match the one started")
 	}
 	a := *pending.Auth
+	if !c.validRegistration(conn.URL, &a) {
+		return nil, errSignIn("The connector registration changed; start sign-in again")
+	}
 	if issuer != "" && strings.TrimSuffix(issuer, "/") != strings.TrimSuffix(a.Issuer, "/") || issuer == "" && a.IssuerInResponse {
 		return nil, errSignIn("The sign-in came back from another authorization server")
 	}
@@ -182,6 +190,9 @@ func (c *Client) Complete(ctx context.Context, pending *domain.ConnectorPending,
 
 // config is a's authorization server as x/oauth2 reaches it.
 func (c *Client) config(a *domain.ConnectorAuth) *oauth2.Config {
+	if c.githubRegistration(a) {
+		return &c.github
+	}
 	style := oauth2.AuthStyleInHeader
 	if a.ClientSecret == "" || a.TokenAuthMethod == authSecretPost || a.TokenAuthMethod == authNone {
 		style = oauth2.AuthStyleInParams
@@ -334,7 +345,8 @@ func (k *keptSource) refresh() (*oauth2.Token, error) {
 	defer cancel()
 	token, err := k.config(&k.auth).TokenSource(ctx, &oauth2.Token{RefreshToken: used}).Token()
 	var refusal *oauth2.RetrieveError
-	if errors.As(err, &refusal) && refusal.ErrorCode == "invalid_grant" {
+	if errors.As(err, &refusal) && (refusal.ErrorCode == "invalid_grant" ||
+		k.auth.Issuer == githubIssuer && refusal.ErrorCode == "bad_refresh_token") {
 		Forget(&k.auth)
 		k.keep(used, Forget)
 		return nil, ErrSignedOut
@@ -444,6 +456,10 @@ func (w withResource) RoundTrip(r *http.Request) (*http.Response, error) {
 // (RFC 7009), as the connector is removed. A server that does not answer
 // is left to expire the tokens itself.
 func (c *Client) Revoke(ctx context.Context, a *domain.ConnectorAuth) {
+	if c.githubRegistration(a) {
+		c.revokeGitHub(ctx, a.AccessToken)
+		return
+	}
 	token, hint := a.RefreshToken, "refresh_token"
 	if token == "" {
 		token, hint = a.AccessToken, "access_token"

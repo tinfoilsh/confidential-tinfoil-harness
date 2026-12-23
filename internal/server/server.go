@@ -96,6 +96,7 @@ func Run() {
 			slog.Error("reach connectors through their proxy", "error", err)
 			os.Exit(1)
 		}
+		h.connectors.ConfigureGitHub(os.Getenv("GITHUB_CONNECTOR_CLIENT_ID"), os.Getenv("GITHUB_CONNECTOR_CLIENT_SECRET"))
 	} else {
 		slog.Warn("connectors are off: CONNECTOR_CLIENT_ID and CONNECTOR_REDIRECT_URL are not both set")
 	}

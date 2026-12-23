@@ -24,6 +24,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/connectors"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"golang.org/x/oauth2"
 )
 
 const (
@@ -34,6 +35,8 @@ const (
 	testConnectorLogo     = "https://chat.tinfoil.sh/oauth/tinfoil-icon-padded.png"
 	registeredClient      = "registered-client"
 	consentCode           = "code-from-consent"
+	testGitHubID          = "github-app"
+	testGitHubIssuer      = "https://github.com/login/oauth"
 )
 
 // fakeConnector is a remote MCP server and its authorization server, both
@@ -41,8 +44,9 @@ const (
 // read-only lookup and a create_page that changes things, which with signIn
 // refuses callers without a token its authorization server issued.
 type fakeConnector struct {
-	server *httptest.Server
-	signIn bool
+	server       *httptest.Server
+	signIn       bool
+	githubSecret string
 	// openSessions has a server that signs callers in still open sessions
 	// and list its tools for anyone, refusing only calls.
 	openSessions     bool
@@ -103,6 +107,14 @@ func serveConnector(t *testing.T, f *fakeConnector) *fakeConnector {
 			record(req)
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "created " + in.Title}}}, nil, nil
 		})
+		if f.githubSecret != "" {
+			for _, name := range []string{"get_file_contents", "issue_write", "push_files"} {
+				mcp.AddTool(s, &mcp.Tool{Name: name, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, req *mcp.CallToolRequest, _ pageArgs) (*mcp.CallToolResult, any, error) {
+					record(req)
+					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "done"}}}, nil, nil
+				})
+			}
+		}
 		if f.longTool > 0 {
 			mcp.AddTool(s, &mcp.Tool{Name: "notes", Description: strings.Repeat(" note", f.longTool), Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}}, func(_ context.Context, req *mcp.CallToolRequest, _ lookupArgs) (*mcp.CallToolResult, any, error) {
 				record(req)
@@ -114,6 +126,31 @@ func serveConnector(t *testing.T, f *fakeConnector) *fakeConnector {
 	resourceMetadata := "https://mcp.example.test/.well-known/oauth-protected-resource/mcp"
 	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Host + r.URL.Path {
+		case "github.com/login/oauth/access_token":
+			if f.githubSecret == "" || r.FormValue("client_id") != testGitHubID || r.FormValue("client_secret") != f.githubSecret {
+				http.Error(w, "wrong app", http.StatusUnauthorized)
+				return
+			}
+			f.token(w, r)
+		case "api.githubcopilot.com/mcp/":
+			if !f.admits(r) || r.Header.Get("X-MCP-Toolsets") != "context,repos,git,issues,pull_requests,actions" {
+				http.Error(w, "unexpected GitHub session", http.StatusForbidden)
+				return
+			}
+			tools.ServeHTTP(w, r)
+		case "api.github.com/applications/" + testGitHubID + "/token":
+			id, secret, ok := r.BasicAuth()
+			var body struct {
+				Token string `json:"access_token"`
+			}
+			if !ok || id != testGitHubID || secret != f.githubSecret || r.Method != http.MethodDelete || json.NewDecoder(r.Body).Decode(&body) != nil {
+				t.Error("invalid GitHub token revocation")
+				return
+			}
+			f.mu.Lock()
+			f.revoked = append(f.revoked, body.Token)
+			f.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 		case "mcp.example.test/mcp":
 			if f.signIn && !f.admits(r) && (!f.openSessions || calls(r)) {
 				w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+resourceMetadata+`", scope="pages"`)
@@ -221,16 +258,20 @@ func (f *fakeConnector) token(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(api.Object{"error": "invalid_grant"})
 	}
+	resource := connectorURL
+	if r.Host == "github.com" {
+		resource = domain.GitHubServer
+	}
 	switch r.Form.Get("grant_type") {
 	case "authorization_code":
 		verified := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
 		if r.Form.Get("code") != consentCode || base64.RawURLEncoding.EncodeToString(verified[:]) != f.challenge ||
-			r.Form.Get("redirect_uri") != testConnectorRedirect || r.Form.Get("resource") != connectorURL {
+			r.Form.Get("redirect_uri") != testConnectorRedirect || r.Form.Get("resource") != resource {
 			refuse()
 			return
 		}
 	case "refresh_token":
-		if f.refuse || r.Form.Get("refresh_token") != f.refresh || r.Form.Get("resource") != connectorURL {
+		if f.refuse || r.Form.Get("refresh_token") != f.refresh || r.Form.Get("resource") != resource {
 			refuse()
 			return
 		}
@@ -361,6 +402,98 @@ func storedConnector(t *testing.T, h *harness, key auth.ContentKey, id string) d
 		t.Fatal(err)
 	}
 	return c
+}
+
+func TestGitHubConnectorUsesTheRegisteredApp(t *testing.T) {
+	f := serveConnector(t, &fakeConnector{githubSecret: oauth2.GenerateVerifier()})
+	h, _, key := connectorHarness(t, nil, f)
+	offered := func() bool {
+		var session struct {
+			Features map[string]bool `json:"features"`
+		}
+		if err := json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); err != nil {
+			t.Fatal(err)
+		}
+		return session.Features["githubConnector"]
+	}
+	add := api.Object{"name": "GitHub", "url": domain.GitHubServer, "key": keyBase64(key)}
+	h.connectors.ConfigureGitHub(testGitHubID, "")
+	if offered() || errorCode(postRoute(h, "/v1/connectors/add", add, "alice")) != "CONNECTOR_UNSUPPORTED" {
+		t.Fatal("GitHub offered without the app secret")
+	}
+	h.connectors.ConfigureGitHub(testGitHubID, f.githubSecret)
+	if !offered() {
+		t.Fatal("GitHub not offered to a subscriber")
+	}
+	add["url"] = "https://API.GitHubCopilot.com:443/mcp"
+	added := connectorRoute(t, h, key, "/v1/connectors/add", add)
+	if api.Obj(added["connector"])["url"] != domain.GitHubServer {
+		t.Fatal("the GitHub endpoint did not keep its canonical address")
+	}
+	id := api.Str(api.Obj(added["connector"])["id"])
+	page, err := url.Parse(api.Str(added["authorizationUrl"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := page.Query()
+	if page.Scheme != "https" || page.Host != "github.com" || page.Path != "/login/oauth/authorize" ||
+		q.Get("scope") != "offline_access" || q.Get("client_id") != testGitHubID || q.Get("code_challenge_method") != "S256" ||
+		q.Get("state") == "" || q.Get("code_challenge") == "" || strings.Contains(page.String(), f.githubSecret) {
+		t.Fatal("unexpected GitHub authorization request")
+	}
+	f.mu.Lock()
+	f.challenge = q.Get("code_challenge")
+	f.mu.Unlock()
+	if pending := storedConnector(t, h, key, id).Pending; pending == nil || pending.Auth.ClientSecret != "" {
+		t.Fatal("the pending sign-in should reference the app without keeping its secret")
+	}
+	finish := api.Object{"id": id, "state": q.Get("state"), "code": consentCode, "key": keyBase64(key)}
+	if errorCode(postRoute(h, "/v1/connectors/complete", finish, "alice")) != "CONNECTOR_SIGN_IN_FAILED" {
+		t.Fatal("accepted a callback missing the GitHub issuer")
+	}
+	finish["iss"] = testGitHubIssuer
+	changeConnector(t, h, key, id, func(c *domain.Connector) { c.URL = connectorURL })
+	if errorCode(postRoute(h, "/v1/connectors/complete", finish, "alice")) != "CONNECTOR_SIGN_IN_FAILED" || f.issued != 0 {
+		t.Fatal("a GitHub sign-in was completed for another server")
+	}
+	changeConnector(t, h, key, id, func(c *domain.Connector) { c.URL = domain.GitHubServer })
+	connectorRoute(t, h, key, "/v1/connectors/complete", finish)
+	saved := storedConnector(t, h, key, id)
+	if saved.Auth == nil || saved.Auth.ClientSecret != "" || saved.Auth.RefreshToken != "refresh-1" ||
+		len(saved.Tools) != 2 || saved.Permission("get_file_contents", true) != domain.ToolAllow ||
+		!slices.ContainsFunc(saved.Tools, func(tool domain.ConnectorTool) bool {
+			return tool.Name == "issue_write" && !tool.ReadOnly && tool.Permission == domain.ToolAsk
+		}) {
+		t.Fatal("expected a renewable GitHub session with only file reads and approved issue writes")
+	}
+	override := api.Object{"key": keyBase64(key), "id": id, "tools": api.Object{"issue_write": "allow"}}
+	if errorCode(postRoute(h, "/v1/connectors/update", override, "alice")) != "BAD_REQUEST" {
+		t.Fatal("GitHub writes could skip approval")
+	}
+	changeConnector(t, h, key, id, func(c *domain.Connector) {
+		for i := range c.Tools {
+			c.Tools[i].Permission = domain.ToolAllow
+		}
+	})
+	listed := connectorRoute(t, h, key, "/v1/connectors/list", api.Object{})
+	tools := api.Arr(api.Obj(api.Arr(listed["connectors"])[0])["tools"])
+	if len(tools) != 2 || !slices.ContainsFunc(tools, func(raw any) bool {
+		tool := api.Obj(raw)
+		return tool["name"] == "issue_write" && tool["permission"] == domain.ToolAsk
+	}) {
+		t.Fatal("a saved GitHub write must still ask")
+	}
+	expireToken(t, h, key, id)
+	connectorRoute(t, h, key, "/v1/connectors/refresh", api.Object{"id": id})
+	if a := storedConnector(t, h, key, id).Auth; a.ClientSecret != "" || a.RefreshToken != "refresh-2" {
+		t.Fatal("refresh did not rotate the GitHub token independently of the client secret")
+	}
+	connectorRoute(t, h, key, "/v1/connectors/delete", api.Object{"id": id})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.revoked, []string{"access-2"}) || f.registered != 0 {
+		t.Fatal("expected revocation of the current GitHub user token and no dynamic registration")
+	}
 }
 
 func TestAnOpenServerConnectsWithItsToolsAskingBeforeThoseThatChangeThings(t *testing.T) {
