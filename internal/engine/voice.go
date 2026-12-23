@@ -222,16 +222,25 @@ func voiceSecret() string {
 
 // endVoice drops a session whose time is over, whether or not anything asks
 // for it again, and stops the reply it was being written.
+// v.mu is held. A replacement can beat an expiry already waiting for v.mu.
 func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSession) {
-	v.mu.Lock()
+	if session.over {
+		return
+	}
+	session.timer.Stop()
 	delete(v.sessions, key)
 	delete(v.named, session.id)
 	reply, taken := session.reply, session.taken
 	// Whoever waits for the session's next reply learns that none comes.
 	session.over = true
 	close(session.started)
-	v.mu.Unlock()
 	eng.Metrics.EndVoiceSession(taken)
+	// A turn can hold session.turns while saving its chat and take v.mu
+	// itself. Neither the session registry nor a new call waits for it.
+	go eng.finishVoice(session, reply)
+}
+
+func (eng *Engine) finishVoice(session *voiceSession, reply *Run) {
 	if reply != nil {
 		eng.stopRun(reply)
 	}
@@ -239,6 +248,35 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	session.turns.Lock()
 	clear(session.key[:])
 	session.turns.Unlock()
+}
+
+// makeRoomForVoice preserves the reconnect window until the caller needs a
+// slot. Only a session that lost its last connection has a reconnect deadline.
+// v.mu is held through insertion of the new session.
+func (eng *Engine) makeRoomForVoice(v *Voice, owner string) bool {
+	own := 0
+	var oldest *voiceSession
+	var key [sha256.Size]byte
+	for k, session := range v.sessions {
+		if session.owner != owner {
+			continue
+		}
+		own++
+		if session.connections != 0 || session.gone.IsZero() {
+			continue
+		}
+		if oldest == nil || session.gone.Before(oldest.gone) {
+			oldest, key = session, k
+		}
+	}
+	if own < MaxVoiceSessionsPerCaller && len(v.sessions) < v.Sessions {
+		return true
+	}
+	if oldest == nil {
+		return false
+	}
+	eng.endVoice(v, key, oldest)
+	return true
 }
 
 // held returns the session a ticket names, and extends its lease: the voice
@@ -360,19 +398,17 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
 	key := sha256.Sum256([]byte(ticket))
 	v.mu.Lock()
-	own := 0
-	for _, other := range v.sessions {
-		if other.owner == session.owner {
-			own++
-		}
-	}
-	full := len(v.sessions) >= v.Sessions || own >= MaxVoiceSessionsPerCaller
-	if !full {
+	room := eng.makeRoomForVoice(v, session.owner)
+	if room {
 		v.sessions[key], v.named[session.id] = session, session
-		session.timer = time.AfterFunc(v.TicketTTL, func() { eng.endVoice(v, key, session) })
+		session.timer = time.AfterFunc(v.TicketTTL, func() {
+			v.mu.Lock()
+			defer v.mu.Unlock()
+			eng.endVoice(v, key, session)
+		})
 	}
 	v.mu.Unlock()
-	if full {
+	if !room {
 		clear(session.key[:])
 		api.Respond(w, nil, errVoiceBusy)
 		return

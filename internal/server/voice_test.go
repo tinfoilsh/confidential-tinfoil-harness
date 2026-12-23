@@ -393,6 +393,88 @@ func TestVoiceSessionEndsOnceItsClientLeft(t *testing.T) {
 	}
 }
 
+func TestVoiceRetryReplacesOnlyTheCallersOldestDisconnectedSession(t *testing.T) {
+	h, _, _, address := voiceHarness(t, nil)
+	enableMetrics(h)
+	// Wait for the relay to record each disconnection before opening the
+	// next session, without waiting out the reconnect window.
+	left := make(chan struct{}, 1)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.engine.HandleVoiceRealtime(w, r)
+		left <- struct{}{}
+	}))
+	defer relay.Close()
+	trade := func(s voiceSession) int {
+		return asVoiceHarness(h, voiceCredentialPath, s.Ticket, api.Object{}).Code
+	}
+	disconnected := func(user string) voiceSession {
+		t.Helper()
+		s := openVoice(t, h, api.Object{}, user)
+		conn, _, answer := voiceConnection(t, relay.Listener.Addr().String(), s.SessionID, engine.VoiceProtocol)
+		if answer.StatusCode != http.StatusSwitchingProtocols || trade(s) != http.StatusOK {
+			t.Fatal("could not start the call")
+		}
+		conn.Close()
+		select {
+		case <-left:
+		case <-time.After(voiceWait):
+			t.Fatal("the relay did not finish")
+		}
+		return s
+	}
+	reconnect := func(s voiceSession) int {
+		_, _, answer := voiceConnection(t, address, s.SessionID, engine.VoiceProtocol)
+		return answer.StatusCode
+	}
+
+	other := disconnected("bob")
+	back := disconnected("alice")
+	first := disconnected("alice")
+	recent := disconnected("alice")
+	pending := openVoice(t, h, api.Object{}, "alice")
+	if reconnect(back) != http.StatusSwitchingProtocols || trade(first) != http.StatusOK {
+		t.Fatal("a disconnected session was lost before the caller needed its place")
+	}
+	retry := openVoice(t, h, api.Object{}, "alice")
+	if trade(first) != http.StatusUnauthorized || reconnect(first) != http.StatusUnauthorized {
+		t.Fatal("a replaced call could still be used")
+	}
+	if _, status := latestRun(h, first.Ticket, "", "alice"); status != http.StatusNotFound {
+		t.Fatalf("the replaced call's client got HTTP %d", status)
+	}
+	if reconnect(recent) != http.StatusSwitchingProtocols {
+		t.Fatal("the more recently disconnected call could not reconnect")
+	}
+	if w := postRoute(h, "/v1/voice/session", api.Object{}, "alice"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a retry with only connected and pending sessions got HTTP %d", w.Code)
+	}
+	for _, s := range []voiceSession{other, back, recent, pending, retry} {
+		if got := trade(s); got != http.StatusOK {
+			t.Fatalf("a surviving call's ticket was refused: HTTP %d", got)
+		}
+	}
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_voice_sessions 5`,
+		`harness_voice_sessions_ended_total{outcome="served"} 1`,
+	)
+
+	// At the harness-wide limit only Bob may reuse his slot, and two
+	// simultaneous retries cannot both take it.
+	h.engine.Voice.Sessions = engine.MaxVoiceSessionsPerCaller + 1
+	if w := postRoute(h, "/v1/voice/session", api.Object{}, "carol"); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("another caller took a disconnected session's place: HTTP %d", w.Code)
+	}
+	results := make(chan int, 2)
+	for range cap(results) {
+		go func() { results <- postRoute(h, "/v1/voice/session", api.Object{}, "bob").Code }()
+	}
+	statuses := []int{<-results, <-results}
+	slices.Sort(statuses)
+	if !slices.Equal(statuses, []int{http.StatusOK, http.StatusServiceUnavailable}) || trade(other) != http.StatusUnauthorized {
+		t.Fatalf("retries for the last place: HTTP %v, %d sessions", statuses, h.engine.VoiceSessions())
+	}
+}
+
 func TestVoiceSessionIsKeptForAClientThatComesBack(t *testing.T) {
 	h, _, _, address := voiceHarness(t, nil)
 	h.engine.Voice.Leave = time.Second
