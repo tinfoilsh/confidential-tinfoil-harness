@@ -1,12 +1,59 @@
 package engine
 
 import (
+	"crypto/sha256"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
+
+func TestVoiceRetryWaitsForTheReplacedReplyToReleaseItsChat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v, err := NewVoice("http://voice", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng := &Engine{Voice: v}
+		v.Sessions = 1
+		reply := &Run{Thread: &threadSession{}, Log: NewLog("reply"), Finished: make(chan struct{})}
+		reply.Thread.Active = reply
+		turn := TurnRequest{ThreadID: "chat"}
+		old := &voiceSession{owner: "alice", turn: turn, reply: reply, started: make(chan struct{}),
+			gone: time.Now().Add(v.Leave), timer: time.AfterFunc(v.Leave, func() { t.Error("replaced session expired twice") })}
+		v.sessions[sha256.Sum256([]byte("ticket"))] = old
+		next := &voiceSession{owner: old.owner, turn: turn}
+		v.mu.Lock()
+		room := eng.makeRoomForVoice(v, next)
+		v.mu.Unlock()
+		synctest.Wait()
+		if !room || !reply.cancelled {
+			t.Fatal("the retry did not cancel the disconnected call's reply")
+		}
+
+		// The old run is canceled but its final write still holds the chat.
+		// The retry can process its own input only once that write finishes.
+		result := make(chan error, 1)
+		go func() {
+			_, err := eng.spokenReply(httptest.NewRequest("POST", "/", nil), next, &voiceReplyRequest{})
+			result <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("the retry reached its turn before the old run finished: %v", err)
+		default:
+		}
+		close(reply.Finished)
+		if err := <-result; err != errVoiceNoWords {
+			t.Fatalf("the retry did not resume with its own input: %v", err)
+		}
+	})
+}
 
 // conversation is what the voice harness sends of a conversation: lines of
 // the caller ("caller: ...") and of the assistant ("assistant: ...").
