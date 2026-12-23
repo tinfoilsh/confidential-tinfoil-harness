@@ -40,6 +40,9 @@ const (
 	// SpokenVoiceInstruction follows them when the voice harness told what
 	// voice the reply is read with: it says how that voice sounds.
 	SpokenVoiceInstruction = "You speak %s."
+	// SpeakersInstruction closes the prompt of a chat that a voice session
+	// heard several people in, whose spoken questions name who said what.
+	SpeakersInstruction = "Several people spoke in this conversation and are told apart by their voices. A line of a spoken user message starts with who said it, such as \"Speaker 1:\": people whose names are not known are numbered in the order they first spoke. A label can be wrong, and a line without one could not be attributed. Never say or write these labels in a reply."
 	// ClearedResult is what the model reads in place of a tool result it
 	// already answered, once the run's exchange outgrows the window, and in
 	// place of a page an earlier reply observed.

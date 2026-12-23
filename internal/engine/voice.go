@@ -538,10 +538,25 @@ func (in *voiceReplyRequest) voice() *domain.Voice {
 }
 
 // spokenMessage is a message of a chat completions request, as far as a
-// reply reads it.
+// reply reads it. Spoken is who said each part of a caller's message, which
+// a voice harness that tells speakers apart sends beside the content.
 type spokenMessage struct {
-	Role    string  `json:"role"`
-	Content *string `json:"content"`
+	Role    string              `json:"role"`
+	Content *string             `json:"content"`
+	Spoken  []domain.SpokenPart `json:"spoken"`
+}
+
+// asKept is a heard message as a chat keeps it. A caller's message that
+// came with its parts is their words alone, in place of the content the
+// voice harness wrote for a model, which names the speakers.
+func (m spokenMessage) asKept() spokenMessage {
+	parts := domain.HeardParts(m.Spoken)
+	if m.Spoken = nil; m.Role != "user" || len(parts) == 0 {
+		return m
+	}
+	words := domain.SpokenWords(parts)
+	m.Content, m.Spoken = &words, parts
+	return m
 }
 
 // spokenTurn is the turn that answers a conversation as it was heard: the
@@ -560,10 +575,13 @@ func (s *voiceSession) spokenTurn(in *voiceReplyRequest, before *Run) (turn *Tur
 	if len(said) == 0 || said[len(said)-1].Role != "user" {
 		return nil, 0, nil, errVoiceNoWords
 	}
+	for index := range said {
+		said[index] = said[index].asKept()
+	}
 	last := len(said) - 1
 	next := s.turn
 	next.ClientRequestID = uuid.NewString()
-	next.Content = said[last].Content
+	next.Content, next.speakers = said[last].Content, said[last].Spoken
 	next.voice = in.voice()
 	written := ""
 	if before != nil {
@@ -654,10 +672,11 @@ func asHeard(t *domain.Thread, heard []spokenMessage, asked int, turnID, written
 	}
 }
 
-// appendHeard adds messages to a chat as they were heard: their words alone.
+// appendHeard adds messages to a chat as they were heard: their words alone,
+// and who said them when the voice harness told.
 func appendHeard(t *domain.Thread, heard []spokenMessage) {
 	for _, message := range heard {
-		said := domain.Message{ID: uuid.NewString(), Role: message.Role, CreatedAt: api.Timestamp(), Content: *message.Content}
+		said := domain.Message{ID: uuid.NewString(), Role: message.Role, CreatedAt: api.Timestamp(), Content: *message.Content, Spoken: message.Spoken}
 		if message.Role == "assistant" {
 			said.Timeline = []domain.Block{{ID: uuid.NewString(), Type: "content", Content: *message.Content}}
 		}

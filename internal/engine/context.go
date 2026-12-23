@@ -69,6 +69,9 @@ type Request struct {
 	messages []domain.Message
 	vision   bool
 	loc      *time.Location
+	// speakers has each spoken question name who said its parts: the chat
+	// holds the words of several people a voice session told apart.
+	speakers bool
 	// The reminder closing the prompt gives the clock, then how much of the
 	// budget the prompt fills, and whether a full chat is compacted, then
 	// the turn's instruction.
@@ -326,6 +329,11 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if in.spoken {
 		req.instruction += "\n\n" + SpokenInstruction
 	}
+	// So does the instruction of a chat several people spoke in, whose
+	// history names them however its next question is asked.
+	if req.speakers = domain.SeveralSpeakers(thread.Messages); req.speakers {
+		req.instruction += "\n\n" + SpeakersInstruction
+	}
 	// An ask's instruction follows the history too, so its prompt starts as
 	// the chat it asks about does and reuses that chat's prompt cache.
 	if in.Kind == "ask" {
@@ -397,7 +405,7 @@ func (req *Request) render() {
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		group := RenderMessage(m, req.vision, req.policy, req.loc, req.drawn)
+		group := RenderMessage(m, req.vision, req.policy, req.loc, req.drawn, req.speakers)
 		req.history = append(req.history, group)
 		if i > latest {
 			req.Groups = append(req.Groups, group)
@@ -433,9 +441,11 @@ func withSummary(groups [][]json.RawMessage, summary string) [][]json.RawMessage
 	return append([][]json.RawMessage{first}, groups[1:]...)
 }
 
-func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string) []json.RawMessage {
+// RenderMessage is a message as the model reads it. With speakers, a spoken
+// question names who said each of its parts.
+func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string, speakers bool) []json.RawMessage {
 	if message.Role == "user" {
-		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, vision, loc)})}
+		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, vision, loc, speakers)})}
 	}
 	content, reasoning := "", ""
 	calls, results := []api.Object{}, []json.RawMessage{}
@@ -492,8 +502,8 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 	return append([]json.RawMessage{api.Raw(assistant)}, results...)
 }
 
-func userContent(message *domain.Message, vision bool, loc *time.Location) any {
-	text := message.Content
+func userContent(message *domain.Message, vision bool, loc *time.Location, speakers bool) any {
+	text := questionWords(message, speakers)
 	if quote := message.Quote; quote != "" {
 		prefix := "In reply to:\n> " + strings.ReplaceAll(quote, "\n", "\n> ")
 		if text != "" {

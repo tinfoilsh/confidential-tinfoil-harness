@@ -3,6 +3,7 @@ package engine
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -114,6 +115,18 @@ func TestChatIsBroughtUpToWhatWasHeardBeforeASpokenTurn(t *testing.T) {
 
 // copied is a copy of lines that a case may append to.
 func copied(lines []string) []string { return append([]string{}, lines...) }
+
+func TestACompactionReadsWhoSaidWhatOnlyOfSeveralPeople(t *testing.T) {
+	alone := []domain.Message{{Role: "user", Content: "Is it late?", Spoken: []domain.SpokenPart{{Speaker: 1, Text: "Is it late?"}}}}
+	if docs := transcript(alone, time.UTC); docs[0].Text != "Is it late?" {
+		t.Fatalf("one speaker alone read as %q", docs[0].Text)
+	}
+	company := append(alone, domain.Message{Role: "user", Content: "Not yet.\n\nGood.", Spoken: []domain.SpokenPart{{Speaker: 2, Text: "Not yet."}, {Speaker: 1, Text: "Good."}}})
+	docs := transcript(company, time.UTC)
+	if docs[0].Text != "Speaker 1: Is it late?" || docs[1].Text != "Speaker 2: Not yet.\nSpeaker 1: Good." {
+		t.Fatalf("two speakers read as %q and %q", docs[0].Text, docs[1].Text)
+	}
+}
 
 // asSent is a reply's parts as its stream sends them, in order: the text as
 // it is, and each voice the reply changed its own to in brackets.

@@ -1695,7 +1695,7 @@ func TestPromptEscapingReasoningAndBudget(t *testing.T) {
 		t.Fatal("oversized final message accepted")
 	}
 	message := &domain.Message{Role: "assistant", Timeline: []domain.Block{{Type: "thinking", Content: "reason"}, {Type: "tool_call", ToolCallID: "c", Name: "render_chart", Arguments: "{}"}}}
-	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC, nil)
+	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC, nil, false)
 	if len(group) != 2 || !strings.Contains(string(group[0]), "reasoning_content") {
 		t.Fatal("tool reasoning policy lost")
 	}

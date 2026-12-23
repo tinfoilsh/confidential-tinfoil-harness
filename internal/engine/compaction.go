@@ -223,7 +223,7 @@ func keptFrom(req *Request, latest, question, shown, budget int) int {
 // messageCost is what a message of req fills of a prompt.
 func messageCost(req *Request, m *domain.Message) int {
 	cost := 0
-	for _, message := range RenderMessage(m, req.vision, req.policy, req.loc, req.drawn) {
+	for _, message := range RenderMessage(m, req.vision, req.policy, req.loc, req.drawn, req.speakers) {
 		cost += req.messageTokens(message)
 	}
 	return cost
@@ -235,6 +235,7 @@ func messageCost(req *Request, m *domain.Message) int {
 // returned is left out: the reply says what it drew from them.
 func transcript(messages []domain.Message, loc *time.Location) []summarize.Document {
 	var docs []summarize.Document
+	speakers := domain.SeveralSpeakers(messages)
 	for i := range messages {
 		m := &messages[i]
 		attrs := []summarize.Attr{{Name: "from", Value: m.Role}}
@@ -243,7 +244,7 @@ func transcript(messages []domain.Message, loc *time.Location) []summarize.Docum
 		}
 		switch m.Role {
 		case "user":
-			docs = append(docs, summarize.Document{Kind: "message", Attrs: attrs, Text: questionText(m)})
+			docs = append(docs, summarize.Document{Kind: "message", Attrs: attrs, Text: questionText(m, speakers)})
 			for j := range m.Attachments {
 				docs = append(docs, attachmentDocument(&m.Attachments[j]))
 			}
@@ -259,7 +260,16 @@ func transcript(messages []domain.Message, loc *time.Location) []summarize.Docum
 	return docs
 }
 
-func questionText(m *domain.Message) string {
+// questionWords is a question's own words as a model reads them: its
+// content, or with speakers who said each part of one that was spoken.
+func questionWords(m *domain.Message, speakers bool) string {
+	if speakers && len(m.Spoken) > 0 {
+		return domain.SpokenLines(m.Spoken)
+	}
+	return m.Content
+}
+
+func questionText(m *domain.Message, speakers bool) string {
 	parts := []string{}
 	if len(m.Answers) > 0 {
 		parts = append(parts, domain.AnswersPrompt(m.Answers))
@@ -268,7 +278,7 @@ func questionText(m *domain.Message) string {
 		parts = append(parts, "In reply to:\n> "+strings.ReplaceAll(m.Quote, "\n", "\n> "))
 	}
 	if m.Content != "" {
-		parts = append(parts, m.Content)
+		parts = append(parts, questionWords(m, speakers))
 	}
 	return strings.Join(parts, "\n\n")
 }

@@ -160,11 +160,12 @@ type MessageView struct {
 	Answers          []WidgetAnswers  `json:"answers,omitzero"`
 	Compaction       *Compaction      `json:"compaction,omitempty"`
 	Research         *Research        `json:"research,omitempty"`
+	Spoken           []SpokenPart     `json:"spoken,omitzero"`
 }
 
 func ViewMessage(m *Message) MessageView {
 	view := MessageView{ID: m.ID, Role: m.Role, CreatedAt: m.CreatedAt, Quote: m.Quote, Model: m.Model, ModelDisplayName: m.ModelDisplayName,
-		IsError: m.IsError, IsInterrupted: m.IsInterrupted, Usage: m.Usage, Annotations: m.Annotations, Answers: m.Answers, Compaction: m.Compaction, Research: m.Research}
+		IsError: m.IsError, IsInterrupted: m.IsInterrupted, Usage: m.Usage, Annotations: m.Annotations, Answers: m.Answers, Compaction: m.Compaction, Research: m.Research, Spoken: m.Spoken}
 	if m.Role == "assistant" {
 		view.Timeline = CheckedWidgets(m.Timeline)
 		if view.Timeline == nil {

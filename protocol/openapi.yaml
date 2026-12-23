@@ -1764,8 +1764,14 @@ paths:
         changes that voice when the caller asks it to, for the rest of the
         conversation: its pace, or the voice itself, to one of the session's
         voiceCatalog. The voice harness reads the reply on with the new voice
-        and tells its client of it; the chat keeps nothing of the change. A
-        caller has at most four sessions open.
+        and tells its client of it; the chat keeps nothing of the change.
+        A conversation whose client has the voice harness tell speakers apart
+        keeps who said what: a question's content is the words alone, those
+        of each speaker in a paragraph of their own, and its spoken the same
+        words part by part with who said each. Once a chat holds the words of
+        more than one speaker its model reads each such question with who
+        said each line, and is told so. A caller has at most four sessions
+        open.
       requestBody:
         required: true
         content:
@@ -1923,6 +1929,7 @@ paths:
                       content: {type: [string, "null"]}
                       tool_calls: {type: array, items: {type: object}}
                       tool_call_id: {type: string}
+                      spoken: {type: array, items: {$ref: "#/components/schemas/SpokenPart"}, description: "Sent with a caller's message by a voice harness that tells speakers apart: the message's words part by part with who said each. The chat keeps these in place of the content, which names the speakers for a model."}
                 model: {type: string, description: "Read past, as the members below are: the session's own options choose the model and how it works."}
                 stream: {type: boolean}
                 stream_options: {type: object}
@@ -3384,6 +3391,16 @@ components:
         answers: {type: array, items: {$ref: "#/components/schemas/WidgetAnswers"}, description: "A question's answers to questions widgets, as it sent them to the model."}
         compaction: {$ref: "#/components/schemas/Compaction"}
         research: {$ref: "#/components/schemas/Research"}
+        spoken: {type: array, items: {$ref: "#/components/schemas/SpokenPart"}, description: "Set on a question a voice session heard while it told speakers apart: the question's words part by part with who said each, no two parts in a row by the same speaker. The parts' texts, a blank line between them, are the content. A client may show each speaker's parts apart; one that does not shows the content."}
+
+    SpokenPart:
+      description: Words of a spoken question that one speaker said.
+      type: object
+      required: [text]
+      properties:
+        speaker: {type: integer, minimum: 1, description: "The speaker's number, from 1 in the order the voice session first heard the voices. The numbers start again with each voice session. Absent for a speaker the session could not tell or its client named."}
+        name: {type: string, description: "The name of a speaker the voice session's client named."}
+        text: {type: string}
 
     Research:
       description: |
@@ -3752,6 +3769,7 @@ components:
         answers: {type: array, items: {$ref: "#/components/schemas/WidgetAnswers"}}
         compaction: {$ref: "#/components/schemas/Compaction"}
         research: {$ref: "#/components/schemas/Research"}
+        spoken: {type: array, items: {$ref: "#/components/schemas/SpokenPart"}}
 
     ThreadInput:
       description: |

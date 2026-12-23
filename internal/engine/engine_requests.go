@@ -97,10 +97,12 @@ type TurnRequest struct {
 	Options       turnOptions `json:"options"`
 	// spoken marks a turn of a voice session, whose reply is read aloud, and
 	// voice is the voice it is read with, when the voice harness told it:
-	// the turn's model may then change it. No client sets them: a voice
-	// session's turns are made by the harness.
-	spoken bool
-	voice  *domain.Voice
+	// the turn's model may then change it. speakers is who said each part
+	// of the turn's words, when the voice harness told that. No client sets
+	// them: a voice session's turns are made by the harness.
+	spoken   bool
+	voice    *domain.Voice
+	speakers []domain.SpokenPart
 }
 
 type turnOptions struct {

@@ -159,6 +159,31 @@ func TestAResearchShowsTheChatTheHarnessKeeps(t *testing.T) {
 	conformance(t, "research", "A research that searches, is asked to check what it found and searches again, then writes its report in an artifact and says what it found.", framesOf(t, w.Body.Bytes()), &kept)
 }
 
+// A spoken turn that two people had a part in shows the chat the harness
+// keeps: the question's words without a name, and who said them beside.
+func TestASpokenTurnOfTwoSpeakersShowsTheChatTheHarnessKeeps(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"About three hours by car.\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	if _, _, w := spokenReply(h, session.Ticket, overheard(told(
+		domain.SpokenPart{Speaker: 1, Text: "Shall we go to Canberra?"}, domain.SpokenPart{Speaker: 2, Text: "Not this year."}, domain.SpokenPart{Speaker: 1, Text: "Tin, how far is it?"}))); w.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+	}
+	run, _ := latestRun(h, session.Ticket, "", "alice")
+	if run == nil {
+		t.Fatal("the reply has no run")
+	}
+	w := postRoute(h, "/v1/threads/follow", api.Object{"threadId": session.ThreadID, "runId": *run}, "alice")
+	events := eventsIn(t, w)
+	var metadata domain.RunMetadata
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || json.Unmarshal(last.Metadata, &metadata) != nil || metadata.Thread == nil {
+		t.Fatalf("the run ended with %s and returned no chat: %s", last.Type, w.Body)
+	}
+	conformance(t, "spoken-speakers", "A spoken turn of a device chat, heard by a voice session that tells speakers apart, which two people had a part in: the question's content is their words alone, and its spoken says who said each part.", framesOf(t, w.Body.Bytes()), metadata.Thread)
+}
+
 // framesOf are a stream's whole frames, as sent.
 func framesOf(t *testing.T, stream []byte) []fixtureFrame {
 	t.Helper()
