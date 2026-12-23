@@ -116,15 +116,21 @@ func TestChatIsBroughtUpToWhatWasHeardBeforeASpokenTurn(t *testing.T) {
 // copied is a copy of lines that a case may append to.
 func copied(lines []string) []string { return append([]string{}, lines...) }
 
-func TestACompactionReadsWhoSaidWhatOnlyOfSeveralPeople(t *testing.T) {
-	alone := []domain.Message{{Role: "user", Content: "Is it late?", Spoken: []domain.SpokenPart{{Speaker: 1, Text: "Is it late?"}}}}
-	if docs := transcript(alone, time.UTC); docs[0].Text != "Is it late?" {
+func TestACompactionReadsWhoSaidWhatInAChatOfSeveralPeople(t *testing.T) {
+	said := []domain.Message{
+		{Role: "user", Content: "Is it late?", Spoken: []domain.SpokenPart{{Speaker: 1, Text: "Is it late?"}}},
+		{Role: "user", Content: "Not yet.\n\nGood.", Spoken: []domain.SpokenPart{{Speaker: 2, Text: "Not yet."}, {Speaker: 1, Text: "Good."}}},
+	}
+	if docs := transcript(said[:1], time.UTC, false); docs[0].Text != "Is it late?" {
 		t.Fatalf("one speaker alone read as %q", docs[0].Text)
 	}
-	company := append(alone, domain.Message{Role: "user", Content: "Not yet.\n\nGood.", Spoken: []domain.SpokenPart{{Speaker: 2, Text: "Not yet."}, {Speaker: 1, Text: "Good."}}})
-	docs := transcript(company, time.UTC)
-	if docs[0].Text != "Speaker 1: Is it late?" || docs[1].Text != "Speaker 2: Not yet.\nSpeaker 1: Good." {
-		t.Fatalf("two speakers read as %q and %q", docs[0].Text, docs[1].Text)
+	// The part a compaction covers may hold one speaker's words alone: it
+	// names them as the rest of the chat's prompt does.
+	if docs := transcript(said[:1], time.UTC, true); docs[0].Text != "Speaker 1: Is it late?" {
+		t.Fatalf("the first speaker of several read as %q", docs[0].Text)
+	}
+	if docs := transcript(said, time.UTC, true); docs[1].Text != "Speaker 2: Not yet.\nSpeaker 1: Good." {
+		t.Fatalf("two speakers read as %q", docs[1].Text)
 	}
 }
 

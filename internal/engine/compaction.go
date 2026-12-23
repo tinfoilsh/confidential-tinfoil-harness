@@ -156,7 +156,7 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 	var result summarize.Result
 	err := errCompactionFailed()
 	if eng.Summaries != nil {
-		input := summarize.Input{Earlier: earlier, Documents: transcript(messages[latest+1:kept], req.loc)}
+		input := summarize.Input{Earlier: earlier, Documents: transcript(messages[latest+1:kept], req.loc, req.speakers)}
 		result, err = eng.Summaries.Summarize(ctx, summarize.Compaction, input)
 		// The caller pays for the summary, so a run whose chat access could
 		// not be renewed ends saying so, as a model turn's does.
@@ -232,10 +232,11 @@ func messageCost(req *Request, m *domain.Message) int {
 // transcript is what a compaction reads of messages: each question and
 // reply with when it was sent, the text of each file attached to a
 // question, and what each tool call of a reply did. What a search or page
-// returned is left out: the reply says what it drew from them.
-func transcript(messages []domain.Message, loc *time.Location) []summarize.Document {
+// returned is left out: the reply says what it drew from them. With
+// speakers, a spoken question names who said each of its parts, as the
+// prompt of a chat several people spoke in does.
+func transcript(messages []domain.Message, loc *time.Location, speakers bool) []summarize.Document {
 	var docs []summarize.Document
-	speakers := domain.SeveralSpeakers(messages)
 	for i := range messages {
 		m := &messages[i]
 		attrs := []summarize.Attr{{Name: "from", Value: m.Role}}
