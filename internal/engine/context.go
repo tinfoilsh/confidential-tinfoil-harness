@@ -199,7 +199,12 @@ func systemPrompt(c *domain.Catalog, thread *domain.Thread, profile *domain.Prof
 			rules = ""
 		}
 	}
-	replacer := strings.NewReplacer("{MODEL_NAME}", displayName, "{LANGUAGE}", responseLanguage(profile, locale), "{TIMEZONE}", timezone, "{USER_PREFERENCES}", preferences(profile))
+	const preferencesSlot = "{USER_PREFERENCES}"
+	prefs := preferences(profile)
+	if prefs != "" && strings.TrimSpace(base) != "" && !strings.Contains(base, preferencesSlot) && !strings.Contains(rules, preferencesSlot) {
+		base += "\n\n" + preferencesSlot
+	}
+	replacer := strings.NewReplacer("{MODEL_NAME}", displayName, "{LANGUAGE}", responseLanguage(profile, locale), "{TIMEZONE}", timezone, preferencesSlot, prefs)
 	base = replacer.Replace(base) + projectPrompt(project, documents)
 	if rules != "" {
 		base += "\n" + replacer.Replace(rules)

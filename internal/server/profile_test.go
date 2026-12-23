@@ -290,6 +290,39 @@ func TestADeviceProfileUpgradesAsAStoredOneReads(t *testing.T) {
 	}
 }
 
+func TestCustomPromptsKeepPersonalization(t *testing.T) {
+	systems := make(chan string, 1)
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		systems <- api.Str(api.Obj(lastRequest(r)[0])["content"])
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	turn := func(prompt string, enabled bool) string {
+		t.Helper()
+		in := localInput("", nil)
+		in["presetId"] = "user:helper"
+		in["profile"] = api.Object{
+			"customPromptPresets":    []any{api.Object{"id": "user:helper", "name": "Helper", "systemPrompt": prompt}},
+			"isUsingPersonalization": enabled, "nickname": "Sam", "profession": "Student",
+			"traits": []string{"Concise"}, "additionalContext": "I study art & design in {TIMEZONE}.",
+		}
+		finishedRun(t, h, "/v1/threads/turn", in)
+		return <-systems
+	}
+	const prompt = "Be helpful."
+	system := turn(prompt, true)
+	if !strings.HasPrefix(system, prompt) || strings.Count(system, "<user_preferences>") != 1 ||
+		!strings.Contains(system, "<nickname>Sam</nickname>") || !strings.Contains(system, "<profession>Student</profession>") ||
+		!strings.Contains(system, "<trait>Concise</trait>") || !strings.Contains(system, "I study art &amp; design in {TIMEZONE}.") {
+		t.Fatalf("custom prompt with preferences: %q", system)
+	}
+	if placed := turn("{USER_PREFERENCES}\n"+prompt, true); !strings.HasSuffix(placed, "</user_preferences>\n"+prompt) || strings.Count(placed, "<user_preferences>") != 1 {
+		t.Fatalf("explicit preference placement: %q", placed)
+	}
+	if disabled := turn(prompt, false); disabled != prompt {
+		t.Fatalf("personalization turned off: %q", disabled)
+	}
+}
+
 func TestADeviceTurnDropsInvalidProfileFields(t *testing.T) {
 	systems := make(chan string, 1)
 	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
