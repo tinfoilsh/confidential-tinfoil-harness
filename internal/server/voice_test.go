@@ -1291,8 +1291,8 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &session) != nil {
 				t.Fatalf("session for %q: HTTP %d: %s", user, w.Code, w.Body.String())
 			}
-			if session.Features["voice"] != offered || session.Features["voiceStored"] != (offered && user != "") {
-				t.Fatalf("voice for %q: %v, in stored chats: %v, offered: %v", user, session.Features["voice"], session.Features["voiceStored"], offered)
+			if session.Features["voice"] != offered || session.Features["voiceStored"] != (offered && user != "") || session.Features["voiceSpeakers"] != offered {
+				t.Fatalf("voice for %q: %v, in stored chats: %v, with speakers: %v, offered: %v", user, session.Features["voice"], session.Features["voiceStored"], session.Features["voiceSpeakers"], offered)
 			}
 			if (session.VoiceCatalog != nil) != offered {
 				t.Fatalf("voice catalog present for %q: %v, want %v", user, session.VoiceCatalog != nil, offered)
