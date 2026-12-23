@@ -1765,7 +1765,10 @@ paths:
         conversation: its pace, or the voice itself, to one of the session's
         voiceCatalog. The voice harness reads the reply on with the new voice
         and tells its client of it; the chat keeps nothing of the change. A
-        caller has at most four sessions open.
+        caller has at most four sessions open. At the caller's or the harness's
+        limit, a new session can replace the caller's session that has been
+        disconnected the longest. Connected sessions and tickets waiting for
+        their first connection keep their places.
       requestBody:
         required: true
         content:
