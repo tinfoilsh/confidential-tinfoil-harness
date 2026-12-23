@@ -12,6 +12,33 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
+func TestVoiceRetryCanEndWhileWaitingForItsChat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		v, err := NewVoice("http://voice", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng := &Engine{Voice: v}
+		released := make(chan struct{})
+		retry := &voiceSession{started: make(chan struct{}), released: released, timer: time.NewTimer(v.Lease)}
+		key := sha256.Sum256([]byte("retry"))
+		v.sessions[key] = retry
+		result := make(chan error, 1)
+		go func() {
+			_, err := eng.spokenReply(httptest.NewRequest("POST", "/", nil), retry, &voiceReplyRequest{})
+			result <- err
+		}()
+		synctest.Wait()
+		v.mu.Lock()
+		eng.endVoice(v, key, retry)
+		v.mu.Unlock()
+		close(released)
+		if err := <-result; err != errVoiceSession {
+			t.Fatalf("a retry processed input after its session ended: %v", err)
+		}
+	})
+}
+
 func TestVoiceRetryWaitsForTheReplacedReplyToReleaseItsChat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		v, err := NewVoice("http://voice", "")

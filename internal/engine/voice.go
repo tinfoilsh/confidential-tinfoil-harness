@@ -790,7 +790,9 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 		eng.Voice.mu.Unlock()
 		return nil, errVoiceSession
 	}
-	before := session.reply
+	// While this turn holds session.turns, only the end of the session
+	// can close started.
+	before, ended := session.reply, session.started
 	eng.Voice.mu.Unlock()
 	wait := session.released
 	if before != nil {
@@ -800,10 +802,19 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 	if wait != nil {
 		select {
 		case <-wait:
+		case <-ended:
+			return nil, errVoiceSession
 		case <-time.After(voiceTurnWait):
 			return nil, errBusy
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
+		}
+		// Both channels may have closed before the select ran.
+		eng.Voice.mu.Lock()
+		over := session.over
+		eng.Voice.mu.Unlock()
+		if over {
+			return nil, errVoiceSession
 		}
 		if before != nil && before.left != nil {
 			// The chat the session opened with is held no longer.
@@ -825,6 +836,11 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 		cancel()
 		if err != nil && api.AsError(err).HTTP != http.StatusNotFound {
 			return nil, err
+		}
+		select {
+		case <-ended:
+			return nil, errVoiceSession
+		default:
 		}
 	}
 	run, err := eng.AcceptTurn(r.Context(), session.principal, session.credential, session.key, turn)
