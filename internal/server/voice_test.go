@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1037,7 +1038,7 @@ func TestSpokenTurnOfAStoredChatIsSavedAsItWasHeard(t *testing.T) {
 func told(parts ...domain.SpokenPart) api.Object {
 	lines := []string{}
 	for _, part := range parts {
-		lines = append(lines, fmt.Sprintf("Speaker %d: %s", part.Speaker, part.Text))
+		lines = append(lines, cmp.Or(part.Name, fmt.Sprintf("Speaker %d", part.Speaker))+": "+part.Text)
 	}
 	return api.Object{"role": "user", "content": strings.Join(lines, "\n"), "spoken": parts}
 }
@@ -1121,6 +1122,24 @@ func TestSpokenTurnKeepsItsWordsAndWhoSaidThemApart(t *testing.T) {
 	kept, _ = storedWords(t, h, key, chat)
 	if kept[4].Content != "And by train?" || kept[4].Spoken != nil || len(questions) != 3 || questions[2] != "And by train?" {
 		t.Fatalf("a question without parts is kept as %q, said by %+v, and read as %q", kept[4].Content, kept[4].Spoken, questions)
+	}
+}
+
+func TestSpokenTurnKeepsTheNameASpeakerWasGiven(t *testing.T) {
+	var prompt []any
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		prompt = lastRequest(r)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	after := ""
+	parts := []domain.SpokenPart{{Name: "Ada", Text: "Is it late?"}, {Speaker: 1, Text: "Not yet."}}
+	left := chatLeftAfter(t, h, session, &after, overheard(told(parts...))).Messages
+	if left[0].Content != "Is it late?\n\nNot yet." || !slices.Equal(left[0].Spoken, parts) {
+		t.Fatalf("the question is kept as %q, said by %+v", left[0].Content, left[0].Spoken)
+	}
+	if read := api.Str(api.Obj(prompt[1])["content"]); read != "Ada: Is it late?\nSpeaker 1: Not yet." {
+		t.Fatalf("the model read %q", read)
 	}
 }
 
