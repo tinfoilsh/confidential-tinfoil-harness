@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -61,13 +60,15 @@ var githubWrites = []string{
 	"pull_request_review_write", "add_comment_to_pending_review", "add_reply_to_pull_request_comment",
 }
 
-var githubTools = strings.Join(slices.Concat(githubReads, githubWrites), ",")
+// GitHub rejects an entire X-MCP-Tools request if a single tool is
+// unavailable. Request toolsets and select supported tools from the reply.
+const githubToolsets = "context,repos,git,issues,pull_requests,actions"
 
 type githubTransport struct{ inner http.RoundTripper }
 
 func (g githubTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	r.Header.Set("X-MCP-Tools", githubTools)
+	r.Header.Set("X-MCP-Toolsets", githubToolsets)
 	return g.inner.RoundTrip(r)
 }
 

@@ -133,8 +133,8 @@ func serveConnector(t *testing.T, f *fakeConnector) *fakeConnector {
 			}
 			f.token(w, r)
 		case "api.githubcopilot.com/mcp/":
-			names := strings.Split(r.Header.Get("X-MCP-Tools"), ",")
-			if !f.admits(r) || !slices.Contains(names, "get_job_logs") || !slices.Contains(names, "issue_write") || slices.Contains(names, "push_files") {
+			sets := strings.Split(r.Header.Get("X-MCP-Toolsets"), ",")
+			if !f.admits(r) || !slices.Contains(sets, "actions") || !slices.Contains(sets, "issues") || !slices.Contains(sets, "repos") {
 				http.Error(w, "unexpected GitHub session", http.StatusForbidden)
 				return
 			}
@@ -449,6 +449,11 @@ func TestGitHubConnectorUsesTheRegisteredApp(t *testing.T) {
 		t.Fatal("accepted a callback missing the GitHub issuer")
 	}
 	finish["iss"] = testGitHubIssuer
+	changeConnector(t, h, key, id, func(c *domain.Connector) { c.URL = connectorURL })
+	if errorCode(postRoute(h, "/v1/connectors/complete", finish, "alice")) != "CONNECTOR_SIGN_IN_FAILED" || f.issued != 0 {
+		t.Fatal("a GitHub sign-in was completed for another server")
+	}
+	changeConnector(t, h, key, id, func(c *domain.Connector) { c.URL = domain.GitHubServer })
 	connectorRoute(t, h, key, "/v1/connectors/complete", finish)
 	saved := storedConnector(t, h, key, id)
 	if saved.Auth == nil || saved.Auth.ClientSecret != "" || saved.Auth.RefreshToken != "refresh-1" ||
