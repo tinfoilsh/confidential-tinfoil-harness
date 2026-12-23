@@ -129,7 +129,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	}
 	markResearch(t, turn)
 	options := r.input.Options
-	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
+	t.Model = eng.Models.Catalog.Get().Resolve(cmp.Or(options.Model, t.Model, domain.AutoModelName))
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
 	freeChat := r.credential.FreeKey != ""
 	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {

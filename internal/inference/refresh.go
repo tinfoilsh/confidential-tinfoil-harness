@@ -58,7 +58,7 @@ func (inf *Models) RefreshCatalog(ctx context.Context) error {
 // through the router.
 func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Model) {
 	prompt := domain.BuiltInPrompt()
-	c := &domain.Catalog{Prompt: prompt.SystemPrompt, Rules: prompt.Rules, WidgetHeader: prompt.GenUI.Header, EnabledWidgets: slices.Clone(prompt.GenUI.EnabledWidgets), Models: []api.Object{}, Presets: domain.BuiltInPresets()}
+	c := &domain.Catalog{Prompt: prompt.SystemPrompt, Rules: prompt.Rules, WidgetHeader: prompt.GenUI.Header, EnabledWidgets: slices.Clone(prompt.GenUI.EnabledWidgets), Models: []api.Object{}, Aliases: map[string]string{}, Presets: domain.BuiltInPresets()}
 	var unsized []string
 	var models, deprecated []*Model
 	for _, definition := range config {
@@ -77,6 +77,11 @@ func buildCatalog(config []api.Object, router *Service) (*domain.Catalog, []*Mod
 		}
 		name := api.Str(definition["modelName"])
 		c.Listed = append(c.Listed, name)
+		for _, alias := range api.Arr(definition["aliases"]) {
+			if alias := api.Str(alias); alias != "" {
+				c.Aliases[alias] = name
+			}
+		}
 		// The configured window is the only prompt budget a model has.
 		configured := api.Int(api.Obj(definition["chatConfig"])["contextWindowTokens"])
 		if configured <= 0 {

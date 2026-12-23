@@ -186,6 +186,7 @@ func (h *harness) getThread(ctx context.Context, p *auth.Principal, key auth.Con
 	}
 	row.Pinned = row.Pinned || slices.Contains(pins, row.ID)
 	markFlagged(flags, &row.Thread)
+	row.Thread.Model = h.models.Catalog.Get().Resolve(row.Thread.Model)
 	return domain.Window(row, in.Before, in.Limit), nil
 }
 func (h *harness) updateThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *updateThreadRequest) (any, error) {
@@ -193,6 +194,9 @@ func (h *harness) updateThread(ctx context.Context, p *auth.Principal, key auth.
 		var cancel context.CancelFunc
 		ctx, cancel = committing(ctx)
 		defer cancel()
+	}
+	if in.Model != nil {
+		in.Model = new(h.models.Catalog.Get().Resolve(*in.Model))
 	}
 	if in.Model != nil && !h.models.Catalog.Get().Offers(*in.Model) {
 		return nil, api.Err(404, "MODEL_UNAVAILABLE", "Unknown model")

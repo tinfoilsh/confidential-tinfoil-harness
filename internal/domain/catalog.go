@@ -132,9 +132,10 @@ func (w Widget) Declaration() json.RawMessage {
 
 type Catalog struct {
 	Models                      []api.Object
-	Deprecated                  []api.Object // the chat models offered until they go offline, which Auto and the default model leave out
-	Listed                      []string     // every chat model the control plane lists, offered or not
-	Unlisted                    []api.Object // the chat models kept off the chat list, which the harness's own tasks still run on
+	Deprecated                  []api.Object      // the chat models offered until they go offline, which Auto and the default model leave out
+	Listed                      []string          // every chat model the control plane lists, offered or not
+	Unlisted                    []api.Object      // the chat models kept off the chat list, which the harness's own tasks still run on
+	Aliases                     map[string]string // each name the control plane keeps for a listed chat model, which chats that chose it run on
 	Prompt, Rules, WidgetHeader string
 	EnabledWidgets              []string
 	Presets                     []Preset
@@ -166,6 +167,15 @@ func (c *Catalog) TaskDefinition(name string) api.Object {
 		return definition
 	}
 	return named(c.Unlisted, name)
+}
+
+// Resolve is the model a chat that chose a name runs on: the listed model it
+// is an alias of, or the name itself.
+func (c *Catalog) Resolve(name string) string {
+	if target, ok := c.Aliases[name]; ok && c.Definition(name) == nil {
+		return target
+	}
+	return name
 }
 
 func named(models []api.Object, name string) api.Object {
@@ -215,7 +225,7 @@ func (c *Catalog) ApplyPreset(t *Thread, profile *Profile, id *string) {
 	if saved == nil {
 		return
 	}
-	if model := ValueOr(saved.Model, ""); model != "" && c.Offers(model) {
+	if model := c.Resolve(ValueOr(saved.Model, "")); model != "" && c.Offers(model) {
 		t.Model = model
 	}
 	t.WebSearchEnabled = ValueOr(saved.WebSearchEnabled, t.WebSearchEnabled)
