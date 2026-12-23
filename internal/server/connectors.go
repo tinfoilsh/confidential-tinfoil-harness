@@ -47,7 +47,7 @@ func (in *connectorAddRequest) Validate() error {
 	if err != nil {
 		return api.Err(400, "BAD_REQUEST", "A connector's address must be a public HTTPS address")
 	}
-	in.URL = server
+	in.URL = domain.CanonicalConnectorURL(server)
 	return nil
 }
 

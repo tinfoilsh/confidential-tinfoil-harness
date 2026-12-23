@@ -133,8 +133,7 @@ func serveConnector(t *testing.T, f *fakeConnector) *fakeConnector {
 			}
 			f.token(w, r)
 		case "api.githubcopilot.com/mcp/":
-			sets := strings.Split(r.Header.Get("X-MCP-Toolsets"), ",")
-			if !f.admits(r) || !slices.Contains(sets, "actions") || !slices.Contains(sets, "issues") || !slices.Contains(sets, "repos") {
+			if !f.admits(r) || r.Header.Get("X-MCP-Toolsets") != "context,repos,git,issues,pull_requests,actions" {
 				http.Error(w, "unexpected GitHub session", http.StatusForbidden)
 				return
 			}
@@ -426,7 +425,11 @@ func TestGitHubConnectorUsesTheRegisteredApp(t *testing.T) {
 	if !offered() {
 		t.Fatal("GitHub not offered to a subscriber")
 	}
+	add["url"] = "https://API.GitHubCopilot.com:443/mcp"
 	added := connectorRoute(t, h, key, "/v1/connectors/add", add)
+	if api.Obj(added["connector"])["url"] != domain.GitHubServer {
+		t.Fatal("the GitHub endpoint did not keep its canonical address")
+	}
 	id := api.Str(api.Obj(added["connector"])["id"])
 	page, err := url.Parse(api.Str(added["authorizationUrl"]))
 	if err != nil {
@@ -466,6 +469,19 @@ func TestGitHubConnectorUsesTheRegisteredApp(t *testing.T) {
 	override := api.Object{"key": keyBase64(key), "id": id, "tools": api.Object{"issue_write": "allow"}}
 	if errorCode(postRoute(h, "/v1/connectors/update", override, "alice")) != "BAD_REQUEST" {
 		t.Fatal("GitHub writes could skip approval")
+	}
+	changeConnector(t, h, key, id, func(c *domain.Connector) {
+		for i := range c.Tools {
+			c.Tools[i].Permission = domain.ToolAllow
+		}
+	})
+	listed := connectorRoute(t, h, key, "/v1/connectors/list", api.Object{})
+	tools := api.Arr(api.Obj(api.Arr(listed["connectors"])[0])["tools"])
+	if len(tools) != 2 || !slices.ContainsFunc(tools, func(raw any) bool {
+		tool := api.Obj(raw)
+		return tool["name"] == "issue_write" && tool["permission"] == domain.ToolAsk
+	}) {
+		t.Fatal("a saved GitHub write must still ask")
 	}
 	expireToken(t, h, key, id)
 	connectorRoute(t, h, key, "/v1/connectors/refresh", api.Object{"id": id})
