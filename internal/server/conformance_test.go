@@ -247,7 +247,7 @@ func conformance(t *testing.T, name, description string, frames []fixtureFrame, 
 }
 
 // projectedMessage is a message with the members a client's reducer must
-// build: a question's text, and a reply's timeline steps.
+// build: a question's text and who said it, and a reply's timeline steps.
 func projectedMessage(m domain.MessageView) api.Object {
 	out := api.Object{"id": m.ID, "role": m.Role}
 	if m.Role == "user" || m.Role == domain.CompactionRole {
@@ -278,6 +278,9 @@ func projectedMessage(m domain.MessageView) api.Object {
 	out["timeline"] = timeline
 	if m.Research != nil {
 		out["research"] = m.Research
+	}
+	if len(m.Spoken) > 0 {
+		out["spoken"] = m.Spoken
 	}
 	return out
 }
