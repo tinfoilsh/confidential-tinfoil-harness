@@ -171,6 +171,9 @@ type voiceSession struct {
 	reply   *Run
 	started chan struct{}
 	over    bool
+	// released closes when the session replaced in the same chat has
+	// finished writing its last reply. Its transcript belongs to that call.
+	released <-chan struct{}
 	// turns has the session's replies start one after the other: each goes
 	// on from the chat as the one before it left it, which the fields below
 	// hold.
@@ -222,23 +225,71 @@ func voiceSecret() string {
 
 // endVoice drops a session whose time is over, whether or not anything asks
 // for it again, and stops the reply it was being written.
-func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSession) {
-	v.mu.Lock()
+// v.mu is held. A replacement can beat an expiry already waiting for v.mu.
+func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSession) <-chan struct{} {
+	if session.over {
+		return nil
+	}
+	session.timer.Stop()
 	delete(v.sessions, key)
 	delete(v.named, session.id)
-	reply, taken := session.reply, session.taken
 	// Whoever waits for the session's next reply learns that none comes.
 	session.over = true
 	close(session.started)
-	v.mu.Unlock()
-	eng.Metrics.EndVoiceSession(taken)
-	if reply != nil {
-		eng.stopRun(reply)
-	}
+	eng.Metrics.EndVoiceSession(session.taken)
+	// A turn can hold session.turns while saving its chat and take v.mu
+	// itself. Neither the session registry nor a new call waits for it.
+	released := make(chan struct{})
+	go eng.finishVoice(session, released)
+	return released
+}
+
+func (eng *Engine) finishVoice(session *voiceSession, released chan struct{}) {
+	defer close(released)
 	// A reply that would start now is refused its chat.
 	session.turns.Lock()
 	clear(session.key[:])
+	reply := session.reply
 	session.turns.Unlock()
+	if reply != nil {
+		eng.stopRun(reply)
+		<-reply.Finished
+	} else if session.released != nil {
+		// Another retry may replace this one before its first turn.
+		<-session.released
+	}
+}
+
+// makeRoomForVoice preserves the reconnect window until the caller needs a
+// slot. Only a session that lost its last connection has a reconnect deadline.
+// v.mu is held through insertion of the new session.
+func (eng *Engine) makeRoomForVoice(v *Voice, next *voiceSession) bool {
+	own := 0
+	var oldest *voiceSession
+	var key [sha256.Size]byte
+	for k, session := range v.sessions {
+		if session.owner != next.owner {
+			continue
+		}
+		own++
+		if session.connections != 0 || session.gone.IsZero() {
+			continue
+		}
+		if oldest == nil || session.gone.Before(oldest.gone) {
+			oldest, key = session, k
+		}
+	}
+	if own < MaxVoiceSessionsPerCaller && len(v.sessions) < v.Sessions {
+		return true
+	}
+	if oldest == nil {
+		return false
+	}
+	released := eng.endVoice(v, key, oldest)
+	if oldest.turn.ThreadID == next.turn.ThreadID {
+		next.released = released
+	}
+	return true
 }
 
 // held returns the session a ticket names, and extends its lease: the voice
@@ -360,19 +411,17 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
 	key := sha256.Sum256([]byte(ticket))
 	v.mu.Lock()
-	own := 0
-	for _, other := range v.sessions {
-		if other.owner == session.owner {
-			own++
-		}
-	}
-	full := len(v.sessions) >= v.Sessions || own >= MaxVoiceSessionsPerCaller
-	if !full {
+	room := eng.makeRoomForVoice(v, session)
+	if room {
 		v.sessions[key], v.named[session.id] = session, session
-		session.timer = time.AfterFunc(v.TicketTTL, func() { eng.endVoice(v, key, session) })
+		session.timer = time.AfterFunc(v.TicketTTL, func() {
+			v.mu.Lock()
+			defer v.mu.Unlock()
+			eng.endVoice(v, key, session)
+		})
 	}
 	v.mu.Unlock()
-	if full {
+	if !room {
 		clear(session.key[:])
 		api.Respond(w, nil, errVoiceBusy)
 		return
@@ -756,18 +805,37 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 	session.turns.Lock()
 	defer session.turns.Unlock()
 	eng.Voice.mu.Lock()
-	before := session.reply
+	if session.over {
+		eng.Voice.mu.Unlock()
+		return nil, errVoiceSession
+	}
+	// While this turn holds session.turns, only the end of the session
+	// can close started.
+	before, ended := session.reply, session.started
 	eng.Voice.mu.Unlock()
+	wait := session.released
 	if before != nil {
 		eng.stopRun(before)
+		wait = before.Finished
+	}
+	if wait != nil {
 		select {
-		case <-before.Finished:
+		case <-wait:
+		case <-ended:
+			return nil, errVoiceSession
 		case <-time.After(voiceTurnWait):
 			return nil, errBusy
 		case <-r.Context().Done():
 			return nil, r.Context().Err()
 		}
-		if before.left != nil {
+		// Both channels may have closed before the select ran.
+		eng.Voice.mu.Lock()
+		over := session.over
+		eng.Voice.mu.Unlock()
+		if over {
+			return nil, errVoiceSession
+		}
+		if before != nil && before.left != nil {
 			// The chat the session opened with is held no longer.
 			session.chat, session.turn.Thread = before.left, nil
 		}
@@ -788,6 +856,11 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 		if err != nil && api.AsError(err).HTTP != http.StatusNotFound {
 			return nil, err
 		}
+		select {
+		case <-ended:
+			return nil, errVoiceSession
+		default:
+		}
 	}
 	run, err := eng.AcceptTurn(r.Context(), session.principal, session.credential, session.key, turn)
 	if err != nil {
@@ -802,6 +875,7 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 		return nil, errVoiceRunning
 	}
 	eng.Voice.mu.Lock()
+	session.reply = run
 	if session.over {
 		eng.Voice.mu.Unlock()
 		// The session ended as the run started, and nothing else would stop
@@ -811,7 +885,6 @@ func (eng *Engine) spokenReply(r *http.Request, session *voiceSession, in *voice
 		return nil, errVoiceSession
 	}
 	session.asked, session.turnID = asked, turn.ClientRequestID
-	session.reply = run
 	close(session.started)
 	session.started = make(chan struct{})
 	eng.Voice.mu.Unlock()
