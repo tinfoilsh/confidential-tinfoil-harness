@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
@@ -186,6 +187,112 @@ func TestAChatRunsOnADeprecatedModelItChooses(t *testing.T) {
 	defer mu.Unlock()
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || !slices.Equal(asked, []string{"old-model"}) {
 		t.Fatalf("the chat ended with %s %s after asking %v", last.Type, last.Message, asked)
+	}
+}
+
+// A chat that chose a name the control plane now keeps as another model's
+// alias runs on that model, and shows it, wherever the name was chosen.
+func TestAnAliasRunsOnTheModelItNames(t *testing.T) {
+	var mu sync.Mutex
+	asked := []string{}
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload api.Object
+		json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		asked = append(asked, api.Str(payload["model"]))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	var aliased atomic.Bool
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model := api.Object{"modelName": "kimi-k3-1214", "name": "Kimi K3 1214", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 8192}}
+		if aliased.Load() {
+			model["aliases"] = []string{"kimi-k3"}
+		}
+		json.NewEncoder(w).Encode([]api.Object{model})
+	}))
+	defer cp.Close()
+	upstream := h.models.Offer.Get()[0]
+	h.models.Controlplane = cp.URL
+	h.models.Services["router"] = &inference.Service{URL: strings.TrimSuffix(upstream.Endpoint, "/v1/chat/completions"), Client: upstream.Client}
+	refresh := func(aliases bool) {
+		aliased.Store(aliases)
+		if err := h.models.RefreshCatalog(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice := &auth.Principal{ID: "alice"}
+	rows.rows[rowMapKey(alice, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(api.Object{"recordVersion": domain.RecordVersion, "selectedModel": "kimi-k3",
+		"customPromptPresets": []any{api.Object{"id": "user:kimi", "name": "Kimi", "model": "kimi-k3"}}})}
+	seedChat := func(id, model string) {
+		rows.rows[rowMapKey(alice, "chat", id)] = domain.StoredRow{ID: id, ETag: "1", Data: api.Raw(api.Object{"title": "Old", "model": model, "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z", "messages": []any{
+			api.Object{"id": "m1", "role": "user", "content": "hi"},
+			api.Object{"id": "m2", "role": "assistant", "content": "ok", "timeline": []any{api.Object{"id": "b1", "type": "content", "content": "ok"}}},
+		}})}
+	}
+	seedChat("on-alias", "kimi-k3")
+	seedChat("on-auto", domain.AutoModelName)
+	profile := func() api.Object {
+		return profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))
+	}
+	modelOf := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var chat struct {
+			Model string `json:"model"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &chat) != nil {
+			t.Fatalf("HTTP %d %s", w.Code, w.Body.String())
+		}
+		return chat.Model
+	}
+	update := func(patch api.Object) string {
+		patch["key"], patch["id"] = keyBase64(key), "on-auto"
+		return modelOf(postRoute(h, "/v1/threads/update", patch, "alice"))
+	}
+	turn := func(thread, model string) *httptest.ResponseRecorder {
+		options := api.Object{"webSearch": false}
+		if model != "" {
+			options["model"] = model
+		}
+		in := sendInput(key)
+		in["threadId"], in["options"] = thread, options
+		return postRoute(h, "/v1/threads/turn", in, "alice")
+	}
+
+	// Without aliases in the catalog, the old name is not offered.
+	refresh(false)
+	if got := profile()["selectedModel"]; got != domain.AutoModelName {
+		t.Fatalf("a profile on an unlisted model selects %v", got)
+	}
+	if w := turn(domain.RowID(), "kimi-k3"); w.Code != 404 || !strings.Contains(w.Body.String(), "MODEL_UNAVAILABLE") {
+		t.Fatalf("a turn on an unlisted model: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	refresh(true)
+	saved := profile()
+	if preset := api.Obj(api.Arr(saved["customPromptPresets"])[0]); saved["selectedModel"] != "kimi-k3-1214" || preset["model"] != "kimi-k3-1214" {
+		t.Fatalf("a profile on an alias selects %v, and its prompt %v", saved["selectedModel"], preset["model"])
+	}
+	if got := modelOf(postRoute(h, "/v1/threads/get", api.Object{"key": keyBase64(key), "id": "on-alias"}, "alice")); got != "kimi-k3-1214" {
+		t.Fatalf("a chat on an alias shows %s", got)
+	}
+	if got := update(api.Object{"presetId": "user:kimi"}); got != "kimi-k3-1214" {
+		t.Fatalf("a prompt on an alias left the chat on %s", got)
+	}
+	update(api.Object{"model": domain.AutoModelName})
+	if got := update(api.Object{"model": "kimi-k3"}); got != "kimi-k3-1214" {
+		t.Fatalf("choosing an alias left the chat on %s", got)
+	}
+	for _, w := range []*httptest.ResponseRecorder{turn(domain.RowID(), ""), turn(domain.RowID(), "kimi-k3"), turn("on-alias", "")} {
+		if events := eventsIn(t, w); events[len(events)-1].Type != "RUN_FINISHED" {
+			t.Fatalf("a turn on an alias ended with %s %s", events[len(events)-1].Type, events[len(events)-1].Message)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(asked, []string{"kimi-k3-1214", "kimi-k3-1214", "kimi-k3-1214"}) {
+		t.Fatalf("turns on an alias asked for %v", asked)
 	}
 }
 
