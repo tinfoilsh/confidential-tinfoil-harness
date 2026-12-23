@@ -73,6 +73,7 @@ containers:
       - CONNECTOR_CLIENT_ID: "https://chat.tinfoil.sh/oauth/client-metadata.json"
       - CONNECTOR_REDIRECT_URL: "https://chat.tinfoil.sh/connectors/callback"
       - CONNECTOR_PROXY_URL: "http://egress:3128"
+      - GITHUB_CONNECTOR_CLIENT_ID: "Iv23liFczcz6YtIHrnRA"
       # Offers Bunkers to turns that send the account's Bunker keys. The
       # harness uses a Bunker only once it verifies, as the Tinfoil CLI
       # does, that it runs a release of confidential-agent-sandbox, which
@@ -89,6 +90,7 @@ containers:
       - TINFOIL_API_KEY
       # Reads link previews through context.dev, with zero data retention.
       - CONTEXT_DEV_API_KEY
+      - GITHUB_CONNECTOR_CLIENT_SECRET
     read_only: true
     # Archives spool here for the request that sends or builds them. The
     # harness budgets requests to this size, and an import holds its upload
