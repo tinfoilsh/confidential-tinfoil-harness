@@ -12,6 +12,8 @@ import (
 // writes.
 const ConnectorRecordVersion = 1
 
+const GitHubServer = "https://api.githubcopilot.com/mcp/"
+
 // What a connector's tool may do in a chat: run when the model calls it,
 // run once the user approves the call, or not be offered at all.
 const (
@@ -154,6 +156,9 @@ func (c *Connector) Usable() bool { return c.Enabled && c.Signed() }
 func (c *Connector) Permission(name string, readOnly bool) string {
 	for _, t := range c.Tools {
 		if t.Name == name {
+			if c.URL == GitHubServer && !readOnly && t.Permission != ToolOff {
+				return ToolAsk
+			}
 			return t.permissionNow(readOnly)
 		}
 	}

@@ -102,6 +102,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		Features:        map[string]bool{"browserTools": true, "webSearch": engine.WebSearchReady(), "promptInjectionCheck": true, "webFetchMaxChars": true, "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "promptCacheSecret": !p.Anonymous, "writtenAnswers": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty, "bunker": h.bunker != nil && !p.Anonymous, "voice": h.engine.Voice != nil, "voiceStored": h.engine.Voice != nil && !p.Anonymous},
 	}
 	session.Features["bunkerManagedKeys"] = session.Features["bunker"]
+	session.Features["githubConnector"] = session.Features["connectors"] && h.connectors.GitHubReady()
 	if freeChat {
 		session.Features["compaction"], session.Features["manualCompaction"], session.Features["compactLatest"] = false, false, false
 	}
