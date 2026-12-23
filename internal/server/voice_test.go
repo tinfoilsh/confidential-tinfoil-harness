@@ -1126,9 +1126,12 @@ func TestSpokenTurnKeepsItsWordsAndWhoSaidThemApart(t *testing.T) {
 }
 
 func TestSpokenTurnKeepsTheNameASpeakerWasGiven(t *testing.T) {
+	var asked sync.Mutex
 	var prompt []any
 	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		asked.Lock()
 		prompt = lastRequest(r)
+		asked.Unlock()
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\ndata: [DONE]\n\n")
 	})
 	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
@@ -1138,6 +1141,8 @@ func TestSpokenTurnKeepsTheNameASpeakerWasGiven(t *testing.T) {
 	if left[0].Content != "Is it late?\n\nNot yet." || !slices.Equal(left[0].Spoken, parts) {
 		t.Fatalf("the question is kept as %q, said by %+v", left[0].Content, left[0].Spoken)
 	}
+	asked.Lock()
+	defer asked.Unlock()
 	if read := api.Str(api.Obj(prompt[1])["content"]); read != "Ada: Is it late?\nSpeaker 1: Not yet." {
 		t.Fatalf("the model read %q", read)
 	}
