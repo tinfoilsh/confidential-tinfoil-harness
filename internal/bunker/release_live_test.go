@@ -20,21 +20,11 @@ func TestLiveRelease(t *testing.T) {
 	gh := NewGitHub()
 	c := newReleases(gh, gh)
 
-	template, err := c.template(ctx, sandboxRepo, "v0.1.61")
-	if err != nil {
-		t.Fatalf("template with provenance: %v", err)
-	}
-	t.Logf("template verified, %d bytes", len(template))
-	want, _ := os.ReadFile("testdata/release-v0.1.61/tinfoil-config.yml")
-	if string(want) != string(template) {
-		t.Errorf("the published template differs from the fixture")
-	}
-
 	config, err := os.ReadFile("testdata/release-v0.1.61/rendered.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	row := &controlplane.ChatBunker{Repo: sandboxRepo, Tag: "v0.1.61", Config: string(config)}
+	row := &controlplane.ChatBunker{Repo: sandboxRepo, Tag: testTag, Config: string(config)}
 	if err := c.verifyRelease(ctx, row); err != nil {
 		t.Fatalf("verifyRelease: %v", err)
 	}

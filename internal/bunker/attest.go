@@ -2,14 +2,12 @@ package bunker
 
 import (
 	"cmp"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"time"
 
+	"github.com/tinfoilsh/bunker-verifier"
 	configendorsement "github.com/tinfoilsh/tinfoil-go/endorsement/config"
 	"github.com/tinfoilsh/tinfoil-go/verify"
 	"github.com/tinfoilsh/tinfoil-go/verify/document"
@@ -54,7 +52,7 @@ type Verifier interface {
 
 // HostKeyID is the id of the attested SSH host key (the CLI's
 // attestedHostKeyID).
-const HostKeyID = "host-ssh"
+var HostKeyID = bunkerverifier.HostKeyID()
 
 // TinfoilVerifier verifies Bunker attestations with tinfoil-go.
 type TinfoilVerifier struct{}
@@ -79,11 +77,10 @@ func (TinfoilVerifier) Verify(doc, nonce []byte, pin verify.Pin) (*Attested, err
 	if err != nil {
 		return nil, fmt.Errorf("bunker: build the attestation verifier: %w", err)
 	}
-	report, err := v.VerifyV3(doc, nonce, pin)
+	facts, err := bunkerverifier.VerifyEvidence(v, doc, nonce, pin)
 	if err != nil {
 		return nil, fmt.Errorf("bunker: verify the attestation: %w", err)
 	}
-	facts := report.VerifiedFacts
 	if facts == nil {
 		return nil, errUnverified
 	}
@@ -133,30 +130,5 @@ type Evidence interface {
 // EndorsedHostKey is the CLI's: the host-ssh key the attestation endorses,
 // a DER SubjectPublicKeyInfo in hex.
 func EndorsedHostKey(verified Evidence) (ssh.PublicKey, error) {
-	data, ok := verified.CryptoMaterialData(HostKeyID, document.KeySPKIV1Format)
-	if !ok {
-		return nil, fmt.Errorf("bunker: the attestation endorses no attested %q key", HostKeyID)
-	}
-	der, err := hex.DecodeString(data)
-	if err != nil {
-		return nil, fmt.Errorf("bunker: attested %q key is not hex: %w", HostKeyID, err)
-	}
-	public, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return nil, fmt.Errorf("bunker: attested %q key is not SPKI: %w", HostKeyID, err)
-	}
-	return ssh.NewPublicKey(public)
+	return bunkerverifier.EndorsedHostKey("bunker", verified)
 }
-
-// The env a chat Bunker's launch measures per instance: the owner key and
-// instance the control plane binds into the release's template, and the
-// direct-SSH switch every chat Bunker sets.
-const (
-	envOwnerKey  = "SANDBOX_OWNER_PUBLIC_KEY"
-	envInstance  = "SANDBOX_INSTANCE_ID"
-	envNoMonitor = "NO_MONITOR"
-)
-
-// instancePattern is an instance id as the control plane writes one: a
-// UUID in lowercase hex (the CLI's validLowerUUID).
-var instancePattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
