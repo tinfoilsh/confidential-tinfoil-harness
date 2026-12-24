@@ -271,7 +271,7 @@ func TestUnsubscribedBulkDeleteDecommissionsTheBunkerWithoutStartingCompute(t *t
 	if _, err := h.store.Controlplane.EnsureChatBunker(t.Context(), store.CallerOf(p), "", controlplane.EnsureChatBunkerRequest{
 		OwnerPublicKey: stub.OwnerKey("alice"),
 		SealedKeys:     stub.Sealed("alice"),
-		KeyID:          key.Fingerprint()[:16],
+		KeyID:          keyIDOf(key),
 	}); err != nil {
 		t.Fatal(err)
 	}
