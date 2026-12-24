@@ -329,12 +329,18 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 			return err
 		}
 		defer session.Close()
+		cleanupCtx := ctx
 		if in.Revision != "" {
-			if err := h.store.Rows.ReserveTransfer(ctx, p, in.ID, in.Revision); err != nil {
+			// Bound cleanup from before the reservation request, inside
+			// the control plane's two-minute write exclusion window.
+			var cancel context.CancelFunc
+			cleanupCtx, cancel = context.WithTimeout(ctx, engine.CommitTimeout)
+			defer cancel()
+			if err := h.store.Rows.ReserveTransfer(cleanupCtx, p, in.ID, in.Revision); err != nil {
 				return err
 			}
 		}
-		return deleteChatDirectories(ctx, session, in.ID)
+		return deleteChatDirectories(cleanupCtx, session, in.ID)
 	}
 	var err error
 	if in.Revision != "" {

@@ -850,7 +850,7 @@ func (s *Store) handleRewrap(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "etag": FormatETag(blob.ETag), "key_id": blob.KeyID})
 		return
 	}
-	if blob.KeyID != "" || req.IfMatch != FormatETag(blob.ETag) {
+	if blob.TransferReserved || blob.KeyID != "" || req.IfMatch != FormatETag(blob.ETag) {
 		staleBlob(w, FormatETag(blob.ETag))
 		return
 	}
