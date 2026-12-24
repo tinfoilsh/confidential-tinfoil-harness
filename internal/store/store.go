@@ -202,6 +202,9 @@ type Repairer interface {
 // Its summary is kept at the new revision, so a listing need not open it.
 func (s *Store) SaveThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, row *domain.ThreadRow) error {
 	row.RecordVersion = domain.RecordVersion
+	if row.ForkExports != nil {
+		row.RecordVersion = domain.ForkRecordVersion
+	}
 	row.UpdatedAt = api.Timestamp()
 	for repaired := false; ; repaired = true {
 		stored := domain.StoredRow{ID: row.ID, ETag: row.ETag, Data: api.Raw(row.Thread), Project: row.ProjectID, ProjectSet: true}

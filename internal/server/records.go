@@ -436,6 +436,7 @@ func (h *harness) forkThread(ctx context.Context, p *auth.Principal, key auth.Co
 	if err := h.attachments.PlaceAttachments(ctx, p, key, fork.ID, &fork); err != nil {
 		return nil, err
 	}
+	engine.BindForkExports(&fork, &source)
 	attach.StripInlineAttachments(&fork)
 	row := &domain.ThreadRow{Thread: fork}
 	if err := h.store.SaveThread(ctx, p, key, row); err != nil {

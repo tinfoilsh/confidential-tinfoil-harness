@@ -3,6 +3,7 @@ package domain
 import (
 	"cmp"
 	"encoding/json"
+	"maps"
 	"slices"
 )
 
@@ -10,11 +11,15 @@ import (
 // writes. A change to what they hold changes it.
 const RecordVersion = 3
 
+// ForkRecordVersion adds the exported file IDs used to seed a stored fork.
+const ForkRecordVersion = 4
+
 // readVersions are the formats a record is read in as written: version 1,
 // version 2, which adds compaction markers to chats and is otherwise the
 // same, and version 3, which names the optional members added to version 2
 // rows.
 var readVersions = []int{1, 2, 3}
+var readThreadVersions = append(slices.Clone(readVersions), ForkRecordVersion)
 
 // Thread is a chat in the thread format: what the harness stores in the cloud,
 // what a device keeps, and what a device chat's run returns.
@@ -42,6 +47,9 @@ type Thread struct {
 	// ImportedFrom is set on a stored chat an import made, so the same
 	// import run again finds it. No client is sent it.
 	ImportedFrom *ImportOrigin `json:"_restore,omitempty"`
+	// A non-nil set marks a fresh working directory inherited from a fork.
+	// Only these exported attachments, never later drafts, seed the directory.
+	ForkExports map[string]bool `json:"_forkExports,omitzero"`
 }
 
 // Message is one turn of a chat. Its pointer fields are absent unless set.
@@ -358,6 +366,7 @@ type ThreadRow struct {
 // Raw tool output is never changed in place, so copies share it.
 func (t *Thread) Clone() Thread {
 	copy := *t
+	copy.ForkExports = maps.Clone(t.ForkExports)
 	copy.Messages = make([]Message, len(t.Messages))
 	for i := range t.Messages {
 		copy.Messages[i] = t.Messages[i].clone()

@@ -107,6 +107,63 @@ func callBunkerExport(ctx context.Context, out *Stream, b *runBunker, call ToolC
 type bunkerFile struct {
 	attachment     domain.Attachment
 	name, textName string
+	inherited      bool
+}
+
+// BindForkExports follows the fork's copies of the attachments in the
+// retained prefix. The original paths may have changed since the fork point.
+func BindForkExports(fork, source *domain.Thread) {
+	fork.ForkExports = nil
+	for i := range fork.Messages {
+		m := &fork.Messages[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		copies := make(map[string]*domain.Attachment, len(m.Attachments))
+		for j := range m.Attachments {
+			copies[source.Messages[i].Attachments[j].ID] = &m.Attachments[j]
+		}
+		for j := range m.Timeline {
+			block := &m.Timeline[j]
+			if block.Name != remoteBashTool && block.Name != bunkerExportTool {
+				continue
+			}
+			if fork.ForkExports == nil {
+				fork.ForkExports = make(map[string]bool)
+			}
+			var result exportedFile
+			if block.Name != bunkerExportTool || json.Unmarshal(block.Result, &result) != nil || result.AttachmentID == "" {
+				continue
+			}
+			copied := copies[result.AttachmentID]
+			if copied == nil {
+				continue
+			}
+			fork.ForkExports[copied.ID] = true
+			result.AttachmentID = copied.ID
+			block.Result = api.Raw(result)
+			metadata := api.Obj(api.Parsed(block.Metadata))
+			if metadata == nil {
+				metadata = api.Object{}
+			}
+			metadata["attachment"] = domain.ViewAttachment(copied)
+			block.Metadata = api.Raw(metadata)
+		}
+	}
+}
+
+func forkFileNote(files []bunkerFile) string {
+	var names []string
+	for _, f := range files {
+		if f.inherited {
+			names = append(names, f.name)
+		}
+	}
+	note := "This chat fork started in a fresh working directory. Only uploads and exported files through the fork point were copied. Scratch files and paths from the original chat may be missing. Check the directory before using them."
+	if len(names) != 0 {
+		note += " Exported files from the original chat are staged under these names: " + string(api.Raw(names))
+	}
+	return note
 }
 
 // bunkerFiles are the files of t's questions, each once, in the order the
@@ -119,15 +176,13 @@ func bunkerFiles(t *domain.Thread) []bunkerFile {
 	var files []bunkerFile
 	taken, seen := map[string]bool{}, map[string]bool{}
 	for i := range t.Messages {
-		if t.Messages[i].Role != "user" {
-			continue
-		}
 		for _, a := range t.Messages[i].Attachments {
-			if a.ID == "" || seen[a.ID] {
+			inherited := t.Messages[i].Role == "assistant" && t.ForkExports[a.ID]
+			if a.ID == "" || seen[a.ID] || t.Messages[i].Role != "user" && !inherited {
 				continue
 			}
 			seen[a.ID] = true
-			converted := convertedText(&a)
+			converted := !inherited && convertedText(&a)
 			free := func(name string) bool { return !taken[name] && !(converted && taken[name+".md"]) }
 			base := safeName(attachmentName(&a))
 			name := base
@@ -137,7 +192,7 @@ func bunkerFiles(t *domain.Thread) []bunkerFile {
 				}
 				name = other
 			}
-			f := bunkerFile{attachment: a, name: name}
+			f := bunkerFile{attachment: a, name: name, inherited: inherited}
 			taken[name] = true
 			if converted {
 				f.textName = name + ".md"
@@ -196,7 +251,21 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 		switch {
 		case written[name]:
 		case there && size == int64(len(data)):
-			return nil
+			// A working file can have the same length as an unrelated upload.
+			existing, err := session.GetFile(ctx, b.chatID, name)
+			if err == nil {
+				var contents []byte
+				contents, err = io.ReadAll(io.LimitReader(existing, size+1))
+				existing.Close()
+				matches := err == nil && bytes.Equal(contents, data)
+				clear(contents)
+				if matches {
+					return nil
+				}
+			}
+			if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
+				return cmp.Or(ctx.Err(), err)
+			}
 		case !there && len(data) <= maxCopiedFile && total+len(data) <= maxCopiedRun:
 			err := session.PutFile(ctx, b.chatID, name, bytes.NewReader(data))
 			if err == nil {
@@ -213,11 +282,7 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 	}
 	for i := range b.files {
 		f := &b.files[i]
-		_, textThere := listed[f.textName]
-		if size, there := listed[f.name]; there && f.attachment.Size != nil && size == *f.attachment.Size && (f.textName == "" || textThere) {
-			continue
-		}
-		file, text, err := b.attachmentFiles(ctx, &f.attachment)
+		file, text, err := b.attachmentFiles(ctx, &f.attachment, f.textName != "")
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -252,8 +317,7 @@ func convertedText(a *domain.Attachment) bool {
 // file, and the text a document was converted to (convertedText); for an
 // attachment that kept no uploaded file, as one of a chat stored before
 // uploads kept them, its image, or its text as the file.
-func (b *runBunker) attachmentFiles(ctx context.Context, a *domain.Attachment) (file []byte, text string, err error) {
-	converted := !a.IsImage() && !uploadedAsText(a.FileName)
+func (b *runBunker) attachmentFiles(ctx context.Context, a *domain.Attachment, converted bool) (file []byte, text string, err error) {
 	if a.Original != nil {
 		if file, err = b.store.GetAttachment(ctx, b.principal, a.Original.ID, a.Original.EncryptionKey); err != nil {
 			return nil, "", err

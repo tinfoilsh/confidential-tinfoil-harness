@@ -243,6 +243,11 @@ func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.
 				t.Fatalf("the turn asked the model %d times", len(sent)-before)
 			}
 			tools := offered(sent[before])
+			messages := api.Arr(sent[before]["messages"])
+			system := api.Str(api.Obj(messages[0])["content"])
+			if strings.Contains(system, "bunker_export") != tc.want || strings.Contains(system, "intermediate output") != tc.want {
+				t.Errorf("the file delivery and code instructions did not match tool availability: %s", system)
+			}
 			if slices.Contains(tools, "bunker_import") {
 				t.Errorf("bunker_import is offered: %v", tools)
 			}

@@ -187,6 +187,77 @@ func TestFilesThatShareANameAreCopiedInUnderTheNamesTheNoteGives(t *testing.T) {
 	}
 }
 
+func TestAWorkingFileOfTheSameLengthDoesNotStandInForAnUpload(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	seedBunker(t, h, key, stub)
+	chat, _ := bunkerChatWith(t, h, rows, key)
+	const name = "totals.csv"
+	const working = "total\n10\n"
+	if err := stub.Put(aliceAccount, chat, name, []byte(working), nil); err != nil {
+		t.Fatal(err)
+	}
+	later := bunkerTurnOf(key, chat)
+	later["attachments"] = []any{uploaded(t, h, key, name, []byte("total\n99\n"), nil)}
+	model.next(remoteBashCall(0, "check", "ls", "Listing results"))
+	finishedRun(t, h, "/v1/threads/turn", later)
+	if got := readBy(t, model, "check"); !slices.Equal(got.NotCopied, []string{name}) || string(stub.Files(aliceAccount, chat)[name]) != working {
+		t.Fatalf("the command must identify the collision and preserve the draft: %+v", got)
+	}
+}
+
+func TestForkStagesOnlyTheUploadsAndExportsThroughTheSelectedReply(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	seedBunker(t, h, key, stub)
+	const name = "totals.csv"
+	chat, _ := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, name, []byte("input"), nil))
+	if err := stub.Put(aliceAccount, chat, "results/"+name, []byte("export"), nil); err != nil {
+		t.Fatal(err)
+	}
+	model.next(exportCall(0, "deliver", "results/"+name))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	source := storedChat(t, rows, key, chat)
+	reply := source.Messages[len(source.Messages)-1]
+	if err := stub.Put(aliceAccount, chat, "later.txt", []byte("later"), nil); err != nil {
+		t.Fatal(err)
+	}
+	model.next(exportCall(0, "later", "later.txt"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	stub.Set(bunkerstub.Unavailable)
+	w := postRoute(h, "/v1/threads/fork", api.Object{"key": keyBase64(key), "threadId": chat, "messageId": reply.ID}, "alice")
+	fork := api.Str(api.Obj(api.Parsed(w.Body.Bytes()))["id"])
+	if w.Code != http.StatusOK || fork == "" {
+		t.Fatalf("fork with Bunker offline: HTTP %d", w.Code)
+	}
+	cloned := storedChat(t, rows, key, fork)
+	if cloned.RecordVersion != domain.ForkRecordVersion || source.RecordVersion != domain.RecordVersion {
+		t.Fatalf("record versions: fork %d, source %d", cloned.RecordVersion, source.RecordVersion)
+	}
+	copied := cloned.Messages[len(cloned.Messages)-1]
+	export := copied.Attachments[0]
+	step := copied.Timeline[0]
+	result := readCommandResult(t, string(step.Result))
+	metadata := api.Obj(api.Parsed(step.Metadata))
+	if export.ID == reply.Attachments[0].ID || result.AttachmentID != export.ID || api.Obj(metadata["attachment"])["id"] != export.ID {
+		t.Fatalf("the fork's export references disagree: %+v, %+v", result, export)
+	}
+	stub.Set(bunkerstub.Ready)
+	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": chat}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("delete original: HTTP %d", w.Code)
+	}
+	model.next(remoteBashCall(0, "ls", "ls", "Checking files"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, fork))
+	staged := stub.Files(aliceAccount, fork)
+	exportName := export.ID[:8] + "-" + name
+	if len(staged) != 2 || string(staged[name]) != "input" || string(staged[exportName]) != "export" {
+		t.Fatalf("fork files: %q", staged)
+	}
+	sent := model.sent()
+	prompt := string(api.Raw(sent[len(sent)-1]["messages"]))
+	if !strings.Contains(prompt, exportName) || strings.Contains(prompt, "later.txt") {
+		t.Fatal("the model did not get the fork's file names")
+	}
+}
+
 // A file that cannot be read from storage is not copied, and the model is
 // told which; the command still runs, and the other files are copied.
 func TestAFileThatCannotBeCopiedIsNamedAndTheCommandRuns(t *testing.T) {
@@ -430,6 +501,23 @@ func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
 		frames[i].Event = contextFilled.ReplaceAll(frames[i].Event, []byte(`"contextUsage":{"usedTokens":250,"limitTokens":6553,"percentage":3.8150465435678317}`))
 	}
 	conformance(t, "bunker-files", "A stored turn with bunker: true. Its reply runs a command with remote_bash on a file the user attached, which the harness copied into the chat's directory in the Bunker, and gives the user the result with bunker_export, which attaches it to the reply.", frames, &kept)
+}
+
+func TestAnUnavailableBunkerDoesNotAttachAFile(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	chat, _ := bunkerChatWith(t, h, rows, key)
+	stub.Set(bunkerstub.Unavailable)
+	model.next(exportCall(0, "out", "totals.csv"))
+	w := postRoute(h, "/v1/threads/turn", bunkerTurnOf(key, chat), "alice")
+	if result := sentTo(t, eventsIn(t, w), "out"); result.Code != "BUNKER_UNAVAILABLE" || result.AttachmentID != "" {
+		t.Fatalf("failed export: %+v", result)
+	}
+	kept := storedChat(t, rows, key, chat)
+	frames := framesOf(t, w.Body.Bytes())
+	for i := range frames {
+		frames[i].Event = contextFilled.ReplaceAll(frames[i].Event, []byte(`"contextUsage":{"usedTokens":250,"limitTokens":6553,"percentage":3.8150465435678317}`))
+	}
+	conformance(t, "bunker-unavailable", "An export fails because the Bunker is unavailable. Keep the failed step without adding a reply attachment.", frames, &kept)
 }
 
 // Each Bunker call's result tells the client which accepted configuration

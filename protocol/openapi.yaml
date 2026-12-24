@@ -60,12 +60,14 @@ info:
     - A change to what a ThreadRecord or a stored row holds changes its
       recordVersion. The harness reads a record in a version it knows as
       written, reads one without a version as an older client kept it, and
-      refuses any other with RECORD_UNSUPPORTED. It knows versions 1, 2 and 3;
+      refuses any other with RECORD_UNSUPPORTED. It knows versions 1 through 4;
       version 2 adds compaction markers to chats and is otherwise version 1,
       and version 3 adds readAloudSpeed, accent, alwaysNotifyEnabled and
       promptCacheSecret to profiles, research to replies, original to chat
       attachments, file to project documents, connector to a tool call's
       display, and written to questions widget calls and answered questions.
+      Version 4 adds the inherited export IDs to a stored Bunker fork only.
+      Device chat transcripts omit this server-owned field.
       A harness reads a version before it writes it. A member of a stored row it
       does not name is read past, since other clients of the same rows write
       members of their own; the harness leaves such members out when it
@@ -140,7 +142,10 @@ tags:
       seals them under the account's content key. It opens only keys it
       generated and never sends them to a client. A client cannot supply
       Bunker keys. Eligible turns offer remote_bash and bunker_export. A chat's
-      uploads stay in storage, and the harness copies each file of the
+      uploads stay in storage. A stored fork keeps independent copies of
+      uploads and reply attachments through the chosen message. Its fresh
+      working directory includes the exported files from those replies,
+      without unexported or later work. The harness copies each file of the
       chat's questions, images included, into the chat's directory as a
       run's first Bunker call opens it, unless it is there already; the
       prompt of such a turn lists each file under the name it has there. A
@@ -827,7 +832,7 @@ paths:
     post:
       operationId: shareOpen
       summary: Open a shared chat
-      description: Shared remote_bash and bunker_export steps carry only the public summary in their JSON arguments. They have no result or metadata. Show the summary without opening a command panel. Exported files remain on the reply.
+      description: Shared remote_bash and bunker_export steps carry only BunkerSharedArguments in their JSON arguments. They have no result or metadata. Show the summary without opening a command panel. Exported files remain on the reply.
       tags: [shares]
       security: [{}, {identity: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:
@@ -3901,6 +3906,21 @@ components:
 
     # --- Bunker ---------------------------------------------------------------
 
+    BunkerSharedArguments:
+      description: The public arguments of a shared remote_bash or bunker_export step.
+      type: object
+      required: [summary]
+      properties:
+        summary: {type: string}
+
+    BunkerVerification:
+      type: object
+      required: [configDigest, release, verifiedAt]
+      properties:
+        configDigest: {type: string, pattern: "^[0-9a-f]{64}$"}
+        release: {type: string, minLength: 1}
+        verifiedAt: {type: string, format: date-time}
+
     RemoteBashArguments:
       description: >-
         The arguments of a remote_bash call, which a reply offered the Bunker
@@ -3943,13 +3963,7 @@ components:
         BunkerExportResult describes.
       type: object
       properties:
-        bunker:
-          type: object
-          required: [configDigest, release, verifiedAt]
-          properties:
-            configDigest: {type: string, pattern: "^[0-9a-f]{64}$"}
-            release: {type: string, minLength: 1}
-            verifiedAt: {type: string, format: date-time}
+        bunker: {$ref: "#/components/schemas/BunkerVerification"}
         attachment: {$ref: "#/components/schemas/AttachmentView"}
 
     BunkerToolFailure:
@@ -3994,10 +4008,11 @@ components:
         is not text a note saying to download the original; it downloads
         through /v1/attachments/get by the chat's id and attachmentId. The
         call's TOOL_CALL_RESULT carries the attachment as the reply will
-        list it in its metadata, as {attachment: AttachmentView}, which a
-        client adds to the reply's attachments as it arrives; the run's
-        RUN_FINISHED lists it in its metadata's messages, and the reply's
-        view lists it from then on.
+        list it in its metadata, as {attachment: AttachmentView}. Match the
+        toolCallId to the reply, add the attachment once by id, then use
+        the committed reply's attachments from RUN_FINISHED or RUN_ERROR
+        when present. On reload use MessageView.attachments. A failed
+        export has no attachment. Download the original with original: true.
       type: object
       required: [attachmentId, fileName, size]
       properties:
