@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -61,7 +62,7 @@ func bunkerRefusal(err error) error {
 }
 
 // Cleanup can open an existing workspace but must never provision one.
-func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key auth.ContentKey, decommissionIfUnsubscribed bool) (bunker.Session, error) {
+func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key auth.ContentKey, decommissionIDs []string) (bunker.Session, error) {
 	defer clear(key[:])
 	if h.bunkerCleanup == nil {
 		return nil, nil
@@ -70,7 +71,21 @@ func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key aut
 	session, err := h.store.ConnectBunker(ctx, p, key, h.bunkerCleanup, caller, false)
 	if err != nil {
 		var refused *controlplane.Error
-		if decommissionIfUnsubscribed && errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired {
+		if decommissionIDs != nil && errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired {
+			release, reserveErr := h.engine.ReserveAccountDecommission(p)
+			if reserveErr != nil {
+				return nil, reserveErr
+			}
+			defer release()
+			current, listErr := h.store.ChatIDs(ctx, p, "")
+			if listErr != nil {
+				return nil, listErr
+			}
+			for _, id := range current {
+				if !slices.Contains(decommissionIDs, id) {
+					return nil, bunkerRefusal(err)
+				}
+			}
 			if decommErr := h.bunkerCleanup.Decommission(ctx, caller); decommErr != nil {
 				return nil, bunkerRefusal(decommErr)
 			}

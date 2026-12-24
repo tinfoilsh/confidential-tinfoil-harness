@@ -98,13 +98,14 @@ func (s *Store) chatBunker(needsToken, needsSubscription bool, serve func(w http
 	return func(w http.ResponseWriter, r *http.Request) {
 		cb := s.ChatBunkers
 		token := r.Header.Get(controlplane.HeaderChatToken)
-		bearer := strings.TrimPrefix(r.Header.Get(controlplane.HeaderAuth), "Bearer ")
+		bearer, hasBearer := strings.CutPrefix(r.Header.Get(controlplane.HeaderAuth), "Bearer ")
+		hasBearer = hasBearer && bearer != ""
 		user, org := r.Header.Get(controlplane.HeaderClerkUserID), r.Header.Get(controlplane.HeaderClerkOrgID)
 		cb.Mu.Lock()
 		check, subscribed, fail := cb.Token, cb.Subscribed, cb.Fail
 		cb.Mu.Unlock()
 		switch {
-		case user == "" || needsToken && token == "" && bearer == "" || token != "" && check != nil && !check(user, org, token):
+		case user == "" || needsToken && token == "" && !hasBearer || token != "" && check != nil && !check(user, org, token):
 			chatBunkerError(w, http.StatusUnauthorized, "", "the held chat token is required")
 		case fail != 0:
 			chatBunkerError(w, fail, "", "the chat Bunker call failed")
