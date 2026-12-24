@@ -43,13 +43,17 @@ var errRecordTooLarge = api.Err(409, "RECORD_UNSUPPORTED", "The record holds mor
 // as opposed to one written before formats were named. A record too large
 // to read is refused before anything is read of it.
 func currentFormat(data []byte) (bool, error) {
+	return knownFormat(data, readVersions)
+}
+
+func knownFormat(data []byte, versions []int) (bool, error) {
 	if api.Values(data) > MaxRecordValues {
 		return false, errRecordTooLarge
 	}
 	var marker struct {
 		RecordVersion int `json:"recordVersion"`
 	}
-	if json.Unmarshal(data, &marker) != nil || marker.RecordVersion != 0 && !slices.Contains(readVersions, marker.RecordVersion) {
+	if json.Unmarshal(data, &marker) != nil || marker.RecordVersion != 0 && !slices.Contains(versions, marker.RecordVersion) {
 		return false, errRecordUnsupported
 	}
 	return marker.RecordVersion != 0, nil
@@ -303,7 +307,7 @@ type legacyImage struct {
 
 // ReadThread reads a chat row into the thread format.
 func ReadThread(id string, data []byte) (Thread, error) {
-	switch current, err := currentFormat(data); {
+	switch current, err := knownFormat(data, readThreadVersions); {
 	case err != nil:
 		return Thread{}, err
 	case !current:
