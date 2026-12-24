@@ -324,16 +324,17 @@ func TestADeleteWithBunkerKeysRemovesTheChatsDirectory(t *testing.T) {
 	if w := postRoute(h, "/v1/threads/fork", fork, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("fork: HTTP %d %s", w.Code, w.Body.String())
 	}
+	if calls := stub.Calls(); len(calls) != 0 {
+		t.Errorf("a fork reached the Bunker: %+v", calls)
+	}
 	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[1]}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("delete without keys: HTTP %d %s", w.Code, w.Body.String())
 	}
-	if calls := stub.Calls(); len(calls) != 0 {
-		t.Errorf("a fork or a delete without keys reached the Bunker: %+v", calls)
-	}
-	if slices.Contains(storedIDs(rows, p, "chat"), ids[1]) || stub.Files(aliceAccount, ids[1]) == nil {
+	if slices.Contains(storedIDs(rows, p, "chat"), ids[1]) || stub.Files(aliceAccount, ids[1]) != nil {
 		t.Fatalf("a delete without keys left chats %v and the directory %v", storedIDs(rows, p, "chat"), stub.Files(aliceAccount, ids[1]))
 	}
 
+	stub.ResetCalls()
 	w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[2], "bunker": true}, "alice")
 	if w.Code != http.StatusOK {
 		t.Fatalf("delete with keys: HTTP %d %s", w.Code, w.Body.String())
@@ -349,6 +350,9 @@ func TestADeleteWithBunkerKeysRemovesTheChatsDirectory(t *testing.T) {
 	}
 
 	// A chat whose row is already gone still has its directory removed.
+	if err := stub.Put(aliceAccount, ids[1], "stray.txt", []byte("left behind"), nil); err != nil {
+		t.Fatal(err)
+	}
 	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": ids[1], "bunker": true}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("delete of a gone chat: HTTP %d %s", w.Code, w.Body.String())
 	}
@@ -369,7 +373,7 @@ func TestMovingAChatToTheDeviceRemovesItsDirectory(t *testing.T) {
 	if copy.Code != http.StatusOK || revision == "" {
 		t.Fatalf("copy: HTTP %d %s", copy.Code, copy.Body.String())
 	}
-	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision, "bunker": true}, "alice"); w.Code != http.StatusOK {
+	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("move: HTTP %d %s", w.Code, w.Body.String())
 	}
 	if stub.Files(aliceAccount, id) != nil || len(storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")) != 0 {
@@ -490,7 +494,7 @@ func TestABunkerThatCannotDeleteKeepsTheChats(t *testing.T) {
 				if len(route) == 0 {
 					path = "/v1/threads/delete-all"
 				}
-				route["key"], route["bunker"] = keyBase64(sent), true
+				route["key"] = keyBase64(sent)
 				w := postRoute(h, path, route, "alice")
 				if w.Code == http.StatusOK || errorCode(w) != tc.code {
 					t.Errorf("%s: HTTP %d %s, want %s", path, w.Code, w.Body.String(), tc.code)
@@ -534,15 +538,47 @@ func TestDeletingEveryChatWithBunkerKeysClearsTheirDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(stub.Calls())
-	w = postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
+	w = postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key)}, "alice")
 	if w.Code != http.StatusOK || len(storedIDs(rows, p, "chat")) != 0 {
 		t.Fatalf("every chat: HTTP %d %s, leaving %v", w.Code, w.Body.String(), storedIDs(rows, p, "chat"))
 	}
-	if got := opsOf(stub)[before:]; !slices.Equal(got, []string{"Exists", "Connect", "DeleteAllChats", "Close"}) {
+	if got := opsOf(stub)[before:]; !slices.Equal(got, []string{"Exists", "Connect", "DeleteChat", "Close"}) {
 		t.Errorf("deleting every chat made the calls %v", got)
 	}
-	if got := stub.Chats(aliceAccount); len(got) != 0 {
+	if got := stub.Chats(aliceAccount); !slices.Equal(got, ids[1:2]) {
 		t.Errorf("deleting every chat left the directories %v", got)
+	}
+}
+
+func TestTransferReservesTheCopiedRevisionBeforeRemovingFiles(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	stub := useBunker(h)
+	seedBunker(t, h, key, stub)
+	in := bunkerTurn(key)
+	id := api.Str(in["threadId"])
+	finishedRun(t, h, "/v1/threads/turn", in)
+	if err := stub.Put(aliceAccount, id, "work.txt", []byte("saved"), nil); err != nil {
+		t.Fatal(err)
+	}
+	move := func(revision string) *httptest.ResponseRecorder {
+		return postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": id, "revision": revision}, "alice")
+	}
+	copied := func() string {
+		w := postRoute(h, "/v1/threads/transcript", api.Object{"key": keyBase64(key), "threadId": id}, "alice")
+		revision := api.Str(api.Obj(api.Parsed(w.Body.Bytes()))["revision"])
+		if w.Code != http.StatusOK || revision == "" {
+			t.Fatalf("transcript: HTTP %d", w.Code)
+		}
+		return revision
+	}
+	stale := copied()
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, id))
+	if w := move(stale); w.Code != http.StatusConflict || errorCode(w) != "REVISION_CONFLICT" || string(stub.Files(aliceAccount, id)["work.txt"]) != "saved" {
+		t.Fatalf("stale move: HTTP %d %s, files %v", w.Code, w.Body.String(), stub.Files(aliceAccount, id))
+	}
+	if w := move(copied()); w.Code != http.StatusOK || stub.Files(aliceAccount, id) != nil {
+		t.Fatalf("fresh move: HTTP %d %s, files %v", w.Code, w.Body.String(), stub.Files(aliceAccount, id))
 	}
 }
 

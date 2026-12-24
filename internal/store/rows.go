@@ -55,6 +55,7 @@ type RowStore interface {
 	Push(context.Context, *auth.Principal, auth.ContentKey, string, *domain.StoredRow, string) (string, error)
 	// Remove deletes a row whatever its revision; a missing row is gone.
 	Remove(context.Context, *auth.Principal, auth.ContentKey, string, string) error
+	ReserveTransfer(context.Context, *auth.Principal, string, string) error
 	RemoveRevision(context.Context, *auth.Principal, auth.ContentKey, string, string) error
 	// IDs lists every row of a scope, or a project's chats, unopened.
 	IDs(context.Context, *auth.Principal, string, string) ([]string, error)
@@ -584,6 +585,16 @@ func (r *Rows) Remove(ctx context.Context, p *auth.Principal, key auth.ContentKe
 		return FromControlplane(err)
 	}
 	return api.Err(409, "REVISION_CONFLICT", "The row changed during every delete attempt")
+}
+
+func (r *Rows) ReserveTransfer(ctx context.Context, p *auth.Principal, id, revision string) error {
+	if p.Grant != nil && !(*grantScope)(p.Grant).allows(opRemove) {
+		return errRunScope
+	}
+	if err := r.Controlplane.ReserveChatTransfer(ctx, CallerOf(p), id, revision); err != nil {
+		return FromControlplane(err)
+	}
+	return nil
 }
 
 // RemoveRevision deletes a chat at a revision; one that changed since is a

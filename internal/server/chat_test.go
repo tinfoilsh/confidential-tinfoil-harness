@@ -156,6 +156,15 @@ func (s *memoryRows) Pull(ctx context.Context, p *auth.Principal, key auth.Conte
 	return rows, failed, nil
 }
 
+func (s *memoryRows) ReserveTransfer(_ context.Context, p *auth.Principal, id, revision string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.rows[rowMapKey(p, "chat", id)].ETag != revision {
+		return api.Err(409, "REVISION_CONFLICT", "changed")
+	}
+	return nil
+}
+
 func (s *memoryRows) RemoveRevision(_ context.Context, p *auth.Principal, _ auth.ContentKey, id, revision string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

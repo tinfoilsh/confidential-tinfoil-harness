@@ -41,12 +41,13 @@ import (
 // Blob is one stored row: its revision, the key id it was sealed under,
 // the sealed bytes, and the metadata the control plane keeps beside it.
 type Blob struct {
-	ETag         int64
-	KeyID        string
-	Body         []byte
-	ProjectIDSet bool
-	ProjectID    *string
-	UpdatedAt    time.Time
+	TransferReserved bool
+	ETag             int64
+	KeyID            string
+	Body             []byte
+	ProjectIDSet     bool
+	ProjectID        *string
+	UpdatedAt        time.Time
 	// ActivityAt is when a chat's writes said it was last active, or, as
 	// a test seeds it, when a project or one of its chats was; nil when
 	// none was recorded, as for a project from an older control plane.
@@ -259,6 +260,7 @@ func New() *Store {
 	s.mux.HandleFunc("GET /api/sync/blob/connector/{id}", s.handleGetBlob("connector"))
 	s.mux.HandleFunc("GET /api/sync/blob/project_document/{pid}/{did}", s.handleGetBlob("project_document"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/chat/{id}", s.handleHeadBlob("chat"))
+	s.mux.HandleFunc("POST /api/sync/blob/chat/{id}/reserve-transfer", s.reserveChatTransfer)
 	s.mux.HandleFunc("HEAD /api/sync/blob/profile", s.handleHeadBlob("profile"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/project/{id}", s.handleHeadBlob("project"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/connector/{id}", s.handleHeadBlob("connector"))
@@ -615,7 +617,7 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 				return
 			}
 		}
-		if blob != nil && ifMatch != FormatETag(blob.ETag) {
+		if blob != nil && (blob.TransferReserved || ifMatch != FormatETag(blob.ETag)) {
 			staleBlob(w, FormatETag(blob.ETag))
 			return
 		}
@@ -740,6 +742,20 @@ func (s *Store) handleHeadBlob(scope string) http.HandlerFunc {
 		w.Header().Set(controlplane.HeaderKeyID, blob.KeyID)
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+func (s *Store) reserveChatTransfer(w http.ResponseWriter, r *http.Request) {
+	blob := s.Blobs[Key("chat", r.PathValue("id"))]
+	if blob == nil {
+		staleBlob(w, "0")
+		return
+	}
+	if r.Header.Get(controlplane.HeaderIfMatch) != FormatETag(blob.ETag) {
+		staleBlob(w, FormatETag(blob.ETag))
+		return
+	}
+	blob.TransferReserved = true
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Store) handleDeleteBlob(scope string) http.HandlerFunc {

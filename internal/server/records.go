@@ -314,7 +314,7 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 		h.engine.StopDeviceThread(p, in.ID)
 		return struct{}{}, nil
 	}
-	if in.Bunker && h.bunker != nil && in.Revision == "" {
+	if h.bunkerCleanup != nil && in.Revision == "" {
 		release, err := h.engine.ReserveIdleThreads(p, []string{in.ID})
 		if err != nil {
 			return nil, err
@@ -324,11 +324,16 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 	// The chat's directory goes first, so no chat is gone while its files
 	// stay; a refusal leaves the chat as it was.
 	removeFiles := func() error {
-		session, err := h.bunkerToDelete(ctx, p, key, in.Bunker)
+		session, err := h.bunkerToDelete(ctx, p, key)
 		if err != nil || session == nil {
 			return err
 		}
 		defer session.Close()
+		if in.Revision != "" {
+			if err := h.store.Rows.ReserveTransfer(ctx, p, in.ID, in.Revision); err != nil {
+				return err
+			}
+		}
 		return deleteChatDirectories(ctx, session, in.ID)
 	}
 	var err error
@@ -337,17 +342,30 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 		// go, so the reply keeps them.
 		err = h.engine.FinishTransfer(ctx, p, key, &in.DeleteRequest, removeFiles)
 	} else if err = removeFiles(); err == nil {
-		h.engine.StopThread(p, in.ID)
-		err = h.store.RemoveRow(ctx, p, key, "chat", in.ID)
+		return struct{}{}, h.removeStoredThread(ctx, p, key, in.ID)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := h.store.SetPin(ctx, p, key, in.ID, false); err != nil {
-		slog.Warn("could not remove a deleted chat from favorites", "error", err)
-	}
+	h.unpinDeleted(ctx, p, key, in.ID)
 	return struct{}{}, nil
 }
+
+func (h *harness) removeStoredThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, id string) error {
+	h.engine.StopThread(p, id)
+	if err := h.store.RemoveRow(ctx, p, key, "chat", id); err != nil {
+		return err
+	}
+	h.unpinDeleted(ctx, p, key, id)
+	return nil
+}
+
+func (h *harness) unpinDeleted(ctx context.Context, p *auth.Principal, key auth.ContentKey, id string) {
+	if err := h.store.SetPin(ctx, p, key, id, false); err != nil {
+		slog.Warn("could not remove a deleted chat from favorites", "error", err)
+	}
+}
+
 func forkTitle(title string) string {
 	title = cmp.Or(title, "Untitled")
 	if strings.HasSuffix(title, " (fork)") {
@@ -507,7 +525,10 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 		return nil, err
 	}
 	ids = slices.DeleteFunc(ids, func(id string) bool { return slices.Contains(pins, id) })
-	if in.Bunker && h.bunker != nil {
+	if len(ids) == 0 {
+		return deletedCount{}, nil
+	}
+	if h.bunkerCleanup != nil {
 		release, err := h.engine.ReserveIdleThreads(p, ids)
 		if err != nil {
 			return nil, err
@@ -516,19 +537,13 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	}
 	// The chats' directories go first, on one connection: every chat's
 	// when every chat goes, or else those of the chats that go.
-	session, err := h.bunkerToDelete(ctx, p, key, in.Bunker)
+	session, err := h.bunkerToDelete(ctx, p, key)
 	if err != nil {
 		return nil, err
 	}
 	if session != nil {
-		if in.ProjectID == nil && len(pins) == 0 {
-			err = session.DeleteAllChats(ctx)
-			if err != nil {
-				err = bunkerRefusal(err)
-			}
-		} else {
-			err = deleteChatDirectories(ctx, session, ids...)
-		}
+		// A chat created after the snapshot owns a different directory.
+		err = deleteChatDirectories(ctx, session, ids...)
 		session.Close()
 		if err != nil {
 			return nil, err
@@ -536,7 +551,7 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	}
 	deleted := 0
 	for _, id := range ids {
-		if _, err := h.deleteThread(ctx, p, key, &threadDeleteRequest{DeleteRequest: api.DeleteRequest{IDRequest: api.IDRequest{ID: id}}}); err != nil {
+		if err := h.removeStoredThread(ctx, p, key, id); err != nil {
 			return nil, err
 		}
 		deleted++
