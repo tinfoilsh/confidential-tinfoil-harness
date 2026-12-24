@@ -391,6 +391,7 @@ func ReadDeviceThread(id string, data []byte) (Thread, error) {
 		t.ID = id
 	}
 	t.ActiveRun, t.HiddenCount, t.ProjectID, t.ContextUsage, t.ImportedFrom = nil, 0, nil, nil, nil
+	t.ForkExports = nil
 	return t, nil
 }
 

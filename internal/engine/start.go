@@ -178,6 +178,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	request.bunker = reached
 	if reached != nil {
 		request.System += "\n\n" + bunkerInstructions
+		if t.ForkExports != nil {
+			request.instruction += "\n\n" + forkFileNote(reached.files)
+		}
 		request.remind()
 	}
 	if turn.Kind == "compact" {

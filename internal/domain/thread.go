@@ -42,6 +42,9 @@ type Thread struct {
 	// ImportedFrom is set on a stored chat an import made, so the same
 	// import run again finds it. No client is sent it.
 	ImportedFrom *ImportOrigin `json:"_restore,omitempty"`
+	// A non-nil set marks a fresh working directory inherited from a fork.
+	// Only these exported attachments, never later drafts, seed the directory.
+	ForkExports map[string]bool `json:"_forkExports,omitzero"`
 }
 
 // Message is one turn of a chat. Its pointer fields are absent unless set.

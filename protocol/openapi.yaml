@@ -140,7 +140,10 @@ tags:
       seals them under the account's content key. It opens only keys it
       generated and never sends them to a client. A client cannot supply
       Bunker keys. Eligible turns offer remote_bash and bunker_export. A chat's
-      uploads stay in storage, and the harness copies each file of the
+      uploads stay in storage. A stored fork keeps independent copies of
+      uploads and reply attachments through the chosen message. Its fresh
+      working directory includes the exported files from those replies,
+      without unexported or later work. The harness copies each file of the
       chat's questions, images included, into the chat's directory as a
       run's first Bunker call opens it, unless it is there already; the
       prompt of such a turn lists each file under the name it has there. A
