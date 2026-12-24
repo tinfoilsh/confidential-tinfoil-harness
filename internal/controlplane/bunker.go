@@ -115,6 +115,12 @@ func (c *Client) RenewChatBunker(ctx context.Context, caller Caller, chatToken s
 	return out.LeaseExpiresAt, nil
 }
 
+// DecommissionChatBunker marks the caller's chat account's Bunker and its
+// workspace volume for deletion without starting compute.
+func (c *Client) DecommissionChatBunker(ctx context.Context, caller Caller, chatToken string) error {
+	return c.chatBunkerCall(ctx, http.MethodPost, "/decommission", nil, nil, caller, chatToken, nil)
+}
+
 // ChatBunkerAttestation is the attestation document the caller's chat
 // account's Bunker serves for nonce, relayed by the control plane as it
 // came. The document is untrusted until verified against nonce.
@@ -149,7 +155,7 @@ func (c *Client) chatBunkerRequest(ctx context.Context, method, sub string, quer
 	if caller.UserID == "" {
 		return nil, fmt.Errorf("controlplane: clerk user id is required")
 	}
-	if chatToken == "" && sub != "/status" {
+	if chatToken == "" && caller.JWT == "" && sub != "/status" {
 		return nil, fmt.Errorf("controlplane: a chat Bunker call needs the user's chat token")
 	}
 	target := c.baseURL + ChatBunkerPath + sub

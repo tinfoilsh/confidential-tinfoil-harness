@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,6 +251,81 @@ func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
 	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
 	if w.Code != http.StatusOK || !refused.Load() || len(storedIDs(rows, p, "chat")) != 0 {
 		t.Fatal("a new turn could start during Bunker cleanup or the deletion did not finish")
+	}
+}
+
+func TestUnsubscribedBulkDeleteDecommissionsTheBunkerWithoutStartingCompute(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	stub := bunkerstub.New()
+	seedBunker(t, h, key, stub)
+	useControlplaneBunker(t, h)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	ids := chatIDs(3)
+	for _, id := range ids[:2] {
+		storedThread(rows, "alice", id)
+	}
+	project := "proj"
+	projRow := rows.rows[rowMapKey(p, "chat", ids[0])]
+	projRow.Project, projRow.ProjectSet = &project, true
+	rows.rows[rowMapKey(p, "chat", ids[0])] = projRow
+	if _, err := h.store.Controlplane.EnsureChatBunker(t.Context(), store.CallerOf(p), "", controlplane.EnsureChatBunkerRequest{
+		OwnerPublicKey: stub.OwnerKey("alice"),
+		SealedKeys:     stub.Sealed("alice"),
+		KeyID:          keyIDOf(key),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows.cp.ChatBunkers.Mu.Lock()
+	rows.cp.ChatBunkers.Bunkers["alice"].Status = "stopped"
+	startsBefore := rows.cp.ChatBunkers.Bunkers["alice"].Starts
+	rows.cp.ChatBunkers.Subscribed = func(string, string) bool { return false }
+	rows.cp.ChatBunkers.Mu.Unlock()
+
+	postSessionOnly := func(path string, body api.Object) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(api.Raw(body)))
+		r.Header.Set("Authorization", "Bearer clerk-alice")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := postSessionOnly("/v1/threads/delete", api.Object{"id": ids[0], "key": keyBase64(key)}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("single delete while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	wrongKey := randomKey()
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(wrongKey)}); w.Code != http.StatusConflict || refusalOf(w).Code != "KEY_MISMATCH" {
+		t.Fatalf("bulk delete with wrong content key: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key), "projectId": project}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("project-scoped bulk delete while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	// A chat stored after the initial snapshot aborts decommissioning so its
+	// workspace cannot be wiped alongside the snapshot.
+	var injected sync.Once
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path == controlplane.ChatBunkerPath+"/ensure" {
+			injected.Do(func() { storedThread(rows, "alice", ids[2]) })
+		}
+	}
+	rows.cp.Mu.Unlock()
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key)}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("delete-all racing a newly stored chat: HTTP %d %s", w.Code, w.Body.String())
+	}
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = nil
+	rows.cp.Mu.Unlock()
+	if got := chatBunkerOf(rows.cp, "alice"); got == nil || got.TornDown || got.Starts != startsBefore || len(storedIDs(rows, p, "chat")) != 3 {
+		t.Fatalf("Bunker or chats changed before clean full delete-all: %+v", got)
+	}
+
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key), "projectId": ""}); w.Code != http.StatusOK || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatalf("full delete-all with empty projectId while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if got := chatBunkerOf(rows.cp, "alice"); got == nil || !got.TornDown || got.SealedKeys != nil || got.Starts != startsBefore {
+		t.Fatalf("expected decommissioned Bunker without new starts, got %+v", got)
 	}
 }
 

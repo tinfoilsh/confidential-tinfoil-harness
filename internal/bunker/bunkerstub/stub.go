@@ -338,6 +338,21 @@ func (s *Stub) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bo
 	return nil, false, nil
 }
 
+func (s *Stub) Decommission(ctx context.Context, caller bunker.Caller) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	account := caller.AccountID()
+	s.record(Call{Op: "Decommission", Account: account})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.condition == Unavailable {
+		return bunker.ErrUnavailable
+	}
+	delete(s.bunkers, account)
+	return nil
+}
+
 func (s *Stub) Renew(ctx context.Context, caller bunker.Caller) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -324,7 +324,7 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 	// The chat's directory goes first, so no chat is gone while its files
 	// stay; a refusal leaves the chat as it was.
 	removeFiles := func() error {
-		session, err := h.bunkerToDelete(ctx, p, key)
+		session, err := h.bunkerToDelete(ctx, p, key, nil)
 		if err != nil || session == nil {
 			return err
 		}
@@ -527,7 +527,8 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	}
 	// Every id is listed before any is deleted, so a shrinking list cannot
 	// skip a page, and rows this key cannot open are deleted too.
-	ids, err := h.store.ChatIDs(ctx, p, domain.ValueOr(in.ProjectID, ""))
+	project := domain.ValueOr(in.ProjectID, "")
+	ids, err := h.store.ChatIDs(ctx, p, project)
 	if err != nil {
 		return nil, err
 	}
@@ -542,9 +543,13 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 		}
 		defer release()
 	}
+	var decommissionIDs []string
+	if project == "" && len(pins) == 0 {
+		decommissionIDs = ids
+	}
 	// The chats' directories go first, on one connection: every chat's
 	// when every chat goes, or else those of the chats that go.
-	session, err := h.bunkerToDelete(ctx, p, key)
+	session, err := h.bunkerToDelete(ctx, p, key, decommissionIDs)
 	if err != nil {
 		return nil, err
 	}

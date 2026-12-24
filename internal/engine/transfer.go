@@ -105,6 +105,32 @@ func (eng *Engine) ReserveIdleThreads(p *auth.Principal, ids []string) (release 
 	}, nil
 }
 
+// ReserveAccountDecommission blocks stored-chat turns across p's account while
+// its Bunker is decommissioned, refusing when any stored chat has a turn
+// running or queued.
+func (eng *Engine) ReserveAccountDecommission(p *auth.Principal) (release func(), err error) {
+	scope := p.Scope()
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	if eng.Live.decommissioning[scope] {
+		return nil, api.Err(409, "RUN_IN_FLIGHT", "Wait for the reply to finish and try again").WithAction(api.ActionRetry)
+	}
+	for _, s := range eng.Live.threads {
+		if s.owner == scope && !s.local && (s.Active != nil || len(s.Queue) > 0) {
+			return nil, api.Err(409, "RUN_IN_FLIGHT", "Wait for the reply to finish and try again").WithAction(api.ActionRetry)
+		}
+	}
+	if eng.Live.decommissioning == nil {
+		eng.Live.decommissioning = map[string]bool{}
+	}
+	eng.Live.decommissioning[scope] = true
+	return func() {
+		eng.Live.mu.Lock()
+		defer eng.Live.mu.Unlock()
+		delete(eng.Live.decommissioning, scope)
+	}, nil
+}
+
 func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest, before func() error) error {
 	release, err := eng.ReserveIdleThreads(p, []string{in.ID})
 	if err != nil {

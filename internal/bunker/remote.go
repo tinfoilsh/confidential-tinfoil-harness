@@ -121,17 +121,19 @@ func controlplaneError(err error) error {
 // A refusal to give one (a run whose access was not renewed) is returned as
 // it is.
 func chatToken(ctx context.Context, caller Caller) (string, error) {
-	if caller.ChatToken == nil {
-		return "", unavailable(errors.New("bunker: the caller holds no chat token"))
+	if caller.ChatToken != nil {
+		token, err := caller.ChatToken(ctx)
+		if err != nil {
+			return "", err
+		}
+		if token != "" {
+			return string(token), nil
+		}
 	}
-	token, err := caller.ChatToken(ctx)
-	if err != nil {
-		return "", err
+	if caller.Account.JWT != "" {
+		return "", nil
 	}
-	if token == "" {
-		return "", unavailable(errors.New("bunker: the caller holds no chat token"))
-	}
-	return string(token), nil
+	return "", unavailable(errors.New("bunker: the caller holds no chat token"))
 }
 
 // knownStatus is the status the control plane reported, a Bunker that is
@@ -204,6 +206,17 @@ func (r *Remote) StoredKeys(ctx context.Context, caller Caller) ([]byte, bool, e
 		return nil, false, controlplaneError(err)
 	}
 	return b.SealedKeys, true, nil
+}
+
+func (r *Remote) Decommission(ctx context.Context, caller Caller) error {
+	token, err := chatToken(ctx, caller)
+	if err != nil {
+		return err
+	}
+	if err := r.cfg.Controlplane.DecommissionChatBunker(ctx, caller.Account, token); err != nil {
+		return controlplaneError(err)
+	}
+	return nil
 }
 
 // Connect returns a session on the caller's Bunker over a new connection:

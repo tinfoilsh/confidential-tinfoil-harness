@@ -99,6 +99,9 @@ type Client interface {
 	// StoredKeys reads the sealed record without starting the Bunker. Only
 	// a missing Bunker permits generation of a new pair.
 	StoredKeys(ctx context.Context, caller Caller) (sealed []byte, exists bool, err error)
+	// Decommission marks the account's Bunker and its workspace volume for
+	// deletion without starting compute.
+	Decommission(ctx context.Context, caller Caller) error
 }
 
 // Session is a connection to a ready Bunker. Chat ids are checked with
