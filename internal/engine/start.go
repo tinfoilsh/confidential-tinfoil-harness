@@ -176,6 +176,10 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.noteArtifacts(ctx, &working)
 	}
 	request.bunker = reached
+	if reached != nil {
+		request.System += "\n\n" + bunkerInstructions
+		request.remind()
+	}
 	if turn.Kind == "compact" {
 		if !compactable(request.messages, turn.CompactLatest) {
 			return nil, errNothingToCompactNow()
