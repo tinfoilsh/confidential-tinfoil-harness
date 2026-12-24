@@ -229,6 +229,9 @@ func TestForkStagesOnlyTheUploadsAndExportsThroughTheSelectedReply(t *testing.T)
 		t.Fatalf("fork with Bunker offline: HTTP %d", w.Code)
 	}
 	cloned := storedChat(t, rows, key, fork)
+	if cloned.RecordVersion != domain.ForkRecordVersion || source.RecordVersion != domain.RecordVersion {
+		t.Fatalf("record versions: fork %d, source %d", cloned.RecordVersion, source.RecordVersion)
+	}
 	copied := cloned.Messages[len(cloned.Messages)-1]
 	export := copied.Attachments[0]
 	step := copied.Timeline[0]
