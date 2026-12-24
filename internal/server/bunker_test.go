@@ -145,6 +145,35 @@ func TestManagedBunkerConcurrentFirstCallsShareOneWorkspace(t *testing.T) {
 	}
 }
 
+type createDuringCleanup struct {
+	*bunkerstub.Stub
+	create func()
+}
+
+func (b createDuringCleanup) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
+	b.create()
+	return b.Stub.StoredKeys(ctx, caller)
+}
+
+func TestBulkCleanupWithExecutionDisabledKeepsNewChats(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	stub := bunkerstub.New()
+	seedBunker(t, h, key, stub)
+	first := bunkerChats(t, rows, stub, 1)[0]
+	second := chatIDs(2)[1]
+	h.bunkerCleanup = createDuringCleanup{stub, func() {
+		storedThread(rows, "alice", second)
+		if err := stub.Put(aliceAccount, second, "saved.txt", []byte("new chat"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key)}, "alice")
+	ids := storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")
+	if w.Code != http.StatusOK || len(ids) != 1 || ids[0] != second || stub.Files(aliceAccount, first) != nil || string(stub.Files(aliceAccount, second)["saved.txt"]) != "new chat" {
+		t.Fatalf("bulk delete: HTTP %d, chats %v, directories %v", w.Code, ids, stub.Chats(aliceAccount))
+	}
+}
+
 func TestManagedBunkerKeysFollowTheAccountAcrossRuns(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
 	in := bunkerTurn(key)
@@ -194,8 +223,8 @@ func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
 	}
 	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
 	for route, body := range map[string]api.Object{
-		"/v1/threads/delete":     {"id": id, "key": keyBase64(key), "bunker": true},
-		"/v1/threads/delete-all": {"key": keyBase64(key), "bunker": true},
+		"/v1/threads/delete":     {"id": id, "key": keyBase64(key)},
+		"/v1/threads/delete-all": {"key": keyBase64(key)},
 	} {
 		w := postRoute(h, route, body, "alice")
 		if w.Code != http.StatusConflict || refusalOf(w).Code != "RUN_IN_FLIGHT" || len(storedIDs(rows, p, "chat")) != 1 {
@@ -397,7 +426,7 @@ func TestBootBunkerReadsItsConfiguration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, _, _ := testChatHarness(t, nil)
 			err := h.bootBunker(func(name string) string { return tc.env[name] })
-			if (err == nil) != tc.ok || (h.bunker != nil) != tc.on || (h.engine.Bunker != nil) != tc.on {
+			if (err == nil) != tc.ok || (h.bunker != nil) != tc.on || (h.engine.Bunker != nil) != tc.on || (h.bunkerCleanup != nil) != tc.ok {
 				t.Fatalf("boot: %v, offering Bunkers %v, its engine %v", err, h.bunker != nil, h.engine.Bunker != nil)
 			}
 		})

@@ -49,6 +49,7 @@ import (
 type memoryRows struct {
 	mu       sync.Mutex
 	rows     map[string]domain.StoredRow
+	reserved map[string]bool
 	conflict func(*domain.StoredRow)
 	refuse   func(*domain.StoredRow) error
 	// sealed is the key each row was stored with; a row a test seeds is
@@ -156,6 +157,20 @@ func (s *memoryRows) Pull(ctx context.Context, p *auth.Principal, key auth.Conte
 	return rows, failed, nil
 }
 
+func (s *memoryRows) ReserveTransfer(_ context.Context, p *auth.Principal, id, revision string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := rowMapKey(p, "chat", id)
+	if s.rows[name].ETag != revision {
+		return api.Err(409, "REVISION_CONFLICT", "changed")
+	}
+	if s.reserved == nil {
+		s.reserved = make(map[string]bool)
+	}
+	s.reserved[name] = true
+	return nil
+}
+
 func (s *memoryRows) RemoveRevision(_ context.Context, p *auth.Principal, _ auth.ContentKey, id, revision string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -163,6 +178,7 @@ func (s *memoryRows) RemoveRevision(_ context.Context, p *auth.Principal, _ auth
 	if s.rows[name].ETag != revision {
 		return api.Err(409, "REVISION_CONFLICT", "changed")
 	}
+	delete(s.reserved, name)
 	delete(s.rows, name)
 	delete(s.sealed, name)
 	return nil
@@ -253,7 +269,7 @@ func (s *memoryRows) Push(ctx context.Context, p *auth.Principal, key auth.Conte
 		current.ETag = strconv.Itoa(n + 1)
 		s.rows[name] = current
 	}
-	if current.ETag != row.ETag {
+	if current.ETag != row.ETag || s.reserved[name] {
 		return "", api.Err(409, "REVISION_CONFLICT", "changed")
 	}
 	n, _ := strconv.Atoi(current.ETag)
@@ -268,6 +284,7 @@ func (s *memoryRows) Remove(_ context.Context, p *auth.Principal, _ auth.Content
 	defer s.mu.Unlock()
 	s.calls++
 	name := rowMapKey(p, scope, id)
+	delete(s.reserved, name)
 	delete(s.rows, name)
 	delete(s.sealed, name)
 	return nil
