@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,6 +251,62 @@ func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
 	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
 	if w.Code != http.StatusOK || !refused.Load() || len(storedIDs(rows, p, "chat")) != 0 {
 		t.Fatal("a new turn could start during Bunker cleanup or the deletion did not finish")
+	}
+}
+
+func TestUnsubscribedBulkDeleteDecommissionsTheBunkerWithoutStartingCompute(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	useControlplaneBunker(t, h)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	ids := chatIDs(2)
+	for _, id := range ids {
+		storedThread(rows, "alice", id)
+	}
+	project := "proj"
+	projRow := rows.rows[rowMapKey(p, "chat", ids[0])]
+	projRow.Project, projRow.ProjectSet = &project, true
+	rows.rows[rowMapKey(p, "chat", ids[0])] = projRow
+	// Seed a stopped Bunker under the account's content key through Ensure.
+	caller := bunker.Caller{Account: store.CallerOf(p)}
+	_, _ = h.store.ConnectBunker(t.Context(), p, key, h.bunker, caller, true)
+	b := chatBunkerOf(rows.cp, "alice")
+	if b == nil {
+		t.Fatal("expected a seeded Bunker row")
+	}
+	rows.cp.ChatBunkers.Mu.Lock()
+	rows.cp.ChatBunkers.Bunkers["alice"].Status = "stopped"
+	startsBefore := rows.cp.ChatBunkers.Bunkers["alice"].Starts
+	rows.cp.ChatBunkers.Subscribed = func(string, string) bool { return false }
+	rows.cp.ChatBunkers.Mu.Unlock()
+
+	postSessionOnly := func(path string, body api.Object) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(api.Raw(body)))
+		r.Header.Set("Authorization", "Bearer clerk-alice")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := postSessionOnly("/v1/threads/delete", api.Object{"id": ids[0], "key": keyBase64(key)}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("single delete while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	wrongKey := randomKey()
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(wrongKey)}); w.Code != http.StatusConflict || refusalOf(w).Code != "KEY_MISMATCH" {
+		t.Fatalf("bulk delete with wrong content key: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key), "projectId": project}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("project-scoped bulk delete while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if got := chatBunkerOf(rows.cp, "alice"); got == nil || got.TornDown || got.Starts != startsBefore {
+		t.Fatalf("Bunker changed before full delete-all: %+v", got)
+	}
+
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key)}); w.Code != http.StatusOK || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatalf("full delete-all while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if got := chatBunkerOf(rows.cp, "alice"); got == nil || !got.TornDown || got.SealedKeys != nil || got.Starts != startsBefore {
+		t.Fatalf("expected decommissioned Bunker without new starts, got %+v", got)
 	}
 }
 

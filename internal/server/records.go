@@ -324,7 +324,7 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 	// The chat's directory goes first, so no chat is gone while its files
 	// stay; a refusal leaves the chat as it was.
 	removeFiles := func() error {
-		session, err := h.bunkerToDelete(ctx, p, key)
+		session, err := h.bunkerToDelete(ctx, p, key, false)
 		if err != nil || session == nil {
 			return err
 		}
@@ -544,7 +544,7 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	}
 	// The chats' directories go first, on one connection: every chat's
 	// when every chat goes, or else those of the chats that go.
-	session, err := h.bunkerToDelete(ctx, p, key)
+	session, err := h.bunkerToDelete(ctx, p, key, in.ProjectID == nil && len(pins) == 0)
 	if err != nil {
 		return nil, err
 	}

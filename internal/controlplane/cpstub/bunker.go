@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +60,9 @@ type ChatBunkers struct {
 	// in org; nil accepts any token that is not empty. A refused call is
 	// answered 401, as the control plane answers a token it cannot verify.
 	Token func(user, org, token string) bool
+	// Subscribed decides whether user in org holds an active chat subscription;
+	// nil grants access.
+	Subscribed func(user, org string) bool
 	// Attest answers an attestation fetch for the Bunker and the nonce, as
 	// the Bunker would through the control plane's relay; nil answers 502.
 	Attest func(b ChatBunker, nonce string) (status int, body []byte)
@@ -80,28 +84,32 @@ var chatBunkerNonce = regexp.MustCompile(`^[0-9a-f]{64}$`)
 const maxSealedKeys = 16 << 10
 
 func (s *Store) registerChatBunkerRoutes() {
-	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/ensure", s.chatBunker(true, s.handleEnsureChatBunker))
-	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/status", s.chatBunker(false, s.handleChatBunkerStatus))
-	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/renew", s.chatBunker(true, s.handleRenewChatBunker))
-	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/attestation", s.chatBunker(true, s.handleChatBunkerAttestation))
+	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/ensure", s.chatBunker(true, true, s.handleEnsureChatBunker))
+	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/status", s.chatBunker(false, false, s.handleChatBunkerStatus))
+	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/renew", s.chatBunker(true, true, s.handleRenewChatBunker))
+	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/attestation", s.chatBunker(true, true, s.handleChatBunkerAttestation))
+	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/decommission", s.chatBunker(true, false, s.handleDecommissionChatBunker))
 }
 
 // chatBunker refuses a call with a held chat token Token refuses, or
 // without one when the route needs one, as every route but status does,
 // and answers Fail when set, before serving it.
-func (s *Store) chatBunker(needsToken bool, serve func(w http.ResponseWriter, r *http.Request, cb *ChatBunkers)) http.HandlerFunc {
+func (s *Store) chatBunker(needsToken, needsSubscription bool, serve func(w http.ResponseWriter, r *http.Request, cb *ChatBunkers)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cb := s.ChatBunkers
 		token := r.Header.Get(controlplane.HeaderChatToken)
+		bearer := strings.TrimPrefix(r.Header.Get(controlplane.HeaderAuth), "Bearer ")
 		user, org := r.Header.Get(controlplane.HeaderClerkUserID), r.Header.Get(controlplane.HeaderClerkOrgID)
 		cb.Mu.Lock()
-		check, fail := cb.Token, cb.Fail
+		check, subscribed, fail := cb.Token, cb.Subscribed, cb.Fail
 		cb.Mu.Unlock()
 		switch {
-		case user == "" || token == "" && needsToken || token != "" && check != nil && !check(user, org, token):
+		case user == "" || needsToken && token == "" && bearer == "" || token != "" && check != nil && !check(user, org, token):
 			chatBunkerError(w, http.StatusUnauthorized, "", "the held chat token is required")
 		case fail != 0:
 			chatBunkerError(w, fail, "", "the chat Bunker call failed")
+		case needsSubscription && subscribed != nil && !subscribed(user, org):
+			chatBunkerError(w, http.StatusPaymentRequired, "", "an active Tinfoil Chat subscription is required")
 		default:
 			serve(w, r, cb)
 		}
@@ -199,6 +207,16 @@ func (s *Store) handleRenewChatBunker(w http.ResponseWriter, r *http.Request, cb
 	}
 	cb.renew(b)
 	writeJSON(w, http.StatusOK, map[string]any{"lease_expires_at": b.LeaseExpiresAt})
+}
+
+func (s *Store) handleDecommissionChatBunker(w http.ResponseWriter, r *http.Request, cb *ChatBunkers) {
+	cb.Mu.Lock()
+	defer cb.Mu.Unlock()
+	if b := cb.Bunkers[s.owner(r)]; b != nil {
+		b.TornDown = true
+		b.SealedKeys = nil
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Store) handleChatBunkerAttestation(w http.ResponseWriter, r *http.Request, cb *ChatBunkers) {

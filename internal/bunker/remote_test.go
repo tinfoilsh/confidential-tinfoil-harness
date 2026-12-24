@@ -924,6 +924,27 @@ func TestExistsNeedsNoChatToken(t *testing.T) {
 	if _, err := r.remote.Connect(context.Background(), tokenless, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" {
 		t.Fatalf("connect without a chat token: %v", err)
 	}
+
+	sessionOnly := tokenless
+	sessionOnly.Account.JWT = "clerk-alice"
+	s, err := r.remote.Connect(context.Background(), sessionOnly, r.keys, testSealed)
+	if err != nil {
+		t.Fatalf("connect with a forwarded user session: %v", err)
+	}
+	s.Close()
+
+	r.cp.ChatBunkers.Mu.Lock()
+	r.cp.ChatBunkers.Subscribed = func(string, string) bool { return false }
+	r.cp.ChatBunkers.Mu.Unlock()
+	if _, err := r.remote.Connect(context.Background(), sessionOnly, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("connect without an active subscription: %v", err)
+	}
+	if err := r.remote.Decommission(context.Background(), sessionOnly); err != nil {
+		t.Fatalf("decommission without an active subscription: %v", err)
+	}
+	if exists, err := r.remote.Exists(context.Background(), tokenless); err != nil || exists {
+		t.Fatalf("decommissioned Bunker still exists: %v, %v", exists, err)
+	}
 }
 
 // Ensure starts the Bunker without waiting, keeping the sealed keys of the
