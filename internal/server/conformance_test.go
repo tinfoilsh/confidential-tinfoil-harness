@@ -251,6 +251,9 @@ func projectedMessage(m domain.MessageView) api.Object {
 		timeline = append(timeline, step)
 	}
 	out["timeline"] = timeline
+	if m.Role == "assistant" && len(m.Attachments) != 0 {
+		out["attachments"] = m.Attachments
+	}
 	if m.Research != nil {
 		out["research"] = m.Research
 	}

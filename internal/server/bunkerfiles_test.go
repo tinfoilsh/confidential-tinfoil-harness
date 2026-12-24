@@ -500,6 +500,23 @@ func TestABunkerFilesRunShowsTheChatTheHarnessKeeps(t *testing.T) {
 	conformance(t, "bunker-files", "A stored turn with bunker: true. Its reply runs a command with remote_bash on a file the user attached, which the harness copied into the chat's directory in the Bunker, and gives the user the result with bunker_export, which attaches it to the reply.", frames, &kept)
 }
 
+func TestAnUnavailableBunkerDoesNotAttachAFile(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	chat, _ := bunkerChatWith(t, h, rows, key)
+	stub.Set(bunkerstub.Unavailable)
+	model.next(exportCall(0, "out", "totals.csv"))
+	w := postRoute(h, "/v1/threads/turn", bunkerTurnOf(key, chat), "alice")
+	if result := sentTo(t, eventsIn(t, w), "out"); result.Code != "BUNKER_UNAVAILABLE" || result.AttachmentID != "" {
+		t.Fatalf("failed export: %+v", result)
+	}
+	kept := storedChat(t, rows, key, chat)
+	frames := framesOf(t, w.Body.Bytes())
+	for i := range frames {
+		frames[i].Event = contextFilled.ReplaceAll(frames[i].Event, []byte(`"contextUsage":{"usedTokens":250,"limitTokens":6553,"percentage":3.8150465435678317}`))
+	}
+	conformance(t, "bunker-unavailable", "An export fails because the Bunker is unavailable. Keep the failed step without adding a reply attachment.", frames, &kept)
+}
+
 // Each Bunker call's result tells the client which accepted configuration
 // the Bunker attested and when the run verified it, beside an export's
 // attachment, and the chat keeps it with the call; the model never reads
