@@ -380,7 +380,8 @@ func TestBunkerShareContainsOnlySummariesAndDeliveredFiles(t *testing.T) {
 	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
 		return bunker.Result{Stdout: []byte(output)}, stub.Put(c.Account, c.ChatID, "private/totals.csv", []byte("total\n19\n"), nil)
 	}
-	model.next(remoteBashCall(0, "sum", script, "Calculating totals"), exportCall(0, "out", "private/totals.csv"))
+	args := string(api.Raw(api.Object{"script": script, "summary": "Calculating totals"})) + "Trailing prose."
+	model.next(toolCallChunk(0, "sum", domain.RemoteBashTool, args), exportCall(0, "out", "private/totals.csv"))
 	finishedRun(t, h, "/v1/threads/turn", in)
 	fakeShares(t, h)
 	link := postRoute(h, "/v1/threads/share", api.Object{"key": keyBase64(key), "threadId": id}, "alice")

@@ -56,7 +56,7 @@ func sharedTimeline(timeline []domain.Block) []domain.Block {
 		var args struct {
 			Summary string `json:"summary"`
 		}
-		if json.Unmarshal([]byte(b.Arguments), &args) != nil {
+		if json.Unmarshal([]byte(domain.HistoryArgs(b.Arguments)), &args) != nil {
 			args.Summary = ""
 		}
 		blocks[i] = domain.Block{ID: b.ID, Type: b.Type, ToolCallID: b.ToolCallID, Name: b.Name, Complete: b.Complete, Arguments: string(api.Raw(args))}
