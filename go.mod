@@ -17,7 +17,7 @@ require (
 	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.23.2
 	github.com/tiktoken-go/tokenizer v0.5.1
-	github.com/tinfoilsh/bunker-verifier v0.0.0-20261224183435-50717c231401
+	github.com/tinfoilsh/bunker-verifier v0.0.1
 	github.com/tinfoilsh/tinfoil-config v0.3.2
 	github.com/tinfoilsh/tinfoil-go v0.18.3
 	github.com/tinfoilsh/usage-reporting-go v0.1.4
