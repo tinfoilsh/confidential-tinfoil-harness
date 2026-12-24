@@ -19,7 +19,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -186,7 +185,7 @@ func (g *fakeGitHub) publish(repo, tag string, template []byte, image string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.templates[repo+"@"+tag+"/tinfoil-config.yml"] = template
-	g.attested[provenanceKey(repo, "tinfoil-release-publish.yml", "refs/tags/"+regexp.QuoteMeta(tag), sha256.Sum256(template))] = true
+	g.attested[provenanceKey(repo, "tinfoil-release-publish.yml", "refs/tags/"+tag, sha256.Sum256(template))] = true
 	digest, _ := hex.DecodeString(image)
 	g.attested[provenanceKey(repo, "tinfoil-release.yml", "refs/heads/main", [32]byte(digest))] = true
 }
