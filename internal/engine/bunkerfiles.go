@@ -33,7 +33,7 @@ import (
 // out with bunker_export, which stores it as an attachment of the reply.
 
 const (
-	bunkerExportTool = "bunker_export"
+	bunkerExportTool = domain.BunkerExportTool
 	// MaxBunkerExport bounds a file bunker_export stores: the most a
 	// document upload may be.
 	MaxBunkerExport = attach.MaxUploadBytes

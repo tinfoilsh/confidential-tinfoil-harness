@@ -21,7 +21,7 @@ import (
 // ran, and the chat keeps the script and the result, as later turns read
 // them again.
 
-const remoteBashTool = "remote_bash"
+const remoteBashTool = domain.RemoteBashTool
 
 var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": remoteBashTool,
