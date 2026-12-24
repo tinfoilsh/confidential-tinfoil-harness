@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/tinfoilsh/bunker-verifier"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"golang.org/x/crypto/ssh"
@@ -345,18 +346,11 @@ func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *con
 // The CLI's ValidateSandboxNetwork is left out: it reads the row's network
 // policy, which the control plane reports and no attestation covers.
 func binding(env map[string]string, b *controlplane.ChatBunker, owner string) error {
-	instance := env[envInstance]
-	switch {
-	case !instancePattern.MatchString(instance):
-		return errors.New("bunker release lacks a measured instance ID")
-	case instance != b.InstanceID:
-		return fmt.Errorf("bunker: the Bunker measures instance %s, not the reported %s", instance, b.InstanceID)
-	case env[envNoMonitor] != "1":
-		return errors.New("bunker: the Bunker does not take SSH directly (NO_MONITOR)")
-	case env[envOwnerKey] != owner:
-		return errors.New("bunker: the Bunker measures another owner key")
-	}
-	return nil
+	// The env a chat Bunker's launch measures per instance: the owner key and
+	// instance the control plane binds into the release's template, and the
+	// direct-SSH switch every chat Bunker sets.
+	expected := bunkerverifier.Binding{Owner: owner, Instance: b.InstanceID, Direct: true}
+	return expected.Check(env)
 }
 
 // open signs in to the Bunker at addr, unlocking its workspace if it is

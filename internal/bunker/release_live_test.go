@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
+	configendorsement "github.com/tinfoilsh/tinfoil-go/endorsement/config"
 )
 
 // Checks a real sandbox release against GitHub, as Connect does:
@@ -20,7 +21,7 @@ func TestLiveRelease(t *testing.T) {
 	gh := NewGitHub()
 	c := newReleases(gh, gh)
 
-	template, err := c.template(ctx, sandboxRepo, "v0.1.61")
+	template, err := gh.FetchReleaseAsset(ctx, sandboxRepo, testTag, "tinfoil-config.yml", configendorsement.MaxConfigSize)
 	if err != nil {
 		t.Fatalf("template with provenance: %v", err)
 	}
@@ -34,7 +35,7 @@ func TestLiveRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row := &controlplane.ChatBunker{Repo: sandboxRepo, Tag: "v0.1.61", Config: string(config)}
+	row := &controlplane.ChatBunker{Repo: sandboxRepo, Tag: testTag, Config: string(config)}
 	if err := c.verifyRelease(ctx, row); err != nil {
 		t.Fatalf("verifyRelease: %v", err)
 	}

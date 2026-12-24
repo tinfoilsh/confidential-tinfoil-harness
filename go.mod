@@ -9,7 +9,6 @@ require (
 	github.com/disintegration/imaging v1.6.2
 	github.com/gen2brain/h265 v0.3.1
 	github.com/golang-jwt/jwt/v5 v5.3.1
-	github.com/golang/snappy v0.0.4
 	github.com/google/jsonschema-go v0.4.2
 	github.com/google/uuid v1.6.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
@@ -17,9 +16,8 @@ require (
 	github.com/openai/openai-go/v3 v3.80.0
 	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.23.2
-	github.com/sigstore/protobuf-specs v0.5.1
-	github.com/sigstore/sigstore-go v1.2.2
 	github.com/tiktoken-go/tokenizer v0.5.1
+	github.com/tinfoilsh/bunker-verifier v0.0.0-20261224170616-cdcad4a4a53f
 	github.com/tinfoilsh/tinfoil-config v0.3.2
 	github.com/tinfoilsh/tinfoil-go v0.18.3
 	github.com/tinfoilsh/usage-reporting-go v0.1.4
@@ -72,6 +70,7 @@ require (
 	github.com/go-openapi/swag/yamlutils v0.27.0 // indirect
 	github.com/go-openapi/validate v0.26.0 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
+	github.com/golang/snappy v0.0.4 // indirect
 	github.com/google/certificate-transparency-go v1.3.3 // indirect
 	github.com/google/go-containerregistry v0.21.7 // indirect
 	github.com/google/go-tdx-guest v0.3.1 // indirect
@@ -91,9 +90,11 @@ require (
 	github.com/segmentio/asm v1.1.3 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/shibumi/go-pathspec v1.3.0 // indirect
+	github.com/sigstore/protobuf-specs v0.5.1 // indirect
 	github.com/sigstore/rekor v1.5.3 // indirect
 	github.com/sigstore/rekor-tiles/v2 v2.3.0 // indirect
 	github.com/sigstore/sigstore v1.10.8 // indirect
+	github.com/sigstore/sigstore-go v1.2.2 // indirect
 	github.com/sigstore/timestamp-authority/v2 v2.1.3 // indirect
 	github.com/sirupsen/logrus v1.9.4 // indirect
 	github.com/theupdateframework/go-tuf/v2 v2.4.2 // indirect

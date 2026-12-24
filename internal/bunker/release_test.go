@@ -12,11 +12,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tinfoilsh/bunker-verifier"
 	tinfoilconfig "github.com/tinfoilsh/tinfoil-config"
 	"github.com/tinfoilsh/tinfoil-config/yamlconfig"
 )
 
 const (
+	cvmGPUBuild            = "+gpu"
 	registryConfigDigest   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	earlierConfigVersion   = "0.15.5-rc.0"
 	releaseOwnerParameter  = `SANDBOX_OWNER_PUBLIC_KEY: ""`
@@ -237,4 +239,16 @@ func TestJSONReleaseConfigIsComparedByValue(t *testing.T) {
 		earlier := changedRelease(t, template, releaseChange{jsonConfigVersion, earlierConfigVersion})
 		expect(t, renderedRelease([]byte(earlier), stored), "translating the release template")
 	})
+}
+
+func renderedRelease(template []byte, config string) error {
+	return bunkerverifier.CheckTemplate(template, bunkerverifier.Deployment{Repo: sandboxRepo, Config: config}, false)
+}
+
+func measuredEnvironment(config string) (map[string]string, error) {
+	return bunkerverifier.MeasuredEnvironment(config)
+}
+
+func storageHash(data []byte) string {
+	return bunkerverifier.ConfigDigest(data)
 }
