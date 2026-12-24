@@ -820,6 +820,7 @@ paths:
     post:
       operationId: shareOpen
       summary: Open a shared chat
+      description: Shared remote_bash and bunker_export steps carry only the public summary in their JSON arguments. They have no result or metadata. Show the summary without opening a command panel. Exported files remain on the reply.
       tags: [shares]
       security: [{}, {identity: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:

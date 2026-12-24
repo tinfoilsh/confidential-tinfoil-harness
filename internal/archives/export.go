@@ -45,6 +45,25 @@ type Service struct {
 	anonymousExports, imports runningArchives
 }
 
+// Only the user-facing summary of a Bunker call belongs in the sealed share.
+// Rebuild the block so new private fields stay out by default.
+func sharedTimeline(timeline []domain.Block) []domain.Block {
+	blocks := domain.CheckedWidgets(timeline)
+	for i, b := range blocks {
+		if b.Name != domain.RemoteBashTool && b.Name != domain.BunkerExportTool {
+			continue
+		}
+		var args struct {
+			Summary string `json:"summary"`
+		}
+		if json.Unmarshal([]byte(b.Arguments), &args) != nil {
+			args.Summary = ""
+		}
+		blocks[i] = domain.Block{ID: b.ID, Type: b.Type, ToolCallID: b.ToolCallID, Name: b.Name, Complete: b.Complete, Arguments: string(api.Raw(args))}
+	}
+	return blocks
+}
+
 func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *ShareRequest) (any, error) {
 	defer in.ClearKey()
 	id := in.ThreadID
@@ -75,7 +94,7 @@ func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.Co
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		shared := domain.ShareMessage{Role: m.Role, Content: m.Content, Timestamp: domain.Millis(m.CreatedAt), Timeline: domain.CheckedWidgets(m.Timeline), ModelDisplayName: m.ModelDisplayName, IsError: m.IsError, Quote: m.Quote, Annotations: m.Annotations, Answers: m.Answers}
+		shared := domain.ShareMessage{Role: m.Role, Content: m.Content, Timestamp: domain.Millis(m.CreatedAt), Timeline: sharedTimeline(m.Timeline), ModelDisplayName: m.ModelDisplayName, IsError: m.IsError, Quote: m.Quote, Annotations: m.Annotations, Answers: m.Answers}
 		for _, a := range m.Attachments {
 			view := domain.ViewAttachment(&a).Attachment
 			view.EncryptionKey = a.EncryptionKey

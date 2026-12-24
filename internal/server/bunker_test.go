@@ -342,6 +342,44 @@ func TestEnsureUnderAStaleContentKeyCreatesNoBunker(t *testing.T) {
 	}
 }
 
+func TestBunkerShareContainsOnlySummariesAndDeliveredFiles(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	in := bunkerTurn(key)
+	id := api.Str(in["threadId"])
+	const script = "process private/input.csv"
+	const output = "intermediate values"
+	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		return bunker.Result{Stdout: []byte(output)}, stub.Put(c.Account, c.ChatID, "private/totals.csv", []byte("total\n19\n"), nil)
+	}
+	model.next(remoteBashCall(0, "sum", script, "Calculating totals"), exportCall(0, "out", "private/totals.csv"))
+	finishedRun(t, h, "/v1/threads/turn", in)
+	fakeShares(t, h)
+	link := postRoute(h, "/v1/threads/share", api.Object{"key": keyBase64(key), "threadId": id}, "alice")
+	_, fragment, ok := strings.Cut(api.Str(api.Obj(api.Parsed(link.Body.Bytes()))["url"]), "#")
+	if link.Code != http.StatusOK || !ok {
+		t.Fatalf("share: HTTP %d", link.Code)
+	}
+	opened := postRoute(h, "/v1/shares/open", api.Object{"shareId": id, "fragment": fragment}, "")
+	var shared domain.SharedThread
+	if opened.Code != http.StatusOK || json.Unmarshal(opened.Body.Bytes(), &shared) != nil || len(shared.Messages) != 2 {
+		t.Fatalf("opening share: HTTP %d", opened.Code)
+	}
+	reply := shared.Messages[1]
+	if len(reply.Attachments) != 1 || reply.Attachments[0].FileName != "totals.csv" || len(reply.Timeline) != 3 {
+		t.Fatalf("shared reply: %+v", reply)
+	}
+	for i, summary := range []string{"Calculating totals", "Sharing the file"} {
+		block := reply.Timeline[i]
+		if block.Arguments != string(api.Raw(api.Object{"summary": summary})) || len(block.Result) != 0 || len(block.Metadata) != 0 {
+			t.Errorf("shared step %d: %+v", i, block)
+		}
+	}
+	owner := storedChat(t, rows, key, id).Messages[1].Timeline[0]
+	if !strings.Contains(owner.Arguments, script) || !strings.Contains(string(owner.Result), output) || strings.Contains(opened.Body.String(), "private/") || strings.Contains(opened.Body.String(), output) {
+		t.Error("the command and output must remain exclusive to the owner's transcript")
+	}
+}
+
 // The harness boots with Bunkers off unless BUNKER_ENABLED says true, and
 // refuses to boot with a value it cannot read, rather than guess.
 func TestBootBunkerReadsItsConfiguration(t *testing.T) {

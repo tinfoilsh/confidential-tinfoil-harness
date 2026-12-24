@@ -155,6 +155,11 @@ type Block struct {
 	InvalidArguments bool `json:"invalidArguments,omitempty"`
 }
 
+const (
+	RemoteBashTool   = "remote_bash"
+	BunkerExportTool = "bunker_export"
+)
+
 // PromptInjectionDisplay summarizes prompt-injection screening for a web
 // search or page fetch.
 type PromptInjectionDisplay struct {
