@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -187,5 +190,60 @@ func TestBunkerViewImageErrorsAndNonVisionGating(t *testing.T) {
 	last := string(api.Raw(sent[len(sent)-1]["messages"]))
 	if !strings.Contains(last, "Image from Tinfoil Bunker (ok.png).") || !strings.Contains(last, "data:image/jpeg;base64,") {
 		t.Fatalf("valid bunker_view_image after errors failed to reach model: %s", last)
+	}
+}
+
+func TestBunkerViewImageReadsMountedProjectImageDirectly(t *testing.T) {
+	model := scripted(contentChunk("ok"))
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if body := api.Obj(api.Parsed(raw)); body["stream"] == false {
+			_ = json.NewEncoder(w).Encode(api.Object{"choices": []api.Object{{"message": api.Object{"content": "A UI mockup."}}}})
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		model.ServeHTTP(w, r)
+	})
+	h.models.Catalog.Get().Models[0]["multimodal"] = true
+	h.models.Offer.Get()[0].Vision = true
+	stub := useBunker(h)
+	p := &auth.Principal{ID: "alice"}
+	projectID := "proj-img"
+	rows.rows[rowMapKey(p, "project", projectID)] = domain.StoredRow{
+		ID: projectID, ETag: "1",
+		Data: api.Raw(api.Object{"name": "Design Review"}),
+	}
+	diagramPNG := pngOf(banded(320, 240))
+	w := uploadRoute(h, "/v1/projects/documents/upload", "mockup.png", diagramPNG, map[string]string{
+		"key":       keyBase64(key),
+		"projectId": projectID,
+	}, "alice")
+	if w.Code != http.StatusOK {
+		t.Fatalf("upload project image: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	// Call bunker_view_image directly on /workspace/project/mockup.png as the VERY FIRST Bunker call (no remote_bash).
+	model.next(
+		viewImageCall(0, "proj_ok", "/workspace/project/mockup.png", "Inspecting project mockup") +
+			viewImageCall(1, "proj_missing", "/workspace/project/unmounted.png", "Missing project file") +
+			viewImageCall(2, "proj_trav", "/workspace/project/../secret.png", "Traversal attempt"),
+	)
+	in := bunkerTurn(key)
+	in["projectId"] = projectID
+	finishedRun(t, h, "/v1/threads/turn", in)
+
+	if len(stub.CallsOf("RunCommand")) != 0 {
+		t.Fatalf("expected direct project image view without RunCommand, got %d calls", len(stub.CallsOf("RunCommand")))
+	}
+	sent := model.sent()
+	turn2 := string(api.Raw(sent[len(sent)-1]["messages"]))
+	if !strings.Contains(turn2, "Image from Tinfoil Bunker (/workspace/project/mockup.png).") || !strings.Contains(turn2, "data:image/jpeg;base64,") {
+		t.Fatalf("mounted project image did not reach vision model: %s", turn2)
+	}
+	if got := readBy(t, model, "proj_missing"); !strings.Contains(got.Error, "There is no file") {
+		t.Fatalf("unmounted project file: got %+v", got)
+	}
+	if got := readBy(t, model, "proj_trav"); !strings.Contains(got.Error, "relative to it") {
+		t.Fatalf("project path traversal: got %+v", got)
 	}
 }

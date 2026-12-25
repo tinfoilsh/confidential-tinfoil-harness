@@ -143,6 +143,8 @@ type Session interface {
 	ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error)
 	// PutProjectFile writes one staged file into projectKey/versionKey/name.
 	PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error
+	// GetProjectFile reads one staged file from projectKey/versionKey/name.
+	GetProjectFile(ctx context.Context, projectKey, versionKey, name string) (io.ReadCloser, error)
 	// PruneProjectVersions removes staged version directories under projectKey
 	// whose names are not in keep, removing the project directory when keep is empty.
 	PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error

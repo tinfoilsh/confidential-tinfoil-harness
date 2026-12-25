@@ -36,13 +36,13 @@ const bunkerVisionInstructions = "When you generate visual output such as charts
 
 var bunkerViewImageDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": bunkerViewImageTool,
-	"description": "Inspect an image file from this chat's working directory in a Tinfoil Bunker so you can see it visually on the next step. " +
+	"description": "Inspect an image file from this chat's working directory or a mounted read-only project file under " + bunker.SandboxProjectDir + " in a Tinfoil Bunker so you can see it visually on the next step. " +
 		"Use this to verify charts, plots, rendered PDF pages, slides, or cropped figures before answering or calling bunker_export. " +
 		"The image is shown to you temporarily for inspection and is not attached to your reply or saved in chat history; call bunker_export to deliver a file to the user. " +
 		fmt.Sprintf("A file may be at most %d MB. ", MaxBunkerViewImage>>20) +
 		"The result is JSON with path, fileName, size in bytes, tiles, and width/height when shown as one image.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
-		"path":    api.Object{"type": "string", "description": "The image file's path, relative to the working directory."},
+		"path":    api.Object{"type": "string", "description": "The image file's path, relative to the working directory, or a mounted read-only project file under " + bunker.SandboxProjectDir + "/."},
 		"summary": api.Object{"type": "string", "description": "What image is being inspected, in a few plain words, such as \"Checking the generated revenue chart\" or \"Inspecting page 12 of the report\". No code."},
 	}, "required": []string{"path", "summary"}},
 }})
@@ -101,14 +101,54 @@ func callBunkerViewImage(ctx context.Context, out *Stream, set *Toolset, call To
 	return answerBunkerCall(out, call, encodeCompact(result), set.bunker.metadata(nil))
 }
 
-func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.RawMessage) {
-	name, ok := exportPath(b.chatID, requested)
+// projectViewPath checks whether requested names a mounted read-only project
+// file under /workspace/project/<name>, returning its plain mount name.
+func projectViewPath(requested string) (string, bool) {
+	trimmed := strings.TrimSpace(requested)
+	rest, ok := strings.CutPrefix(trimmed, bunker.SandboxProjectDir+"/")
 	if !ok {
-		return bunkerToolFailure{Error: unsafeViewImagePath}, nil
+		return "", false
+	}
+	clean, err := bunker.CleanPath(rest)
+	if err != nil || strings.Contains(clean, "/") {
+		return "", false
+	}
+	return clean, true
+}
+
+func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.RawMessage) {
+	projectName, isProject := projectViewPath(requested)
+	var name string
+	if isProject {
+		name = bunker.SandboxProjectDir + "/" + projectName
+	} else {
+		var ok bool
+		name, ok = exportPath(b.chatID, requested)
+		if !ok {
+			return bunkerToolFailure{Error: unsafeViewImagePath}, nil
+		}
 	}
 	var data []byte
 	err := b.use(ctx, func(session bunker.Session) error {
-		file, err := session.GetFile(ctx, b.chatID, name)
+		var (
+			file io.ReadCloser
+			err  error
+		)
+		if isProject {
+			var found *bunker.ReadOnlyMount
+			for i := range b.projectMounts {
+				if b.projectMounts[i].MountName == projectName {
+					found = &b.projectMounts[i]
+					break
+				}
+			}
+			if found == nil {
+				return errors.Join(errKept, fs.ErrNotExist)
+			}
+			file, err = session.GetProjectFile(ctx, found.ProjectKey, found.VersionKey, found.SourceName)
+		} else {
+			file, err = session.GetFile(ctx, b.chatID, name)
+		}
 		if err == nil {
 			data, err = io.ReadAll(io.LimitReader(file, MaxBunkerViewImage+1))
 			file.Close()
