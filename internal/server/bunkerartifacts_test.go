@@ -352,3 +352,104 @@ func TestBunkerPublishArtifactGatingAndErrors(t *testing.T) {
 		t.Fatalf("code artifact did not infer python language and greet.py filename: %s", goodArgs)
 	}
 }
+
+func TestArtifactReplayCompactsSupersededAndLargeStagedSources(t *testing.T) {
+	h, _, key, stub, model := fileHarness(t)
+	keptAtControlplane(h)
+	h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 16
+
+	largeHTML := "<!doctype html><html><body>LARGE_ARTIFACT_BODY_" + strings.Repeat("x", 4000) + "</body></html>"
+	smallSVG := `<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/>SMALL_SVG_BODY</svg>`
+
+	// 1. Bunker chat with one large (>2 KB) artifact and one small (<=2 KB) artifact:
+	// Turn 2 must compact the large staged artifact on replay (pointing to its Bunker path)
+	// while keeping the small artifact inline so follow-ups need not wake the Bunker.
+	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		_ = stub.Put(c.Account, c.ChatID, "big.html", []byte(largeHTML), nil)
+		_ = stub.Put(c.Account, c.ChatID, "tiny.svg", []byte(smallSVG), nil)
+		return bunker.Result{Stdout: []byte("ok\n")}, nil
+	}
+	model.next(
+		remoteBashCall(0, "gen", "make both", "Building artifacts") +
+			publishArtifactCall(1, "pubBig", api.Object{"path": "big.html", "title": "Big Dashboard", "kind": "html", "summary": "Publishing dashboard"}) +
+			publishArtifactCall(2, "pubTiny", api.Object{"path": "tiny.svg", "title": "Tiny Icon", "kind": "svg", "summary": "Publishing icon"}),
+	)
+	in1 := bunkerTurn(key)
+	in1["widgets"] = []any{domain.ArtifactWidget}
+	chatBunker := api.Str(in1["threadId"])
+	events1 := finishedRun(t, h, "/v1/threads/turn", in1)
+	var bigID string
+	for _, e := range events1 {
+		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "pubBig" {
+			bigID = api.Str(api.Obj(api.Parsed(e.Content))["artifactId"])
+		}
+	}
+	if !domain.IsArtifactID(bigID) {
+		t.Fatalf("missing big artifactId: %q", bigID)
+	}
+
+	model.next()
+	in2 := bunkerTurnOf(key, chatBunker)
+	in2["widgets"] = []any{domain.ArtifactWidget}
+	finishedRun(t, h, "/v1/threads/turn", in2)
+
+	replayedBunker := string(api.Raw(model.sent()[len(model.sent())-1]["messages"]))
+	if strings.Contains(replayedBunker, "LARGE_ARTIFACT_BODY_") {
+		t.Fatal("large Bunker-staged artifact source was replayed in full instead of compacted")
+	}
+	if !strings.Contains(replayedBunker, fmt.Sprintf("editable copy in Bunker working directory at artifact-%s-big-dashboard.html", bigID[:8])) {
+		t.Fatalf("compacted Bunker artifact stub missing staged path:\n%s", replayedBunker)
+	}
+	if !strings.Contains(replayedBunker, "SMALL_SVG_BODY") {
+		t.Fatal("small artifact (<= 2 KB) was unexpectedly compacted")
+	}
+	// Stored artifact must remain complete and untouched.
+	gotBig := postRoute(h, "/v1/artifacts/get", api.Object{"key": keyBase64(key), "artifactId": bigID}, "alice")
+	if gotBig.Code != http.StatusOK || !strings.Contains(gotBig.Body.String(), "LARGE_ARTIFACT_BODY_") {
+		t.Fatalf("stored large artifact lost body: HTTP %d", gotBig.Code)
+	}
+
+	// 2. Non-Bunker chat revising an artifact v1 -> v2:
+	// Turn 3 must compact superseded v1 while keeping latest v2 inline.
+	v1Body := "V1_SUPERSEDED_BODY_" + strings.Repeat("a", 400)
+	v2Body := "V2_CURRENT_BODY_" + strings.Repeat("b", 400)
+	model.next(toolCallChunk(0, "d1", domain.ArtifactWidget, string(api.Raw(api.Object{
+		"title":  "Report",
+		"source": api.Object{"type": "markdown", "markdown": v1Body},
+	}))))
+	p1 := sendInput(key)
+	p1["widgets"] = []any{domain.ArtifactWidget}
+	chatPlain := api.Str(p1["threadId"])
+	evP1 := finishedRun(t, h, "/v1/threads/turn", p1)
+	var plainID string
+	for _, e := range evP1 {
+		if e.Type == "TOOL_CALL_RESULT" && e.ToolCallID == "d1" {
+			plainID = api.Str(api.Obj(api.Parsed(e.Content))["artifactId"])
+		}
+	}
+	model.next(toolCallChunk(0, "d2", domain.ArtifactWidget, string(api.Raw(api.Object{
+		"title":      "Report",
+		"artifactId": plainID,
+		"source":     api.Object{"type": "markdown", "markdown": v2Body},
+	}))))
+	p2 := sendInput(key)
+	p2["threadId"], p2["widgets"] = chatPlain, []any{domain.ArtifactWidget}
+	finishedRun(t, h, "/v1/threads/turn", p2)
+
+	model.next()
+	p3 := sendInput(key)
+	p3["threadId"], p3["widgets"] = chatPlain, []any{domain.ArtifactWidget}
+	finishedRun(t, h, "/v1/threads/turn", p3)
+
+	replayedPlain := string(api.Raw(model.sent()[len(model.sent())-1]["messages"]))
+	if strings.Contains(replayedPlain, "V1_SUPERSEDED_BODY_") {
+		t.Fatal("superseded artifact v1 source was replayed in full instead of compacted")
+	}
+	if !strings.Contains(replayedPlain, "superseded by a newer version of artifact "+plainID) {
+		t.Fatalf("superseded artifact v1 missing omitted stub:\n%s", replayedPlain)
+	}
+	if !strings.Contains(replayedPlain, "V2_CURRENT_BODY_") {
+		t.Fatal("latest artifact v2 source on non-Bunker chat was unexpectedly compacted")
+	}
+}

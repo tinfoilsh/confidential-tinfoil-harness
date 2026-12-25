@@ -25,6 +25,10 @@ const (
 	// maxArtifactRead bounds the source the model reads of an artifact, so
 	// that a long document can still be revised whole.
 	maxArtifactRead = 120000
+	// compactArtifactReplayThreshold keeps tiny artifacts (short diagrams or
+	// snippets) inline on Bunker turns so follow-up questions need not wake
+	// the Bunker, while compacting larger Bunker-staged artifacts on replay.
+	compactArtifactReplayThreshold = 2048
 
 	artifactDrawn         = "[rendered for the user as artifact %s]"
 	artifactDrawnInBunker = "[rendered for the user as artifact %s; editable copy in the Bunker working directory as %s]"
@@ -72,13 +76,17 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 		changed = nil
 	}
 	req.drawn = make(map[drawing]string, len(drawn))
+	req.drawnArgs = make(map[drawing]string)
 	ids := make(map[drawing]string, len(drawn))
+	latestDrawing := make(map[string]drawing, len(drawn))
 	for _, a := range drawn {
 		id, err := req.artifacts.Drawn(a.MessageID, a.ToolCallID, a.Arguments)
 		if err != nil {
 			continue
 		}
-		ids[drawing{a.MessageID, a.ToolCallID}] = id
+		d := drawing{a.MessageID, a.ToolCallID}
+		ids[d] = id
+		latestDrawing[id] = d
 	}
 	var bunkerPaths map[drawing]string
 	if req.bunker != nil && slices.ContainsFunc(req.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
@@ -101,17 +109,75 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 			continue
 		}
 		note := fmt.Sprintf(artifactDrawn, id)
-		if latest, ok := changed[id]; ok && latest.ThreadTitle == "" {
-			note = fmt.Sprintf(artifactChangedUntitled, id)
-		} else if ok {
-			note = fmt.Sprintf(artifactChanged, id, latest.ThreadTitle)
+		var omitReason string
+		if latest, ok := changed[id]; ok {
+			if latest.ThreadTitle == "" {
+				note = fmt.Sprintf(artifactChangedUntitled, id)
+			} else {
+				note = fmt.Sprintf(artifactChanged, id, latest.ThreadTitle)
+			}
+			omitReason = fmt.Sprintf("changed in another chat; call %s for artifact %s", readArtifactTool, id)
+		} else if latestDrawing[id] != d {
+			omitReason = fmt.Sprintf("superseded by a newer version of artifact %s", id)
 		} else if staged := bunkerPaths[d]; staged != "" {
 			note = fmt.Sprintf(artifactDrawnInBunker, id, staged)
+			if _, _, _, _, content, ok := extractArtifactSource(a.Arguments); ok && len(content) > compactArtifactReplayThreshold {
+				omitReason = fmt.Sprintf("editable copy in Bunker working directory at %s (%d bytes)", staged, len(content))
+			}
+		}
+		if omitReason != "" {
+			if compact := compactArtifactArgs(a.Arguments, id, omitReason); compact != "" {
+				req.drawnArgs[d] = compact
+			}
 		}
 		req.drawn[d] = note
 	}
 	req.render()
 	req.remind()
+}
+
+// compactArtifactArgs replaces the large body of a replayed
+// render_artifact_preview tool call with a compact metadata stub when it
+// shrinks the serialized arguments. Stored message timelines are untouched.
+func compactArtifactArgs(arguments, artifactID, reason string) string {
+	var parsed struct {
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Footer      string `json:"footer"`
+		Source      struct {
+			Type     string `json:"type"`
+			Language string `json:"language"`
+			Filename string `json:"filename"`
+		} `json:"source"`
+	}
+	if json.Unmarshal([]byte(arguments), &parsed) != nil || parsed.Source.Type == "" || parsed.Source.Type == "url" {
+		return ""
+	}
+	source := api.Object{"type": parsed.Source.Type, "omitted": reason}
+	if parsed.Source.Language != "" {
+		source["language"] = parsed.Source.Language
+	}
+	if parsed.Source.Filename != "" {
+		source["filename"] = parsed.Source.Filename
+	}
+	out := api.Object{"source": source}
+	if parsed.Title != "" {
+		out["title"] = parsed.Title
+	}
+	if parsed.Description != "" {
+		out["description"] = parsed.Description
+	}
+	if parsed.Footer != "" {
+		out["footer"] = parsed.Footer
+	}
+	if artifactID != "" {
+		out["artifactId"] = artifactID
+	}
+	compact := string(api.Raw(out))
+	if len(compact) >= len(arguments) {
+		return ""
+	}
+	return compact
 }
 
 // drawArtifact is what a drawing of an artifact in a reply answers: the

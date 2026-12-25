@@ -78,9 +78,11 @@ type Request struct {
 
 	// artifacts are the caller's artifacts, which a run of a stored chat
 	// draws, finds and reads; nil for any other run. drawn is what the model
-	// reads as the result of each artifact the chat's replies drew.
+	// reads as the result of each artifact the chat's replies drew, and
+	// drawnArgs compacts superseded or Bunker-staged artifact source on replay.
 	artifacts *store.RunArtifacts
 	drawn     map[drawing]string
+	drawnArgs map[drawing]string
 
 	// bunker is the caller's Bunker, which the run's tools reach
 	// (Engine.bunkerFor); nil for a run that reaches none.
@@ -415,7 +417,7 @@ func (req *Request) render() {
 			continue
 		}
 		if i > latest {
-			group := renderMessage(m, i, req.vision, req.policy, req.loc, req.drawn, media)
+			group := renderMessage(m, i, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, media)
 			req.history = append(req.history, group)
 			req.Groups = append(req.Groups, group)
 		} else {
@@ -453,10 +455,10 @@ func withSummary(groups [][]json.RawMessage, summary string) [][]json.RawMessage
 }
 
 func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string) []json.RawMessage {
-	return renderMessage(message, -1, vision, policy, loc, drawn, nil)
+	return renderMessage(message, -1, vision, policy, loc, drawn, nil, nil)
 }
 
-func renderMessage(message *domain.Message, msgIdx int, vision bool, policy string, loc *time.Location, drawn map[drawing]string, media *mediaSelection) []json.RawMessage {
+func renderMessage(message *domain.Message, msgIdx int, vision bool, policy string, loc *time.Location, drawn, drawnArgs map[drawing]string, media *mediaSelection) []json.RawMessage {
 	if message.Role == "user" {
 		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, msgIdx, vision, loc, media)})}
 	}
@@ -479,7 +481,11 @@ func renderMessage(message *domain.Message, msgIdx int, vision bool, policy stri
 				continue
 			}
 			id := block.CallID()
-			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))}})
+			args := domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))
+			if compact, ok := drawnArgs[drawing{message.ID, id}]; ok {
+				args = compact
+			}
+			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": args}})
 			result := "executed"
 			if note, ok := drawn[drawing{message.ID, id}]; ok {
 				result = note
