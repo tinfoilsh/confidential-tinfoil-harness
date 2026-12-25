@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -656,6 +657,48 @@ func TestAWorkspaceTurnReachesTheWorkspacesBunker(t *testing.T) {
 	connects := stub.CallsOf("Connect")
 	if len(connects) != 1 || connects[0].Account != workspace || len(stub.Chats(workspace)) != 1 || stub.Chats("alice") != nil {
 		t.Fatalf("the workspace's turn reached %+v; the workspace's Bunker holds %v, alice's %v", connects, stub.Chats(workspace), stub.Chats("alice"))
+	}
+}
+
+func TestBunkerTurnUsesHigherLimitAndWrapUpNudge(t *testing.T) {
+	// Script MaxBunkerTurns tool calls followed by a final answer so we verify:
+	// 1. Bunker turns run past standard MaxTurns (16) with tools still offered.
+	// 2. BunkerWrapUpInstruction arrives with BunkerWrapUpTurns remaining while tools are still offered.
+	// 3. Past MaxBunkerTurns, tools are withheld and FinalAnswerInstruction arrives.
+	turns := make([]string, 0, engine.MaxBunkerTurns+1)
+	for i := range engine.MaxBunkerTurns {
+		turns = append(turns, remoteBashCall(0, fmt.Sprintf("step_%d", i+1), "echo ok", fmt.Sprintf("Running step %d", i+1)))
+	}
+	turns = append(turns, contentChunk("All done"))
+	model := scripted(turns...)
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 18
+	useBunker(h)
+
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
+
+	sent := model.sent()
+	if len(sent) != engine.MaxBunkerTurns+1 {
+		t.Fatalf("expected %d model turns, got %d", engine.MaxBunkerTurns+1, len(sent))
+	}
+	// Past standard MaxTurns (turn MaxTurns+1, 0-based index MaxTurns), tools must still be offered with no FinalAnswerInstruction.
+	afterStandard := sent[engine.MaxTurns]
+	if !slices.Contains(offered(afterStandard), "remote_bash") || strings.Contains(string(api.Raw(afterStandard["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("Bunker turn was capped at standard MaxTurns (%d); offered %v", engine.MaxTurns, offered(afterStandard))
+	}
+	// At wrap-up threshold (turn MaxBunkerTurns - BunkerWrapUpTurns + 1, 0-based index MaxBunkerTurns - BunkerWrapUpTurns),
+	// BunkerWrapUpInstruction must appear while tools remain offered.
+	wrapIdx := engine.MaxBunkerTurns - engine.BunkerWrapUpTurns
+	if !slices.Contains(offered(sent[wrapIdx]), "remote_bash") || !strings.Contains(string(api.Raw(sent[wrapIdx]["messages"])), engine.BunkerWrapUpInstruction) {
+		t.Fatalf("missing wrap-up nudge with tools at turn %d; offered %v", wrapIdx+1, offered(sent[wrapIdx]))
+	}
+	if strings.Contains(string(api.Raw(sent[wrapIdx-1]["messages"])), engine.BunkerWrapUpInstruction) {
+		t.Fatalf("wrap-up nudge appeared too early at turn %d", wrapIdx)
+	}
+	// On turn MaxBunkerTurns+1 (index MaxBunkerTurns), tools must be omitted and FinalAnswerInstruction injected.
+	last := sent[engine.MaxBunkerTurns]
+	if len(offered(last)) != 0 || !strings.Contains(string(api.Raw(last["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("Bunker turn did not enforce MaxBunkerTurns (%d) final answer cap; offered %v", engine.MaxBunkerTurns, offered(last))
 	}
 }
 

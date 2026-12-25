@@ -24,14 +24,21 @@ import (
 
 const (
 	MaxTurns = 16
+	// MaxBunkerTurns gives Bunker runs headroom for multi-file builds, visual
+	// inspection, and exports while still bounding runaway loops; a soft
+	// wrap-up reminder fires BunkerWrapUpTurns before the limit so deliverables
+	// can still be exported.
+	MaxBunkerTurns    = 100
+	BunkerWrapUpTurns = 4
 	// A tool result is bounded twice: what the model reads back, what the caller sees.
 	MaxToolOutput = 30000
 	maxSSEEvent   = 1 << 22
 	// MaxToolCalls bounds the calls one model turn may open.
 	MaxToolCalls = 128
 
-	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
-	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
+	BunkerWrapUpInstruction = "You have only a few tool iterations remaining in this reply. Finish up now and export or publish any requested deliverables before your final answer."
+	FinalAnswerInstruction  = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
+	ContinueInstruction     = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
 	// SpokenInstruction closes the prompt of a voice session's turn, and
 	// SpokenSourcesInstruction follows it when the turn may search the web,
 	// whose instructions ask for a link to each source.
@@ -98,12 +105,19 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
+	turnLimit := MaxTurns
+	if req.bunker != nil {
+		turnLimit = MaxBunkerTurns
+	}
 	for turn := 1; ; turn++ {
 		// Past the cap the model answers from what it has, with no tools to call.
 		// A browser turn has no cap: it works until its task is done, the user
 		// stops it, or the run's time runs out.
-		capped := req.browser == nil && turn > MaxTurns
+		capped := req.browser == nil && turn > turnLimit
 		tools := defs
+		if req.browser == nil && req.bunker != nil && turn == turnLimit-BunkerWrapUpTurns+1 {
+			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": BunkerWrapUpInstruction}))
+		}
 		if capped {
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
@@ -144,7 +158,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			return nil
 		}
 		if capped {
-			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
+			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
 		}
 		if req.browser != nil || req.bunker != nil {
 			conversation = append(conversation[:history], clearEphemeralImages(conversation[history:])...)
