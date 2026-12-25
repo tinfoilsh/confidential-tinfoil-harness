@@ -306,6 +306,9 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 		if set.vision {
 			defs = append(defs, bunkerViewImageDeclaration)
 		}
+		if set.artifactTools {
+			defs = append(defs, bunkerPublishArtifactDeclaration)
+		}
 	}
 	if len(defs) == 0 {
 		return nil, nil
@@ -338,7 +341,7 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 	var commands, revoices []int
 	for i, call := range calls {
 		switch {
-		case set.usesBunker(call):
+		case set.usesBunker(call), set.bunker != nil && set.artifactTools && call.Name == readArtifactTool:
 			commands = append(commands, i)
 		case call.Name == domain.VoiceTool:
 			revoices = append(revoices, i)
@@ -390,7 +393,7 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		return callApp(ctx, out, set, tool, call)
 	}
 	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
-		return callArtifactTool(ctx, out, set.artifacts, call)
+		return callArtifactTool(ctx, out, set.artifacts, set.bunker, call)
 	}
 	if set.usesBunker(call) {
 		switch call.Name {
@@ -398,6 +401,8 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 			return callRemoteBash(ctx, out, set.bunker, call)
 		case bunkerViewImageTool:
 			return callBunkerViewImage(ctx, out, set, call)
+		case bunkerPublishArtifactTool:
+			return callBunkerPublishArtifact(ctx, out, set, call)
 		default:
 			return callBunkerExport(ctx, out, set.bunker, call)
 		}

@@ -173,13 +173,13 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	if err != nil {
 		return nil, err
 	}
+	request.bunker = reached
 	// The artifacts a stored chat draws live apart from it, under its
 	// caller's key.
 	if !s.keyless && !s.local && turn.Kind != "ask" {
 		request.artifacts = eng.Store.RunArtifacts(p, r.key, s.ID)
 		request.noteArtifacts(ctx, &working)
 	}
-	request.bunker = reached
 	if reached != nil {
 		request.System += "\n\n" + bunkerInstructions
 		if request.vision {
@@ -187,6 +187,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		}
 		if slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
 			request.System += "\n\n" + bunkerArtifactInstruction
+			if request.artifacts != nil {
+				request.System += " " + bunkerArtifactInstructions
+			}
 		}
 		if t.ForkExports != nil {
 			request.instruction += "\n\n" + forkFileNote(reached.files)
