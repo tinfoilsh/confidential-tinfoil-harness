@@ -182,6 +182,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	request.bunker = reached
 	if reached != nil {
 		request.System += "\n\n" + bunkerInstructions
+		if request.vision {
+			request.System += " " + bunkerVisionInstructions
+		}
 		if t.ForkExports != nil {
 			request.instruction += "\n\n" + forkFileNote(reached.files)
 		}

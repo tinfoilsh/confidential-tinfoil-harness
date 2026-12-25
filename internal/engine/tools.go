@@ -61,13 +61,14 @@ const (
 )
 
 type Toolset struct {
-	browser *browserSession
-	vision  bool
-	images  []json.RawMessage
-	failure error
-	Widgets map[string]domain.Widget
-	Local   func(context.Context, ToolCall) (any, error)
-	search  *session // nil unless the run searches the web
+	browser      *browserSession
+	vision       bool
+	images       []json.RawMessage
+	viewedImages int
+	failure      error
+	Widgets      map[string]domain.Widget
+	Local        func(context.Context, ToolCall) (any, error)
+	search       *session // nil unless the run searches the web
 	// apps are the connectors' tools the run offers, by the name the model
 	// calls them by, and appDefs their declarations.
 	apps      map[string]*appTool
@@ -138,7 +139,7 @@ func (t *Toolset) retry(name string) bool {
 // usesBunker reports whether a call is to one of the Bunker tools of a run
 // that offers them.
 func (t *Toolset) usesBunker(call ToolCall) bool {
-	return t.bunker != nil && (call.Name == remoteBashTool || call.Name == bunkerExportTool)
+	return t.bunker != nil && (call.Name == remoteBashTool || call.Name == bunkerExportTool || (t.vision && call.Name == bunkerViewImageTool))
 }
 
 // asks reports whether a call shows the user questions: the questions
