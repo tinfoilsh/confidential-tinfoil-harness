@@ -61,6 +61,7 @@ type liveRuns struct {
 	runs            map[string]*Run
 	requests        map[string]*Run
 	decommissioning map[string]bool
+	projectPins     map[string]int
 	// held is the logs of device chats' runs that ended, by run, kept for
 	// clients that lost their stream; heldOrder is them oldest first, and
 	// heldBytes and heldBy their size in all and by caller, once weighed.

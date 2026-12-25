@@ -50,6 +50,8 @@ type Call struct {
 	Path string
 	// Script is RunCommand's script.
 	Script string
+	// Mounts are RunCommand's read-only project mounts.
+	Mounts []bunker.ReadOnlyMount
 }
 
 // Command is a RunCommand as the stub's Command answers it.
@@ -84,6 +86,7 @@ type fakeBunker struct {
 	renewals   int
 	sealed     []byte
 	chats      map[string]map[string][]byte
+	projects   map[string]map[string]map[string][]byte
 }
 
 var _ bunker.Client = (*Stub)(nil)
@@ -201,6 +204,43 @@ func (s *Stub) Files(account, chatID string) map[string][]byte {
 	return files
 }
 
+// ProjectVersions are a copy of the staged files under projectKey, by
+// versionKey and filename, or nil when nothing is staged.
+func (s *Stub) ProjectVersions(account, projectKey string) map[string]map[string][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.bunkers[account]
+	if b == nil || b.projects[projectKey] == nil {
+		return nil
+	}
+	out := make(map[string]map[string][]byte, len(b.projects[projectKey]))
+	for ver, files := range b.projects[projectKey] {
+		byName := make(map[string][]byte, len(files))
+		for name, data := range files {
+			byName[name] = slices.Clone(data)
+		}
+		out[ver] = byName
+	}
+	return out
+}
+
+// MountedFiles returns a copy of each file referenced by mounts by MountName.
+func (s *Stub) MountedFiles(account string, mounts []bunker.ReadOnlyMount) map[string][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.bunkers[account]
+	if b == nil || len(mounts) == 0 {
+		return nil
+	}
+	out := make(map[string][]byte, len(mounts))
+	for _, m := range mounts {
+		if data, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]; ok {
+			out[m.MountName] = slices.Clone(data)
+		}
+	}
+	return out
+}
+
 // Sealed is the sealed keys the account's Bunker was created with.
 func (s *Stub) Sealed(account string) []byte {
 	s.mu.Lock()
@@ -241,7 +281,8 @@ func (s *Stub) Put(account, chatID, name string, data []byte, keys *bunker.Keys)
 // held.
 func (s *Stub) create(account string, keys *bunker.Keys, sealed []byte) *fakeBunker {
 	b := &fakeBunker{owner: keys.OwnerPublicKey(), workspace: sha256.Sum256(keys.Workspace[:]), status: bunker.StatusStopped, sealed: slices.Clone(sealed),
-		chats: map[string]map[string][]byte{}}
+		chats:    map[string]map[string][]byte{},
+		projects: map[string]map[string]map[string][]byte{}}
 	s.bunkers[account] = b
 	return b
 }
@@ -454,14 +495,39 @@ func (x *session) DeleteAllChats(ctx context.Context) error {
 		return err
 	}
 	clear(b.chats)
+	clear(b.projects)
 	return nil
 }
 
-func (x *session) RunCommand(ctx context.Context, chatID, script string) (bunker.Result, error) {
+func (x *session) RunCommand(ctx context.Context, chatID, script string, mounts ...bunker.ReadOnlyMount) (bunker.Result, error) {
 	x.stub.mu.Lock()
-	b, err := x.open(ctx, Call{Op: "RunCommand", ChatID: chatID, Script: script})
+	b, err := x.open(ctx, Call{Op: "RunCommand", ChatID: chatID, Script: script, Mounts: slices.Clone(mounts)})
 	if err == nil {
 		_, err = chat(b, chatID)
+	}
+	var mounted map[string][]byte
+	if err == nil && len(mounts) > 0 {
+		mounted = make(map[string][]byte, len(mounts))
+		for _, m := range mounts {
+			if _, pathErr := bunker.ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName); pathErr != nil {
+				err = pathErr
+				break
+			}
+			if _, dstErr := bunker.SandboxProjectPath(m.MountName); dstErr != nil {
+				err = dstErr
+				break
+			}
+			if _, dup := mounted[m.MountName]; dup {
+				err = fmt.Errorf("bunkerstub: duplicate mount %q", m.MountName)
+				break
+			}
+			data, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]
+			if !ok {
+				err = fmt.Errorf("bunkerstub: missing project mount %s/%s/%s: %w", m.ProjectKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
+				break
+			}
+			mounted[m.MountName] = slices.Clone(data)
+		}
 	}
 	answer := x.stub.Answer
 	x.stub.mu.Unlock()
@@ -560,6 +626,82 @@ func (x *session) Files(ctx context.Context, chatID string) (map[string]int64, e
 		}
 	}
 	return listed, nil
+}
+
+func (x *session) ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error) {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "ProjectFiles", Path: projectKey})
+	if err != nil {
+		return nil, err
+	}
+	if err := bunker.CheckCacheKey(projectKey); err != nil {
+		return nil, err
+	}
+	out := map[string]map[string]int64{}
+	for ver, files := range b.projects[projectKey] {
+		byName := make(map[string]int64, len(files))
+		for name, data := range files {
+			byName[name] = int64(len(data))
+		}
+		out[ver] = byName
+	}
+	return out, nil
+}
+
+func (x *session) PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error {
+	if _, err := bunker.ProjectInputPath(projectKey, versionKey, name); err != nil {
+		x.stub.mu.Lock()
+		x.stub.record(Call{Op: "PutProjectFile", Account: x.account, Path: name})
+		x.stub.mu.Unlock()
+		return err
+	}
+	clean, _ := bunker.CleanPath(name)
+	data, readErr := io.ReadAll(r)
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "PutProjectFile", Path: projectKey + "/" + versionKey + "/" + clean})
+	if err != nil {
+		return err
+	}
+	if readErr != nil {
+		return readErr
+	}
+	if b.projects[projectKey] == nil {
+		b.projects[projectKey] = map[string]map[string][]byte{}
+	}
+	if b.projects[projectKey][versionKey] == nil {
+		b.projects[projectKey][versionKey] = map[string][]byte{}
+	}
+	b.projects[projectKey][versionKey][clean] = data
+	return nil
+}
+
+func (x *session) PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "PruneProjectVersions", Path: projectKey})
+	if err != nil {
+		return err
+	}
+	if err := bunker.CheckCacheKey(projectKey); err != nil {
+		return err
+	}
+	for ver := range keep {
+		if err := bunker.CheckCacheKey(ver); err != nil {
+			return err
+		}
+	}
+	if len(keep) == 0 {
+		delete(b.projects, projectKey)
+		return nil
+	}
+	for ver := range b.projects[projectKey] {
+		if !keep[ver] {
+			delete(b.projects[projectKey], ver)
+		}
+	}
+	return nil
 }
 
 // The attestation every stub session reports.

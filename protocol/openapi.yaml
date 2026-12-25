@@ -151,7 +151,11 @@ tags:
       prompt of such a turn lists each file under the name it has there. A
       file whose name is taken by an earlier one is named for the first 8
       characters of its attachment id too, and a file the model wrote under
-      a file's name is not replaced. Stored chat deletion always removes the
+      a file's name is not replaced. For chats in a project, the project's
+      documents are staged once per document version and mounted read-only
+      under /workspace/project; small documents up to the combined inline
+      budget remain inline while larger ones are read from disk. Stored chat
+      deletion always removes the
       selected directories first, even when the client omits bunker or the
       harness has disabled new commands. Cleanup never creates a Bunker.
       Deletion refuses with RUN_IN_FLIGHT while a

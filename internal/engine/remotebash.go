@@ -30,7 +30,7 @@ When the user requests a file, create it, verify the result, then call bunker_ex
 var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": remoteBashTool,
 	"description": "Run a bash script in this chat's private working directory in a Tinfoil Bunker, a private computer for this chat, which keeps its working files. " +
-		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. Files a script writes there are kept for later calls in this chat. " +
+		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. When this chat belongs to a project with documents, those files are mounted read-only under " + bunker.SandboxProjectDir + ". Files a script writes in the working directory are kept for later calls in this chat. " +
 		"To give the user a file you made, write it here and call bunker_export. " +
 		"Each call runs in a fresh sandbox: background processes do not outlive the call, and nothing outside the directory is kept. " +
 		"There is no network access and no sudo, so nothing can be installed; check that a program is there with command -v before relying on it. " +
@@ -169,7 +169,7 @@ func (b *runBunker) run(ctx context.Context, script string) (bunker.Result, erro
 		commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
 		defer cancel()
 		var err error
-		result, err = session.RunCommand(commandCtx, b.chatID, script)
+		result, err = session.RunCommand(commandCtx, b.chatID, script, b.projectMounts...)
 		if err != nil && ctx.Err() == nil && errors.Is(context.Cause(commandCtx), errCommandTimeout) {
 			return errCommandTimeout
 		}

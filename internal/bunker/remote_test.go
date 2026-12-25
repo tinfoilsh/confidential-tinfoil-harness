@@ -1012,3 +1012,55 @@ func TestConnectWaitsOutATornDownBunker(t *testing.T) {
 		t.Fatalf("the account's Bunker is %+v", b)
 	}
 }
+
+func TestSSHProjectFileStagingAndPruning(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t, nil)
+	s := r.connect(ctx)
+	defer s.Close()
+	if err := s.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+	projKey := strings.Repeat("a", 32)
+	ver1 := strings.Repeat("1", 32)
+	ver2 := strings.Repeat("2", 32)
+
+	if listed, err := s.ProjectFiles(ctx, projKey); err != nil || len(listed) != 0 {
+		t.Fatalf("initial ProjectFiles: %v, %v", listed, err)
+	}
+	if err := s.PutProjectFile(ctx, projKey, ver1, "budget.csv", strings.NewReader("a,1\n")); err != nil {
+		t.Fatalf("PutProjectFile v1: %v", err)
+	}
+	if err := s.PutProjectFile(ctx, projKey, ver2, "budget.csv", strings.NewReader("a,2\n")); err != nil {
+		t.Fatalf("PutProjectFile v2: %v", err)
+	}
+	listed, err := s.ProjectFiles(ctx, projKey)
+	if err != nil || listed[ver1]["budget.csv"] != 4 || listed[ver2]["budget.csv"] != 4 {
+		t.Fatalf("ProjectFiles after stage: %v, %v", listed, err)
+	}
+	mount := ReadOnlyMount{ProjectKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
+	if _, err := s.RunCommand(ctx, chat1, "true", mount); err != nil {
+		t.Fatalf("RunCommand with mount: %v", err)
+	}
+	r.fake.mu.Lock()
+	lastSandbox := slices.Clone(r.fake.sandboxes[len(r.fake.sandboxes)-1])
+	r.fake.mu.Unlock()
+	src, _ := ProjectInputPath(projKey, ver2, "budget.csv")
+	dst, _ := SandboxProjectPath("budget.csv")
+	if !slices.Contains(lastSandbox, src) || !slices.Contains(lastSandbox, dst) {
+		t.Fatalf("sandbox args missed project mount: %v", lastSandbox)
+	}
+	if err := s.PruneProjectVersions(ctx, projKey, map[string]bool{ver2: true}); err != nil {
+		t.Fatalf("PruneProjectVersions keep v2: %v", err)
+	}
+	listed, err = s.ProjectFiles(ctx, projKey)
+	if err != nil || len(listed) != 1 || listed[ver2]["budget.csv"] != 4 {
+		t.Fatalf("ProjectFiles after prune: %v, %v", listed, err)
+	}
+	if err := s.DeleteAllChats(ctx); err != nil {
+		t.Fatalf("DeleteAllChats: %v", err)
+	}
+	if listed, err := s.ProjectFiles(ctx, projKey); err != nil || len(listed) != 0 {
+		t.Fatalf("ProjectFiles after DeleteAllChats: %v, %v", listed, err)
+	}
+}

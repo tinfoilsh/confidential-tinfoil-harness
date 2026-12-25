@@ -1,6 +1,11 @@
 package bunker
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
 
 // The owner public key every client and the harness derive from the same
 // seed, pinned to the vector every client shares: a different derivation, or
@@ -52,5 +57,57 @@ func TestPathsStayInTheirChatsDirectory(t *testing.T) {
 	}
 	if got, err := FilePath(chat, "a/b.txt"); err != nil || got != "/workspace/chats/"+chat+"/a/b.txt" {
 		t.Errorf("file path %q, %v", got, err)
+	}
+}
+
+func TestProjectInputPathsAndSandboxMounts(t *testing.T) {
+	const chat = "1734400000000_0123abcd-0123-abcd-0123-0123456789ab"
+	projKey := strings.Repeat("a", 32)
+	verKey := strings.Repeat("b", 32)
+
+	for _, bad := range []string{"", "short", strings.Repeat("A", 32), "../" + projKey, projKey + "0"} {
+		if _, err := ProjectInputDir(bad); err == nil {
+			t.Errorf("cache key %q was accepted", bad)
+		}
+	}
+	for _, bad := range []string{"", "sub/file.txt", "../file.txt", "/etc/passwd"} {
+		if _, err := ProjectInputPath(projKey, verKey, bad); err == nil {
+			t.Errorf("source name %q was accepted", bad)
+		}
+		if _, err := SandboxProjectPath(bad); err == nil {
+			t.Errorf("mount name %q was accepted", bad)
+		}
+	}
+
+	mounts := []ReadOnlyMount{
+		{ProjectKey: projKey, VersionKey: verKey, SourceName: "spec.pdf", MountName: "spec.pdf"},
+		{ProjectKey: projKey, VersionKey: verKey, SourceName: "spec.pdf.md", MountName: "spec.pdf.md"},
+	}
+	args, err := SandboxArgs(chat, time.Minute, true, mounts...)
+	if err != nil {
+		t.Fatalf("SandboxArgs with valid mounts: %v", err)
+	}
+	remountIdx := slices.Index(args, "--remount-ro")
+	dirIdx := slices.Index(args, SandboxProjectDir)
+	if dirIdx < 0 || remountIdx < 0 || dirIdx >= remountIdx {
+		t.Fatalf("project dir must be created before --remount-ro: %v", args)
+	}
+	for _, m := range mounts {
+		src, _ := ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName)
+		dst, _ := SandboxProjectPath(m.MountName)
+		found := false
+		for i := 0; i+2 < remountIdx; i++ {
+			if args[i] == "--ro-bind" && args[i+1] == src && args[i+2] == dst {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing read-only mount %s -> %s before --remount-ro in %v", src, dst, args)
+		}
+	}
+
+	if _, err := SandboxArgs(chat, time.Minute, true, mounts[0], mounts[0]); err == nil {
+		t.Fatal("duplicate mount destination was accepted")
 	}
 }
