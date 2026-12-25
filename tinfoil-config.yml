@@ -49,7 +49,7 @@ attested-keys:
 
 containers:
   - name: harness
-    image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:207bbb573470d0c0dd3fb755b9adbc017938933c73613adcf8bfbb3aa210cffd" # v0.2.78
     networks: [upstream, storage, voice, connectors]
     env:
       - TINFOIL_CONTROLPLANE_URL: https://api.tinfoil.sh
