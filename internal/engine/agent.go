@@ -108,6 +108,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
 		}
+		conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
 		// A free reply reads less of what its tools returned rather than
 		// ending, since its turn and searches are already spent.
 		if req.freeChat && !fits(req, conversation, tools) {
@@ -126,6 +127,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			}
 			conversation = append(promptOf(req, searching), exchange...)
 			history = len(conversation) - len(exchange)
+			conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
 			if !fits(req, conversation, tools) {
 				return errExchangeTooLarge()
 			}
