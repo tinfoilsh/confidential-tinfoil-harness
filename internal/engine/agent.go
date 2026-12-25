@@ -130,6 +130,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 				return errExchangeTooLarge()
 			}
 		}
+		conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
 		payload, err := body(req, conversation, tools)
 		if err != nil {
 			return err
