@@ -225,15 +225,16 @@ func TestBunkerStagesPreExistingAndReadArtifactsWithoutWakingPrematurely(t *test
 		t.Fatalf("read_artifact on Bunker turn reported %q (parsed %+v), want bunkerPath %q", lastTool, readRes, expectedName)
 	}
 
-	// Chat 2 next turn calls read_artifact then remote_bash: pending artifact must be written before remote_bash runs.
+	// Chat 2 next turn calls read_artifact and remote_bash in the SAME turn:
+	// serialized execution must stage the pending artifact before remote_bash runs.
 	var seenInChat2 []byte
 	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
 		seenInChat2 = slices.Clone(stub.Files(c.Account, c.ChatID)[expectedName])
 		return bunker.Result{Stdout: []byte("ok\n")}, nil
 	}
 	model.next(
-		toolCallChunk(0, "rd2", "read_artifact", string(api.Raw(api.Object{"artifactId": artifactID}))),
-		remoteBashCall(0, "check2", "cat "+expectedName, "Reading cross-chat artifact"),
+		toolCallChunk(0, "rd2", "read_artifact", string(api.Raw(api.Object{"artifactId": artifactID}))) +
+			remoteBashCall(1, "check2", "cat "+expectedName, "Reading cross-chat artifact"),
 	)
 	in2b := bunkerTurnOf(key, chat2)
 	in2b["widgets"] = []any{domain.ArtifactWidget}
@@ -242,7 +243,19 @@ func TestBunkerStagesPreExistingAndReadArtifactsWithoutWakingPrematurely(t *test
 		t.Fatalf("cross-chat artifact not staged into chat 2: got %q, want %q", string(seenInChat2), svgSource)
 	}
 
-	// Chat 1 retroactively enables Bunker and runs remote_bash: pre-existing artifact is staged automatically.
+	// Chat 1 with Bunker enabled but WITHOUT render_artifact_preview widget must NOT stage prior artifacts.
+	var seenWithoutWidget []byte
+	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		seenWithoutWidget = slices.Clone(stub.Files(c.Account, c.ChatID)[expectedName])
+		return bunker.Result{Stdout: []byte("ok\n")}, nil
+	}
+	model.next(remoteBashCall(0, "check1_no_widget", "ls", "Checking workspace without artifact widget"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat1))
+	if seenWithoutWidget != nil {
+		t.Fatalf("artifact was staged when render_artifact_preview widget was disabled")
+	}
+
+	// Chat 1 retroactively enables Bunker WITH render_artifact_preview: pre-existing artifact is staged automatically.
 	var seenInChat1 []byte
 	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
 		seenInChat1 = slices.Clone(stub.Files(c.Account, c.ChatID)[expectedName])
