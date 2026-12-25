@@ -476,11 +476,11 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 				}
 				insertSessionLocked()
 				room = true
+			} else if cur != nil && !cur.over {
+				restoreOld = true
 			} else if eng.makeRoomForVoice(v, session) {
 				insertSessionLocked()
 				room = true
-			} else if cur != nil && !cur.over {
-				restoreOld = true
 			}
 			v.mu.Unlock()
 			if !room {

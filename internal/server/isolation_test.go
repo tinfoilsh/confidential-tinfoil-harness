@@ -1033,6 +1033,69 @@ func TestStalledRequestBodyTimesOutThroughFront(t *testing.T) {
 	}
 }
 
+func TestVoiceReconnectDuringReplacementKeepsItsRoute(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, nil)
+	front := newFront(frontOptions{maxVoice: 1})
+	worker := &workerHandle{scope: "user:alice"}
+	left := make(chan struct{}, 1)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.engine.HandleVoiceRealtime(w, r)
+		left <- struct{}{}
+	}))
+	defer relay.Close()
+	connect := func(id string) net.Conn {
+		t.Helper()
+		conn, _, answer := voiceConnection(t, relay.Listener.Addr().String(), id, engine.VoiceProtocol)
+		if answer.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("voice connection: HTTP %d", answer.StatusCode)
+		}
+		return conn
+	}
+	disconnect := func(conn net.Conn) {
+		t.Helper()
+		conn.Close()
+		select {
+		case <-left:
+		case <-time.After(voiceWait):
+			t.Fatal("voice relay did not finish")
+		}
+	}
+	var back net.Conn
+	h.engine.Voice.AdmitGlobal = func(id string, hash [sha256.Size]byte, oldID string, oldHash [sha256.Size]byte) bool {
+		// A reconnect already routed to the worker wins the race with the swap.
+		if oldID != "" && back == nil {
+			back = connect(oldID)
+		}
+		return front.admitVoice(worker, voiceAdmitReq{SessionID: id, TicketHash: hash, ReplacedID: oldID, ReplacedHash: oldHash})
+	}
+	h.engine.Voice.ReleaseGlobal = func(id string, hash [sha256.Size]byte) {
+		front.releaseVoice(worker, voiceReleaseReq{SessionID: id, TicketHash: hash})
+	}
+	checkOwner := func(s voiceSession) {
+		t.Helper()
+		front.mu.Lock()
+		defer front.mu.Unlock()
+		if len(front.voiceSessions) != 1 || len(front.voiceTickets) != 1 || front.voiceSessions[s.SessionID] != worker || front.voiceTickets[sha256.Sum256([]byte(s.Ticket))] != worker {
+			t.Fatal("the front lost the surviving session or its ticket")
+		}
+	}
+	first := openVoice(t, h, api.Object{}, "alice")
+	disconnect(connect(first.SessionID))
+	retry := postRoute(h, "/v1/voice/session", api.Object{}, "alice")
+	if back == nil || retry.Code != http.StatusServiceUnavailable || h.engine.VoiceSessions() != 1 {
+		t.Fatalf("replacement during reconnect: HTTP %d, %d sessions", retry.Code, h.engine.VoiceSessions())
+	}
+	checkOwner(first)
+	if got := asVoiceHarness(h, voiceCredentialPath, first.Ticket, api.Object{}); got.Code != http.StatusOK {
+		t.Fatalf("reconnected session could not trade its ticket: HTTP %d", got.Code)
+	}
+	disconnect(back)
+	checkOwner(openVoice(t, h, api.Object{}, "alice"))
+	if got := asVoiceHarness(h, voiceCredentialPath, first.Ticket, api.Object{}); got.Code != http.StatusUnauthorized {
+		t.Fatalf("replaced ticket: HTTP %d", got.Code)
+	}
+}
+
 // When global voice session replacement is refused with 503, the caller's
 // existing disconnected session and ticket remain valid.
 func TestFailedVoiceReplacementPreservesDisconnectedSession(t *testing.T) {
