@@ -341,7 +341,7 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 	var commands, revoices []int
 	for i, call := range calls {
 		switch {
-		case set.usesBunker(call):
+		case set.usesBunker(call), set.bunker != nil && set.artifactTools && call.Name == readArtifactTool:
 			commands = append(commands, i)
 		case call.Name == domain.VoiceTool:
 			revoices = append(revoices, i)

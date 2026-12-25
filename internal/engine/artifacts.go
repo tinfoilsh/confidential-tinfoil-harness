@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -80,7 +81,7 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 		ids[drawing{a.MessageID, a.ToolCallID}] = id
 	}
 	var bunkerPaths map[drawing]string
-	if req.bunker != nil {
+	if req.bunker != nil && slices.ContainsFunc(req.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
 		taken := map[string]bool{}
 		for _, f := range req.bunker.files {
 			taken[f.name] = true
