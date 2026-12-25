@@ -8,16 +8,12 @@ import (
 	"strconv"
 
 	"github.com/landlock-lsm/go-landlock/landlock"
-	llsys "github.com/landlock-lsm/go-landlock/landlock/syscall"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	// enclaveDir is mounted read-only in every container of a Tinfoil CVM.
-	// Its presence requires the kernel's full scoped Landlock ABI.
-	enclaveDir         = "/tinfoil"
-	enclaveLandlockABI = 6
-	minimumLandlockABI = 4
+	cgroupMemoryMaxPath     = "/sys/fs/cgroup/memory.max"
+	cgroupMemoryCurrentPath = "/sys/fs/cgroup/memory.current"
 
 	oomScore = "1000"
 
@@ -147,22 +143,8 @@ func prepareProcess(parent int, dataBytes, cpuSeconds, maxFiles, maxThreads uint
 	return nil
 }
 
-func requiredLandlockABI() int {
-	if _, err := os.Stat(enclaveDir); err == nil {
-		return enclaveLandlockABI
-	}
-	return minimumLandlockABI
-}
-
 func applyLandlock(rules ...landlock.Rule) error {
-	abi, err := llsys.LandlockGetABIVersion()
-	if err != nil {
-		return fmt.Errorf("get kernel Landlock ABI: %w", err)
-	}
-	if required := requiredLandlockABI(); abi < required {
-		return fmt.Errorf("kernel Landlock ABI is %d, need at least %d", abi, required)
-	}
-	if err := landlock.V6.BestEffort().Restrict(rules...); err != nil {
+	if err := landlock.V6.Restrict(rules...); err != nil {
 		return fmt.Errorf("apply Landlock: %w", err)
 	}
 	return nil
@@ -184,7 +166,7 @@ func Converter(dataBytes, cpuSeconds uint64) error {
 
 func baseNetworkRules(tcpPorts ...uint16) []landlock.Rule {
 	rules := []landlock.Rule{
-		landlock.ROFiles("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/proc/meminfo").IgnoreIfMissing(),
+		landlock.ROFiles("/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/proc/meminfo", cgroupMemoryMaxPath, cgroupMemoryCurrentPath).IgnoreIfMissing(),
 		landlock.RODirs("/etc/ssl/certs").IgnoreIfMissing(),
 	}
 	seen := map[uint16]bool{}

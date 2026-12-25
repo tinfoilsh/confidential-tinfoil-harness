@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"sync"
@@ -71,10 +72,24 @@ type liveRuns struct {
 	heldOrder list.List
 	heldBytes int
 	heldBy    map[string]int
+	maxCaller int
+	maxAll    int
 	// working counts the runs that have started until their last write, and
 	// the notices of runs' ends until each is sent.
 	working    sync.WaitGroup
 	activeWork atomic.Int32
+}
+
+// SetHeldLimits overrides the per-caller and total byte budgets for retained
+// device-chat logs held in this process.
+func (l *liveRuns) SetHeldLimits(perCaller, inAll int) {
+	l.mu.Lock()
+	l.maxCaller, l.maxAll = perCaller, inAll
+	l.mu.Unlock()
+}
+
+func (l *liveRuns) heldLimits() (int, int) {
+	return cmp.Or(l.maxCaller, heldPerCaller), cmp.Or(l.maxAll, heldInAll)
 }
 
 // heldRunTTL is how long the log of a device chat's ended run is kept. Its
@@ -129,10 +144,11 @@ func (l *liveRuns) weigh(r *Run) {
 	h.size = h.log.Frames.size()
 	l.heldBytes += h.size
 	l.heldBy[h.owner] += h.size
-	for e := l.heldOrder.Front(); e != nil && (l.heldBy[h.owner] > heldPerCaller || l.heldBytes > heldInAll); {
+	maxCaller, maxAll := l.heldLimits()
+	for e := l.heldOrder.Front(); e != nil && (l.heldBy[h.owner] > maxCaller || l.heldBytes > maxAll); {
 		old := e.Value.(*heldRun)
 		e = e.Next()
-		if old.owner == h.owner || l.heldBytes > heldInAll {
+		if old.owner == h.owner || l.heldBytes > maxAll {
 			l.drop(old)
 		}
 	}

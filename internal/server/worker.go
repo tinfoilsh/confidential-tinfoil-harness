@@ -49,6 +49,7 @@ const (
 
 	softWorkerMemoryBytes  = 1536 << 20
 	softArchiveMemoryBytes = 1536 << 20
+	workerHeldBytes        = 256 << 20
 
 	workerShutdownTimeout = 25 * time.Second
 )
@@ -491,6 +492,7 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 	if _, _, memErr := engine.SystemMemory(); memErr != nil {
 		h.engine.Memory = nil
 	}
+	h.engine.Live.SetHeldLimits(workerHeldBytes, workerHeldBytes)
 	if err := h.bootBunkerWithDial(cfg.getenv, helper.DialBunker); err != nil {
 		return nil, err
 	}

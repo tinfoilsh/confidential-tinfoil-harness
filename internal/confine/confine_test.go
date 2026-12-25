@@ -22,6 +22,7 @@ import (
 
 const (
 	probeEnv     = "CONFINE_PROBE"
+	scopedABI    = 6
 	processClock = 2
 )
 
@@ -166,6 +167,9 @@ func runProbe(raw string) {
 		if _, err := os.ReadFile("/proc/meminfo"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			found.Kept["read /proc/meminfo"] = err.Error()
 		}
+		if _, err := os.ReadFile(cgroupMemoryCurrentPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			found.Kept["read cgroup memory.current"] = err.Error()
+		}
 	}
 	if target.Role == "archive" {
 		item := filepath.Join(target.Scratch, "spooled")
@@ -182,8 +186,16 @@ func runProbe(raw string) {
 }
 
 func TestConfinementProfilesIsolateProcesses(t *testing.T) {
-	if abi, err := llsys.LandlockGetABIVersion(); err != nil || abi < requiredLandlockABI() {
-		t.Skipf("Landlock ABI is %d, need at least %d: %v", abi, requiredLandlockABI(), err)
+	if abi, err := llsys.LandlockGetABIVersion(); err != nil || abi < scopedABI {
+		if err == nil {
+			encoded, _ := json.Marshal(probeTarget{Role: "worker", Allowed: "127.0.0.1:443"})
+			child := exec.Command(os.Args[0])
+			child.Env = []string{probeEnv + "=" + string(encoded)}
+			if runErr := child.Run(); runErr == nil {
+				t.Fatalf("Worker confinement succeeded on kernel Landlock ABI %d (< %d)", abi, scopedABI)
+			}
+		}
+		t.Skipf("Landlock ABI is %d, need at least %d: %v", abi, scopedABI, err)
 	}
 	forbidden, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
