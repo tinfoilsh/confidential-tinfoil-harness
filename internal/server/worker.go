@@ -501,13 +501,15 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 			attested      *tinfoil.RouterHTTPClient
 		)
 		g, gctx := errgroup.WithContext(ctx)
+		// Signing keys and the catalog keep refreshing until the worker exits.
+		// Wait cancels gctx even when every startup task succeeds.
 		g.Go(func() error {
 			var authErr error
-			authenticator, authErr = buildAuthenticator(gctx, cfg, controlplaneURL, cp, h.store)
+			authenticator, authErr = buildAuthenticator(ctx, cfg, controlplaneURL, cp, h.store)
 			return authErr
 		})
 		g.Go(func() error {
-			return h.models.BootAt(gctx, cfg.getenv("TINFOIL_ROUTER_ENCLAVE"), usageSecret)
+			return h.models.BootAt(ctx, cfg.getenv("TINFOIL_ROUTER_ENCLAVE"), usageSecret)
 		})
 		g.Go(func() error {
 			var routerErr error
