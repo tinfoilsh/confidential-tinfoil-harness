@@ -128,12 +128,17 @@ func TestBunkerViewImageInspectsEphemerallyAndStaysOutOfHistoryAndShares(t *test
 	if err := json.Unmarshal(opened.Body.Bytes(), &shared); err != nil {
 		t.Fatal(err)
 	}
+	sharedViews := 0
 	for _, b := range shared.Messages[1].Timeline {
 		if b.Name == domain.BunkerViewImageTool {
+			sharedViews++
 			if len(b.Result) != 0 || len(b.Metadata) != 0 || !strings.Contains(b.Arguments, "summary") || strings.Contains(b.Arguments, "path") {
 				t.Fatalf("shared bunker_view_image step kept private fields: %+v", b)
 			}
 		}
+	}
+	if sharedViews != 2 {
+		t.Fatalf("expected 2 shared bunker_view_image steps, got %d", sharedViews)
 	}
 }
 

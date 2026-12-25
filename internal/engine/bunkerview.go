@@ -24,8 +24,8 @@ import (
 const (
 	bunkerViewImageTool = domain.BunkerViewImageTool
 	// MaxBunkerViewImage bounds an image file read by bunker_view_image,
-	// matching MaxBunkerExport and staying within convert.MaxImageBytes.
-	MaxBunkerViewImage = MaxBunkerExport
+	// matching convert.MaxImageBytes (the image converter's input limit).
+	MaxBunkerViewImage = convert.MaxImageBytes
 	// maxBunkerViewedImagesPerRound bounds how many images bunker_view_image
 	// may inject in a single tool round.
 	maxBunkerViewedImagesPerRound = 8
