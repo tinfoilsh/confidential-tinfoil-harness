@@ -683,22 +683,22 @@ func TestBunkerTurnUsesHigherLimitAndWrapUpNudge(t *testing.T) {
 	}
 	// Past standard MaxTurns (turn MaxTurns+1, 0-based index MaxTurns), tools must still be offered with no FinalAnswerInstruction.
 	afterStandard := sent[engine.MaxTurns]
-	if afterStandard["tools"] == nil || strings.Contains(string(api.Raw(afterStandard["messages"])), engine.FinalAnswerInstruction) {
-		t.Fatalf("Bunker turn was capped at standard MaxTurns (%d)", engine.MaxTurns)
+	if !slices.Contains(offered(afterStandard), "remote_bash") || strings.Contains(string(api.Raw(afterStandard["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("Bunker turn was capped at standard MaxTurns (%d); offered %v", engine.MaxTurns, offered(afterStandard))
 	}
 	// At wrap-up threshold (turn MaxBunkerTurns - BunkerWrapUpTurns + 1, 0-based index MaxBunkerTurns - BunkerWrapUpTurns),
 	// BunkerWrapUpInstruction must appear while tools remain offered.
 	wrapIdx := engine.MaxBunkerTurns - engine.BunkerWrapUpTurns
-	if sent[wrapIdx]["tools"] == nil || !strings.Contains(string(api.Raw(sent[wrapIdx]["messages"])), engine.BunkerWrapUpInstruction) {
-		t.Fatalf("missing wrap-up nudge with tools at turn %d", wrapIdx+1)
+	if !slices.Contains(offered(sent[wrapIdx]), "remote_bash") || !strings.Contains(string(api.Raw(sent[wrapIdx]["messages"])), engine.BunkerWrapUpInstruction) {
+		t.Fatalf("missing wrap-up nudge with tools at turn %d; offered %v", wrapIdx+1, offered(sent[wrapIdx]))
 	}
 	if strings.Contains(string(api.Raw(sent[wrapIdx-1]["messages"])), engine.BunkerWrapUpInstruction) {
 		t.Fatalf("wrap-up nudge appeared too early at turn %d", wrapIdx)
 	}
 	// On turn MaxBunkerTurns+1 (index MaxBunkerTurns), tools must be omitted and FinalAnswerInstruction injected.
 	last := sent[engine.MaxBunkerTurns]
-	if last["tools"] != nil || !strings.Contains(string(api.Raw(last["messages"])), engine.FinalAnswerInstruction) {
-		t.Fatalf("Bunker turn did not enforce MaxBunkerTurns (%d) final answer cap", engine.MaxBunkerTurns)
+	if len(offered(last)) != 0 || !strings.Contains(string(api.Raw(last["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("Bunker turn did not enforce MaxBunkerTurns (%d) final answer cap; offered %v", engine.MaxBunkerTurns, offered(last))
 	}
 }
 
