@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -39,6 +40,7 @@ const (
 	linkStillBusy byte = 8
 	linkShutdown  byte = 9
 	linkExited    byte = 10
+	linkAccepted  byte = 11
 
 	helperConvert        byte = 1
 	helperDialBunker     byte = 2
@@ -72,6 +74,7 @@ type bootConfig struct {
 	ConverterBinary string        `json:"converterBinary,omitempty"`
 	ImportRetention time.Duration `json:"importRetention,omitempty"`
 	TestHeldTTL     time.Duration `json:"testHeldTtl,omitempty"`
+	TestImageRead   time.Duration `json:"testImageRead,omitempty"`
 }
 
 func (cfg *bootConfig) getenv(key string) string {
@@ -570,13 +573,43 @@ func (c *proxiedConn) Close() error {
 
 type trackedRequestBody struct {
 	io.ReadCloser
-	done *atomic.Bool
+	contentLength int64
+	readBytes     atomic.Int64
+	sawEOF        atomic.Bool
 }
 
 func (b *trackedRequestBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.readBytes.Add(int64(n))
+	}
 	if errors.Is(err, io.EOF) {
-		b.done.Store(true)
+		b.sawEOF.Store(true)
+	}
+	return n, err
+}
+
+func (b *trackedRequestBody) consumed() bool {
+	if b == nil {
+		return true
+	}
+	if b.sawEOF.Load() {
+		return true
+	}
+	return b.contentLength >= 0 && b.readBytes.Load() >= b.contentLength
+}
+
+type proxyResponseWriter struct {
+	http.ResponseWriter
+	writeFailed *atomic.Bool
+}
+
+func (w *proxyResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *proxyResponseWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		w.writeFailed.Store(true)
 	}
 	return n, err
 }

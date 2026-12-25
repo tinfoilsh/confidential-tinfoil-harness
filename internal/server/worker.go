@@ -379,6 +379,7 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 				for _, f := range files {
 					f.Close()
 				}
+				_ = link.Send(linkStillBusy, nil)
 				continue
 			}
 			conn, connErr := net.FileConn(files[0])
@@ -390,6 +391,7 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 				files[1].Close()
 				if ackErr != nil && connErr == nil {
 					conn.Close()
+					_ = link.Send(linkStillBusy, nil)
 					continue
 				}
 			}
@@ -397,9 +399,14 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 				if ackConn != nil {
 					ackConn.Close()
 				}
+				_ = link.Send(linkStillBusy, nil)
 				continue
 			}
-			listener.Offer(&proxiedConn{Conn: conn, ack: ackConn})
+			if !listener.Offer(&proxiedConn{Conn: conn, ack: ackConn}) {
+				_ = link.Send(linkStillBusy, nil)
+				continue
+			}
+			_ = link.Send(linkAccepted, nil)
 		case linkIdleCheck:
 			for _, f := range files {
 				f.Close()

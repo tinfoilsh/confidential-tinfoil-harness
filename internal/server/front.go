@@ -87,12 +87,14 @@ var (
 // workerHandle is one isolated OS process managed by the front: either a
 // per-caller tenant worker or a single-use archive worker.
 type workerHandle struct {
-	scope   string
-	account string
-	archive bool
-	proc    *spawn.Process
-	link    *spawn.PacketConn
-	linkMu  sync.Mutex
+	scope      string
+	account    string
+	archive    bool
+	proc       *spawn.Process
+	link       *spawn.PacketConn
+	helper     *spawn.PacketConn
+	helperDone chan struct{}
+	linkMu     sync.Mutex
 
 	inFlight       int
 	lastUsed       time.Time
@@ -108,10 +110,11 @@ type pendingWorker struct {
 	done chan struct{}
 }
 
-// Front is the unprivileged multi-tenant coordinator. It authenticates caller
-// headers, holds no ContentKeys or chat plaintext, routes each caller to a
-// dedicated confined worker process, and runs each archive import or export in
-// a single-use confined worker process.
+// Front is the unprivileged multi-tenant coordinator behind the enclave's
+// EHBP shim. It authenticates caller headers, streams HTTP requests to each
+// caller's dedicated confined worker process without parsing or retaining chat
+// payloads, and runs each archive import or export in a single-use confined
+// worker process.
 type Front struct {
 	boot         bootConfig
 	starter      spawn.Starter
@@ -276,7 +279,7 @@ func (f *Front) spawnReadyTenant(ctx context.Context, limit time.Duration) (*wor
 		helperNear.Close()
 		return nil, err
 	}
-	w := &workerHandle{proc: proc, link: linkNear, lastUsed: time.Now()}
+	w := &workerHandle{proc: proc, link: linkNear, helper: helperNear, helperDone: make(chan struct{}), lastUsed: time.Now()}
 	go f.serveHelper(w, helperNear)
 
 	bootBytes, err := json.Marshal(f.boot)
@@ -329,7 +332,7 @@ func (f *Front) spawnArchiveWorker(ctx context.Context, scope, account string) (
 		helperNear.Close()
 		return nil, err
 	}
-	w := &workerHandle{scope: scope, account: account, archive: true, proc: proc, link: linkNear, lastUsed: time.Now()}
+	w := &workerHandle{scope: scope, account: account, archive: true, proc: proc, link: linkNear, helper: helperNear, helperDone: make(chan struct{}), lastUsed: time.Now()}
 	go f.serveHelper(w, helperNear)
 
 	bootBytes, err := json.Marshal(f.archiveBootConfig())
@@ -398,6 +401,9 @@ func (f *Front) archiveBootConfig() bootConfig {
 
 func (f *Front) killWorker(w *workerHandle) {
 	w.link.Close()
+	if w.helper != nil {
+		w.helper.Close()
+	}
 	w.proc.Stop()
 }
 
@@ -749,6 +755,9 @@ func (f *Front) Shutdown(ctx context.Context) {
 }
 
 func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
+	if w.helperDone != nil {
+		defer close(w.helperDone)
+	}
 	defer conn.Close()
 	helperCtx, cancelHelper := context.WithCancel(context.Background())
 	defer cancelHelper()
@@ -1156,6 +1165,17 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 
 	target.linkMu.Lock()
 	sendErr := target.link.Send(linkRequest, nil, sendFiles...)
+	if sendErr == nil {
+		_ = target.link.SetReadDeadline(time.Now().Add(f.retireTimeout))
+		kind, _, recvFiles, recvErr := target.link.Receive()
+		_ = target.link.SetReadDeadline(time.Time{})
+		for _, rf := range recvFiles {
+			rf.Close()
+		}
+		if recvErr != nil || kind != linkAccepted {
+			sendErr = errors.New("worker refused request connection")
+		}
+	}
 	target.linkMu.Unlock()
 	for _, f := range sendFiles {
 		f.Close()
@@ -1173,12 +1193,11 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 		}
 	}()
 
-	var bodyDone atomic.Bool
-	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
-		bodyDone.Store(true)
-	} else {
+	var trackedBody *trackedRequestBody
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 		r = r.Clone(r.Context())
-		r.Body = &trackedRequestBody{ReadCloser: r.Body, done: &bodyDone}
+		trackedBody = &trackedRequestBody{ReadCloser: r.Body, contentLength: r.ContentLength}
+		r.Body = trackedBody
 	}
 
 	transport := &http.Transport{
@@ -1193,6 +1212,7 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 	defer transport.CloseIdleConnections()
 
 	var proxyFailed atomic.Bool
+	pw := &proxyResponseWriter{ResponseWriter: w, writeFailed: &proxyFailed}
 	isRemoteImage := r.URL.Path == remoteImagePath
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
@@ -1202,7 +1222,7 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 			out.URL.Host = "worker"
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if !bodyDone.Load() && resp.StatusCode != http.StatusSwitchingProtocols {
+			if resp.StatusCode >= http.StatusBadRequest && !trackedBody.consumed() {
 				resp.Header.Set("Connection", "close")
 				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 			}
@@ -1213,14 +1233,14 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			proxyFailed.Store(true)
-			if !bodyDone.Load() {
+			if !trackedBody.consumed() {
 				w.Header().Set("Connection", "close")
 				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 			}
 			api.Respond(w, nil, api.Err(502, "UPSTREAM_REFUSED", "A downstream request failed"))
 		},
 	}
-	proxy.ServeHTTP(w, r)
+	proxy.ServeHTTP(pw, r)
 
 	if ackFront != nil && !proxyFailed.Load() {
 		if flushErr := http.NewResponseController(w).Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
@@ -1524,6 +1544,9 @@ func (f *Front) handleExport(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		f.killWorker(aw)
 		<-aw.proc.Gone
+		if aw.helperDone != nil {
+			<-aw.helperDone
+		}
 	}()
 	f.proxyTo(w, r, aw)
 }
@@ -1558,6 +1581,9 @@ func (f *Front) handleImport(w http.ResponseWriter, r *http.Request) {
 		if !claimed {
 			f.killWorker(aw)
 			<-aw.proc.Gone
+			if aw.helperDone != nil {
+				<-aw.helperDone
+			}
 		}
 	}()
 	f.proxyTo(w, r, aw)
