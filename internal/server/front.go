@@ -585,11 +585,7 @@ func (f *Front) reapLoop(ctx context.Context) {
 
 func (f *Front) reapIdle() {
 	now := time.Now()
-	type retiringTenant struct {
-		w  *workerHandle
-		pw *pendingWorker
-	}
-	var tenantCandidates []retiringTenant
+	var tenantScopes []string
 	var importCandidates []*workerHandle
 
 	f.mu.Lock()
@@ -599,10 +595,7 @@ func (f *Front) reapIdle() {
 			ttl = f.anonIdle
 		}
 		if !w.dead && w.inFlight == 0 && w.active == 0 && w.queued == 0 && w.held == 0 && w.voice == 0 && f.starting[scope] == nil && now.Sub(w.lastUsed) >= ttl {
-			pw := &pendingWorker{done: make(chan struct{})}
-			delete(f.tenants, scope)
-			f.starting[scope] = pw
-			tenantCandidates = append(tenantCandidates, retiringTenant{w: w, pw: pw})
+			tenantScopes = append(tenantScopes, scope)
 		}
 	}
 	for account, w := range f.cloudImports {
@@ -613,23 +606,38 @@ func (f *Front) reapIdle() {
 	}
 	f.mu.Unlock()
 
-	for _, item := range tenantCandidates {
-		retired := f.tryRetireWorker(item.w)
+	for _, scope := range tenantScopes {
+		ttl := f.workerIdle
+		if strings.HasPrefix(scope, "anonymous:") {
+			ttl = f.anonIdle
+		}
+		f.mu.Lock()
+		w := f.tenants[scope]
+		if w == nil || w.dead || w.inFlight != 0 || w.active != 0 || w.queued != 0 || w.held != 0 || w.voice != 0 || f.starting[scope] != nil || time.Since(w.lastUsed) < ttl {
+			f.mu.Unlock()
+			continue
+		}
+		pw := &pendingWorker{done: make(chan struct{})}
+		delete(f.tenants, scope)
+		f.starting[scope] = pw
+		f.mu.Unlock()
+
+		retired := f.tryRetireWorker(w)
 		var mustKill bool
 		f.mu.Lock()
-		delete(f.starting, item.w.scope)
-		close(item.pw.done)
-		if !retired && !item.w.dead {
-			if !f.closing && f.tenants[item.w.scope] == nil {
-				item.w.lastUsed = time.Now()
-				f.tenants[item.w.scope] = item.w
+		delete(f.starting, scope)
+		close(pw.done)
+		if !retired && !w.dead {
+			if !f.closing && f.tenants[scope] == nil {
+				w.lastUsed = time.Now()
+				f.tenants[scope] = w
 			} else {
 				mustKill = true
 			}
 		}
 		f.mu.Unlock()
 		if mustKill {
-			f.killWorker(item.w)
+			f.killWorker(w)
 		}
 	}
 	for _, w := range importCandidates {

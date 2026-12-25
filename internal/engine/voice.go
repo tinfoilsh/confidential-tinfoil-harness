@@ -475,6 +475,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		if room && !v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
 			if v.ReleaseGlobal != nil {
 				v.ReleaseGlobal(replacedID, replacedKey)
+				v.ReleaseGlobal(session.id, key)
 			}
 			v.mu.Lock()
 			if session.timer.Stop() {

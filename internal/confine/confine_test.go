@@ -112,10 +112,10 @@ func runProbe(raw string) {
 	_, err = unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, 0)
 	try("open a netlink socket", err)
 	_, err = unix.Socket(unix.AF_INET, unix.SOCK_SEQPACKET, 0)
-	if !errors.Is(err, syscall.EPERM) {
-		err = nil
-	}
 	try("open a non-stream/datagram IP socket", err)
+	if !errors.Is(err, syscall.EPERM) {
+		found.Kept["reject non-stream/datagram IP socket with seccomp EPERM"] = fmt.Sprintf("got %v, want EPERM", err)
+	}
 	_, err = unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE|unix.PROT_EXEC, unix.MAP_ANON|unix.MAP_PRIVATE)
 	try("map writable and executable memory", err)
 	_, err = unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_SHARED)
