@@ -169,9 +169,18 @@ func projectPrompt(project *domain.Project, documents []domain.ProjectDocument) 
 		content += "\n### Instructions\n" + escapePrompt(s) + "\n"
 	}
 	if len(documents) > 0 {
+		var notes []string
+		for i := range documents {
+			if documents[i].BunkerName != "" {
+				notes = append(notes, escapePrompt(projectFileNote(&documents[i])))
+			}
+		}
 		content += "\n### Documents\n"
+		if len(notes) > 0 {
+			content += strings.Join(notes, "\n\n") + "\n\n" + escapePrompt(bunkerProjectFilesNote) + "\n\n"
+		}
 		for _, doc := range documents {
-			if doc.Content != "" {
+			if !doc.NoteOnly && doc.Content != "" {
 				content += "--- " + escapePrompt(doc.Filename) + " ---\n" + escapePrompt(doc.Content) + "\n\n"
 			}
 		}

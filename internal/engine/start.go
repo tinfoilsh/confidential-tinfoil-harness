@@ -164,6 +164,10 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	if reached != nil {
 		reached.files = bunkerFiles(t)
 		noteBunkerFiles(&working, reached.files)
+		if project != nil {
+			reached.projectKey, reached.projectFiles = bunkerProjectFiles(project.ID, docs)
+			noteBunkerProjectFiles(docs, reached.projectFiles)
+		}
 	}
 	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID, freeChat)
 	if err != nil {
@@ -362,8 +366,19 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			eng.generateTitle(titleCtx, r, &titlePrincipal, titleState, titleText)
 		}
 	}()
+	if request.bunker != nil && request.bunker.projectKey != "" {
+		account, projectKey := request.bunker.caller.AccountID(), request.bunker.projectKey
+		request.bunker.releasePins = eng.pinProjectVersions(account, projectKey, request.bunker.projectVersions())
+		request.bunker.pinnedVersions = func() map[string]bool {
+			return eng.pinnedProjectVersions(account, projectKey)
+		}
+		request.bunker.lockProjectCache = func(ctx context.Context) (func(), error) {
+			return eng.lockProjectCache(ctx, account, projectKey)
+		}
+	}
 	go func() {
 		defer cancel()
+		defer request.bunker.close()
 		var runErr error
 		defer func() {
 			if err := api.Rescued("chat run", recover()); err != nil {

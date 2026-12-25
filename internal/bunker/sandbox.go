@@ -60,7 +60,7 @@ var sandboxRoot = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", 
 // paths between, such as /workspace, take no files either. HOME is the sandbox's /tmp, so programs'
 // dotfiles do not land among the chat's files. The command after "--" ends
 // the script, read from stdin, at timeout.
-func SandboxArgs(chatID string, timeout time.Duration, writable bool) ([]string, error) {
+func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...ReadOnlyMount) ([]string, error) {
 	dir, err := ChatDir(chatID)
 	if err != nil {
 		return nil, err
@@ -80,10 +80,32 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool) ([]string,
 	if !writable {
 		bind = "--ro-bind"
 	}
-	return append(args,
+	args = append(args,
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		bind, dir, dir, "--remount-ro", "/", "--chdir", dir,
+		bind, dir, dir,
+	)
+	if len(mounts) > 0 {
+		args = append(args, "--dir", SandboxProjectDir)
+		seen := make(map[string]bool, len(mounts))
+		for _, m := range mounts {
+			src, err := ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName)
+			if err != nil {
+				return nil, err
+			}
+			dst, err := SandboxProjectPath(m.MountName)
+			if err != nil {
+				return nil, err
+			}
+			if seen[dst] {
+				return nil, errPath
+			}
+			seen[dst] = true
+			args = append(args, "--ro-bind", src, dst)
+		}
+	}
+	return append(args,
+		"--remount-ro", "/", "--chdir", dir,
 		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-s",
 	), nil
 }
@@ -93,8 +115,8 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool) ([]string,
 // with SandboxArgs, so that a signal the session sends reaches it and the
 // sandbox dies with it, ending the script at CommandTimeout and
 // sandboxGrace. The script is never on it; it goes on stdin.
-func sandboxCommand(chatID string, writable bool) (string, error) {
-	args, err := SandboxArgs(chatID, CommandTimeout+sandboxGrace, writable)
+func sandboxCommand(chatID string, writable bool, mounts ...ReadOnlyMount) (string, error) {
+	args, err := SandboxArgs(chatID, CommandTimeout+sandboxGrace, writable, mounts...)
 	if err != nil {
 		return "", err
 	}

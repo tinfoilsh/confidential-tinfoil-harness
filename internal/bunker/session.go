@@ -115,7 +115,9 @@ func (s *sshSession) DeleteChat(ctx context.Context, chatID string) error {
 }
 
 func (s *sshSession) DeleteAllChats(ctx context.Context) error {
-	return s.harnessCommand(ctx, "[ -d "+shellQuote(ChatsDir)+" ] || exit 0; find "+shellQuote(ChatsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +")
+	return s.harnessCommand(ctx,
+		"([ ! -d "+shellQuote(ChatsDir)+" ] || find "+shellQuote(ChatsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
+			"([ ! -d "+shellQuote(ProjectInputsDir)+" ] || find "+shellQuote(ProjectInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +)")
 }
 
 // harnessCommand runs a command the harness built from checked chat ids,
@@ -159,8 +161,8 @@ func (s *sshSession) chatDirExists(files *sftp.Client, dir string) error {
 // When ctx ends, its deadline included, the command is killed and ctx's
 // error returned at once; the sandbox's own timeout ends a command the
 // harness could not kill.
-func (s *sshSession) RunCommand(ctx context.Context, chatID, script string) (Result, error) {
-	command, err := sandboxCommand(chatID, true)
+func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, mounts ...ReadOnlyMount) (Result, error) {
+	command, err := sandboxCommand(chatID, true, mounts...)
 	if err != nil {
 		return Result{}, err
 	}
@@ -316,6 +318,10 @@ func (s *sshSession) PutFile(ctx context.Context, chatID, name string, r io.Read
 	if err := s.confined(files, dir); err != nil {
 		return err
 	}
+	return s.writeAtomic(ctx, files, dir, target, r)
+}
+
+func (s *sshSession) writeAtomic(ctx context.Context, files *sftp.Client, dir, target string, r io.Reader) error {
 	prefix := partialPrefix(dir, path.Base(target))
 	if stale, err := files.Glob(prefix + "*"); err == nil {
 		for _, p := range stale {
@@ -350,6 +356,106 @@ func (s *sshSession) PutFile(ctx context.Context, chatID, name string, r io.Read
 		return ended(ctx, s.fileError(err))
 	}
 	return nil
+}
+
+func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error) {
+	dir, err := ProjectInputDir(projectKey)
+	if err != nil {
+		return nil, err
+	}
+	defer closeOnDone(ctx, s.conn)()
+	files, err := s.sftpClient()
+	if err != nil {
+		return nil, ended(ctx, err)
+	}
+	versions, err := files.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]map[string]int64{}, nil
+	}
+	if err != nil {
+		return nil, ended(ctx, s.fileError(err))
+	}
+	listed := make(map[string]map[string]int64, len(versions))
+	for _, v := range versions {
+		if !v.IsDir() || CheckCacheKey(v.Name()) != nil {
+			continue
+		}
+		entries, err := files.ReadDir(dir + "/" + v.Name())
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, ended(ctx, s.fileError(err))
+		}
+		byName := make(map[string]int64, len(entries))
+		for _, e := range entries {
+			if e.Mode().IsRegular() {
+				byName[e.Name()] = e.Size()
+			}
+		}
+		listed[v.Name()] = byName
+	}
+	return listed, nil
+}
+
+func (s *sshSession) PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error {
+	target, err := ProjectInputPath(projectKey, versionKey, name)
+	if err != nil {
+		return err
+	}
+	dir, _ := ProjectVersionDir(projectKey, versionKey)
+	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(dir)); err != nil {
+		return err
+	}
+	defer closeOnDone(ctx, s.conn)()
+	files, err := s.sftpClient()
+	if err != nil {
+		return ended(ctx, err)
+	}
+	if err := s.confined(files, dir); err != nil {
+		return ended(ctx, err)
+	}
+	return s.writeAtomic(ctx, files, dir, target, r)
+}
+
+func (s *sshSession) PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error {
+	dir, err := ProjectInputDir(projectKey)
+	if err != nil {
+		return err
+	}
+	for versionKey := range keep {
+		if err := CheckCacheKey(versionKey); err != nil {
+			return err
+		}
+	}
+	if len(keep) == 0 {
+		return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(dir))
+	}
+	stop := closeOnDone(ctx, s.conn)
+	files, err := s.sftpClient()
+	if err != nil {
+		stop()
+		return ended(ctx, err)
+	}
+	entries, err := files.ReadDir(dir)
+	stop()
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return ended(ctx, s.fileError(err))
+	}
+	var stale []string
+	for _, e := range entries {
+		if e.Name() == "." || e.Name() == ".." || keep[e.Name()] {
+			continue
+		}
+		stale = append(stale, dir+"/"+e.Name())
+	}
+	if len(stale) == 0 {
+		return nil
+	}
+	return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(stale...))
 }
 
 // readFile is the script GetFile runs in the chat's sandbox, with p set to

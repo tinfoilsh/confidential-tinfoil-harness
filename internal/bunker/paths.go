@@ -2,6 +2,7 @@ package bunker
 
 import (
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -11,12 +12,23 @@ import (
 // ChatsDir holds each chat's directory in a Bunker, named by the chat's id.
 const ChatsDir = "/workspace/chats"
 
+// ProjectInputsDir caches versioned project documents outside any chat
+// directory, so chats mount only their own authorized files read-only.
+const ProjectInputsDir = "/workspace/project-inputs"
+
+// SandboxProjectDir is where a chat's sandbox mounts its project's read-only
+// documents, separate from the chat's writable working directory.
+const SandboxProjectDir = "/workspace/project"
+
 // maxPath bounds a file's path within its chat's directory.
 const maxPath = 1024
 
 var (
-	errChatID = api.Err(400, "BAD_REQUEST", "The chat id is malformed")
-	errPath   = api.Err(400, "BAD_REQUEST", "A Bunker file's path must stay within its chat's directory")
+	cacheKeyPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+	errChatID   = api.Err(400, "BAD_REQUEST", "The chat id is malformed")
+	errPath     = api.Err(400, "BAD_REQUEST", "A Bunker file's path must stay within its chat's directory")
+	errCacheKey = api.Err(400, "BAD_REQUEST", "The Bunker project cache key is malformed")
 )
 
 // CheckChatID refuses an id that is not one a client gives a chat it
@@ -24,6 +36,15 @@ var (
 func CheckChatID(chatID string) error {
 	if !domain.RowIDPattern.MatchString(chatID) {
 		return errChatID
+	}
+	return nil
+}
+
+// CheckCacheKey refuses a project or document version key that is not 32
+// lowercase hex characters, before it names a cache directory or command arg.
+func CheckCacheKey(key string) error {
+	if !cacheKeyPattern.MatchString(key) {
+		return errCacheKey
 	}
 	return nil
 }
@@ -51,6 +72,15 @@ func CleanPath(name string) (string, error) {
 	return clean, nil
 }
 
+// cleanPlainName requires a single filename with no directory separator.
+func cleanPlainName(name string) (string, error) {
+	clean, err := CleanPath(name)
+	if err != nil || path.Dir(clean) != "." {
+		return "", errPath
+	}
+	return clean, nil
+}
+
 // FilePath is the absolute path of a file within a chat's directory.
 func FilePath(chatID, name string) (string, error) {
 	dir, err := ChatDir(chatID)
@@ -62,4 +92,47 @@ func FilePath(chatID, name string) (string, error) {
 		return "", err
 	}
 	return dir + "/" + clean, nil
+}
+
+// ProjectInputDir is the cache directory for one project's staged documents.
+func ProjectInputDir(projectKey string) (string, error) {
+	if err := CheckCacheKey(projectKey); err != nil {
+		return "", err
+	}
+	return ProjectInputsDir + "/" + projectKey, nil
+}
+
+// ProjectVersionDir is the cache directory for one immutable document version.
+func ProjectVersionDir(projectKey, versionKey string) (string, error) {
+	dir, err := ProjectInputDir(projectKey)
+	if err != nil {
+		return "", err
+	}
+	if err := CheckCacheKey(versionKey); err != nil {
+		return "", err
+	}
+	return dir + "/" + versionKey, nil
+}
+
+// ProjectInputPath is the absolute path of one staged file inside a project
+// document version directory.
+func ProjectInputPath(projectKey, versionKey, name string) (string, error) {
+	dir, err := ProjectVersionDir(projectKey, versionKey)
+	if err != nil {
+		return "", err
+	}
+	clean, err := cleanPlainName(name)
+	if err != nil {
+		return "", err
+	}
+	return dir + "/" + clean, nil
+}
+
+// SandboxProjectPath is the read-only mount path inside a chat's sandbox.
+func SandboxProjectPath(name string) (string, error) {
+	clean, err := cleanPlainName(name)
+	if err != nil {
+		return "", err
+	}
+	return SandboxProjectDir + "/" + clean, nil
 }
