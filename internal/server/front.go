@@ -152,6 +152,7 @@ type frontOptions struct {
 }
 
 func newFront(opts frontOptions) *Front {
+	maxWorkers := cmp.Or(opts.maxWorkers, defaultMaxWorkers)
 	f := &Front{
 		boot:            opts.boot,
 		starter:         opts.starter,
@@ -162,8 +163,8 @@ func newFront(opts frontOptions) *Front {
 		archiveSlots:    &archives.Service{},
 		bunkerDial:      publicBunkerDialer(opts.boot.AllowLocalDial),
 		voiceEnabled:    opts.boot.getenv("VOICE_URL") != "",
-		maxWorkers:      cmp.Or(opts.maxWorkers, defaultMaxWorkers),
-		spareWorkers:    opts.spareWorkers,
+		maxWorkers:      maxWorkers,
+		spareWorkers:    min(max(opts.spareWorkers, 0), maxWorkers),
 		workerIdle:      cmp.Or(opts.workerIdle, defaultWorkerIdle),
 		anonIdle:        cmp.Or(opts.anonIdle, anonymousWorkerIdle),
 		importRetention: cmp.Or(opts.importRetention, archives.ImportRetention),
@@ -407,14 +408,27 @@ func (f *Front) acquireTenant(ctx context.Context, scope, account string) (*work
 				f.mu.Unlock()
 				return nil, errFrontBusy
 			}
+			retiring := &pendingWorker{done: make(chan struct{})}
 			delete(f.tenants, victim.scope)
+			f.starting[victim.scope] = retiring
 			f.mu.Unlock()
-			if !f.tryRetireWorker(victim) {
-				f.mu.Lock()
-				if !victim.dead && f.tenants[victim.scope] == nil && !f.closing {
+			retired := f.tryRetireWorker(victim)
+			var mustKill bool
+			f.mu.Lock()
+			delete(f.starting, victim.scope)
+			close(retiring.done)
+			if !retired && !victim.dead {
+				if !f.closing && f.tenants[victim.scope] == nil {
 					f.tenants[victim.scope] = victim
+				} else {
+					mustKill = true
 				}
-				f.mu.Unlock()
+			}
+			f.mu.Unlock()
+			if mustKill {
+				f.killWorker(victim)
+			}
+			if !retired {
 				return nil, errFrontBusy
 			}
 			continue
@@ -571,7 +585,11 @@ func (f *Front) reapLoop(ctx context.Context) {
 
 func (f *Front) reapIdle() {
 	now := time.Now()
-	var tenantCandidates []*workerHandle
+	type retiringTenant struct {
+		w  *workerHandle
+		pw *pendingWorker
+	}
+	var tenantCandidates []retiringTenant
 	var importCandidates []*workerHandle
 
 	f.mu.Lock()
@@ -580,9 +598,11 @@ func (f *Front) reapIdle() {
 		if strings.HasPrefix(scope, "anonymous:") {
 			ttl = f.anonIdle
 		}
-		if !w.dead && w.inFlight == 0 && w.active == 0 && w.queued == 0 && w.held == 0 && w.voice == 0 && now.Sub(w.lastUsed) >= ttl {
+		if !w.dead && w.inFlight == 0 && w.active == 0 && w.queued == 0 && w.held == 0 && w.voice == 0 && f.starting[scope] == nil && now.Sub(w.lastUsed) >= ttl {
+			pw := &pendingWorker{done: make(chan struct{})}
 			delete(f.tenants, scope)
-			tenantCandidates = append(tenantCandidates, w)
+			f.starting[scope] = pw
+			tenantCandidates = append(tenantCandidates, retiringTenant{w: w, pw: pw})
 		}
 	}
 	for account, w := range f.cloudImports {
@@ -593,23 +613,40 @@ func (f *Front) reapIdle() {
 	}
 	f.mu.Unlock()
 
-	for _, w := range tenantCandidates {
-		if !f.tryRetireWorker(w) {
-			f.mu.Lock()
-			if !w.dead && f.tenants[w.scope] == nil && !f.closing {
-				w.lastUsed = time.Now()
-				f.tenants[w.scope] = w
+	for _, item := range tenantCandidates {
+		retired := f.tryRetireWorker(item.w)
+		var mustKill bool
+		f.mu.Lock()
+		delete(f.starting, item.w.scope)
+		close(item.pw.done)
+		if !retired && !item.w.dead {
+			if !f.closing && f.tenants[item.w.scope] == nil {
+				item.w.lastUsed = time.Now()
+				f.tenants[item.w.scope] = item.w
+			} else {
+				mustKill = true
 			}
-			f.mu.Unlock()
+		}
+		f.mu.Unlock()
+		if mustKill {
+			f.killWorker(item.w)
 		}
 	}
 	for _, w := range importCandidates {
 		if !f.tryRetireWorker(w) {
+			var mustKill bool
 			f.mu.Lock()
-			if !w.dead && f.cloudImports[w.account] == nil && !f.closing {
-				f.cloudImports[w.account] = w
+			if !w.dead {
+				if !f.closing && f.cloudImports[w.account] == nil {
+					f.cloudImports[w.account] = w
+				} else {
+					mustKill = true
+				}
 			}
 			f.mu.Unlock()
+			if mustKill {
+				f.killWorker(w)
+			}
 		}
 	}
 }

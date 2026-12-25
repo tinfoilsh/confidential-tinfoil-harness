@@ -100,8 +100,11 @@ func runProbe(raw string) {
 	try("bind a UDP port", err)
 	try("signal another process", syscall.Kill(parent, 0))
 	try("trace another process", unix.PtraceAttach(parent))
-	_, _, errno := unix.Syscall6(unix.SYS_PROCESS_VM_READV, uintptr(parent), 0, 0, 0, 0, 0)
-	try("read another process's memory", errno)
+	var memoryErr error
+	if _, _, errno := unix.Syscall6(unix.SYS_PROCESS_VM_READV, uintptr(parent), 0, 0, 0, 0, 0); errno != 0 {
+		memoryErr = errno
+	}
+	try("read another process's memory", memoryErr)
 	_, err = syscall.ForkExec("/bin/true", []string{"true"}, &syscall.ProcAttr{})
 	try("start a program", err)
 	_, err = unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
@@ -109,6 +112,9 @@ func runProbe(raw string) {
 	_, err = unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, 0)
 	try("open a netlink socket", err)
 	_, err = unix.Socket(unix.AF_INET, unix.SOCK_SEQPACKET, 0)
+	if !errors.Is(err, syscall.EPERM) {
+		err = nil
+	}
 	try("open a non-stream/datagram IP socket", err)
 	_, err = unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE|unix.PROT_EXEC, unix.MAP_ANON|unix.MAP_PRIVATE)
 	try("map writable and executable memory", err)

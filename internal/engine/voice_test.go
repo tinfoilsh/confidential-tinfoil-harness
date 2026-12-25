@@ -55,7 +55,7 @@ func TestVoiceRetryWaitsForTheReplacedReplyToReleaseItsChat(t *testing.T) {
 		v.sessions[sha256.Sum256([]byte("ticket"))] = old
 		next := &voiceSession{owner: old.owner, turn: turn}
 		v.mu.Lock()
-		room, _, _ := eng.makeRoomForVoice(v, next)
+		room := eng.makeRoomForVoice(v, next)
 		v.mu.Unlock()
 		synctest.Wait()
 		if !room || !reply.cancelled {
