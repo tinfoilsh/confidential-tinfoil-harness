@@ -105,6 +105,31 @@ func startTestSpawner(t *testing.T, identities bool, scratchRoot string) *Client
 	if err != nil {
 		t.Fatal(err)
 	}
+	if identities {
+		// go test places its compiled binary under a 0700 /tmp/go-build* dir that
+		// unprivileged worker UIDs cannot traverse without CAP_DAC_OVERRIDE.
+		exeBytes, err := os.ReadFile(self)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sharedExe, err := os.CreateTemp("/tmp", "spawn-test-bin-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		self = sharedExe.Name()
+		t.Cleanup(func() { _ = os.Remove(self) })
+		if _, err := sharedExe.Write(exeBytes); err != nil {
+			sharedExe.Close()
+			t.Fatal(err)
+		}
+		if err := sharedExe.Chmod(0o755); err != nil {
+			sharedExe.Close()
+			t.Fatal(err)
+		}
+		if err := sharedExe.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 	spawnerFile, clientFile, err := RawPair()
 	if err != nil {
 		t.Fatal(err)
@@ -238,6 +263,25 @@ func TestSpawnerStartsAndStopsWorkersAndCleansArchiveScratch(t *testing.T) {
 	}
 	if _, err := os.Stat(scratchPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("scratch directory %s remained after worker exit: %v", scratchPath, err)
+	}
+
+	// A rejected or failed spawn must close the lease immediately so the caller
+	// receives an error rather than waiting forever for a PID.
+	badLinkNear, badLinkFar, err := SocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badLinkNear.Close()
+	badHelperNear, badHelperFar, err := SocketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badHelperNear.Close()
+	_, badErr := client.StartArchive("../escape", badLinkFar, badHelperFar)
+	badLinkFar.Close()
+	badHelperFar.Close()
+	if badErr == nil {
+		t.Fatal("expected StartArchive to reject traversal scratch name")
 	}
 }
 

@@ -63,10 +63,63 @@ type Metrics struct {
 	ended  *prometheus.CounterVec
 	spoken *prometheus.CounterVec
 
+	// Forward, when set in an isolated worker process, reports anonymous metric
+	// events to the front process's registry.
+	Forward func(Event)
+
 	mu sync.Mutex
 	// versions holds the versions counted apart for each app, the one seen
 	// last at the end.
 	versions map[string][]string
+}
+
+// Event is an anonymous metric observation reported by a worker process. It
+// carries no caller, thread, run or chat text identifiers.
+type Event struct {
+	Kind        string  `json:"kind"`
+	Seconds     float64 `json:"seconds,omitempty"`
+	WasCanceled bool    `json:"wasCanceled,omitempty"`
+	WasFailed   bool    `json:"wasFailed,omitempty"`
+	Taken       bool    `json:"taken,omitempty"`
+	Sent        bool    `json:"sent,omitempty"`
+	Outcome     string  `json:"outcome,omitempty"`
+	Scope       string  `json:"scope,omitempty"`
+	Rows        int     `json:"rows,omitempty"`
+}
+
+// Apply records an anonymous worker metric event in this registry.
+func (m *Metrics) Apply(e Event) {
+	if m == nil {
+		return
+	}
+	switch e.Kind {
+	case "admit_run":
+		m.admitted.Inc()
+	case "finish_run":
+		outcome := completed
+		if e.WasCanceled {
+			outcome = canceled
+		} else if e.WasFailed {
+			outcome = failed
+		}
+		m.runs.WithLabelValues(outcome).Observe(e.Seconds)
+	case "end_voice_session":
+		outcome := unused
+		if e.Taken {
+			outcome = served
+		}
+		m.ended.WithLabelValues(outcome).Inc()
+	case "finish_voice_reply":
+		outcome := completed
+		if !e.Sent {
+			outcome = stopped
+		} else if e.WasFailed {
+			outcome = failed
+		}
+		m.spoken.WithLabelValues(outcome).Inc()
+	case "legacy_key_probe":
+		m.probes.WithLabelValues(e.Outcome, e.Scope).Observe(float64(e.Rows))
+	}
 }
 
 // New owns an independent registry. snapshot reads only aggregate run counts,
@@ -167,6 +220,9 @@ func (m *Metrics) keep(app, version string) {
 func (m *Metrics) AdmitRun() {
 	if m != nil {
 		m.admitted.Inc()
+		if m.Forward != nil {
+			m.Forward(Event{Kind: "admit_run"})
+		}
 	}
 }
 
@@ -174,13 +230,17 @@ func (m *Metrics) FinishRun(admittedAt time.Time, wasCanceled, wasFailed bool) {
 	if m == nil {
 		return
 	}
+	seconds := time.Since(admittedAt).Seconds()
 	outcome := completed
 	if wasCanceled {
 		outcome = canceled
 	} else if wasFailed {
 		outcome = failed
 	}
-	m.runs.WithLabelValues(outcome).Observe(time.Since(admittedAt).Seconds())
+	m.runs.WithLabelValues(outcome).Observe(seconds)
+	if m.Forward != nil {
+		m.Forward(Event{Kind: "finish_run", Seconds: seconds, WasCanceled: wasCanceled, WasFailed: wasFailed})
+	}
 }
 
 // EndVoiceSession counts a voice session that is over, by whether the voice
@@ -194,6 +254,9 @@ func (m *Metrics) EndVoiceSession(taken bool) {
 		outcome = served
 	}
 	m.ended.WithLabelValues(outcome).Inc()
+	if m.Forward != nil {
+		m.Forward(Event{Kind: "end_voice_session", Taken: taken})
+	}
 }
 
 // FinishVoiceReply counts a spoken reply the harness started: sent says
@@ -210,6 +273,9 @@ func (m *Metrics) FinishVoiceReply(sent, wasFailed bool) {
 		outcome = failed
 	}
 	m.spoken.WithLabelValues(outcome).Inc()
+	if m.Forward != nil {
+		m.Forward(Event{Kind: "finish_voice_reply", Sent: sent, WasFailed: wasFailed})
+	}
 }
 
 // ObserveLegacyKeyProbe counts a check of a key against an account's rows
@@ -218,5 +284,8 @@ func (m *Metrics) FinishVoiceReply(sent, wasFailed bool) {
 func (m *Metrics) ObserveLegacyKeyProbe(outcome, scope string, rows int) {
 	if m != nil {
 		m.probes.WithLabelValues(outcome, scope).Observe(float64(rows))
+		if m.Forward != nil {
+			m.Forward(Event{Kind: "legacy_key_probe", Outcome: outcome, Scope: scope, Rows: rows})
+		}
 	}
 }

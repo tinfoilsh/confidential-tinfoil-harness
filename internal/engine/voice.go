@@ -114,6 +114,12 @@ type Voice struct {
 	TicketTTL, Lease, Leave, RunWait time.Duration
 	Sessions                         int
 
+	// AdmitGlobal and ReleaseGlobal, when set in a per-caller worker process,
+	// register and release opaque session and ticket routing entries in the
+	// front process while enforcing the enclave-wide voice session bound.
+	AdmitGlobal   func(sessionID string, ticketHash [sha256.Size]byte, replacedID string, replacedHash [sha256.Size]byte) bool
+	ReleaseGlobal func(sessionID string, ticketHash [sha256.Size]byte)
+
 	mu sync.Mutex
 	// sessions holds the open sessions by the hash of their ticket, and named
 	// holds them by their id.
@@ -239,6 +245,12 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	eng.Metrics.EndVoiceSession(session.taken)
 	// A turn can hold session.turns while saving its chat and take v.mu
 	// itself. Neither the session registry nor a new call waits for it.
+	// Release outside v.mu when the session ends without being replaced in
+	// AdmitGlobal.
+	if v.ReleaseGlobal != nil {
+		id := session.id
+		go v.ReleaseGlobal(id, key)
+	}
 	released := make(chan struct{})
 	go eng.finishVoice(session, released)
 	return released
@@ -264,7 +276,7 @@ func (eng *Engine) finishVoice(session *voiceSession, released chan struct{}) {
 // makeRoomForVoice preserves the reconnect window until the caller needs a
 // slot. Only a session that lost its last connection has a reconnect deadline.
 // v.mu is held through insertion of the new session.
-func (eng *Engine) makeRoomForVoice(v *Voice, next *voiceSession) bool {
+func (eng *Engine) makeRoomForVoice(v *Voice, next *voiceSession) (bool, string, [sha256.Size]byte) {
 	own := 0
 	var oldest *voiceSession
 	var key [sha256.Size]byte
@@ -281,16 +293,17 @@ func (eng *Engine) makeRoomForVoice(v *Voice, next *voiceSession) bool {
 		}
 	}
 	if own < MaxVoiceSessionsPerCaller && len(v.sessions) < v.Sessions {
-		return true
+		return true, "", [sha256.Size]byte{}
 	}
 	if oldest == nil {
-		return false
+		return false, "", [sha256.Size]byte{}
 	}
+	oldID := oldest.id
 	released := eng.endVoice(v, key, oldest)
 	if oldest.turn.ThreadID == next.turn.ThreadID {
 		next.released = released
 	}
-	return true
+	return true, oldID, key
 }
 
 // held returns the session a ticket names, and extends its lease: the voice
@@ -412,7 +425,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
 	key := sha256.Sum256([]byte(ticket))
 	v.mu.Lock()
-	room := eng.makeRoomForVoice(v, session)
+	room, replacedID, replacedKey := eng.makeRoomForVoice(v, session)
 	if room {
 		v.sessions[key], v.named[session.id] = session, session
 		session.timer = time.AfterFunc(v.TicketTTL, func() {
@@ -422,6 +435,17 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	v.mu.Unlock()
+	if room && v.AdmitGlobal != nil && !v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
+		v.mu.Lock()
+		if session.timer.Stop() {
+			delete(v.sessions, key)
+			delete(v.named, session.id)
+			session.over = true
+			close(session.started)
+		}
+		v.mu.Unlock()
+		room = false
+	}
 	if !room {
 		clear(session.key[:])
 		api.Respond(w, nil, errVoiceBusy)

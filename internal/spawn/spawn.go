@@ -268,10 +268,22 @@ func (i *ids) free(id uint32) {
 	delete(i.taken, id)
 }
 
+// ErrFailed reports that a spawned process exited with a non-zero status.
+var ErrFailed = errors.New("spawn: process exited non-zero")
+
 // Process represents a running child started directly or through a spawner.
 type Process struct {
+	PID  int
 	Stop func()
 	Gone <-chan struct{}
+	err  error
+}
+
+// Wait blocks until the process has ended and returns ErrFailed if it did not
+// exit cleanly.
+func (p *Process) Wait() error {
+	<-p.Gone
+	return p.err
 }
 
 // Starter starts workers, archive runners and image converters.
@@ -296,7 +308,7 @@ func (d Direct) StartArchive(scratchName string, link, helper *os.File) (*Proces
 	if err != nil {
 		return nil, err
 	}
-	return startLocal([]string{d.Commands.Self, d.Commands.ArchiveArg, dir}, nil, nil, []*os.File{link, helper}, true, 0, func() {
+	return startLocal([]string{d.Commands.Self, d.Commands.ArchiveArg, dir}, nil, nil, []*os.File{link, helper}, true, 0, func(error) {
 		_ = os.RemoveAll(dir)
 	})
 }
@@ -329,7 +341,7 @@ func checkedScratchDir(root, name string) (string, error) {
 	return dir, nil
 }
 
-func startLocal(argv []string, stdin, stdout *os.File, extra []*os.File, boundedLog bool, uid uint32, afterWait func()) (*Process, error) {
+func startLocal(argv []string, stdin, stdout *os.File, extra []*os.File, boundedLog bool, uid uint32, afterWait func(error)) (*Process, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = []string{}
 	cmd.Stdin = stdin
@@ -357,17 +369,22 @@ func startLocal(argv []string, stdin, stdout *os.File, extra []*os.File, bounded
 		go drainBoundedStderr(stderrR)
 	}
 	gone := make(chan struct{})
+	proc := &Process{
+		PID:  cmd.Process.Pid,
+		Stop: func() { _ = cmd.Process.Kill() },
+		Gone: gone,
+	}
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		if waitErr != nil {
+			proc.err = ErrFailed
+		}
 		if afterWait != nil {
-			afterWait()
+			afterWait(proc.err)
 		}
 		close(gone)
 	}()
-	return &Process{
-		Stop: func() { _ = cmd.Process.Kill() },
-		Gone: gone,
-	}, nil
+	return proc, nil
 }
 
 func drainBoundedStderr(r *os.File) {
@@ -459,24 +476,38 @@ func serveRequest(role byte, arg string, files []*os.File, commands Commands, po
 		}
 	}
 
-	cleanup := func() {
+	var leaseMu sync.Mutex
+	cleanup := func(exitErr error) {
 		if scratchDir != "" {
 			removeScratch(commands, scratchDir, uid)
 		}
 		if identities {
 			pool.free(uid)
 		}
+		status := byte(0)
+		if exitErr != nil {
+			status = 1
+		}
+		leaseMu.Lock()
+		_, _ = lease.Write([]byte{status})
 		lease.Close()
+		leaseMu.Unlock()
 	}
 
+	leaseMu.Lock()
 	proc, err := startLocal(argv, stdin, stdout, extra, boundedLog, uid, cleanup)
 	if err != nil {
+		leaseMu.Unlock()
 		if identities {
 			pool.free(uid)
 		}
 		lease.Close()
 		return err
 	}
+	var pidBuf [4]byte
+	binary.BigEndian.PutUint32(pidBuf[:], uint32(proc.PID))
+	_, _ = lease.Write(pidBuf[:])
+	leaseMu.Unlock()
 	go func() {
 		_, _ = io.Copy(io.Discard, lease)
 		proc.Stop()
@@ -539,29 +570,44 @@ func (c *Client) request(role byte, arg string, first, second *os.File) (*Proces
 	if err != nil {
 		return nil, err
 	}
-	defer theirs.Close()
 	leaseConn, err := net.FileConn(ours)
 	ours.Close()
 	if err != nil {
+		theirs.Close()
 		return nil, err
 	}
 	lease, ok := leaseConn.(*net.UnixConn)
 	if !ok {
+		theirs.Close()
 		leaseConn.Close()
 		return nil, errors.New("spawn: lease is not a Unix socket")
 	}
-	if err := c.requests.Send(role, []byte(arg), first, second, theirs); err != nil {
+	sendErr := c.requests.Send(role, []byte(arg), first, second, theirs)
+	theirs.Close()
+	if sendErr != nil {
+		lease.Close()
+		return nil, sendErr
+	}
+	var pidBuf [4]byte
+	if _, err := io.ReadFull(lease, pidBuf[:]); err != nil {
 		lease.Close()
 		return nil, err
 	}
 	gone := make(chan struct{})
+	proc := &Process{
+		PID:  int(binary.BigEndian.Uint32(pidBuf[:])),
+		Stop: func() { _ = lease.CloseWrite() },
+		Gone: gone,
+	}
 	go func() {
+		var status [1]byte
+		n, _ := io.ReadFull(lease, status[:])
+		if n != 1 || status[0] != 0 {
+			proc.err = ErrFailed
+		}
 		_, _ = io.Copy(io.Discard, lease)
 		lease.Close()
 		close(gone)
 	}()
-	return &Process{
-		Stop: func() { _ = lease.CloseWrite() },
-		Gone: gone,
-	}, nil
+	return proc, nil
 }

@@ -37,14 +37,25 @@ var (
 	errScratchBusy     = &api.Error{HTTP: 503, Code: "TEMP_SPACE_BUSY", Message: "Other archives are using this service's temporary space; retry shortly", Action: api.ActionRetry, RetryAfter: 30}
 )
 
+// ScratchQuota accounts temporary file bytes against the front process's
+// shared scratch budget when an archive runs in an isolated worker process.
+type ScratchQuota interface {
+	Take(ctx context.Context, held, n int64) error
+	Release(n int64)
+}
+
 type Scratch struct {
 	Dir        string
 	size       int64
 	sem        *semaphore.Weighted
+	quota      ScratchQuota
 	Wait, Idle time.Duration
 	// waiters counts requests waiting for space.
 	waiters atomic.Int32
 }
+
+// Size reports the total temporary space budget in bytes.
+func (s *Scratch) Size() int64 { return s.size }
 
 // Waiting is how many requests are waiting for space.
 func (s *Scratch) Waiting() int32 { return s.waiters.Load() }
@@ -62,6 +73,45 @@ func NewScratch(dir string, size int64) *Scratch {
 	return &Scratch{Dir: dir, size: size, sem: semaphore.NewWeighted(size), Wait: scratchWait, Idle: scratchIdle}
 }
 
+// NewRemoteScratch creates a Scratch rooted at an archive worker's isolated
+// directory whose byte quota is accounted by quota in the front process.
+func NewRemoteScratch(dir string, size int64, quota ScratchQuota) *Scratch {
+	return &Scratch{Dir: dir, size: size, quota: quota, Wait: scratchWait, Idle: scratchIdle}
+}
+
+// ReserveBytes acquires n bytes from the scratch budget on behalf of an
+// isolated archive worker already holding held bytes.
+func (s *Scratch) ReserveBytes(ctx context.Context, held, n int64) error {
+	if held+n > s.size {
+		return errArchiveTooLarge
+	}
+	if s.sem.TryAcquire(n) {
+		return nil
+	}
+	if held > 0 {
+		return errScratchBusy
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, s.Wait)
+	defer cancel()
+	s.waiters.Add(1)
+	err := s.sem.Acquire(waitCtx, n)
+	s.waiters.Add(-1)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errScratchBusy
+	}
+	return nil
+}
+
+// FreeBytes returns n bytes to the scratch budget.
+func (s *Scratch) FreeBytes(n int64) {
+	if n > 0 {
+		s.sem.Release(n)
+	}
+}
+
 // sweepScratch removes the spool files a process that ended before releasing
 // them left in dir.
 func sweepScratch(dir string) error {
@@ -70,7 +120,7 @@ func sweepScratch(dir string) error {
 		return err
 	}
 	for _, name := range left {
-		if err := os.Remove(name); err != nil {
+		if err := os.RemoveAll(name); err != nil {
 			return err
 		}
 	}
@@ -113,26 +163,15 @@ func (s *Scratch) Lease(ctx context.Context, expected int64) (*Lease, error) {
 }
 
 func (l *Lease) Take(n int64) error {
-	if l.held+n > l.space.size {
-		return errArchiveTooLarge
-	}
-	if l.space.sem.TryAcquire(n) {
+	if l.space.quota != nil {
+		if err := l.space.quota.Take(l.ctx, l.held, n); err != nil {
+			return err
+		}
 		l.held += n
 		return nil
 	}
-	if l.held > 0 {
-		return errScratchBusy
-	}
-	waitCtx, cancel := context.WithTimeout(l.ctx, l.space.Wait)
-	defer cancel()
-	l.space.waiters.Add(1)
-	err := l.space.sem.Acquire(waitCtx, n)
-	l.space.waiters.Add(-1)
-	if err != nil {
-		if l.ctx.Err() != nil {
-			return l.ctx.Err()
-		}
-		return errScratchBusy
+	if err := l.space.ReserveBytes(l.ctx, l.held, n); err != nil {
+		return err
 	}
 	l.held += n
 	return nil
@@ -145,7 +184,11 @@ func (l *Lease) Release() {
 		os.Remove(f.Name())
 	}
 	l.files = nil
-	l.space.sem.Release(l.held)
+	if l.space.quota != nil {
+		l.space.quota.Release(l.held)
+	} else if l.held > 0 {
+		l.space.sem.Release(l.held)
+	}
 	l.held = 0
 }
 
@@ -189,7 +232,11 @@ func (f *scratchFile) Write(p []byte) (int, error) {
 func (f *scratchFile) release() {
 	f.file.Close()
 	os.Remove(f.file.Name())
-	f.lease.space.sem.Release(f.held)
+	if f.lease.space.quota != nil {
+		f.lease.space.quota.Release(f.held)
+	} else if f.held > 0 {
+		f.lease.space.sem.Release(f.held)
+	}
 	f.held = 0
 }
 

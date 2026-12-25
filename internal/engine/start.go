@@ -355,6 +355,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	r.out.mu.Unlock()
 	titlePrincipal := *r.Principal
 	eng.Live.working.Add(1)
+	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
 	runCtx, cancel := runContext(r.stopped, request.research)
 	runCtx = auth.WithCaller(runCtx, r.access)

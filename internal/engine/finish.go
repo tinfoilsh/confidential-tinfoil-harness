@@ -16,6 +16,7 @@ import (
 // asked for and the safeguards submission, follows the terminal frame and
 // holds no lock.
 func (eng *Engine) finishRun(r *Run, runErr error) {
+	defer eng.Live.activeWork.Add(-1)
 	defer eng.Live.working.Done()
 	defer close(r.Finished)
 	if r.titleDone != nil {

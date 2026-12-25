@@ -22,6 +22,10 @@ import (
 // through, accepting only Bunkers that run a release of the sandbox,
 // verified as tinfoil-cli verifies one.
 func (h *harness) bootBunker(getenv func(string) string) error {
+	return h.bootBunkerWithDial(getenv, nil)
+}
+
+func (h *harness) bootBunkerWithDial(getenv func(string) string, dial bunker.DialFunc) error {
 	on := false
 	if enabled := getenv("BUNKER_ENABLED"); enabled != "" {
 		var err error
@@ -29,7 +33,7 @@ func (h *harness) bootBunker(getenv func(string) string) error {
 			return fmt.Errorf("BUNKER_ENABLED %q is neither true nor false", enabled)
 		}
 	}
-	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane})
+	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane, Dial: dial})
 	if err != nil {
 		return err
 	}

@@ -65,7 +65,8 @@ func DieWithParent(parent int) error {
 }
 
 // CloseExtraFiles closes every open descriptor except standard input, standard
-// output, standard error and keep. Call it before Landlock closes /proc.
+// output, standard error, Go's runtime poller descriptors and keep. Call it
+// before Landlock closes /proc.
 func CloseExtraFiles(keep ...int) {
 	kept := map[int]bool{0: true, 1: true, 2: true}
 	for _, fd := range keep {
@@ -76,9 +77,15 @@ func CloseExtraFiles(keep ...int) {
 		return
 	}
 	for _, entry := range entries {
-		if fd, err := strconv.Atoi(entry.Name()); err == nil && !kept[fd] {
-			_ = unix.Close(fd)
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil || kept[fd] {
+			continue
 		}
+		target, err := os.Readlink("/proc/self/fd/" + entry.Name())
+		if err != nil || target == "anon_inode:[eventpoll]" || target == "anon_inode:[eventfd]" {
+			continue
+		}
+		_ = unix.Close(fd)
 	}
 }
 

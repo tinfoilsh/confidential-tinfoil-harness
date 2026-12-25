@@ -45,6 +45,11 @@ func CallerOf(p *auth.Principal) controlplane.Caller {
 	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID, OrgID: p.Org}
 }
 
+// Busy reports whether the store holds an active or retained reseal job.
+func (s *Store) Busy() bool {
+	return s != nil && s.Reseals.Busy()
+}
+
 // SearchResetter drops what is held for a caller's search index once the
 // control plane has fenced it off, and the object it named.
 type SearchResetter interface {

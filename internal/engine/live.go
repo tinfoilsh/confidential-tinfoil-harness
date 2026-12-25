@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -72,7 +73,8 @@ type liveRuns struct {
 	heldBy    map[string]int
 	// working counts the runs that have started until their last write, and
 	// the notices of runs' ends until each is sent.
-	working sync.WaitGroup
+	working    sync.WaitGroup
+	activeWork atomic.Int32
 }
 
 // heldRunTTL is how long the log of a device chat's ended run is kept. Its
@@ -392,3 +394,25 @@ var instanceID = api.Token()
 
 // InstanceID is the id of this process.
 func InstanceID() string { return instanceID }
+
+// SetInstanceID sets the instance identifier reported by this worker process so
+// every worker of one enclave replica names the same instance.
+func SetInstanceID(id string) {
+	if id != "" {
+		instanceID = id
+	}
+}
+
+// Busy reports whether the engine holds any live, queued or retained runs,
+// post-run notifications or open voice sessions.
+func (eng *Engine) Busy() bool {
+	if eng == nil {
+		return false
+	}
+	if eng.Live.activeWork.Load() > 0 || eng.VoiceSessions() > 0 {
+		return true
+	}
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	return len(eng.Live.threads) > 0 || len(eng.Live.runs) > 0 || len(eng.Live.requests) > 0 || len(eng.Live.held) > 0
+}
