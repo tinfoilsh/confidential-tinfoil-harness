@@ -263,6 +263,39 @@ func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.
 	}
 }
 
+// A Bunker turn tells the model to prefer render_artifact_preview for live
+// previews only when that widget is offered on the turn.
+func TestBunkerArtifactInstructionFollowsArtifactWidget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		widgets []any
+		want    bool
+	}{
+		{"artifact widget offered", []any{domain.ArtifactWidget}, true},
+		{"no artifact widget offered", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := scripted(contentChunk("ok"))
+			h, _, key := testChatHarness(t, model.ServeHTTP)
+			h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+			useBunker(h)
+			in := bunkerTurn(key)
+			if tc.widgets != nil {
+				in["widgets"] = tc.widgets
+			}
+			finishedRun(t, h, "/v1/threads/turn", in)
+			sent := model.sent()
+			if len(sent) != 1 {
+				t.Fatalf("the turn asked the model %d times", len(sent))
+			}
+			system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"])
+			if got := strings.Contains(system, "not rendered as live previews"); got != tc.want {
+				t.Errorf("bunker artifact instruction present: %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // A command's output past what the model may read is cut from its middle,
 // keeping where it starts and ends and saying so, and the model still reads
 // JSON, as the client is sent and the chat keeps it.
