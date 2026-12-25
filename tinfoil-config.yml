@@ -224,3 +224,8 @@ containers:
       - VOICE_RESPONDER_URL: "http://harness:8081/internal/voice/chat/completions"
       - VOICE_CREDENTIAL_URL: "http://harness:8081/internal/voice/credential"
       - VOICE_MAX_SESSIONS: "128"
+      # What a chat's spoken conversation starts with, whatever its client:
+      # a reply is stopped only by words meant to stop it, and once two
+      # people have been heard only what is meant for the assistant is
+      # answered. A client's own settings still replace these.
+      - VOICE_SESSION_DEFAULTS: '{"interruptions":"intentional","respond":"auto"}'
