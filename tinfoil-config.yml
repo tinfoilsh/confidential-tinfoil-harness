@@ -223,7 +223,7 @@ containers:
   # The release workflow does not rewrite this digest; pin it by hand to a
   # published voice-harness release.
   - name: "voice"
-    image: "ghcr.io/tinfoilsh/voice-harness@sha256:5159cb4d4016c483d5caf558802fc25963ef5996aa6e3f293946b41ce452176b" # v0.0.21
+    image: "ghcr.io/tinfoilsh/voice-harness@sha256:7292485ab67d2bcb7bce0d1715b1e43ef6f18dda84611286a2d64254726cd4cb" # v0.0.23
     restart: always
     networks: [voice, voice-egress]
     user: "65532:65532"
