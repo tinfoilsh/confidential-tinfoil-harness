@@ -69,6 +69,9 @@ type Request struct {
 	messages []domain.Message
 	vision   bool
 	loc      *time.Location
+	// speakers has each spoken question name who said its parts: the chat
+	// holds the words of several people a voice session told apart.
+	speakers bool
 	// The reminder closing the prompt gives the clock, then how much of the
 	// budget the prompt fills, and whether a full chat is compacted, then
 	// the turn's instruction.
@@ -343,6 +346,11 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if in.spoken {
 		req.instruction += "\n\n" + SpokenInstruction
 	}
+	// So does the instruction of a chat several people spoke in, whose
+	// history names them however its next question is asked.
+	if req.speakers = domain.SeveralSpeakers(thread.Messages); req.speakers {
+		req.instruction += "\n\n" + SpeakersInstruction
+	}
 	// An ask's instruction follows the history too, so its prompt starts as
 	// the chat it asks about does and reuses that chat's prompt cache.
 	if in.Kind == "ask" {
@@ -404,6 +412,18 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	return req, picked, nil
 }
 
+// named is a message as the prompt reads it: a spoken question of a chat
+// that several people spoke in says who said each of its parts.
+func (req *Request) named(m *domain.Message) *domain.Message {
+	words := questionWords(m, req.speakers)
+	if words == m.Content {
+		return m
+	}
+	named := *m
+	named.Content = words
+	return &named
+}
+
 // render reads the chat into the history the model reads, from its latest
 // compaction marker on, and into the history the safeguards classify.
 func (req *Request) render() {
@@ -416,6 +436,7 @@ func (req *Request) render() {
 		if m.Role == domain.CompactionRole {
 			continue
 		}
+		m = req.named(m)
 		if i > latest {
 			group := renderMessage(m, i, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, media)
 			req.history = append(req.history, group)

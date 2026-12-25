@@ -60,7 +60,7 @@ func applyTurn(t *domain.Thread, in *TurnRequest, messageID string, attachments 
 		content, quote = domain.ValueOr(in.Quote, ""), ""
 	}
 	if in.Kind != "regenerate" && in.Kind != "retryToolCall" && in.Kind != "continue" && in.Kind != "answer" && in.Kind != "compact" {
-		message := domain.Message{ID: messageID, Role: "user", Content: content, Quote: quote, Attachments: attachments, CreatedAt: api.Timestamp(), Research: research}
+		message := domain.Message{ID: messageID, Role: "user", Content: content, Quote: quote, Attachments: attachments, CreatedAt: api.Timestamp(), Research: research, Spoken: in.speakers}
 		// A question sends the answers the user gave since the last one, so
 		// later changes leave what earlier replies read as it was.
 		if in.Kind == "send" || in.Kind == "edit" {

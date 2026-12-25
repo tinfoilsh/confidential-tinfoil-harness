@@ -156,7 +156,7 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 	var result summarize.Result
 	err := errCompactionFailed()
 	if eng.Summaries != nil {
-		input := summarize.Input{Earlier: earlier, Documents: transcript(messages[latest+1:kept], req.loc)}
+		input := summarize.Input{Earlier: earlier, Documents: transcript(messages[latest+1:kept], req.loc, req.speakers)}
 		result, err = eng.Summaries.Summarize(ctx, summarize.Compaction, input)
 		// The caller pays for the summary, so a run whose chat access could
 		// not be renewed ends saying so, as a model turn's does.
@@ -223,7 +223,7 @@ func keptFrom(req *Request, latest, question, shown, budget int) int {
 // messageCost is what a message of req fills of a prompt.
 func messageCost(req *Request, index int) int {
 	cost := 0
-	for _, message := range renderMessage(&req.messages[index], index, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, req.media) {
+	for _, message := range renderMessage(req.named(&req.messages[index]), index, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, req.media) {
 		cost += req.messageTokens(message)
 	}
 	return cost
@@ -232,8 +232,10 @@ func messageCost(req *Request, index int) int {
 // transcript is what a compaction reads of messages: each question and
 // reply with when it was sent, the text of each file attached to a
 // question, and what each tool call of a reply did. What a search or page
-// returned is left out: the reply says what it drew from them.
-func transcript(messages []domain.Message, loc *time.Location) []summarize.Document {
+// returned is left out: the reply says what it drew from them. With
+// speakers, a spoken question names who said each of its parts, as the
+// prompt of a chat several people spoke in does.
+func transcript(messages []domain.Message, loc *time.Location, speakers bool) []summarize.Document {
 	var docs []summarize.Document
 	for i := range messages {
 		m := &messages[i]
@@ -243,7 +245,7 @@ func transcript(messages []domain.Message, loc *time.Location) []summarize.Docum
 		}
 		switch m.Role {
 		case "user":
-			docs = append(docs, summarize.Document{Kind: "message", Attrs: attrs, Text: questionText(m)})
+			docs = append(docs, summarize.Document{Kind: "message", Attrs: attrs, Text: questionText(m, speakers)})
 			for j := range m.Attachments {
 				docs = append(docs, attachmentDocument(&m.Attachments[j]))
 			}
@@ -259,7 +261,16 @@ func transcript(messages []domain.Message, loc *time.Location) []summarize.Docum
 	return docs
 }
 
-func questionText(m *domain.Message) string {
+// questionWords is a question's own words as a model reads them: its
+// content, or with speakers who said each part of one that was spoken.
+func questionWords(m *domain.Message, speakers bool) string {
+	if speakers && len(m.Spoken) > 0 {
+		return domain.SpokenLines(m.Spoken)
+	}
+	return m.Content
+}
+
+func questionText(m *domain.Message, speakers bool) string {
 	parts := []string{}
 	if len(m.Answers) > 0 {
 		parts = append(parts, domain.AnswersPrompt(m.Answers))
@@ -268,7 +279,7 @@ func questionText(m *domain.Message) string {
 		parts = append(parts, "In reply to:\n> "+strings.ReplaceAll(m.Quote, "\n", "\n> "))
 	}
 	if m.Content != "" {
-		parts = append(parts, m.Content)
+		parts = append(parts, questionWords(m, speakers))
 	}
 	return strings.Join(parts, "\n\n")
 }

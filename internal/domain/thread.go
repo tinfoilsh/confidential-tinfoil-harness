@@ -75,6 +75,9 @@ type Message struct {
 	// Research is set on a question that asks for deep research, and on a
 	// reply that researched its question, whose content is its report.
 	Research *Research `json:"research,omitempty"`
+	// Spoken is who said each part of a question heard by a voice session
+	// that tells speakers apart. The question's content is SpokenWords of it.
+	Spoken []SpokenPart `json:"spoken,omitzero"`
 }
 
 // Research is what a question that asks for deep research, or a reply that
@@ -400,6 +403,7 @@ func (m *Message) clone() Message {
 		copy.Attachments[i].Pages = clonedSlice(copy.Attachments[i].Pages)
 	}
 	copy.Annotations = clonedSlice(m.Annotations)
+	copy.Spoken = clonedSlice(m.Spoken)
 	if m.Compaction != nil {
 		compaction := *m.Compaction
 		copy.Compaction = &compaction
