@@ -710,9 +710,10 @@ func TestVoiceInternalPortExposesOnlyVoiceRoutesAndRoutesToOwnerWorker(t *testin
 	if _, err := conn.Write([]byte("noise-frame")); err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 512)
-	n, err := reader.Read(buf)
-	if err != nil || string(buf[:n]) != "echo:noise-frame" {
+	wantEcho := "echo:noise-frame"
+	buf := make([]byte, len(wantEcho))
+	n, err := io.ReadFull(reader, buf)
+	if err != nil || string(buf[:n]) != wantEcho {
 		t.Fatalf("voice WebSocket relay read %q (%v)", buf[:n], err)
 	}
 }

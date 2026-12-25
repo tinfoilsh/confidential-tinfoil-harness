@@ -108,6 +108,8 @@ func runProbe(raw string) {
 	try("open a Unix socket", err)
 	_, err = unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, 0)
 	try("open a netlink socket", err)
+	_, err = unix.Socket(unix.AF_INET, unix.SOCK_SEQPACKET, 0)
+	try("open a non-stream/datagram IP socket", err)
 	_, err = unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE|unix.PROT_EXEC, unix.MAP_ANON|unix.MAP_PRIVATE)
 	try("map writable and executable memory", err)
 	_, err = unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_SHARED)
@@ -120,8 +122,11 @@ func runProbe(raw string) {
 	var spent unix.Timespec
 	try("read another process's processor time", unix.ClockGettime(int32(^parent<<3|processClock), &spent))
 	var robustHead, robustLen uintptr
-	_, _, robustErrno := unix.Syscall(unix.SYS_GET_ROBUST_LIST, uintptr(parent), uintptr(unsafe.Pointer(&robustHead)), uintptr(unsafe.Pointer(&robustLen)))
-	try("read another process's robust list", robustErrno)
+	var robustErr error
+	if _, _, robustErrno := unix.Syscall(unix.SYS_GET_ROBUST_LIST, uintptr(parent), uintptr(unsafe.Pointer(&robustHead)), uintptr(unsafe.Pointer(&robustLen))); robustErrno != 0 {
+		robustErr = robustErrno
+	}
+	try("read another process's robust list", robustErr)
 
 	if target.Role == "converter" {
 		_, err = os.ReadFile("/etc/hosts")

@@ -318,20 +318,34 @@ func applySeccomp(allowNet, allowScratchWrite bool) error {
 	b.emit(bpf.RetConstant{Val: seccompRetErrno | uint32(unix.EPERM)})
 
 	if allowNet {
-		// socket: AF_INET or AF_INET6 with default, TCP or UDP protocol only.
+		// socket: AF_INET or AF_INET6 stream (TCP) or datagram (UDP) only.
 		b.mark("check_socket")
 		b.emit(bpf.LoadAbsolute{Off: argHi(0), Size: 4})
 		b.jumpIf(bpf.JumpNotEqual, 0, "deny", "")
 		b.emit(bpf.LoadAbsolute{Off: argLo(0), Size: 4})
-		b.jumpIf(bpf.JumpEqual, unix.AF_INET, "check_socket_proto", "")
-		b.jumpIf(bpf.JumpEqual, unix.AF_INET6, "check_socket_proto", "deny")
+		b.jumpIf(bpf.JumpEqual, unix.AF_INET, "check_socket_type", "")
+		b.jumpIf(bpf.JumpEqual, unix.AF_INET6, "check_socket_type", "deny")
 
-		b.mark("check_socket_proto")
+		b.mark("check_socket_type")
+		b.emit(bpf.LoadAbsolute{Off: argHi(1), Size: 4})
+		b.jumpIf(bpf.JumpNotEqual, 0, "deny", "")
+		b.emit(bpf.LoadAbsolute{Off: argLo(1), Size: 4})
+		b.emit(bpf.ALUOpConstant{Op: bpf.ALUOpAnd, Val: ^uint32(unix.SOCK_CLOEXEC | unix.SOCK_NONBLOCK)})
+		b.jumpIf(bpf.JumpEqual, unix.SOCK_STREAM, "check_stream_proto", "")
+		b.jumpIf(bpf.JumpEqual, unix.SOCK_DGRAM, "check_dgram_proto", "deny")
+
+		b.mark("check_stream_proto")
 		b.emit(bpf.LoadAbsolute{Off: argHi(2), Size: 4})
 		b.jumpIf(bpf.JumpNotEqual, 0, "deny", "")
 		b.emit(bpf.LoadAbsolute{Off: argLo(2), Size: 4})
 		b.jumpIf(bpf.JumpEqual, 0, "allow", "")
-		b.jumpIf(bpf.JumpEqual, unix.IPPROTO_TCP, "allow", "")
+		b.jumpIf(bpf.JumpEqual, unix.IPPROTO_TCP, "allow", "deny")
+
+		b.mark("check_dgram_proto")
+		b.emit(bpf.LoadAbsolute{Off: argHi(2), Size: 4})
+		b.jumpIf(bpf.JumpNotEqual, 0, "deny", "")
+		b.emit(bpf.LoadAbsolute{Off: argLo(2), Size: 4})
+		b.jumpIf(bpf.JumpEqual, 0, "allow", "")
 		b.jumpIf(bpf.JumpEqual, unix.IPPROTO_UDP, "allow", "deny")
 
 		// sendto / sendmmsg: refuse MSG_FASTOPEN (arg 3), which opens TCP connections outside connect().
