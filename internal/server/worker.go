@@ -93,7 +93,7 @@ func runTenantWorker() int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	h, err := buildTenantHarness(ctx, cfg, helper)
+	h, err := buildTenantHarness(ctx, cancel, cfg, helper)
 	if err != nil {
 		slog.Error("boot tenant worker", "error", err)
 		return 1
@@ -445,7 +445,7 @@ func buildAuthenticator(ctx context.Context, cfg *bootConfig, controlplaneURL st
 	return auth.New(ctx, cfg.getenv("CLERK_ISSUER"), controlplaneURL, cp.SafeguardFlags, cp.TradeFreeKey, s.InferenceToken)
 }
 
-func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClient) (*harness, error) {
+func buildTenantHarness(ctx context.Context, cancelWorker context.CancelFunc, cfg *bootConfig, helper *helperClient) (*harness, error) {
 	usageSecret := cfg.getenv("USAGE_CONTEXT_SECRET")
 	controlplaneURL := strings.TrimRight(cfg.getenv("TINFOIL_CONTROLPLANE_URL"), "/")
 	if usageSecret == "" || controlplaneURL == "" {
@@ -499,25 +499,36 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 		var (
 			authenticator *auth.Authenticator
 			attested      *tinfoil.RouterHTTPClient
+			g             errgroup.Group
 		)
-		g, gctx := errgroup.WithContext(ctx)
-		// Signing keys and the catalog keep refreshing until the worker exits.
-		// Wait cancels gctx even when every startup task succeeds.
-		g.Go(func() error {
+		// Signing keys and the catalog keep refreshing under ctx until the worker
+		// exits, while any startup failure cancels ctx immediately across siblings.
+		bootStep := func(fn func() error) {
+			g.Go(func() error {
+				if stepErr := fn(); stepErr != nil {
+					if cancelWorker != nil {
+						cancelWorker()
+					}
+					return stepErr
+				}
+				return nil
+			})
+		}
+		bootStep(func() error {
 			var authErr error
 			authenticator, authErr = buildAuthenticator(ctx, cfg, controlplaneURL, cp, h.store)
 			return authErr
 		})
-		g.Go(func() error {
+		bootStep(func() error {
 			return h.models.BootAt(ctx, cfg.getenv("TINFOIL_ROUTER_ENCLAVE"), usageSecret)
 		})
-		g.Go(func() error {
+		bootStep(func() error {
 			var routerErr error
-			attested, routerErr = inference.NewRouter(gctx)
+			attested, routerErr = inference.NewRouter(ctx)
 			return routerErr
 		})
 		g.Go(func() error {
-			wsCtx, cancel := context.WithTimeout(gctx, webSearchBootTimeout)
+			wsCtx, cancel := context.WithTimeout(ctx, webSearchBootTimeout)
 			defer cancel()
 			engine.AttestWebSearchAt(wsCtx, cfg.getenv("TINFOIL_TOOLS_ENCLAVE"), usageSecret)
 			return nil
