@@ -64,6 +64,7 @@ const (
 func (h *harness) routes() http.Handler {
 	mux := http.NewServeMux()
 	for pattern, handler := range h.handlers() {
+		handler = rescuedHandler(pattern, handler)
 		if h.metrics != nil && pattern != metricsPattern {
 			handler = h.metrics.Instrument(pattern, handler)
 		}
@@ -89,9 +90,9 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 		"POST /v1/threads/follow":              h.engine.HandleFollow,
 		"POST /v1/threads/upgrade":             h.handleUpgrade,
 		"POST /v1/speech":                      h.attachments.HandleSpeech,
-		"POST /v1/attachments/upload":          boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
-		"POST /v1/projects/documents/upload":   boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
-		"POST /v1/transcriptions":              boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
+		"POST /v1/attachments/upload":          h.uploadHandler,
+		"POST /v1/projects/documents/upload":   h.uploadHandler,
+		"POST /v1/transcriptions":              h.uploadHandler,
 		"POST /v1/import":                      h.archives.HandleImport,
 		"POST /v1/export":                      h.archives.HandleExport,
 		"POST /v1/attachments/get":             h.attachments.HandleAttachmentGet,
@@ -267,28 +268,83 @@ var uploadSlots = make(chan struct{}, maxUploads)
 // clients give an upload, before it is refused.
 const uploadSlotWait = 10 * time.Second
 
-// boundedHandler runs handler in one of slots, waiting up to wait for one to
-// free. A request that finds none in time is told when to retry; one whose
-// client leaves first is not answered.
-func boundedHandler(slots chan struct{}, wait time.Duration, handler http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func (h *harness) uploadHandler(w http.ResponseWriter, r *http.Request) {
+	h.attachments.HandleUploadWithSlot(w, r, takeSlot(uploadSlots, uploadSlotWait))
+}
+
+func takeSlot(slots chan struct{}, wait time.Duration) func(http.ResponseWriter, *http.Request) (func(), bool) {
+	return func(w http.ResponseWriter, r *http.Request) (func(), bool) {
 		select {
 		case slots <- struct{}{}:
 		case <-r.Context().Done():
-			return
+			return nil, false
 		default:
 			timer := time.NewTimer(wait)
 			defer timer.Stop()
 			select {
 			case slots <- struct{}{}:
 			case <-r.Context().Done():
-				return
+				return nil, false
 			case <-timer.C:
 				api.Respond(w, nil, api.AtCapacity())
-				return
+				return nil, false
 			}
 		}
-		defer func() { <-slots }()
+		return func() { <-slots }, true
+	}
+}
+
+// boundedHandler runs handler in one of slots, waiting up to wait for one to
+// free. A request that finds none in time is told when to retry; one whose
+// client leaves first is not answered.
+func boundedHandler(slots chan struct{}, wait time.Duration, handler http.HandlerFunc) http.HandlerFunc {
+	acquire := takeSlot(slots, wait)
+	return func(w http.ResponseWriter, r *http.Request) {
+		release, ok := acquire(w, r)
+		if !ok {
+			return
+		}
+		defer release()
 		handler(w, r)
+	}
+}
+
+type writtenResponse struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *writtenResponse) WriteHeader(status int) {
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *writtenResponse) Write(b []byte) (int, error) {
+	w.wrote = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *writtenResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// rescuedHandler turns an unexpected panic in an HTTP route into a structured
+// refusal without logging the panic value, which may hold caller plaintext.
+func rescuedHandler(pattern string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tracked := &writtenResponse{ResponseWriter: w}
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			if recovered == http.ErrAbortHandler {
+				panic(http.ErrAbortHandler)
+			}
+			err := api.Rescued(pattern, recovered)
+			if tracked.wrote {
+				panic(http.ErrAbortHandler)
+			}
+			api.Respond(w, nil, err)
+		}()
+		next(tracked, r)
 	}
 }

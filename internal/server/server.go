@@ -16,6 +16,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/confine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/connectors"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
@@ -57,6 +58,10 @@ const listenAddr = ":8081"
 
 // Run starts the chat server and waits for shutdown.
 func Run() {
+	if err := confine.Undumpable(); err != nil {
+		slog.Error("make the process undumpable", "error", err)
+		os.Exit(1)
+	}
 	usageSecret := os.Getenv("USAGE_CONTEXT_SECRET")
 	if usageSecret == "" {
 		slog.Error("USAGE_CONTEXT_SECRET is required: without it every turn of a run bills as its own request")

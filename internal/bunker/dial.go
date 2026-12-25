@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 )
 
 // User is the account the harness signs in to a Bunker as.
@@ -99,8 +101,13 @@ const keepAliveInterval = 15 * time.Second
 // keepAlive closes client once the Bunker stops answering keepalives,
 // until the connection closes.
 func keepAlive(client *ssh.Client, every time.Duration) {
+	defer func() { api.Rescued("Bunker keepalive", recover()) }()
 	closed := make(chan struct{})
-	go func() { client.Wait(); close(closed) }()
+	go func() {
+		defer close(closed)
+		defer func() { api.Rescued("Bunker connection wait", recover()) }()
+		client.Wait()
+	}()
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -111,6 +118,11 @@ func keepAlive(client *ssh.Client, every time.Duration) {
 		}
 		answered := make(chan error, 1)
 		go func() {
+			defer func() {
+				if err := api.Rescued("Bunker keepalive probe", recover()); err != nil {
+					answered <- err
+				}
+			}()
 			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
 			answered <- err
 		}()

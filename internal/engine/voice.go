@@ -246,6 +246,7 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 
 func (eng *Engine) finishVoice(session *voiceSession, released chan struct{}) {
 	defer close(released)
+	defer func() { api.Rescued("voice session cleanup", recover()) }()
 	// A reply that would start now is refused its chat.
 	session.turns.Lock()
 	clear(session.key[:])
