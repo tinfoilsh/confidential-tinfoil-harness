@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -111,11 +112,13 @@ func Run() {
 		shutdown()
 		stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		var drain sync.WaitGroup
+		drain.Go(func() { front.Shutdown(stopCtx) })
 		_ = srv.Shutdown(stopCtx)
 		if voiceSrv != nil {
 			_ = voiceSrv.Shutdown(stopCtx)
 		}
-		front.Shutdown(stopCtx)
+		drain.Wait()
 	}()
 
 	slog.Info("listening", "addr", listenAddr, "models", inference.Served(base.models.Offer.Get()), "safeguards", os.Getenv("SAFEGUARDS_URL") != "", "worker_ids", asksSpawner)

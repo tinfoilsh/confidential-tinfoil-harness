@@ -23,6 +23,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/connectors"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
@@ -61,10 +62,14 @@ const (
 	anonymousWorkerIdle = 30 * time.Second
 	workerReadyTimeout  = 90 * time.Second
 	workerWaitTimeout   = 15 * time.Second
+	workerRetireTimeout = 7 * time.Second
 	workerRetryDelay    = 2 * time.Second
 	idleSweepInterval   = 5 * time.Second
+	maxEvictionProbes   = 4
 
 	maxGlobalVoiceSessions = 1024
+	followPath             = "/v1/threads/follow"
+	remoteImagePath        = "/v1/metadata/image"
 )
 
 var (
@@ -122,6 +127,7 @@ type Front struct {
 	importRetention time.Duration
 	readyTimeout    time.Duration
 	waitTimeout     time.Duration
+	retireTimeout   time.Duration
 	maxVoice        int
 	scratchSeq      atomic.Uint64
 
@@ -148,6 +154,7 @@ type frontOptions struct {
 	workerIdle      time.Duration
 	anonIdle        time.Duration
 	importRetention time.Duration
+	retireTimeout   time.Duration
 	maxVoice        int
 }
 
@@ -170,6 +177,7 @@ func newFront(opts frontOptions) *Front {
 		importRetention: cmp.Or(opts.importRetention, archives.ImportRetention),
 		readyTimeout:    workerReadyTimeout,
 		waitTimeout:     workerWaitTimeout,
+		retireTimeout:   cmp.Or(opts.retireTimeout, workerRetireTimeout),
 		maxVoice:        cmp.Or(opts.maxVoice, maxGlobalVoiceSessions),
 		idle:            make(chan *workerHandle),
 		tenants:         map[string]*workerHandle{},
@@ -380,6 +388,7 @@ func (f *Front) takeSpareOrSpawn(ctx context.Context) (*workerHandle, error) {
 }
 
 func (f *Front) acquireTenant(ctx context.Context, scope, account string) (*workerHandle, error) {
+	var tried map[*workerHandle]bool
 	for {
 		f.mu.Lock()
 		if f.closing {
@@ -403,11 +412,19 @@ func (f *Front) acquireTenant(ctx context.Context, scope, account string) (*work
 			}
 		}
 		if len(f.tenants)+len(f.starting) >= f.maxWorkers {
-			victim := f.pickEvictableLocked()
+			if len(tried) >= maxEvictionProbes {
+				f.mu.Unlock()
+				return nil, errFrontBusy
+			}
+			victim := f.pickEvictableLocked(tried)
 			if victim == nil {
 				f.mu.Unlock()
 				return nil, errFrontBusy
 			}
+			if tried == nil {
+				tried = map[*workerHandle]bool{}
+			}
+			tried[victim] = true
 			retiring := &pendingWorker{done: make(chan struct{})}
 			delete(f.tenants, victim.scope)
 			f.starting[victim.scope] = retiring
@@ -427,9 +444,6 @@ func (f *Front) acquireTenant(ctx context.Context, scope, account string) (*work
 			f.mu.Unlock()
 			if mustKill {
 				f.killWorker(victim)
-			}
-			if !retired {
-				return nil, errFrontBusy
 			}
 			continue
 		}
@@ -491,7 +505,9 @@ func (f *Front) bindNewTenant(ctx context.Context, scope, account string) (*work
 		f.killWorker(w)
 		return nil, err
 	}
+	_ = w.link.SetReadDeadline(time.Now().Add(f.waitTimeout))
 	kind, _, files, err := w.link.Receive()
+	_ = w.link.SetReadDeadline(time.Time{})
 	for _, file := range files {
 		file.Close()
 	}
@@ -534,10 +550,21 @@ func (f *Front) watchCloudImport(account string, w *workerHandle) {
 	f.mu.Unlock()
 }
 
-func (f *Front) pickEvictableLocked() *workerHandle {
+func (f *Front) pickEvictableLocked(tried map[*workerHandle]bool) *workerHandle {
 	var oldest *workerHandle
 	for _, w := range f.tenants {
-		if w.dead || w.inFlight > 0 || w.active > 0 || w.queued > 0 || w.held > 0 || w.voice > 0 {
+		if tried[w] || w.dead || w.inFlight > 0 || w.active > 0 || w.queued > 0 || w.held > 0 || w.voice > 0 {
+			continue
+		}
+		if oldest == nil || w.lastUsed.Before(oldest.lastUsed) {
+			oldest = w
+		}
+	}
+	if oldest != nil {
+		return oldest
+	}
+	for _, w := range f.tenants {
+		if tried[w] || w.dead || w.inFlight > 0 || w.active > 0 || w.queued > 0 {
 			continue
 		}
 		if oldest == nil || w.lastUsed.Before(oldest.lastUsed) {
@@ -554,7 +581,9 @@ func (f *Front) tryRetireWorker(w *workerHandle) bool {
 		f.killWorker(w)
 		return true
 	}
+	_ = w.link.SetReadDeadline(time.Now().Add(f.retireTimeout))
 	kind, _, files, err := w.link.Receive()
+	_ = w.link.SetReadDeadline(time.Time{})
 	for _, file := range files {
 		file.Close()
 	}
@@ -974,16 +1003,19 @@ func (f *Front) admitVoice(w *workerHandle, req voiceAdmitReq) bool {
 	if w.dead {
 		return false
 	}
-	if req.ReplacedID != "" {
-		if f.voiceSessions[req.ReplacedID] == w {
-			delete(f.voiceSessions, req.ReplacedID)
-		}
-		if f.voiceTickets[req.ReplacedHash] == w {
-			delete(f.voiceTickets, req.ReplacedHash)
-		}
+	replacing := req.ReplacedID != "" && f.voiceSessions[req.ReplacedID] == w
+	effective := len(f.voiceSessions)
+	if replacing {
+		effective--
 	}
-	if len(f.voiceSessions) >= f.maxVoice {
+	if effective >= f.maxVoice {
 		return false
+	}
+	if replacing {
+		delete(f.voiceSessions, req.ReplacedID)
+	}
+	if req.ReplacedID != "" && f.voiceTickets[req.ReplacedHash] == w {
+		delete(f.voiceTickets, req.ReplacedHash)
 	}
 	f.voiceSessions[req.SessionID] = w
 	f.voiceTickets[req.TicketHash] = w
@@ -1021,10 +1053,35 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 		return
 	}
 
+	var ackFront net.Conn
+	sendFiles := []*os.File{workerFile}
+	if r.URL.Path == followPath {
+		ackFrontFile, ackWorkerFile, ackErr := spawn.RawPair()
+		if ackErr != nil {
+			workerFile.Close()
+			frontConn.Close()
+			api.Respond(w, nil, api.Err(502, "UPSTREAM_REFUSED", "A downstream request failed"))
+			return
+		}
+		ackFront, ackErr = net.FileConn(ackFrontFile)
+		ackFrontFile.Close()
+		if ackErr != nil {
+			ackWorkerFile.Close()
+			workerFile.Close()
+			frontConn.Close()
+			api.Respond(w, nil, api.Err(502, "UPSTREAM_REFUSED", "A downstream request failed"))
+			return
+		}
+		defer ackFront.Close()
+		sendFiles = append(sendFiles, ackWorkerFile)
+	}
+
 	target.linkMu.Lock()
-	sendErr := target.link.Send(linkRequest, nil, workerFile)
+	sendErr := target.link.Send(linkRequest, nil, sendFiles...)
 	target.linkMu.Unlock()
-	workerFile.Close()
+	for _, f := range sendFiles {
+		f.Close()
+	}
 	if sendErr != nil {
 		frontConn.Close()
 		api.Respond(w, nil, api.Err(502, "UPSTREAM_REFUSED", "A downstream request failed"))
@@ -1038,6 +1095,14 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 		}
 	}()
 
+	var bodyDone atomic.Bool
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		bodyDone.Store(true)
+	} else {
+		r = r.Clone(r.Context())
+		r.Body = &trackedRequestBody{ReadCloser: r.Body, done: &bodyDone}
+	}
+
 	transport := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(context.Context, string, string) (net.Conn, error) {
@@ -1049,6 +1114,8 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 	}
 	defer transport.CloseIdleConnections()
 
+	var proxyFailed atomic.Bool
+	isRemoteImage := r.URL.Path == remoteImagePath
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Transport:     transport,
@@ -1056,11 +1123,37 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 			out.URL.Scheme = "http"
 			out.URL.Host = "worker"
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if !bodyDone.Load() && resp.StatusCode != http.StatusSwitchingProtocols {
+				resp.Header.Set("Connection", "close")
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			}
+			if isRemoteImage {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(attach.ImageResponseWrite))
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			proxyFailed.Store(true)
+			if !bodyDone.Load() {
+				w.Header().Set("Connection", "close")
+				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			}
 			api.Respond(w, nil, api.Err(502, "UPSTREAM_REFUSED", "A downstream request failed"))
 		},
 	}
 	proxy.ServeHTTP(w, r)
+
+	if ackFront != nil && !proxyFailed.Load() {
+		if flushErr := http.NewResponseController(w).Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+			return
+		}
+		_ = ackFront.SetDeadline(time.Now().Add(deliveryAckTimeout))
+		if _, writeErr := ackFront.Write([]byte{deliveryConfirmedByte}); writeErr == nil {
+			var wait [1]byte
+			_, _ = ackFront.Read(wait[:])
+		}
+	}
 }
 
 // ExternalHandler serves all external routes on :8081 without internal voice paths.
@@ -1368,16 +1461,17 @@ func (f *Front) handleImport(w http.ResponseWriter, r *http.Request) {
 		refuseUnread(w, errFrontBusy)
 		return
 	}
+	defer func() {
+		f.mu.Lock()
+		claimed := aw.claimedImport
+		aw.lastUsed = time.Now()
+		f.mu.Unlock()
+		if !claimed {
+			f.killWorker(aw)
+			<-aw.proc.Gone
+		}
+	}()
 	f.proxyTo(w, r, aw)
-
-	f.mu.Lock()
-	claimed := aw.claimedImport
-	aw.lastUsed = time.Now()
-	f.mu.Unlock()
-	if !claimed {
-		f.killWorker(aw)
-		<-aw.proc.Gone
-	}
 }
 
 func (f *Front) handleImportStatus(w http.ResponseWriter, r *http.Request) {

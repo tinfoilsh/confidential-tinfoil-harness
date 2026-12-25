@@ -464,35 +464,31 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		_, oldest, oldKey := v.oldestDisconnectedLocked(session.owner)
 		if oldest != nil {
 			replacedID, replacedKey = oldest.id, oldKey
-			released := eng.endVoiceWithGlobal(v, oldKey, oldest, false)
-			if oldest.turn.ThreadID == session.turn.ThreadID {
-				session.released = released
-			}
-			insertSessionLocked()
-			room = true
 		}
 		v.mu.Unlock()
-		if room && !v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
-			if v.ReleaseGlobal != nil {
-				v.ReleaseGlobal(replacedID, replacedKey)
-				v.ReleaseGlobal(session.id, key)
-			}
+		if replacedID != "" && v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
+			var restoreOld bool
 			v.mu.Lock()
-			if session.timer.Stop() {
-				delete(v.sessions, key)
-				delete(v.named, session.id)
-				session.over = true
-				close(session.started)
+			if cur := v.sessions[replacedKey]; cur != nil && !cur.over && cur.connections == 0 && !cur.gone.IsZero() {
+				released := eng.endVoiceWithGlobal(v, replacedKey, cur, false)
+				if cur.turn.ThreadID == session.turn.ThreadID {
+					session.released = released
+				}
+				insertSessionLocked()
+				room = true
+			} else if eng.makeRoomForVoice(v, session) {
+				insertSessionLocked()
+				room = true
+			} else if cur != nil && !cur.over {
+				restoreOld = true
 			}
 			v.mu.Unlock()
-			room = false
-		} else if room {
-			v.mu.Lock()
-			expired := session.over
-			v.mu.Unlock()
-			if expired && v.ReleaseGlobal != nil {
-				v.ReleaseGlobal(session.id, key)
-				room = false
+			if !room {
+				if restoreOld {
+					_ = v.AdmitGlobal(replacedID, replacedKey, session.id, key)
+				} else if v.ReleaseGlobal != nil {
+					v.ReleaseGlobal(session.id, key)
+				}
 			}
 		}
 	}

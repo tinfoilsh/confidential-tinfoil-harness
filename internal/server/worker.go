@@ -225,6 +225,12 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 
 	var gaugeMu sync.Mutex
 	gaugePoke := make(chan struct{}, 1)
+	pokeGauges := func() {
+		select {
+		case gaugePoke <- struct{}{}:
+		default:
+		}
+	}
 	reportGauges := func() {
 		if archiveOnly || h.engine == nil {
 			return
@@ -240,12 +246,12 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 			Voice:  h.engine.VoiceSessions(),
 		})
 	}
-	if !archiveOnly && h.metrics != nil {
-		h.metrics.Forward = func(ev observability.Event) {
-			helper.ReportMetrics(metricsReport{Event: &ev})
-			select {
-			case gaugePoke <- struct{}{}:
-			default:
+	if !archiveOnly && h.engine != nil {
+		h.engine.Live.OnChange = pokeGauges
+		if h.metrics != nil {
+			h.metrics.Forward = func(ev observability.Event) {
+				helper.ReportMetrics(metricsReport{Event: &ev})
+				pokeGauges()
 			}
 		}
 		go func() {
@@ -262,10 +268,26 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 	}
 
 	scoped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ack net.Conn
+		if pc, ok := r.Context().Value(proxiedConnContextKey{}).(*proxiedConn); ok && pc != nil {
+			ack = pc.takeAck()
+		}
+		var onDelivered func()
+		if ack != nil {
+			r = r.WithContext(engine.WithDeliveryConfirm(r.Context(), func(cb func()) {
+				onDelivered = cb
+			}))
+		}
 		inFlight.Add(1)
+		handedOff := false
 		defer func() {
-			inFlight.Add(-1)
-			reportGauges()
+			if !handedOff {
+				if ack != nil {
+					_ = ack.Close()
+				}
+				inFlight.Add(-1)
+				reportGauges()
+			}
 		}()
 		if r.URL.Path != voiceCredentialPath && r.URL.Path != voiceReplyPath && r.URL.Path != engine.VoiceRealtimePath {
 			if p, err := h.auth.Authenticate(r, true); err == nil && p.Scope() != boundScope {
@@ -276,6 +298,23 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 			}
 		}
 		base.ServeHTTP(w, r)
+		if ack != nil && onDelivered != nil {
+			handedOff = true
+			cb := onDelivered
+			go func() {
+				defer func() { api.Rescued("worker delivery confirm", recover()) }()
+				defer func() {
+					_ = ack.Close()
+					inFlight.Add(-1)
+					reportGauges()
+				}()
+				_ = ack.SetReadDeadline(time.Now().Add(deliveryAckTimeout))
+				var buf [1]byte
+				if n, _ := ack.Read(buf[:]); n == 1 && buf[0] == deliveryConfirmedByte {
+					cb()
+				}
+			}()
+		}
 	})
 
 	listener := newChanListener()
@@ -283,6 +322,12 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 		Handler:           scoped,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       time.Minute,
+		ConnContext: func(baseCtx context.Context, c net.Conn) context.Context {
+			if pc, ok := c.(*proxiedConn); ok {
+				return context.WithValue(baseCtx, proxiedConnContextKey{}, pc)
+			}
+			return baseCtx
+		},
 	}
 	serveDone := make(chan struct{})
 	go func() {
@@ -322,7 +367,7 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 		}
 		switch kind {
 		case linkRequest:
-			if len(files) != 1 {
+			if len(files) < 1 || len(files) > 2 {
 				for _, f := range files {
 					f.Close()
 				}
@@ -330,10 +375,23 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 			}
 			conn, connErr := net.FileConn(files[0])
 			files[0].Close()
+			var ackConn net.Conn
+			if len(files) == 2 {
+				var ackErr error
+				ackConn, ackErr = net.FileConn(files[1])
+				files[1].Close()
+				if ackErr != nil && connErr == nil {
+					conn.Close()
+					continue
+				}
+			}
 			if connErr != nil {
+				if ackConn != nil {
+					ackConn.Close()
+				}
 				continue
 			}
-			listener.Offer(conn)
+			listener.Offer(&proxiedConn{Conn: conn, ack: ackConn})
 		case linkIdleCheck:
 			for _, f := range files {
 				f.Close()
@@ -348,6 +406,7 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 				shutdown()
 				return 0
 			}
+			reportGauges()
 			_ = link.Send(linkStillBusy, nil)
 		case linkShutdown:
 			for _, f := range files {
@@ -493,6 +552,9 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 		h.engine.Memory = nil
 	}
 	h.engine.Live.SetHeldLimits(workerHeldBytes, workerHeldBytes)
+	if cfg.TestHeldTTL > 0 {
+		h.engine.Live.SetHeldTTL(cfg.TestHeldTTL)
+	}
 	if err := h.bootBunkerWithDial(cfg.getenv, helper.DialBunker); err != nil {
 		return nil, err
 	}

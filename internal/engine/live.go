@@ -74,10 +74,20 @@ type liveRuns struct {
 	heldBy    map[string]int
 	maxCaller int
 	maxAll    int
+	heldTTL   time.Duration
+	OnChange  func()
 	// working counts the runs that have started until their last write, and
 	// the notices of runs' ends until each is sent.
 	working    sync.WaitGroup
 	activeWork atomic.Int32
+}
+
+// SetHeldTTL overrides how long retained device-chat logs stay held before
+// expiring.
+func (l *liveRuns) SetHeldTTL(ttl time.Duration) {
+	l.mu.Lock()
+	l.heldTTL = ttl
+	l.mu.Unlock()
 }
 
 // SetHeldLimits overrides the per-caller and total byte budgets for retained
@@ -127,7 +137,8 @@ func (l *liveRuns) hold(r *Run) {
 	}
 	key, log := r.Thread.owner+"/"+r.Log.ID, r.Log
 	log.Frames.hold()
-	h := &heldRun{key: key, log: log, owner: r.Thread.owner, threadID: r.Thread.ID, expiry: time.AfterFunc(heldRunTTL, func() { l.release(key, log) })}
+	ttl := cmp.Or(l.heldTTL, heldRunTTL)
+	h := &heldRun{key: key, log: log, owner: r.Thread.owner, threadID: r.Thread.ID, expiry: time.AfterFunc(ttl, func() { l.release(key, log) })}
 	h.place = l.heldOrder.PushBack(h)
 	l.held[key] = h
 }
@@ -156,10 +167,15 @@ func (l *liveRuns) weigh(r *Run) {
 
 // release stops keeping a held log, which is wiped once nothing drains it.
 func (l *liveRuns) release(key string, log *Log) {
+	var notify func()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if h := l.held[key]; h != nil && h.log == log {
 		l.drop(h)
+		notify = l.OnChange
+	}
+	l.mu.Unlock()
+	if notify != nil {
+		notify()
 	}
 }
 

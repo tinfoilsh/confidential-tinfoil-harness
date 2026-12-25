@@ -1,12 +1,29 @@
 package engine
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 )
+
+type deliveryConfirmKey struct{}
+
+// WithDeliveryConfirm defers releasing a followed run until an outer proxy
+// confirms that the response stream finished writing to the client.
+func WithDeliveryConfirm(ctx context.Context, register func(onDelivered func())) context.Context {
+	return context.WithValue(ctx, deliveryConfirmKey{}, register)
+}
+
+func releaseAfterDelivery(ctx context.Context, release func()) {
+	if register, ok := ctx.Value(deliveryConfirmKey{}).(func(func())); ok && register != nil {
+		register(release)
+		return
+	}
+	release()
+}
 
 // HandleFollow re-attaches a client to a run that is live on this instance.
 func (eng *Engine) HandleFollow(w http.ResponseWriter, r *http.Request) {
@@ -64,7 +81,8 @@ func (eng *Engine) HandleFollow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if Follow(w, r, live.Log, from) {
-		eng.Live.release(liveKey(p, in.RunID), live.Log)
+		key, log := liveKey(p, in.RunID), live.Log
+		releaseAfterDelivery(r.Context(), func() { eng.Live.release(key, log) })
 	}
 }
 
@@ -89,7 +107,8 @@ func (eng *Engine) followHeld(w http.ResponseWriter, r *http.Request, p *auth.Pr
 		return
 	}
 	if Follow(w, r, held.log, from) {
-		eng.Live.release(key, held.log)
+		log := held.log
+		releaseAfterDelivery(r.Context(), func() { eng.Live.release(key, log) })
 	}
 }
 

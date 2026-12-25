@@ -51,7 +51,9 @@ const (
 	helperMetrics        byte = 9
 	helperCancel         byte = 10
 
-	bunkerDialTimeout = 20 * time.Second
+	bunkerDialTimeout     = 20 * time.Second
+	deliveryAckTimeout    = 10 * time.Second
+	deliveryConfirmedByte = byte(1)
 )
 
 // bootConfig carries what a newly spawned worker or archive process needs to
@@ -69,6 +71,7 @@ type bootConfig struct {
 	AllowLocalDial  bool          `json:"allowLocalDial,omitempty"`
 	ConverterBinary string        `json:"converterBinary,omitempty"`
 	ImportRetention time.Duration `json:"importRetention,omitempty"`
+	TestHeldTTL     time.Duration `json:"testHeldTtl,omitempty"`
 }
 
 func (cfg *bootConfig) getenv(key string) string {
@@ -541,3 +544,39 @@ func (l *chanListener) Close() error {
 }
 
 func (l *chanListener) Addr() net.Addr { return &net.UnixAddr{Name: "worker", Net: "unix"} }
+
+type proxiedConnContextKey struct{}
+
+type proxiedConn struct {
+	net.Conn
+	ackMu sync.Mutex
+	ack   net.Conn
+}
+
+func (c *proxiedConn) takeAck() net.Conn {
+	c.ackMu.Lock()
+	defer c.ackMu.Unlock()
+	ack := c.ack
+	c.ack = nil
+	return ack
+}
+
+func (c *proxiedConn) Close() error {
+	if ack := c.takeAck(); ack != nil {
+		_ = ack.Close()
+	}
+	return c.Conn.Close()
+}
+
+type trackedRequestBody struct {
+	io.ReadCloser
+	done *atomic.Bool
+}
+
+func (b *trackedRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.done.Store(true)
+	}
+	return n, err
+}

@@ -212,6 +212,8 @@ func (p *PacketConn) Receive() (kind byte, payload []byte, files []*os.File, err
 
 func (p *PacketConn) Close() error { return p.conn.Close() }
 
+func (p *PacketConn) SetReadDeadline(t time.Time) error { return p.conn.SetReadDeadline(t) }
+
 func parseFiles(oob []byte) ([]*os.File, error) {
 	messages, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
