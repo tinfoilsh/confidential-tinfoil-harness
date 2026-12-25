@@ -3,7 +3,6 @@ package server
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
@@ -28,7 +26,6 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/connectors"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
-	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
@@ -39,6 +36,13 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/spawn"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
+	tinfoil "github.com/tinfoilsh/tinfoil-go"
+	"golang.org/x/sync/errgroup"
+)
+
+var (
+	testAuthBuilder  func(*bootConfig, string, *controlplane.Client, *store.Store) (*auth.Authenticator, error)
+	testModelBuilder func(*bootConfig, *harness, string, *controlplane.Client, *buckets.Client, *store.Rows)
 )
 
 const (
@@ -52,6 +56,7 @@ const (
 	workerHeldBytes        = 256 << 20
 
 	workerShutdownTimeout = 25 * time.Second
+	webSearchBootTimeout  = 10 * time.Second
 )
 
 func runTenantWorker() int {
@@ -67,7 +72,7 @@ func runTenantWorker() int {
 	defer link.Close()
 	defer helper.Close()
 
-	ports := allowedTCPPorts(
+	urls := []string{
 		cfg.getenv("TINFOIL_CONTROLPLANE_URL"),
 		cfg.getenv("CLERK_ISSUER"),
 		cfg.getenv("BUCKETS_URL"),
@@ -75,10 +80,11 @@ func runTenantWorker() int {
 		cfg.getenv("SAFEGUARDS_URL"),
 		cfg.getenv("CONNECTOR_PROXY_URL"),
 		cfg.getenv("VOICE_URL"),
-		cfg.TestRouterURL,
-		cfg.TestControlURL,
-		cfg.TestIssuerURL,
-	)
+	}
+	if testAuthBuilder != nil {
+		urls = append(urls, cfg.TestRouterURL, cfg.TestControlURL, cfg.TestIssuerURL)
+	}
+	ports := allowedTCPPorts(urls...)
 	if err := confine.Worker(ports...); err != nil {
 		slog.Error("confine tenant worker", "error", err)
 		return 1
@@ -121,13 +127,15 @@ func runArchiveWorker(scratchDir string) int {
 	defer link.Close()
 	defer helper.Close()
 
-	ports := allowedTCPPorts(
+	urls := []string{
 		cfg.getenv("TINFOIL_CONTROLPLANE_URL"),
 		cfg.getenv("CLERK_ISSUER"),
 		cfg.getenv("BUCKETS_URL"),
-		cfg.TestControlURL,
-		cfg.TestIssuerURL,
-	)
+	}
+	if testAuthBuilder != nil {
+		urls = append(urls, cfg.TestControlURL, cfg.TestIssuerURL)
+	}
+	ports := allowedTCPPorts(urls...)
 	if err := confine.Archive(scratchDir, ports...); err != nil {
 		slog.Error("confine archive worker", "error", err)
 		return 1
@@ -424,27 +432,8 @@ func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helper
 }
 
 func buildAuthenticator(ctx context.Context, cfg *bootConfig, controlplaneURL string, cp *controlplane.Client, s *store.Store) (*auth.Authenticator, error) {
-	if cfg.TestRouterURL != "" {
-		pub := ed25519.PublicKey(cfg.TestChatPubKey)
-		return auth.Configured(auth.Config{
-			Verify: func(_ context.Context, token string) (string, error) {
-				if !strings.HasPrefix(token, "clerk-") {
-					return "", errors.New("invalid session")
-				}
-				sub := strings.TrimPrefix(token, "clerk-")
-				if sub == "" {
-					return "", errors.New("missing subject")
-				}
-				return sub, nil
-			},
-			ChatKeys:     func(*jwt.Token) (any, error) { return pub, nil },
-			ChatIssuer:   cfg.TestIssuerURL,
-			Client:       &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-			Controlplane: controlplaneURL,
-			Flags:        cp.SafeguardFlags,
-			FreeKeys:     cp.TradeFreeKey,
-			ForInference: s.InferenceToken,
-		}), nil
+	if testAuthBuilder != nil && cfg.TestRouterURL != "" {
+		return testAuthBuilder(cfg, controlplaneURL, cp, s)
 	}
 	return auth.New(ctx, cfg.getenv("CLERK_ISSUER"), controlplaneURL, cp.SafeguardFlags, cp.TradeFreeKey, s.InferenceToken)
 }
@@ -469,13 +458,6 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 	summaryModel, longSummaryModel := cfg.getenv("SUMMARY_MODEL"), cfg.getenv("LONG_SUMMARY_MODEL")
 	contextDevKey := cfg.getenv("CONTEXT_DEV_API_KEY")
 
-	cp := controlplane.NewClient(controlplaneURL, &http.Client{Timeout: controlplaneTimeout}, controlplane.WithServiceSecret(secret))
-	authenticator, err := buildAuthenticator(ctx, cfg, controlplaneURL, cp, h.store)
-	if err != nil {
-		return nil, err
-	}
-	h.auth = authenticator
-
 	bk := buckets.NewClient(bucketsURL, bucket, &http.Client{Timeout: bucketsTimeout})
 	if !bk.Configured() {
 		return nil, fmt.Errorf("CHAT_ATTACHMENTS_BUCKET %q is not a valid bucket name", bucket)
@@ -485,29 +467,56 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 		return nil, fmt.Errorf("SEARCH_INDEXES_BUCKET %q is not a valid bucket name", searchBucket)
 	}
 
+	cp := controlplane.NewClient(controlplaneURL, &http.Client{Timeout: controlplaneTimeout}, controlplane.WithServiceSecret(secret))
 	rows := &store.Rows{Controlplane: cp, Buckets: bk}
-	if cfg.TestRouterURL != "" {
-		routerClient := &http.Client{Transport: &auth.CallerTransport{Inner: http.DefaultTransport, UsageSecret: usageSecret}}
-		routerSvc := &inference.Service{URL: strings.TrimRight(cfg.TestRouterURL, "/"), Client: routerClient}
-		h.models.Services = map[string]*inference.Service{"router": routerSvc}
-		m := &inference.Model{Name: "kimi-k3", Endpoint: routerSvc.URL + "/v1/chat/completions", Client: routerClient}
-		h.models.Offer.Set([]*inference.Model{m})
-		h.models.Auto = m
-		h.models.Catalog.Set(&domain.Catalog{
-			Models:  []api.Object{{"modelName": "kimi-k3", "name": "Kimi K3", "budgetWindow": 8192, "multimodal": true, "chatConfig": api.Object{}}},
-			Prompt:  "You are {MODEL_NAME}. {USER_PREFERENCES}",
-			Presets: domain.BuiltInPresets(),
-		})
-		h.search = search.New(cp, sbk, nil, rows)
-	} else {
-		engine.AttestWebSearchAt(ctx, cfg.getenv("TINFOIL_TOOLS_ENCLAVE"), usageSecret)
-		if err := h.models.BootAt(ctx, cfg.getenv("TINFOIL_ROUTER_ENCLAVE"), usageSecret); err != nil {
-			return nil, err
-		}
-		attested, err := inference.NewRouter(ctx)
+	if testModelBuilder != nil && cfg.TestRouterURL != "" {
+		authenticator, err := buildAuthenticator(ctx, cfg, controlplaneURL, cp, h.store)
 		if err != nil {
 			return nil, err
 		}
+		h.auth = authenticator
+		testModelBuilder(cfg, h, usageSecret, cp, sbk, rows)
+	} else {
+		for _, required := range []struct{ name, value string }{
+			{"SYNC_ENCLAVE_SECRET", secret},
+			{"TINFOIL_API_KEY", apiKey},
+			{"EMBEDDING_MODEL", embedModel},
+			{"SUMMARY_MODEL", summaryModel},
+			{"LONG_SUMMARY_MODEL", longSummaryModel},
+			{"CONTEXT_DEV_API_KEY", contextDevKey},
+		} {
+			if required.value == "" {
+				return nil, fmt.Errorf("%s is required", required.name)
+			}
+		}
+		var (
+			authenticator *auth.Authenticator
+			attested      *tinfoil.RouterHTTPClient
+		)
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			var authErr error
+			authenticator, authErr = buildAuthenticator(gctx, cfg, controlplaneURL, cp, h.store)
+			return authErr
+		})
+		g.Go(func() error {
+			return h.models.BootAt(gctx, cfg.getenv("TINFOIL_ROUTER_ENCLAVE"), usageSecret)
+		})
+		g.Go(func() error {
+			var routerErr error
+			attested, routerErr = inference.NewRouter(gctx)
+			return routerErr
+		})
+		g.Go(func() error {
+			wsCtx, cancel := context.WithTimeout(gctx, webSearchBootTimeout)
+			defer cancel()
+			engine.AttestWebSearchAt(wsCtx, cfg.getenv("TINFOIL_TOOLS_ENCLAVE"), usageSecret)
+			return nil
+		})
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+		h.auth = authenticator
 		embedder, err := inference.NewEmbedder(attested, apiKey, embedModel)
 		if err != nil {
 			return nil, err
@@ -526,6 +535,7 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 	h.attachments = &attach.Service{Auth: h.auth, Models: h.models, Store: h.store, Pages: h.pages, Images: remoteimage.New()}
 	h.store.Repair = h.attachments
 
+	var err error
 	// Users sign in to their connectors through the client the harness
 	// names by its metadata document, and come back to the web app.
 	if clientID, redirect := cfg.getenv("CONNECTOR_CLIENT_ID"), cfg.getenv("CONNECTOR_REDIRECT_URL"); clientID != "" && redirect != "" {
@@ -552,7 +562,7 @@ func buildTenantHarness(ctx context.Context, cfg *bootConfig, helper *helperClie
 		h.engine.Memory = nil
 	}
 	h.engine.Live.SetHeldLimits(workerHeldBytes, workerHeldBytes)
-	if cfg.TestHeldTTL > 0 {
+	if testAuthBuilder != nil && cfg.TestHeldTTL > 0 {
 		h.engine.Live.SetHeldTTL(cfg.TestHeldTTL)
 	}
 	if err := h.bootBunkerWithDial(cfg.getenv, helper.DialBunker); err != nil {

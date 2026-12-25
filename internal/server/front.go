@@ -56,16 +56,20 @@ const (
 	// gaining TCP reachability to /metrics or /v1/* on :8081.
 	defaultVoiceInternalAddr = ":8082"
 
-	defaultMaxWorkers   = 256
-	defaultSpareWorkers = 2
-	defaultWorkerIdle   = 5 * time.Minute
-	anonymousWorkerIdle = 30 * time.Second
-	workerReadyTimeout  = 90 * time.Second
-	workerWaitTimeout   = 15 * time.Second
-	workerRetireTimeout = 7 * time.Second
-	workerRetryDelay    = 2 * time.Second
-	idleSweepInterval   = 5 * time.Second
-	maxEvictionProbes   = 4
+	defaultMaxWorkers       = 256
+	defaultSpareWorkers     = 2
+	defaultWorkerIdle       = 5 * time.Minute
+	anonymousWorkerIdle     = 30 * time.Second
+	workerReadyTimeout      = 90 * time.Second
+	workerWaitTimeout       = 30 * time.Second
+	workerRetireTimeout     = 7 * time.Second
+	workerRetryDelay        = 2 * time.Second
+	idleSweepInterval       = 5 * time.Second
+	maxEvictionProbes       = 4
+	maxWorkerHelperCalls    = 32
+	defaultMaxExports       = 16
+	defaultExportsPerCaller = 4
+	defaultExportSlotWait   = 2 * time.Second
 
 	maxGlobalVoiceSessions = 1024
 	followPath             = "/v1/threads/follow"
@@ -116,6 +120,8 @@ type Front struct {
 	search       *search.Service
 	scratch      *archives.Scratch
 	archiveSlots *archives.Service
+	exportSlots  api.Slots
+	exportWait   time.Duration
 	metrics      *observability.Metrics
 	bunkerDial   func(context.Context, string) (net.Conn, error)
 
@@ -143,19 +149,22 @@ type Front struct {
 }
 
 type frontOptions struct {
-	boot            bootConfig
-	starter         spawn.Starter
-	auth            *auth.Authenticator
-	store           *store.Store
-	search          *search.Service
-	scratch         *archives.Scratch
-	maxWorkers      int
-	spareWorkers    int
-	workerIdle      time.Duration
-	anonIdle        time.Duration
-	importRetention time.Duration
-	retireTimeout   time.Duration
-	maxVoice        int
+	boot             bootConfig
+	starter          spawn.Starter
+	auth             *auth.Authenticator
+	store            *store.Store
+	search           *search.Service
+	scratch          *archives.Scratch
+	maxWorkers       int
+	spareWorkers     int
+	workerIdle       time.Duration
+	anonIdle         time.Duration
+	importRetention  time.Duration
+	retireTimeout    time.Duration
+	maxVoice         int
+	maxExports       int
+	exportsPerCaller int
+	exportWait       time.Duration
 }
 
 func newFront(opts frontOptions) *Front {
@@ -168,6 +177,8 @@ func newFront(opts frontOptions) *Front {
 		search:          opts.search,
 		scratch:         opts.scratch,
 		archiveSlots:    &archives.Service{},
+		exportSlots:     api.Slots{All: cmp.Or(opts.maxExports, defaultMaxExports), PerCaller: cmp.Or(opts.exportsPerCaller, defaultExportsPerCaller)},
+		exportWait:      cmp.Or(opts.exportWait, defaultExportSlotWait),
 		bunkerDial:      publicBunkerDialer(opts.boot.AllowLocalDial),
 		voiceEnabled:    opts.boot.getenv("VOICE_URL") != "",
 		maxWorkers:      maxWorkers,
@@ -321,7 +332,7 @@ func (f *Front) spawnArchiveWorker(ctx context.Context, scope, account string) (
 	w := &workerHandle{scope: scope, account: account, archive: true, proc: proc, link: linkNear, lastUsed: time.Now()}
 	go f.serveHelper(w, helperNear)
 
-	bootBytes, err := json.Marshal(f.boot)
+	bootBytes, err := json.Marshal(f.archiveBootConfig())
 	if err != nil {
 		f.killWorker(w)
 		return nil, err
@@ -365,6 +376,24 @@ func (f *Front) spawnArchiveWorker(ctx context.Context, scope, account string) (
 		return nil, errors.New("archive worker did not bind caller scope")
 	}
 	return w, nil
+}
+
+func (f *Front) archiveBootConfig() bootConfig {
+	cfg := f.boot
+	env := make(map[string]string, 5)
+	for _, k := range []string{
+		"TINFOIL_CONTROLPLANE_URL",
+		"CLERK_ISSUER",
+		"SYNC_ENCLAVE_SECRET",
+		"BUCKETS_URL",
+		"CHAT_ATTACHMENTS_BUCKET",
+	} {
+		if v := f.boot.getenv(k); v != "" {
+			env[k] = v
+		}
+	}
+	cfg.Env = env
+	return cfg
 }
 
 func (f *Front) killWorker(w *workerHandle) {
@@ -726,7 +755,13 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 
 	var cancelMu sync.Mutex
 	cancels := map[uint64]context.CancelFunc{}
-	startCall := func(id uint64) (context.Context, func()) {
+	helperSlots := make(chan struct{}, maxWorkerHelperCalls)
+	startCall := func(id uint64) (context.Context, func(), bool) {
+		select {
+		case helperSlots <- struct{}{}:
+		default:
+			return nil, nil, false
+		}
 		callCtx, cancel := context.WithCancel(helperCtx)
 		cancelMu.Lock()
 		cancels[id] = cancel
@@ -736,7 +771,8 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 			delete(cancels, id)
 			cancelMu.Unlock()
 			cancel()
-		}
+			<-helperSlots
+		}, true
 	}
 
 	var scratchMu sync.Mutex
@@ -786,7 +822,14 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 				continue
 			}
 			stdinR, stdoutW := files[0], files[1]
-			callCtx, finishCall := startCall(id)
+			callCtx, finishCall, ok := startCall(id)
+			if !ok {
+				stdinR.Close()
+				stdoutW.Close()
+				raw, _ := json.Marshal(convertResp{Busy: true})
+				_ = conn.Send(helperConvert, frameHelperPacket(id, raw))
+				continue
+			}
 			go f.handleHelperConvert(callCtx, finishCall, conn, id, req, stdinR, stdoutW)
 
 		case helperDialBunker:
@@ -798,7 +841,17 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 				}
 				continue
 			}
-			callCtx, finishCall := startCall(id)
+			if w.archive {
+				raw, _ := json.Marshal(dialResp{Err: "archive worker cannot dial Bunkers"})
+				_ = conn.Send(helperDialBunker, frameHelperPacket(id, raw))
+				continue
+			}
+			callCtx, finishCall, ok := startCall(id)
+			if !ok {
+				raw, _ := json.Marshal(dialResp{Err: "helper is at capacity"})
+				_ = conn.Send(helperDialBunker, frameHelperPacket(id, raw))
+				continue
+			}
 			go f.handleHelperDial(callCtx, finishCall, conn, id, req)
 
 		case helperScratchTake:
@@ -810,7 +863,17 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 				}
 				continue
 			}
-			callCtx, finishCall := startCall(id)
+			if !w.archive || req.Bytes <= 0 || req.Held < 0 {
+				raw, _ := json.Marshal(scratchResp{Code: "BAD_REQUEST"})
+				_ = conn.Send(helperScratchTake, frameHelperPacket(id, raw))
+				continue
+			}
+			callCtx, finishCall, ok := startCall(id)
+			if !ok {
+				raw, _ := json.Marshal(scratchResp{Code: "TEMP_SPACE_BUSY"})
+				_ = conn.Send(helperScratchTake, frameHelperPacket(id, raw))
+				continue
+			}
 			go func() {
 				defer finishCall()
 				defer func() { api.Rescued("helper scratch reserve", recover()) }()
@@ -838,6 +901,9 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 			for _, file := range files {
 				file.Close()
 			}
+			if !w.archive {
+				continue
+			}
 			var req scratchReq
 			if json.Unmarshal(payload, &req) == nil && req.Bytes > 0 && f.scratch != nil {
 				scratchMu.Lock()
@@ -857,13 +923,16 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 			if !ok {
 				continue
 			}
-			claimed := f.claimCloudImport(w)
+			claimed := w.archive && f.claimCloudImport(w)
 			raw, _ := json.Marshal(boolResp{OK: claimed})
 			_ = conn.Send(helperClaimImport, frameHelperPacket(id, raw))
 
 		case helperImportEnded:
 			for _, file := range files {
 				file.Close()
+			}
+			if !w.archive {
+				continue
 			}
 			f.mu.Lock()
 			now := time.Now()
@@ -881,13 +950,16 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 			if !ok || json.Unmarshal(body, &req) != nil {
 				continue
 			}
-			admitted := f.admitVoice(w, req)
+			admitted := !w.archive && req.SessionID != "" && f.admitVoice(w, req)
 			raw, _ := json.Marshal(boolResp{OK: admitted})
 			_ = conn.Send(helperVoiceAdmit, frameHelperPacket(id, raw))
 
 		case helperVoiceRelease:
 			for _, file := range files {
 				file.Close()
+			}
+			if w.archive {
+				continue
 			}
 			var req voiceReleaseReq
 			if json.Unmarshal(payload, &req) == nil {
@@ -898,11 +970,17 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 			for _, file := range files {
 				file.Close()
 			}
+			if w.archive {
+				continue
+			}
 			var report metricsReport
 			if json.Unmarshal(payload, &report) == nil {
 				if report.Gauges {
 					f.mu.Lock()
-					w.active, w.queued, w.held, w.voice = report.Active, report.Queued, report.Held, report.Voice
+					w.active = max(0, report.Active)
+					w.queued = max(0, report.Queued)
+					w.held = max(0, report.Held)
+					w.voice = max(0, report.Voice)
 					f.mu.Unlock()
 				}
 				if report.Event != nil {
@@ -1419,6 +1497,17 @@ func (f *Front) handleExport(w http.ResponseWriter, r *http.Request) {
 		release, err := f.archiveSlots.TakeAnonymousExportSlot(p)
 		if err != nil {
 			refuseUnread(w, err)
+			return
+		}
+		defer release()
+	} else {
+		release, err := f.exportSlots.Take(r.Context(), p.Scope(), f.exportWait)
+		if err != nil {
+			if r.Context().Err() != nil {
+				refuseUnread(w, err)
+			} else {
+				refuseUnread(w, errFrontBusy)
+			}
 			return
 		}
 		defer release()

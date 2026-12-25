@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/archives"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -32,10 +33,52 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/search"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/spawn"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
+
+func init() {
+	testAuthBuilder = func(cfg *bootConfig, controlplaneURL string, cp *controlplane.Client, s *store.Store) (*auth.Authenticator, error) {
+		pub := ed25519.PublicKey(cfg.TestChatPubKey)
+		return auth.Configured(auth.Config{
+			Verify: func(_ context.Context, token string) (string, error) {
+				if !strings.HasPrefix(token, "clerk-") {
+					return "", errors.New("invalid session")
+				}
+				sub := strings.TrimPrefix(token, "clerk-")
+				if sub == "" {
+					return "", errors.New("missing subject")
+				}
+				return sub, nil
+			},
+			ChatKeys:     func(*jwt.Token) (any, error) { return pub, nil },
+			ChatIssuer:   cfg.TestIssuerURL,
+			Client:       &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+			Controlplane: controlplaneURL,
+			Flags:        cp.SafeguardFlags,
+			FreeKeys:     cp.TradeFreeKey,
+			ForInference: s.InferenceToken,
+		}), nil
+	}
+	testModelBuilder = func(cfg *bootConfig, h *harness, usageSecret string, cp *controlplane.Client, sbk *buckets.Client, rows *store.Rows) {
+		routerClient := &http.Client{Transport: &auth.CallerTransport{Inner: http.DefaultTransport, UsageSecret: usageSecret}}
+		routerSvc := &inference.Service{URL: strings.TrimRight(cfg.TestRouterURL, "/"), Client: routerClient}
+		h.models.Services = map[string]*inference.Service{"router": routerSvc}
+		m := &inference.Model{Name: "kimi-k3", Endpoint: routerSvc.URL + "/v1/chat/completions", Client: routerClient}
+		h.models.Offer.Set([]*inference.Model{m})
+		h.models.Auto = m
+		h.models.Catalog.Set(&domain.Catalog{
+			Models:  []api.Object{{"modelName": "kimi-k3", "name": "Kimi K3", "budgetWindow": 8192, "multimodal": true, "chatConfig": api.Object{}}},
+			Prompt:  "You are {MODEL_NAME}. {USER_PREFERENCES}",
+			Presets: domain.BuiltInPresets(),
+		})
+		h.search = search.New(cp, sbk, nil, rows)
+	}
+}
 
 type isolatedEnv struct {
 	front        *Front
