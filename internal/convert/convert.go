@@ -362,13 +362,39 @@ func ServePipes(ctx context.Context, remote bool, start func() (stop func(), wai
 	}
 	runCtx, cancel := context.WithTimeout(ctx, Deadline)
 	defer cancel()
-	stop, wait, err := start()
-	if err != nil {
+	type started struct {
+		stop func()
+		wait func() error
+		err  error
+	}
+	startedCh := make(chan started, 1)
+	go func() {
+		stop, wait, err := start()
+		startedCh <- started{stop: stop, wait: wait, err: err}
+	}()
+	var s started
+	select {
+	case s = <-startedCh:
+	case <-runCtx.Done():
+		go func() {
+			if late := <-startedCh; late.err == nil && late.stop != nil {
+				late.stop()
+				if late.wait != nil {
+					_ = late.wait()
+				}
+			}
+		}()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return ErrUnconvertible
 	}
-	kill := context.AfterFunc(runCtx, stop)
+	if s.err != nil {
+		return ErrUnconvertible
+	}
+	kill := context.AfterFunc(runCtx, s.stop)
 	defer kill()
-	if err := wait(); err != nil {
+	if err := s.wait(); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

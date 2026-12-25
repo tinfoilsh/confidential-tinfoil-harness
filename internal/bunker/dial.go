@@ -105,7 +105,11 @@ func keepAlive(client *ssh.Client, every time.Duration) {
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
-		defer func() { api.Rescued("Bunker connection wait", recover()) }()
+		defer func() {
+			if api.Rescued("Bunker connection wait", recover()) != nil {
+				client.Close()
+			}
+		}()
 		client.Wait()
 	}()
 	tick := time.NewTicker(every)

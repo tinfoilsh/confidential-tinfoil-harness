@@ -118,7 +118,27 @@ func (m *Metrics) Apply(e Event) {
 		}
 		m.spoken.WithLabelValues(outcome).Inc()
 	case "legacy_key_probe":
-		m.probes.WithLabelValues(e.Outcome, e.Scope).Observe(float64(e.Rows))
+		if validLegacyProbeOutcome(e.Outcome) && validLegacyProbeScope(e.Scope) {
+			m.probes.WithLabelValues(e.Outcome, e.Scope).Observe(float64(e.Rows))
+		}
+	}
+}
+
+func validLegacyProbeOutcome(outcome string) bool {
+	switch outcome {
+	case "opened", "opens_none", "time_limit", "incomplete":
+		return true
+	default:
+		return false
+	}
+}
+
+func validLegacyProbeScope(scope string) bool {
+	switch scope {
+	case "profile", "chat", "project", "project_document", "connector":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -156,9 +156,11 @@ func requiredLandlockABI() int {
 
 func applyLandlock(rules ...landlock.Rule) error {
 	abi, err := llsys.LandlockGetABIVersion()
-	required := requiredLandlockABI()
-	if err != nil || abi < required {
-		return fmt.Errorf("kernel Landlock ABI is %d, need at least %d: %w", abi, required, err)
+	if err != nil {
+		return fmt.Errorf("get kernel Landlock ABI: %w", err)
+	}
+	if required := requiredLandlockABI(); abi < required {
+		return fmt.Errorf("kernel Landlock ABI is %d, need at least %d", abi, required)
 	}
 	if err := landlock.V6.BestEffort().Restrict(rules...); err != nil {
 		return fmt.Errorf("apply Landlock: %w", err)

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"unsafe"
 
 	llsys "github.com/landlock-lsm/go-landlock/landlock/syscall"
 	"golang.org/x/sys/unix"
@@ -118,6 +119,9 @@ func runProbe(raw string) {
 	try("read another process's limits", unix.Prlimit(parent, unix.RLIMIT_NOFILE, nil, &limit))
 	var spent unix.Timespec
 	try("read another process's processor time", unix.ClockGettime(int32(^parent<<3|processClock), &spent))
+	var robustHead, robustLen uintptr
+	_, _, robustErrno := unix.Syscall(unix.SYS_GET_ROBUST_LIST, uintptr(parent), uintptr(unsafe.Pointer(&robustHead)), uintptr(unsafe.Pointer(&robustLen)))
+	try("read another process's robust list", robustErrno)
 
 	if target.Role == "converter" {
 		_, err = os.ReadFile("/etc/hosts")

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/confine"
 )
@@ -402,6 +403,12 @@ func Serve(requests *os.File, commands Commands, identities bool) error {
 		return err
 	}
 	defer conn.Close()
+	stopAll := make(chan struct{})
+	var active sync.WaitGroup
+	defer func() {
+		close(stopAll)
+		active.Wait()
+	}()
 	pool := newIDPool()
 	for {
 		role, payload, files, err := conn.Receive()
@@ -411,7 +418,7 @@ func Serve(requests *os.File, commands Commands, identities bool) error {
 		if err != nil {
 			return fmt.Errorf("read spawner request: %w", err)
 		}
-		startErr := serveRequest(role, string(payload), files, commands, pool, identities)
+		startErr := serveRequest(role, string(payload), files, commands, pool, identities, stopAll, &active)
 		if startErr != nil {
 			slog.Error("start child process", "role", role, "error", startErr)
 		}
@@ -419,7 +426,7 @@ func Serve(requests *os.File, commands Commands, identities bool) error {
 	}
 }
 
-func serveRequest(role byte, arg string, files []*os.File, commands Commands, pool *ids, identities bool) error {
+func serveRequest(role byte, arg string, files []*os.File, commands Commands, pool *ids, identities bool, stopAll <-chan struct{}, active *sync.WaitGroup) error {
 	if len(files) != 3 {
 		return errors.New("spawn: expected three descriptors")
 	}
@@ -478,6 +485,7 @@ func serveRequest(role byte, arg string, files []*os.File, commands Commands, po
 
 	var leaseMu sync.Mutex
 	cleanup := func(exitErr error) {
+		defer active.Done()
 		if scratchDir != "" {
 			removeScratch(commands, scratchDir, uid)
 		}
@@ -494,10 +502,12 @@ func serveRequest(role byte, arg string, files []*os.File, commands Commands, po
 		leaseMu.Unlock()
 	}
 
+	active.Add(1)
 	leaseMu.Lock()
 	proc, err := startLocal(argv, stdin, stdout, extra, boundedLog, uid, cleanup)
 	if err != nil {
 		leaseMu.Unlock()
+		active.Done()
 		if identities {
 			pool.free(uid)
 		}
@@ -508,8 +518,17 @@ func serveRequest(role byte, arg string, files []*os.File, commands Commands, po
 	binary.BigEndian.PutUint32(pidBuf[:], uint32(proc.PID))
 	_, _ = lease.Write(pidBuf[:])
 	leaseMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-stopAll:
+			proc.Stop()
+		case <-done:
+		}
+	}()
 	go func() {
 		_, _ = io.Copy(io.Discard, lease)
+		close(done)
 		proc.Stop()
 	}()
 	return nil
@@ -588,11 +607,13 @@ func (c *Client) request(role byte, arg string, first, second *os.File) (*Proces
 		lease.Close()
 		return nil, sendErr
 	}
+	_ = lease.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var pidBuf [4]byte
 	if _, err := io.ReadFull(lease, pidBuf[:]); err != nil {
 		lease.Close()
 		return nil, err
 	}
+	_ = lease.SetReadDeadline(time.Time{})
 	gone := make(chan struct{})
 	proc := &Process{
 		PID:  int(binary.BigEndian.Uint32(pidBuf[:])),

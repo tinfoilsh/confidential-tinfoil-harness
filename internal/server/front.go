@@ -331,14 +331,16 @@ func (f *Front) spawnArchiveWorker(ctx context.Context, scope, account string) (
 	for _, file := range files {
 		file.Close()
 	}
-	if !stop() {
-		return nil, ctx.Err()
-	}
 	if recvErr != nil || kind != linkReady {
+		stop()
 		f.killWorker(w)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errors.New("archive worker did not become ready")
 	}
 	if err := linkNear.Send(linkBind, []byte(scope)); err != nil {
+		stop()
 		f.killWorker(w)
 		return nil, err
 	}
@@ -346,8 +348,11 @@ func (f *Front) spawnArchiveWorker(ctx context.Context, scope, account string) (
 	for _, file := range files {
 		file.Close()
 	}
-	if recvErr != nil || kind != linkBound {
+	if !stop() || recvErr != nil || kind != linkBound {
 		f.killWorker(w)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errors.New("archive worker did not bind caller scope")
 	}
 	return w, nil
@@ -642,10 +647,30 @@ func (f *Front) Shutdown(ctx context.Context) {
 
 func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 	defer conn.Close()
+	helperCtx, cancelHelper := context.WithCancel(context.Background())
+	defer cancelHelper()
+
+	var cancelMu sync.Mutex
+	cancels := map[uint64]context.CancelFunc{}
+	startCall := func(id uint64) (context.Context, func()) {
+		callCtx, cancel := context.WithCancel(helperCtx)
+		cancelMu.Lock()
+		cancels[id] = cancel
+		cancelMu.Unlock()
+		return callCtx, func() {
+			cancelMu.Lock()
+			delete(cancels, id)
+			cancelMu.Unlock()
+			cancel()
+		}
+	}
+
 	var scratchMu sync.Mutex
 	var scratchHeld int64
+	var scratchClosed bool
 	defer func() {
 		scratchMu.Lock()
+		scratchClosed = true
 		leaked := scratchHeld
 		scratchHeld = 0
 		scratchMu.Unlock()
@@ -663,6 +688,20 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 			return
 		}
 		switch kind {
+		case helperCancel:
+			for _, file := range files {
+				file.Close()
+			}
+			if id, _, ok := unframeHelperPacket(payload); ok {
+				cancelMu.Lock()
+				cancel := cancels[id]
+				delete(cancels, id)
+				cancelMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+
 		case helperConvert:
 			id, body, ok := unframeHelperPacket(payload)
 			var req convertReq
@@ -673,7 +712,8 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 				continue
 			}
 			stdinR, stdoutW := files[0], files[1]
-			go f.handleHelperConvert(conn, id, req, stdinR, stdoutW)
+			callCtx, finishCall := startCall(id)
+			go f.handleHelperConvert(callCtx, finishCall, conn, id, req, stdinR, stdoutW)
 
 		case helperDialBunker:
 			id, body, ok := unframeHelperPacket(payload)
@@ -684,7 +724,8 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 				}
 				continue
 			}
-			go f.handleHelperDial(conn, id, req)
+			callCtx, finishCall := startCall(id)
+			go f.handleHelperDial(callCtx, finishCall, conn, id, req)
 
 		case helperScratchTake:
 			id, body, ok := unframeHelperPacket(payload)
@@ -695,16 +736,24 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 				}
 				continue
 			}
+			callCtx, finishCall := startCall(id)
 			go func() {
+				defer finishCall()
 				defer func() { api.Rescued("helper scratch reserve", recover()) }()
 				code := ""
 				if f.scratch != nil {
-					if reserveErr := f.scratch.ReserveBytes(context.Background(), req.Held, req.Bytes); reserveErr != nil {
+					if reserveErr := f.scratch.ReserveBytes(callCtx, req.Held, req.Bytes); reserveErr != nil {
 						code = api.AsError(reserveErr).Code
 					} else {
 						scratchMu.Lock()
-						scratchHeld += req.Bytes
-						scratchMu.Unlock()
+						if scratchClosed || callCtx.Err() != nil {
+							scratchMu.Unlock()
+							f.scratch.FreeBytes(req.Bytes)
+							code = "TEMP_SPACE_BUSY"
+						} else {
+							scratchHeld += req.Bytes
+							scratchMu.Unlock()
+						}
 					}
 				}
 				raw, _ := json.Marshal(scratchResp{Code: code})
@@ -795,12 +844,13 @@ func (f *Front) serveHelper(w *workerHandle, conn *spawn.PacketConn) {
 	}
 }
 
-func (f *Front) handleHelperConvert(conn *spawn.PacketConn, id uint64, req convertReq, stdinR, stdoutW *os.File) {
+func (f *Front) handleHelperConvert(callCtx context.Context, finishCall func(), conn *spawn.PacketConn, id uint64, req convertReq, stdinR, stdoutW *os.File) {
+	defer finishCall()
 	defer func() { api.Rescued("helper convert", recover()) }()
 	defer stdinR.Close()
 	defer stdoutW.Close()
 
-	runErr := convert.ServePipes(context.Background(), req.Remote, func() (func(), func() error, error) {
+	runErr := convert.ServePipes(callCtx, req.Remote, func() (func(), func() error, error) {
 		proc, err := f.starter.StartConverter(req.Mode, stdinR, stdoutW)
 		stdinR.Close()
 		stdoutW.Close()
@@ -819,9 +869,10 @@ func (f *Front) handleHelperConvert(conn *spawn.PacketConn, id uint64, req conve
 	_ = conn.Send(helperConvert, frameHelperPacket(id, raw))
 }
 
-func (f *Front) handleHelperDial(conn *spawn.PacketConn, id uint64, req dialReq) {
+func (f *Front) handleHelperDial(callCtx context.Context, finishCall func(), conn *spawn.PacketConn, id uint64, req dialReq) {
+	defer finishCall()
 	defer func() { api.Rescued("helper dial", recover()) }()
-	ctx, cancel := context.WithTimeout(context.Background(), bunkerDialTimeout)
+	ctx, cancel := context.WithTimeout(callCtx, bunkerDialTimeout)
 	defer cancel()
 	dialed, err := f.bunkerDial(ctx, req.Addr)
 	if err != nil {

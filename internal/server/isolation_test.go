@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -701,15 +702,16 @@ func TestVoiceInternalPortExposesOnlyVoiceRoutesAndRoutesToOwnerWorker(t *testin
 	if _, err := conn.Write([]byte(upgradeReq)); err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
-	if err != nil || !strings.Contains(string(buf[:n]), "101 Switching Protocols") {
-		t.Fatalf("voice WebSocket upgrade failed: %q (%v)", buf[:n], err)
+	reader := bufio.NewReader(conn)
+	upgradeResp, err := http.ReadResponse(reader, nil)
+	if err != nil || upgradeResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("voice WebSocket upgrade failed: %v (%v)", upgradeResp, err)
 	}
 	if _, err := conn.Write([]byte("noise-frame")); err != nil {
 		t.Fatal(err)
 	}
-	n, err = conn.Read(buf)
+	buf := make([]byte, 512)
+	n, err := reader.Read(buf)
 	if err != nil || string(buf[:n]) != "echo:noise-frame" {
 		t.Fatalf("voice WebSocket relay read %q (%v)", buf[:n], err)
 	}
@@ -722,7 +724,18 @@ func TestIdleWorkersExitAndMetricsAggregate(t *testing.T) {
 		o.spareWorkers = 0
 		o.workerIdle = 150 * time.Millisecond
 		o.anonIdle = 150 * time.Millisecond
+		o.boot.Env["BUNKER_ENABLED"] = "true"
 	})
+	// Engine-less front boot validation with BUNKER_ENABLED=true must not panic.
+	frontProbe := &harness{store: env.front.store}
+	if err := frontProbe.bootBunker(func(k string) string {
+		if k == "BUNKER_ENABLED" {
+			return "true"
+		}
+		return ""
+	}); err != nil {
+		t.Fatalf("engine-less front bootBunker failed: %v", err)
+	}
 
 	resp := env.post(t, env.external, "/v1/threads/turn", localInput("", nil), "alice")
 	_, _ = io.ReadAll(resp.Body)

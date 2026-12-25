@@ -435,16 +435,28 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	v.mu.Unlock()
-	if room && v.AdmitGlobal != nil && !v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
-		v.mu.Lock()
-		if session.timer.Stop() {
-			delete(v.sessions, key)
-			delete(v.named, session.id)
-			session.over = true
-			close(session.started)
+	if room && v.AdmitGlobal != nil {
+		if !v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
+			v.mu.Lock()
+			if session.timer.Stop() {
+				delete(v.sessions, key)
+				delete(v.named, session.id)
+				session.over = true
+				close(session.started)
+			}
+			v.mu.Unlock()
+			room = false
+		} else {
+			v.mu.Lock()
+			expired := session.over
+			v.mu.Unlock()
+			if expired {
+				if v.ReleaseGlobal != nil {
+					v.ReleaseGlobal(session.id, key)
+				}
+				room = false
+			}
 		}
-		v.mu.Unlock()
-		room = false
 	}
 	if !room {
 		clear(session.key[:])

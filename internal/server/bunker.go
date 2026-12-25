@@ -51,7 +51,9 @@ func (h *harness) bootBunkerWithDial(getenv func(string) string, dial bunker.Dia
 func (h *harness) offerBunker(client bunker.Client) {
 	h.bunker = client
 	h.bunkerCleanup = client
-	h.engine.Bunker = client
+	if h.engine != nil {
+		h.engine.Bunker = client
+	}
 }
 
 // bunkerRefusal is how a route answers a Bunker call that failed: as the

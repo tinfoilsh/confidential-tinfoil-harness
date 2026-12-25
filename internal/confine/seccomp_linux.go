@@ -366,8 +366,10 @@ func applySeccomp(allowNet, allowScratchWrite bool) error {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("set no_new_privs: %w", err)
 	}
-	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP, seccompSetModeFilter, seccompFilterFlagTSync, uintptr(unsafe.Pointer(&prog))); errno != 0 {
+	if tid, _, errno := unix.Syscall(unix.SYS_SECCOMP, seccompSetModeFilter, seccompFilterFlagTSync, uintptr(unsafe.Pointer(&prog))); errno != 0 {
 		return fmt.Errorf("apply seccomp: %w", errno)
+	} else if tid != 0 {
+		return fmt.Errorf("apply seccomp: failed to synchronize thread %d", tid)
 	}
 	return nil
 }

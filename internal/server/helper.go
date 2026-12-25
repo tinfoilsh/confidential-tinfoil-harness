@@ -49,6 +49,7 @@ const (
 	helperVoiceAdmit     byte = 7
 	helperVoiceRelease   byte = 8
 	helperMetrics        byte = 9
+	helperCancel         byte = 10
 
 	bunkerDialTimeout = 20 * time.Second
 )
@@ -176,6 +177,14 @@ type helperReply struct {
 	files   []*os.File
 }
 
+type pendingCall struct {
+	ready        chan struct{}
+	rep          helperReply
+	delivered    bool
+	canceled     bool
+	scratchBytes int64
+}
+
 // helperClient lets a confined worker request privileged or enclave-global
 // actions from the front process over its inherited helper descriptor without
 // opening new sockets inside the confined process.
@@ -186,7 +195,7 @@ type helperClient struct {
 
 	mu      sync.Mutex
 	closed  bool
-	pending map[uint64]chan helperReply
+	pending map[uint64]*pendingCall
 }
 
 func newHelperClient(file *os.File) (*helperClient, error) {
@@ -197,7 +206,7 @@ func newHelperClient(file *os.File) (*helperClient, error) {
 	c := &helperClient{
 		conn:    conn,
 		done:    make(chan struct{}),
-		pending: map[uint64]chan helperReply{},
+		pending: map[uint64]*pendingCall{},
 	}
 	go c.readReplies()
 	return c, nil
@@ -215,7 +224,7 @@ func (c *helperClient) readReplies() {
 		close(c.done)
 	}()
 	for {
-		_, raw, files, err := c.conn.Receive()
+		kind, raw, files, err := c.conn.Receive()
 		if err != nil {
 			for _, f := range files {
 				f.Close()
@@ -229,23 +238,43 @@ func (c *helperClient) readReplies() {
 			}
 			continue
 		}
+		var lateScratch int64
 		c.mu.Lock()
-		ch := c.pending[id]
+		p := c.pending[id]
 		delete(c.pending, id)
-		c.mu.Unlock()
-		if ch == nil {
+		if p == nil || p.canceled {
+			if p != nil && kind == helperScratchTake && p.scratchBytes > 0 {
+				var resp scratchResp
+				if json.Unmarshal(payload, &resp) == nil && resp.Code == "" {
+					lateScratch = p.scratchBytes
+				}
+			}
+			c.mu.Unlock()
 			for _, f := range files {
 				f.Close()
 			}
+			if lateScratch > 0 {
+				c.Release(lateScratch)
+			}
 			continue
 		}
-		ch <- helperReply{payload: payload, files: files}
+		p.rep = helperReply{payload: payload, files: files}
+		p.delivered = true
+		close(p.ready)
+		c.mu.Unlock()
 	}
 }
 
 func (c *helperClient) call(ctx context.Context, kind byte, req any, out any, extra ...*os.File) ([]*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var payload []byte
+	var scratchBytes int64
 	if req != nil {
+		if sr, ok := req.(scratchReq); ok {
+			scratchBytes = sr.Bytes
+		}
 		var err error
 		payload, err = json.Marshal(req)
 		if err != nil {
@@ -253,14 +282,14 @@ func (c *helperClient) call(ctx context.Context, kind byte, req any, out any, ex
 		}
 	}
 	id := c.seq.Add(1)
-	ch := make(chan helperReply, 1)
+	p := &pendingCall{ready: make(chan struct{}), scratchBytes: scratchBytes}
 
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, io.EOF
 	}
-	c.pending[id] = ch
+	c.pending[id] = p
 	c.mu.Unlock()
 
 	if err := c.conn.Send(kind, frameHelperPacket(id, payload), extra...); err != nil {
@@ -271,28 +300,41 @@ func (c *helperClient) call(ctx context.Context, kind byte, req any, out any, ex
 	}
 
 	select {
-	case rep := <-ch:
-		if out != nil && len(rep.payload) > 0 {
-			if err := json.Unmarshal(rep.payload, out); err != nil {
-				for _, f := range rep.files {
+	case <-p.ready:
+		if out != nil && len(p.rep.payload) > 0 {
+			if err := json.Unmarshal(p.rep.payload, out); err != nil {
+				for _, f := range p.rep.files {
 					f.Close()
 				}
 				return nil, err
 			}
 		}
-		return rep.files, nil
+		return p.rep.files, nil
 	case <-c.done:
 		return nil, io.EOF
 	case <-ctx.Done():
+		_ = c.conn.Send(helperCancel, frameHelperPacket(id, nil))
+		var lateFiles []*os.File
+		var lateScratch int64
 		c.mu.Lock()
+		p.canceled = true
 		delete(c.pending, id)
-		c.mu.Unlock()
-		select {
-		case rep := <-ch:
-			for _, f := range rep.files {
-				f.Close()
+		if p.delivered {
+			lateFiles = p.rep.files
+			p.rep.files = nil
+			if kind == helperScratchTake && p.scratchBytes > 0 {
+				var resp scratchResp
+				if json.Unmarshal(p.rep.payload, &resp) == nil && resp.Code == "" {
+					lateScratch = p.scratchBytes
+				}
 			}
-		default:
+		}
+		c.mu.Unlock()
+		for _, f := range lateFiles {
+			f.Close()
+		}
+		if lateScratch > 0 {
+			c.Release(lateScratch)
 		}
 		return nil, ctx.Err()
 	}
