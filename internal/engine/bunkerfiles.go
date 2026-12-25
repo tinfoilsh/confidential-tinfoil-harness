@@ -356,12 +356,12 @@ func noteBunkerFiles(t *domain.Thread, files []bunkerFile) {
 // result to name (notCopied), and the call goes on; only a Bunker that
 // fails fails it, and the next call copies again.
 func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error {
-	if len(b.files) == 0 && b.projectKey == "" {
+	if len(b.files) == 0 && len(b.artifacts) == 0 && b.projectKey == "" {
 		return nil
 	}
 	var missed []string
 	total := 0
-	if len(b.files) > 0 {
+	if len(b.files) > 0 || len(b.artifacts) > 0 {
 		listed, err := session.Files(ctx, b.chatID)
 		if err != nil {
 			return err
@@ -391,6 +391,7 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 				err := session.PutFile(ctx, b.chatID, name, bytes.NewReader(data))
 				if err == nil {
 					written[name], total = true, total+len(data)
+					listed[name] = int64(len(data))
 					return nil
 				}
 				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
@@ -418,6 +419,11 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 			}
 			clear(file)
 			if err != nil {
+				return err
+			}
+		}
+		if len(b.artifacts) > 0 {
+			if err := b.copyChatArtifacts(ctx, session, listed, &total, &missed); err != nil {
 				return err
 			}
 		}

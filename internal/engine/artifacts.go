@@ -25,8 +25,9 @@ const (
 	// that a long document can still be revised whole.
 	maxArtifactRead = 120000
 
-	artifactDrawn   = "[rendered for the user as artifact %s]"
-	artifactChanged = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call " + readArtifactTool + " before you revise it]"
+	artifactDrawn         = "[rendered for the user as artifact %s]"
+	artifactDrawnInBunker = "[rendered for the user as artifact %s; editable copy in the Bunker working directory as %s]"
+	artifactChanged       = "[rendered for the user as artifact %s, which has since been changed in another chat (%q): call " + readArtifactTool + " before you revise it]"
 	// artifactChangedUntitled is artifactChanged for a chat with no title.
 	artifactChangedUntitled = "[rendered for the user as artifact %s, which has since been changed in another chat: call " + readArtifactTool + " before you revise it]"
 	// artifactShown is what a drawing answers in a chat that keeps no
@@ -70,9 +71,32 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 		changed = nil
 	}
 	req.drawn = make(map[drawing]string, len(drawn))
+	ids := make(map[drawing]string, len(drawn))
 	for _, a := range drawn {
 		id, err := req.artifacts.Drawn(a.MessageID, a.ToolCallID, a.Arguments)
 		if err != nil {
+			continue
+		}
+		ids[drawing{a.MessageID, a.ToolCallID}] = id
+	}
+	var bunkerPaths map[drawing]string
+	if req.bunker != nil {
+		taken := map[string]bool{}
+		for _, f := range req.bunker.files {
+			taken[f.name] = true
+			if f.textName != "" {
+				taken[f.textName] = true
+			}
+		}
+		files, paths, idToName := bunkerArtifactFiles(drawn, ids, changed, taken)
+		req.bunker.artifacts = files
+		req.bunker.artifactNames = idToName
+		bunkerPaths = paths
+	}
+	for _, a := range drawn {
+		d := drawing{a.MessageID, a.ToolCallID}
+		id := ids[d]
+		if id == "" {
 			continue
 		}
 		note := fmt.Sprintf(artifactDrawn, id)
@@ -80,8 +104,10 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 			note = fmt.Sprintf(artifactChangedUntitled, id)
 		} else if ok {
 			note = fmt.Sprintf(artifactChanged, id, latest.ThreadTitle)
+		} else if staged := bunkerPaths[d]; staged != "" {
+			note = fmt.Sprintf(artifactDrawnInBunker, id, staged)
 		}
-		req.drawn[drawing{a.MessageID, a.ToolCallID}] = note
+		req.drawn[d] = note
 	}
 	req.render()
 	req.remind()
@@ -119,7 +145,7 @@ func artifactRefusal(message string) json.RawMessage {
 
 // callArtifactTool finds or reads the caller's artifacts for the model. The
 // caller's copy of a read holds what was read, not the source.
-func callArtifactTool(ctx context.Context, out *Stream, artifacts *store.RunArtifacts, call ToolCall) json.RawMessage {
+func callArtifactTool(ctx context.Context, out *Stream, artifacts *store.RunArtifacts, bunker *runBunker, call ToolCall) json.RawMessage {
 	var args struct {
 		Query      string `json:"query"`
 		ArtifactID string `json:"artifactId"`
@@ -153,6 +179,11 @@ func callArtifactTool(ctx context.Context, out *Stream, artifacts *store.RunArti
 		}
 		_ = json.Unmarshal([]byte(arguments), &drawn)
 		whole := artifactSummary(artifact)
+		if bunker != nil {
+			if kind, title, language, filename, content, ok := extractArtifactSource(arguments); ok {
+				whole["bunkerPath"] = bunker.stageArtifact(artifact.ArtifactID, title, kind, language, filename, []byte(content))
+			}
+		}
 		whole["source"] = drawn.Source
 		read, shown = clip(string(api.Raw(whole)), maxArtifactRead), artifactSummary(artifact)
 	}

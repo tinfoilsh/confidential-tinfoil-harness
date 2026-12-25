@@ -43,6 +43,14 @@ type runBunker struct {
 	key         *auth.ContentKey
 	// files are the chat's files, which the run's first call copies in.
 	files []bunkerFile
+	// artifacts are the chat's drawn file-backed artifacts staged into the
+	// chat's working directory on the first Bunker call.
+	artifacts []bunkerArtifactFile
+	// pendingMu guards artifactNames and pendingArtifacts queued mid-run by
+	// read_artifact without waking a stopped Bunker.
+	pendingMu        sync.Mutex
+	artifactNames    map[string]string
+	pendingArtifacts []bunkerArtifactFile
 	// projectKey and projectFiles are the chat's project's documents, staged
 	// once per version and mounted read-only under /workspace/project.
 	projectKey       string
@@ -150,6 +158,9 @@ func (b *runBunker) onChat(ctx context.Context, do func(bunker.Session) error) e
 			return err
 		}
 		b.copied = true
+	}
+	if err := b.copyPendingArtifacts(ctx, b.session); err != nil {
+		return err
 	}
 	return do(b.session)
 }
