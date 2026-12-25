@@ -49,10 +49,12 @@ type Config struct {
 }
 
 const (
-	// A cold start is expected to take 20 to 30 seconds.
-	defaultStartWait     = 40 * time.Second
+	// A cold start typically takes 30 to 40 seconds before the SSH port and
+	// attestation endpoint settle.
+	defaultStartWait     = 60 * time.Second
 	defaultPoll          = 2 * time.Second
 	defaultReconnectWait = time.Minute
+	defaultAttestWait    = 15 * time.Second
 )
 
 // Remote is the bunker.Client that reaches real Bunkers: through the
@@ -309,6 +311,26 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 // port, a path or anything a URL would add.
 var domainPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 
+// isTransientAttestationError reports whether an attestation relay error is a
+// temporary startup or handoff failure worth retrying before giving up.
+func isTransientAttestationError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var cpe *controlplane.Error
+	if !errors.As(err, &cpe) {
+		return true
+	}
+	if cpe.Code == controlplane.StatusOwnerKeyMismatch || cpe.Code == controlplane.StatusStaleKey {
+		return false
+	}
+	switch cpe.StatusCode {
+	case http.StatusConflict, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
 // attest verifies the Bunker before anything is sent to it, as the CLI
 // does a bunker it reaches directly: its config is its release's
 // (resolveWorkload), it measures this account's owner key, the instance the
@@ -333,11 +355,24 @@ func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *con
 	if err := binding(w.env, b, owner); err != nil {
 		return refuse(err)
 	}
-	nonce := make([]byte, 32)
-	rand.Read(nonce)
-	doc, err := r.cfg.Controlplane.ChatBunkerAttestation(ctx, caller.Account, token, nonce)
-	if err != nil {
-		return nil, nil, controlplaneError(err)
+	attestWait := min(defaultAttestWait, r.cfg.ReconnectWait)
+	deadline := r.now().Add(attestWait)
+	wait := min(500*time.Millisecond, r.cfg.Poll)
+	var (
+		nonce []byte
+		doc   []byte
+	)
+	for {
+		nonce = make([]byte, 32)
+		rand.Read(nonce)
+		doc, err = r.cfg.Controlplane.ChatBunkerAttestation(ctx, caller.Account, token, nonce)
+		if err == nil {
+			break
+		}
+		if !isTransientAttestationError(err) || !r.pause(ctx, deadline, wait) {
+			return nil, nil, controlplaneError(err)
+		}
+		wait = min(2*wait, 2*time.Second)
 	}
 	attested, err := r.cfg.Verifier.Verify(doc, nonce, w.pin)
 	if err == nil && (attested == nil || attested.HostKey == nil) {
@@ -391,6 +426,7 @@ func (r *Remote) open(ctx context.Context, addr string, hostKey ssh.PublicKey, k
 			if err == nil {
 				conn.Close()
 				unlocked = true
+				r.pause(ctx, deadline, min(500*time.Millisecond, r.cfg.Poll))
 				continue
 			}
 			if !errors.Is(err, ErrConnectionLost) {
@@ -422,9 +458,14 @@ func (r *Remote) open(ctx context.Context, addr string, hostKey ssh.PublicKey, k
 }
 
 // signInRetrying signs in, trying again while the Bunker does not yet
-// answer, until deadline. A host key or owner key refusal ends it at once.
+// answer or while systemd boot transiently refuses unprivileged logins
+// (e.g. pam_nologin right after workspace unlock), until deadline. A host
+// key mismatch ends it at once.
 func (r *Remote) signInRetrying(ctx context.Context, addr string, hostKey ssh.PublicKey, owner *[32]byte, deadline time.Time) (*ssh.Client, error) {
-	wait := 500 * time.Millisecond
+	wait := min(500*time.Millisecond, r.cfg.Poll)
+	if wait <= 0 {
+		wait = 500 * time.Millisecond
+	}
 	for {
 		conn, err := signIn(ctx, r.cfg.Dial, addr, hostKey, owner)
 		if err == nil {
@@ -433,7 +474,7 @@ func (r *Remote) signInRetrying(ctx context.Context, addr string, hostKey ssh.Pu
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !errors.Is(err, ErrConnectionLost) || !r.pause(ctx, deadline, wait) {
+		if !(errors.Is(err, ErrConnectionLost) || errors.Is(err, errSignIn)) || !r.pause(ctx, deadline, wait) {
 			return nil, unavailable(err)
 		}
 		wait = min(2*wait, 3*time.Second)
