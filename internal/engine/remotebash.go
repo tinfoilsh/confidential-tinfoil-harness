@@ -27,6 +27,8 @@ const bunkerInstructions = `Use remote_bash for work on files. Keep commands, co
 
 When the user requests a file, create it, verify the result, then call bunker_export for each requested deliverable before finishing your reply. Check that each export returned an attachmentId. A working path or a successful command alone does not deliver a file. If an export fails, fix the problem if possible or tell the user which files could not be attached. Never claim a file is attached without a successful export. Keep drafts, scratch files and unrelated inputs private.`
 
+const bunkerArtifactInstruction = "Exported files are attached for download and are not rendered as live previews. For a self-contained HTML page, interactive app, SVG picture, or Mermaid diagram that the user will view or run in chat, use " + domain.ArtifactWidget + " instead of (or in addition to, if they also asked for a downloadable file) " + bunkerExportTool + "."
+
 var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": remoteBashTool,
 	"description": "Run a bash script in this chat's private working directory in a Tinfoil Bunker, a private computer for this chat, which keeps its working files. " +

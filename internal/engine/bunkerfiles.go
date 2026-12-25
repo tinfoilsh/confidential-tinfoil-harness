@@ -56,6 +56,7 @@ var bunkerExportDeclaration = api.Raw(api.Object{"type": "function", "function":
 	"name": bunkerExportTool,
 	"description": "Give the user a file from this chat's working directory in a Tinfoil Bunker, a private computer for this chat, where remote_bash runs: it is attached to your reply, where the user can download it. " +
 		"Export a file whenever the user should receive it, such as a chart, a cleaned spreadsheet or a report you made. " +
+		"Exported files are attached for download and are not rendered as live previews in chat. " +
 		fmt.Sprintf("A file may be at most %d MB. ", MaxBunkerExport>>20) +
 		"The result is JSON with the stored attachment's attachmentId, fileName and size in bytes.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{

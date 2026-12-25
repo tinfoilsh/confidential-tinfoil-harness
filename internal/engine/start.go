@@ -185,6 +185,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		if request.vision {
 			request.System += " " + bunkerVisionInstructions
 		}
+		if slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
+			request.System += "\n\n" + bunkerArtifactInstruction
+		}
 		if t.ForkExports != nil {
 			request.instruction += "\n\n" + forkFileNote(reached.files)
 		}
