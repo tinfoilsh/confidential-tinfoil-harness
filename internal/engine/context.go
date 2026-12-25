@@ -85,6 +85,9 @@ type Request struct {
 	// bunker is the caller's Bunker, which the run's tools reach
 	// (Engine.bunkerFor); nil for a run that reaches none.
 	bunker *runBunker
+	// media is the image/page selection capping multimodal items for this
+	// prompt, reused by compaction cost calculations; nil when all media fits.
+	media *mediaSelection
 	// mediaExceeded is true when explicit image uploads in the latest user
 	// message alone exceed MaxRequestMediaItems.
 	mediaExceeded bool
@@ -393,10 +396,10 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 // render reads the chat into the history the model reads, from its latest
 // compaction marker on, and into the history the safeguards classify.
 func (req *Request) render() {
-	req.Groups, req.history, req.costs, req.mediaExceeded = nil, nil, nil, false
+	req.Groups, req.history, req.costs, req.media, req.mediaExceeded = nil, nil, nil, nil, false
 	latest := domain.LatestCompaction(req.messages)
 	media, exceeded := selectRequestMedia(req.messages, latest, req.vision, MaxRequestMediaItems)
-	req.mediaExceeded = exceeded
+	req.media, req.mediaExceeded = media, exceeded
 	for i := range req.messages {
 		m := &req.messages[i]
 		if m.Role == domain.CompactionRole {

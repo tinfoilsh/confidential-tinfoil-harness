@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
+	"image/color"
 	"image/jpeg"
 	"net/http"
 	"strings"
@@ -29,9 +31,20 @@ func countSentImages(body api.Object) int {
 }
 
 func tinyJPEGBase64(t *testing.T) string {
+	return distinctJPEGBase64(t, 0)
+}
+
+func distinctJPEGBase64(t *testing.T, seed int) string {
 	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	c := color.RGBA{R: uint8((seed * 37) % 256), G: uint8((seed * 73) % 256), B: uint8((seed * 131) % 256), A: 255}
+	for y := range 16 {
+		for x := range 16 {
+			img.SetRGBA(x, y, color.RGBA{R: c.R ^ uint8(x*13), G: c.G ^ uint8(y*17), B: c.B ^ uint8((x+y)*7), A: 255})
+		}
+	}
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, banded(16, 16), nil); err != nil {
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
 		t.Fatal(err)
 	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes())
@@ -86,9 +99,17 @@ func TestRequestMediaCapPrioritizesExplicitAndScannedOverDigitalPDFPages(t *test
 		}
 	}
 	// All 89 pages of extracted digital text must remain intact even where page PNGs were dropped.
-	for _, want := range []string{"P1_PAGE_1_TEXT", "P1_PAGE_45_TEXT", "P2_PAGE_1_TEXT", "P2_PAGE_44_TEXT", "page images omitted to fit the 64-image request limit"} {
-		if !strings.Contains(raw, want) {
-			t.Fatalf("expected %q in prompt", want)
+	if !strings.Contains(raw, "page images omitted to fit the 64-image request limit") {
+		t.Fatal("expected omitted-page note in prompt")
+	}
+	for i := 1; i <= 45; i++ {
+		if want := fmt.Sprintf("P1_PAGE_%d_TEXT", i); !strings.Contains(raw, want) {
+			t.Fatalf("missing extracted text %q in prompt", want)
+		}
+	}
+	for i := 1; i <= 44; i++ {
+		if want := fmt.Sprintf("P2_PAGE_%d_TEXT", i); !strings.Contains(raw, want) {
+			t.Fatalf("missing extracted text %q in prompt", want)
 		}
 	}
 	// Trailing digital pages past the 64-item budget must have their PNGs dropped.
@@ -120,21 +141,21 @@ func TestRequestMediaCapRefusesOverLimitExplicitImagesAndTrimsOlderTurns(t *test
 	}
 
 	// 40 explicit images on turn 1 + 30 explicit images on turn 2 = 70 across history -> trimmed to 64, keeping all 30 from turn 2.
-	makeImages := func(prefix string, count int) []any {
+	makeImages := func(prefix string, count, offset int) []any {
 		out := make([]any, count)
 		for i := range count {
-			out[i] = api.Object{"id": fmt.Sprintf("att_%s_%d", prefix, i), "kind": "image", "fileName": fmt.Sprintf("%s-%d.jpg", prefix, i), "mimeType": "image/jpeg", "base64": imgB64}
+			out[i] = api.Object{"id": fmt.Sprintf("att_%s_%d", prefix, i), "kind": "image", "fileName": fmt.Sprintf("%s-%d.jpg", prefix, i), "mimeType": "image/jpeg", "base64": distinctJPEGBase64(t, offset+i)}
 		}
 		return out
 	}
 	in1 := sendInput(key)
-	in1["attachments"] = makeImages("first", 40)
+	in1["attachments"] = makeImages("first", 40, 1)
 	finishedRun(t, h, "/v1/threads/turn", in1)
 	chatID := api.Str(in1["threadId"])
 
 	in2 := sendInput(key)
 	in2["threadId"] = chatID
-	in2["attachments"] = makeImages("second", 30)
+	in2["attachments"] = makeImages("second", 30, 100)
 	finishedRun(t, h, "/v1/threads/turn", in2)
 
 	sent := model.sent()
@@ -142,8 +163,57 @@ func TestRequestMediaCapRefusesOverLimitExplicitImagesAndTrimsOlderTurns(t *test
 	if got := countSentImages(secondReq); got != engine.MaxRequestMediaItems {
 		t.Fatalf("two-turn explicit images: expected %d sent, got %d", engine.MaxRequestMediaItems, got)
 	}
-	if !strings.Contains(string(api.Raw(secondReq["messages"])), "omitted to fit the 64-image request limit") {
-		t.Fatal("expected omitted older images to be noted")
+	var userMsgs []api.Object
+	for _, m := range api.Arr(secondReq["messages"]) {
+		if obj := api.Obj(m); api.Str(obj["role"]) == "user" && len(api.Arr(obj["content"])) > 0 {
+			userMsgs = append(userMsgs, obj)
+		}
+	}
+	if len(userMsgs) != 2 {
+		t.Fatalf("expected 2 user messages in turn 2 request, got %d", len(userMsgs))
+	}
+	countMsgImages := func(m api.Object) int {
+		n := 0
+		for _, part := range api.Arr(m["content"]) {
+			if api.Str(api.Obj(part)["type"]) == "image_url" {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countMsgImages(userMsgs[0]); got != 34 {
+		t.Fatalf("expected 34 older first-turn images kept, got %d", got)
+	}
+	if got := countMsgImages(userMsgs[1]); got != 30 {
+		t.Fatalf("expected all 30 newer second-turn images kept, got %d", got)
+	}
+	firstRaw := string(api.Raw(userMsgs[0]))
+	secondRaw := string(api.Raw(userMsgs[1]))
+	if strings.Contains(secondRaw, "omitted to fit") {
+		t.Fatalf("second-turn message unexpectedly omitted an image: %s", secondRaw)
+	}
+	for i := 34; i < 40; i++ {
+		want := fmt.Sprintf("[Image first-%d.jpg omitted to fit the 64-image request limit.]", i)
+		if !strings.Contains(firstRaw, want) {
+			t.Fatalf("expected %q in trimmed first-turn message", want)
+		}
+	}
+	// Verify every second-turn image carries distinct converted image bytes (not duplicates or older turn copies).
+	seenURLs := map[string]bool{}
+	for _, part := range api.Arr(userMsgs[1]["content"]) {
+		if api.Str(api.Obj(part)["type"]) == "image_url" {
+			seenURLs[api.Str(api.Obj(api.Obj(part)["image_url"])["url"])] = true
+		}
+	}
+	if len(seenURLs) != 30 {
+		t.Fatalf("expected 30 distinct second-turn image payloads, got %d", len(seenURLs))
+	}
+	for _, part := range api.Arr(userMsgs[0]["content"]) {
+		if api.Str(api.Obj(part)["type"]) == "image_url" {
+			if seenURLs[api.Str(api.Obj(api.Obj(part)["image_url"])["url"])] {
+				t.Fatal("first-turn and second-turn image payloads unexpectedly overlapped")
+			}
+		}
 	}
 }
 
