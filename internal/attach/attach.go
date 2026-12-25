@@ -203,21 +203,39 @@ func Composer(freeChat bool) ComposerView {
 }
 
 func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
+	at.HandleUploadWithSlot(w, r, nil)
+}
+
+func (at *Service) HandleUploadWithSlot(w http.ResponseWriter, r *http.Request, acquire func(http.ResponseWriter, *http.Request) (func(), bool)) {
+	refuseUnread := func(err error) {
+		w.Header().Set("Connection", "close")
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		api.Respond(w, nil, err)
+	}
 	p, err := at.Auth.Authenticate(r, r.URL.Path == "/v1/transcriptions" || r.URL.Path == "/v1/attachments/upload")
 	if err != nil {
-		api.Respond(w, nil, err)
+		refuseUnread(err)
 		return
 	}
 	cred, err := at.Auth.Inference(r.Context(), p)
 	if err != nil {
-		api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
+		refuseUnread(auth.WithQuota(p, cred.Limit, err))
 		return
 	}
 	// A spent free key's own key reaches no enclave, which would refuse it as
 	// unknown rather than as spent.
 	if cred.Limit.Exhausted() {
-		api.Respond(w, nil, api.QuotaExhausted(cred.Limit))
+		refuseUnread(api.QuotaExhausted(cred.Limit))
 		return
+	}
+	if acquire != nil {
+		release, ok := acquire(w, r)
+		if !ok {
+			w.Header().Set("Connection", "close")
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			return
+		}
+		defer release()
 	}
 	freeFile := cred.FreeKey != "" && r.URL.Path != "/v1/transcriptions"
 	fileLimit, originalLimit := maxTextBytes, ImageUploads.MaxBytes

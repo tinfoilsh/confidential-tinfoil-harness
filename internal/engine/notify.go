@@ -63,6 +63,7 @@ func (eng *Engine) takeNotice(r *Run) *notice {
 		return nil
 	}
 	eng.Live.working.Add(1)
+	eng.Live.activeWork.Add(1)
 	return &notice{user: r.Principal.ID, tag: tag, device: device}
 }
 
@@ -80,6 +81,7 @@ func (eng *Engine) sendNotice(n *notice, failed bool) {
 		outcome.Status = controlplane.ReplyOutcomeFailed
 	}
 	go func() {
+		defer eng.Live.activeWork.Add(-1)
 		defer eng.Live.working.Done()
 		defer func() { api.Rescued("reply notification", recover()) }()
 		ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)

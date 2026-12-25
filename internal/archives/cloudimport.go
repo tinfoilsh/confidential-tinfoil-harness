@@ -128,6 +128,9 @@ func (ar *Service) ImportStatus(_ context.Context, p *auth.Principal, _ auth.Con
 // time; one that ended gives way to the next.
 func (ar *Service) startImport(ctx context.Context, p *auth.Principal, key auth.ContentKey, archive *scratchFile, source string) (string, error) {
 	defer clear(key[:])
+	if ar.ClaimCloudImport != nil && !ar.ClaimCloudImport() {
+		return "", errImportRunning
+	}
 	// The job outlives the request, so it takes copies of the key and of
 	// who the caller is, and the archive leaves the request's lease.
 	imp := &cloudImport{ar: ar, p: &auth.Principal{ID: p.ID, Org: p.Org, JWT: p.JWT}, key: key, file: archive, source: source, named: make(chan string, 1), held: map[string]map[string]bool{}}
@@ -164,6 +167,11 @@ type cloudImport struct {
 }
 
 func (j *cloudImport) run(ctx context.Context, report func(ImportReport)) (out ImportReport, err error) {
+	defer func() {
+		if j.ar.CloudImportEnded != nil {
+			j.ar.CloudImportEnded()
+		}
+	}()
 	defer j.file.release()
 	defer clear(j.key[:])
 	j.id, j.publish = <-j.named, report

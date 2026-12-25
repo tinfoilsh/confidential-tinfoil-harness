@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/confine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 )
 
@@ -52,7 +53,7 @@ var modes = map[string]struct {
 func main() {
 	runtime.GOMAXPROCS(processors)
 	debug.SetMemoryLimit(softMemoryBytes)
-	if err := confine(); err != nil {
+	if err := confine.Converter(hardMemoryBytes, cpuSeconds); err != nil {
 		os.Exit(1)
 	}
 	if len(os.Args) != 2 {

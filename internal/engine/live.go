@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -70,9 +72,34 @@ type liveRuns struct {
 	heldOrder list.List
 	heldBytes int
 	heldBy    map[string]int
+	maxCaller int
+	maxAll    int
+	heldTTL   time.Duration
+	OnChange  func()
 	// working counts the runs that have started until their last write, and
 	// the notices of runs' ends until each is sent.
-	working sync.WaitGroup
+	working    sync.WaitGroup
+	activeWork atomic.Int32
+}
+
+// SetHeldTTL overrides how long retained device-chat logs stay held before
+// expiring.
+func (l *liveRuns) SetHeldTTL(ttl time.Duration) {
+	l.mu.Lock()
+	l.heldTTL = ttl
+	l.mu.Unlock()
+}
+
+// SetHeldLimits overrides the per-caller and total byte budgets for retained
+// device-chat logs held in this process.
+func (l *liveRuns) SetHeldLimits(perCaller, inAll int) {
+	l.mu.Lock()
+	l.maxCaller, l.maxAll = perCaller, inAll
+	l.mu.Unlock()
+}
+
+func (l *liveRuns) heldLimits() (int, int) {
+	return cmp.Or(l.maxCaller, heldPerCaller), cmp.Or(l.maxAll, heldInAll)
 }
 
 // heldRunTTL is how long the log of a device chat's ended run is kept. Its
@@ -110,7 +137,8 @@ func (l *liveRuns) hold(r *Run) {
 	}
 	key, log := r.Thread.owner+"/"+r.Log.ID, r.Log
 	log.Frames.hold()
-	h := &heldRun{key: key, log: log, owner: r.Thread.owner, threadID: r.Thread.ID, expiry: time.AfterFunc(heldRunTTL, func() { l.release(key, log) })}
+	ttl := cmp.Or(l.heldTTL, heldRunTTL)
+	h := &heldRun{key: key, log: log, owner: r.Thread.owner, threadID: r.Thread.ID, expiry: time.AfterFunc(ttl, func() { l.release(key, log) })}
 	h.place = l.heldOrder.PushBack(h)
 	l.held[key] = h
 }
@@ -127,10 +155,11 @@ func (l *liveRuns) weigh(r *Run) {
 	h.size = h.log.Frames.size()
 	l.heldBytes += h.size
 	l.heldBy[h.owner] += h.size
-	for e := l.heldOrder.Front(); e != nil && (l.heldBy[h.owner] > heldPerCaller || l.heldBytes > heldInAll); {
+	maxCaller, maxAll := l.heldLimits()
+	for e := l.heldOrder.Front(); e != nil && (l.heldBy[h.owner] > maxCaller || l.heldBytes > maxAll); {
 		old := e.Value.(*heldRun)
 		e = e.Next()
-		if old.owner == h.owner || l.heldBytes > heldInAll {
+		if old.owner == h.owner || l.heldBytes > maxAll {
 			l.drop(old)
 		}
 	}
@@ -138,10 +167,15 @@ func (l *liveRuns) weigh(r *Run) {
 
 // release stops keeping a held log, which is wiped once nothing drains it.
 func (l *liveRuns) release(key string, log *Log) {
+	var notify func()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if h := l.held[key]; h != nil && h.log == log {
 		l.drop(h)
+		notify = l.OnChange
+	}
+	l.mu.Unlock()
+	if notify != nil {
+		notify()
 	}
 }
 
@@ -392,3 +426,25 @@ var instanceID = api.Token()
 
 // InstanceID is the id of this process.
 func InstanceID() string { return instanceID }
+
+// SetInstanceID sets the instance identifier reported by this worker process so
+// every worker of one enclave replica names the same instance.
+func SetInstanceID(id string) {
+	if id != "" {
+		instanceID = id
+	}
+}
+
+// Busy reports whether the engine holds any live, queued or retained runs,
+// post-run notifications or open voice sessions.
+func (eng *Engine) Busy() bool {
+	if eng == nil {
+		return false
+	}
+	if eng.Live.activeWork.Load() > 0 || eng.VoiceSessions() > 0 {
+		return true
+	}
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	return len(eng.Live.threads) > 0 || len(eng.Live.runs) > 0 || len(eng.Live.requests) > 0 || len(eng.Live.held) > 0
+}

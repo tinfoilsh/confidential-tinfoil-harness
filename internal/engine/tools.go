@@ -387,7 +387,12 @@ func output(result *mcp.CallToolResult) string {
 // Web search is opt-in per run, so an enclave that is not configured or does
 // not verify is skipped, not fatal.
 func AttestWebSearch(ctx context.Context, usageSecret string) {
-	webSearch.enclave = os.Getenv("TINFOIL_TOOLS_ENCLAVE")
+	AttestWebSearchAt(ctx, os.Getenv("TINFOIL_TOOLS_ENCLAVE"), usageSecret)
+}
+
+// AttestWebSearchAt verifies the web search enclave at host.
+func AttestWebSearchAt(ctx context.Context, host, usageSecret string) {
+	webSearch.enclave = host
 	if webSearch.enclave == "" {
 		slog.Warn("no web search enclave is configured")
 		return

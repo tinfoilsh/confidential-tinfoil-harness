@@ -663,6 +663,9 @@ func contractFailure(problem string) {
 }
 
 func TestMain(m *testing.M) {
+	if handled, code := DispatchSubcommand(os.Args); handled {
+		os.Exit(code)
+	}
 	c, err := loadContract()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

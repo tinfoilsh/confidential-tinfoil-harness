@@ -89,6 +89,16 @@ func (r *Runner[R]) Get(owner string) *Job[R] {
 	return r.jobs[owner]
 }
 
+// Busy reports whether any job is currently running or retained for polling.
+func (r *Runner[R]) Busy() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.jobs) > 0
+}
+
 // idBytes is the length of a job's id before hex.
 const idBytes = 16
 

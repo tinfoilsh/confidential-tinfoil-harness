@@ -40,9 +40,20 @@ type Service struct {
 	Store        *store.Store
 	// Imports runs each caller's cloud import.
 	Imports *jobs.Runner[ImportReport]
+	// Delegated marks a single-use archive worker whose concurrency slot was
+	// already acquired by the front process before spawning the worker.
+	Delegated        bool
+	ClaimCloudImport func() bool
+	CloudImportEnded func()
 	// anonymousExports are the signed-out callers with an export running,
 	// and imports the accounts with an import running.
 	anonymousExports, imports runningArchives
+}
+
+// Busy reports whether this archive service holds a running or retained cloud
+// import job.
+func (ar *Service) Busy() bool {
+	return ar != nil && ar.Imports.Busy()
 }
 
 // Only the user-facing summary of a Bunker call belongs in the sealed share.
@@ -283,12 +294,14 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 	limit := int64(maxExportBody)
 	if p.Anonymous {
 		limit = maxAnonymousExportBody
-		end, err := ar.anonymousExports.start(p, maxAnonymousExports)
-		if err != nil {
-			api.Respond(w, nil, err)
-			return
+		if !ar.Delegated {
+			end, err := ar.anonymousExports.start(p, maxAnonymousExports)
+			if err != nil {
+				api.Respond(w, nil, err)
+				return
+			}
+			defer end()
 		}
-		defer end()
 	}
 	size, err := requestSize(r, limit)
 	if err != nil {

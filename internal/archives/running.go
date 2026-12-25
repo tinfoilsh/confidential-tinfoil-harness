@@ -25,6 +25,17 @@ const (
 
 var errArchiveRunning = api.Err(429, "RATE_LIMITED", "Another archive of yours is running; retry once it ends")
 
+// TakeImportSlot reserves one of the enclave's concurrent import slots for p.
+func (ar *Service) TakeImportSlot(p *auth.Principal) (func(), error) {
+	return ar.imports.start(p, maxImports)
+}
+
+// TakeAnonymousExportSlot reserves one of the enclave's concurrent signed-out
+// export slots for p.
+func (ar *Service) TakeAnonymousExportSlot(p *auth.Principal) (func(), error) {
+	return ar.anonymousExports.start(p, maxAnonymousExports)
+}
+
 // runningArchives are the callers with an archive of one kind running.
 type runningArchives struct {
 	mu      sync.Mutex

@@ -153,6 +153,11 @@ func (r *pageReads) startBefore(n int) {
 		go func() {
 			defer r.wg.Done()
 			defer close(read.done)
+			defer func() {
+				if err := api.Rescued("archive attachment read", recover()); err != nil {
+					read.err = err
+				}
+			}()
 			if read.attachment.IsImage() {
 				read.data, read.err = r.image(&read.attachment)
 			} else {
