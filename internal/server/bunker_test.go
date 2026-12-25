@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -145,6 +147,35 @@ func TestManagedBunkerConcurrentFirstCallsShareOneWorkspace(t *testing.T) {
 	}
 }
 
+type createDuringCleanup struct {
+	*bunkerstub.Stub
+	create func()
+}
+
+func (b createDuringCleanup) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
+	b.create()
+	return b.Stub.StoredKeys(ctx, caller)
+}
+
+func TestBulkCleanupWithExecutionDisabledKeepsNewChats(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	stub := bunkerstub.New()
+	seedBunker(t, h, key, stub)
+	first := bunkerChats(t, rows, stub, 1)[0]
+	second := chatIDs(2)[1]
+	h.bunkerCleanup = createDuringCleanup{stub, func() {
+		storedThread(rows, "alice", second)
+		if err := stub.Put(aliceAccount, second, "saved.txt", []byte("new chat"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key)}, "alice")
+	ids := storedIDs(rows, &auth.Principal{ID: "alice"}, "chat")
+	if w.Code != http.StatusOK || len(ids) != 1 || ids[0] != second || stub.Files(aliceAccount, first) != nil || string(stub.Files(aliceAccount, second)["saved.txt"]) != "new chat" {
+		t.Fatalf("bulk delete: HTTP %d, chats %v, directories %v", w.Code, ids, stub.Chats(aliceAccount))
+	}
+}
+
 func TestManagedBunkerKeysFollowTheAccountAcrossRuns(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
 	in := bunkerTurn(key)
@@ -194,8 +225,8 @@ func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
 	}
 	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
 	for route, body := range map[string]api.Object{
-		"/v1/threads/delete":     {"id": id, "key": keyBase64(key), "bunker": true},
-		"/v1/threads/delete-all": {"key": keyBase64(key), "bunker": true},
+		"/v1/threads/delete":     {"id": id, "key": keyBase64(key)},
+		"/v1/threads/delete-all": {"key": keyBase64(key)},
 	} {
 		w := postRoute(h, route, body, "alice")
 		if w.Code != http.StatusConflict || refusalOf(w).Code != "RUN_IN_FLIGHT" || len(storedIDs(rows, p, "chat")) != 1 {
@@ -220,6 +251,81 @@ func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
 	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
 	if w.Code != http.StatusOK || !refused.Load() || len(storedIDs(rows, p, "chat")) != 0 {
 		t.Fatal("a new turn could start during Bunker cleanup or the deletion did not finish")
+	}
+}
+
+func TestUnsubscribedBulkDeleteDecommissionsTheBunkerWithoutStartingCompute(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	stub := bunkerstub.New()
+	seedBunker(t, h, key, stub)
+	useControlplaneBunker(t, h)
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	ids := chatIDs(3)
+	for _, id := range ids[:2] {
+		storedThread(rows, "alice", id)
+	}
+	project := "proj"
+	projRow := rows.rows[rowMapKey(p, "chat", ids[0])]
+	projRow.Project, projRow.ProjectSet = &project, true
+	rows.rows[rowMapKey(p, "chat", ids[0])] = projRow
+	if _, err := h.store.Controlplane.EnsureChatBunker(t.Context(), store.CallerOf(p), "", controlplane.EnsureChatBunkerRequest{
+		OwnerPublicKey: stub.OwnerKey("alice"),
+		SealedKeys:     stub.Sealed("alice"),
+		KeyID:          keyIDOf(key),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows.cp.ChatBunkers.Mu.Lock()
+	rows.cp.ChatBunkers.Bunkers["alice"].Status = "stopped"
+	startsBefore := rows.cp.ChatBunkers.Bunkers["alice"].Starts
+	rows.cp.ChatBunkers.Subscribed = func(string, string) bool { return false }
+	rows.cp.ChatBunkers.Mu.Unlock()
+
+	postSessionOnly := func(path string, body api.Object) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(api.Raw(body)))
+		r.Header.Set("Authorization", "Bearer clerk-alice")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w
+	}
+
+	if w := postSessionOnly("/v1/threads/delete", api.Object{"id": ids[0], "key": keyBase64(key)}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("single delete while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	wrongKey := randomKey()
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(wrongKey)}); w.Code != http.StatusConflict || refusalOf(w).Code != "KEY_MISMATCH" {
+		t.Fatalf("bulk delete with wrong content key: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key), "projectId": project}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("project-scoped bulk delete while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	// A chat stored after the initial snapshot aborts decommissioning so its
+	// workspace cannot be wiped alongside the snapshot.
+	var injected sync.Once
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path == controlplane.ChatBunkerPath+"/ensure" {
+			injected.Do(func() { storedThread(rows, "alice", ids[2]) })
+		}
+	}
+	rows.cp.Mu.Unlock()
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key)}); w.Code != http.StatusServiceUnavailable || refusalOf(w).Code != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("delete-all racing a newly stored chat: HTTP %d %s", w.Code, w.Body.String())
+	}
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = nil
+	rows.cp.Mu.Unlock()
+	if got := chatBunkerOf(rows.cp, "alice"); got == nil || got.TornDown || got.Starts != startsBefore || len(storedIDs(rows, p, "chat")) != 3 {
+		t.Fatalf("Bunker or chats changed before clean full delete-all: %+v", got)
+	}
+
+	if w := postSessionOnly("/v1/threads/delete-all", api.Object{"key": keyBase64(key), "projectId": ""}); w.Code != http.StatusOK || len(storedIDs(rows, p, "chat")) != 0 {
+		t.Fatalf("full delete-all with empty projectId while unsubscribed: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if got := chatBunkerOf(rows.cp, "alice"); got == nil || !got.TornDown || got.SealedKeys != nil || got.Starts != startsBefore {
+		t.Fatalf("expected decommissioned Bunker without new starts, got %+v", got)
 	}
 }
 
@@ -342,6 +448,45 @@ func TestEnsureUnderAStaleContentKeyCreatesNoBunker(t *testing.T) {
 	}
 }
 
+func TestBunkerShareContainsOnlySummariesAndDeliveredFiles(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	in := bunkerTurn(key)
+	id := api.Str(in["threadId"])
+	const script = "process private/input.csv"
+	const output = "intermediate values"
+	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		return bunker.Result{Stdout: []byte(output)}, stub.Put(c.Account, c.ChatID, "private/totals.csv", []byte("total\n19\n"), nil)
+	}
+	args := string(api.Raw(api.Object{"script": script, "summary": "Calculating totals"})) + "Trailing prose."
+	model.next(toolCallChunk(0, "sum", domain.RemoteBashTool, args), exportCall(0, "out", "private/totals.csv"))
+	finishedRun(t, h, "/v1/threads/turn", in)
+	fakeShares(t, h)
+	link := postRoute(h, "/v1/threads/share", api.Object{"key": keyBase64(key), "threadId": id}, "alice")
+	_, fragment, ok := strings.Cut(api.Str(api.Obj(api.Parsed(link.Body.Bytes()))["url"]), "#")
+	if link.Code != http.StatusOK || !ok {
+		t.Fatalf("share: HTTP %d", link.Code)
+	}
+	opened := postRoute(h, "/v1/shares/open", api.Object{"shareId": id, "fragment": fragment}, "")
+	var shared domain.SharedThread
+	if opened.Code != http.StatusOK || json.Unmarshal(opened.Body.Bytes(), &shared) != nil || len(shared.Messages) != 2 {
+		t.Fatalf("opening share: HTTP %d", opened.Code)
+	}
+	reply := shared.Messages[1]
+	if len(reply.Attachments) != 1 || reply.Attachments[0].FileName != "totals.csv" || len(reply.Timeline) != 3 {
+		t.Fatalf("shared reply: %+v", reply)
+	}
+	for i, summary := range []string{"Calculating totals", "Sharing the file"} {
+		block := reply.Timeline[i]
+		if block.Arguments != string(api.Raw(api.Object{"summary": summary})) || len(block.Result) != 0 || len(block.Metadata) != 0 {
+			t.Errorf("shared step %d: %+v", i, block)
+		}
+	}
+	owner := storedChat(t, rows, key, id).Messages[1].Timeline[0]
+	if !strings.Contains(owner.Arguments, script) || !strings.Contains(string(owner.Result), output) || strings.Contains(opened.Body.String(), "private/") || strings.Contains(opened.Body.String(), output) {
+		t.Error("the command and output must remain exclusive to the owner's transcript")
+	}
+}
+
 // The harness boots with Bunkers off unless BUNKER_ENABLED says true, and
 // refuses to boot with a value it cannot read, rather than guess.
 func TestBootBunkerReadsItsConfiguration(t *testing.T) {
@@ -358,7 +503,7 @@ func TestBootBunkerReadsItsConfiguration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h, _, _ := testChatHarness(t, nil)
 			err := h.bootBunker(func(name string) string { return tc.env[name] })
-			if (err == nil) != tc.ok || (h.bunker != nil) != tc.on || (h.engine.Bunker != nil) != tc.on {
+			if (err == nil) != tc.ok || (h.bunker != nil) != tc.on || (h.engine.Bunker != nil) != tc.on || (h.bunkerCleanup != nil) != tc.ok {
 				t.Fatalf("boot: %v, offering Bunkers %v, its engine %v", err, h.bunker != nil, h.engine.Bunker != nil)
 			}
 		})

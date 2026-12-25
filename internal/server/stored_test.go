@@ -158,7 +158,7 @@ func TestStoredRowsNameTheirFormat(t *testing.T) {
 }
 
 // laterRecordVersion is a format newer than any this harness reads.
-const laterRecordVersion = 4
+const laterRecordVersion = domain.ForkRecordVersion + 1
 
 // A record is read by the format it names: the current one as written, and
 // one older clients wrote, naming none, through the legacy reader. One naming

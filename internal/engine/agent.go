@@ -24,14 +24,21 @@ import (
 
 const (
 	MaxTurns = 16
+	// MaxBunkerTurns gives Bunker runs headroom for multi-file builds, visual
+	// inspection, and exports while still bounding runaway loops; a soft
+	// wrap-up reminder fires BunkerWrapUpTurns before the limit so deliverables
+	// can still be exported.
+	MaxBunkerTurns    = 100
+	BunkerWrapUpTurns = 4
 	// A tool result is bounded twice: what the model reads back, what the caller sees.
 	MaxToolOutput = 30000
 	maxSSEEvent   = 1 << 22
 	// MaxToolCalls bounds the calls one model turn may open.
 	MaxToolCalls = 128
 
-	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
-	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
+	BunkerWrapUpInstruction = "You have only a few tool iterations remaining in this reply. Finish up now and export or publish any requested deliverables before your final answer."
+	FinalAnswerInstruction  = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
+	ContinueInstruction     = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
 	// SpokenInstruction closes the prompt of a voice session's turn, and
 	// SpokenSourcesInstruction follows it when the turn may search the web,
 	// whose instructions ask for a link to each source.
@@ -101,16 +108,24 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
+	turnLimit := MaxTurns
+	if req.bunker != nil {
+		turnLimit = MaxBunkerTurns
+	}
 	for turn := 1; ; turn++ {
 		// Past the cap the model answers from what it has, with no tools to call.
 		// A browser turn has no cap: it works until its task is done, the user
 		// stops it, or the run's time runs out.
-		capped := req.browser == nil && turn > MaxTurns
+		capped := req.browser == nil && turn > turnLimit
 		tools := defs
+		if req.browser == nil && req.bunker != nil && turn == turnLimit-BunkerWrapUpTurns+1 {
+			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": BunkerWrapUpInstruction}))
+		}
 		if capped {
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
 		}
+		conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
 		// A free reply reads less of what its tools returned rather than
 		// ending, since its turn and searches are already spent.
 		if req.freeChat && !fits(req, conversation, tools) {
@@ -129,6 +144,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			}
 			conversation = append(promptOf(req, searching), exchange...)
 			history = len(conversation) - len(exchange)
+			conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
 			if !fits(req, conversation, tools) {
 				return errExchangeTooLarge()
 			}
@@ -145,10 +161,10 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			return nil
 		}
 		if capped {
-			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
+			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
 		}
-		if req.browser != nil {
-			conversation = append(conversation[:history], clearBrowserImages(conversation[history:])...)
+		if req.browser != nil || req.bunker != nil {
+			conversation = append(conversation[:history], clearEphemeralImages(conversation[history:])...)
 		}
 		conversation = append(conversation, replied(out, req, answer, calls))
 		conversation = append(conversation, execute(ctx, out, set, calls)...)
@@ -304,6 +320,12 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 	}
 	if set.bunker != nil {
 		defs = append(defs, remoteBashDeclaration, bunkerExportDeclaration)
+		if set.vision {
+			defs = append(defs, bunkerViewImageDeclaration)
+		}
+		if set.artifactTools {
+			defs = append(defs, bunkerPublishArtifactDeclaration)
+		}
 	}
 	if len(defs) == 0 {
 		return nil, nil
@@ -313,8 +335,11 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 
 func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) []json.RawMessage {
 	messages := make([]json.RawMessage, len(calls))
+	set.mu.Lock()
+	set.images = nil
+	set.viewedImages = 0
+	set.mu.Unlock()
 	if set.browser != nil {
-		set.images = nil
 		for i, call := range calls {
 			if set.failure != nil || ctx.Err() != nil {
 				messages[i] = answered(call.ID, `{"error":"not executed"}`)
@@ -333,7 +358,7 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 	var commands, revoices []int
 	for i, call := range calls {
 		switch {
-		case set.usesBunker(call):
+		case set.usesBunker(call), set.bunker != nil && set.artifactTools && call.Name == readArtifactTool:
 			commands = append(commands, i)
 		case call.Name == domain.VoiceTool:
 			revoices = append(revoices, i)
@@ -351,7 +376,7 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 		}
 	}
 	wg.Wait()
-	return messages
+	return append(messages, set.images...)
 }
 
 func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (message json.RawMessage) {
@@ -385,12 +410,16 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		return callApp(ctx, out, set, tool, call)
 	}
 	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
-		return callArtifactTool(ctx, out, set.artifacts, call)
+		return callArtifactTool(ctx, out, set.artifacts, set.bunker, call)
 	}
 	if set.usesBunker(call) {
 		switch call.Name {
 		case remoteBashTool:
 			return callRemoteBash(ctx, out, set.bunker, call)
+		case bunkerViewImageTool:
+			return callBunkerViewImage(ctx, out, set, call)
+		case bunkerPublishArtifactTool:
+			return callBunkerPublishArtifact(ctx, out, set, call)
 		default:
 			return callBunkerExport(ctx, out, set.bunker, call)
 		}

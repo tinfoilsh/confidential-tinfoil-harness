@@ -99,6 +99,18 @@ type Client interface {
 	// StoredKeys reads the sealed record without starting the Bunker. Only
 	// a missing Bunker permits generation of a new pair.
 	StoredKeys(ctx context.Context, caller Caller) (sealed []byte, exists bool, err error)
+	// Decommission marks the account's Bunker and its workspace volume for
+	// deletion without starting compute.
+	Decommission(ctx context.Context, caller Caller) error
+}
+
+// ReadOnlyMount binds one staged project file read-only at
+// SandboxProjectDir/MountName inside a chat's sandbox.
+type ReadOnlyMount struct {
+	ProjectKey string
+	VersionKey string
+	SourceName string
+	MountName  string
 }
 
 // Session is a connection to a ready Bunker. Chat ids are checked with
@@ -111,13 +123,14 @@ type Session interface {
 	// DeleteChat removes the chat's directory and everything in it; a
 	// chat without one is left as it is.
 	DeleteChat(ctx context.Context, chatID string) error
-	// DeleteAllChats removes every chat's directory.
+	// DeleteAllChats removes every chat's directory and cached project inputs.
 	DeleteAllChats(ctx context.Context) error
-	// RunCommand runs script in the chat's sandbox until ctx ends. A
-	// connection lost once the command may have started fails with an
-	// error wrapping both ErrUnavailable and ErrInterrupted: the script
-	// may have partly run, so it must not be run again unasked.
-	RunCommand(ctx context.Context, chatID, script string) (Result, error)
+	// RunCommand runs script in the chat's sandbox until ctx ends, with any
+	// mounts bound read-only under SandboxProjectDir. A connection lost once
+	// the command may have started fails with an error wrapping both
+	// ErrUnavailable and ErrInterrupted: the script may have partly run, so it
+	// must not be run again unasked.
+	RunCommand(ctx context.Context, chatID, script string, mounts ...ReadOnlyMount) (Result, error)
 	// PutFile writes a file at name, a plain name with no directory, at
 	// the top of the chat's directory.
 	PutFile(ctx context.Context, chatID, name string, r io.Reader) error
@@ -126,6 +139,15 @@ type Session interface {
 	// Files are the names at the top of the chat's directory, each with a
 	// regular file's size, or -1 for anything else there.
 	Files(ctx context.Context, chatID string) (map[string]int64, error)
+	// ProjectFiles lists staged files under projectKey as versionKey -> name -> size.
+	ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error)
+	// PutProjectFile writes one staged file into projectKey/versionKey/name.
+	PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error
+	// GetProjectFile reads one staged file from projectKey/versionKey/name.
+	GetProjectFile(ctx context.Context, projectKey, versionKey, name string) (io.ReadCloser, error)
+	// PruneProjectVersions removes staged version directories under projectKey
+	// whose names are not in keep, removing the project directory when keep is empty.
+	PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error
 	// Attestation is what the session's connection verified of its Bunker
 	// as it opened; zero for a session opened without attestation.
 	Attestation() Attestation

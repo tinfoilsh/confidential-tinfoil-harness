@@ -19,7 +19,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -186,7 +185,7 @@ func (g *fakeGitHub) publish(repo, tag string, template []byte, image string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.templates[repo+"@"+tag+"/tinfoil-config.yml"] = template
-	g.attested[provenanceKey(repo, "tinfoil-release-publish.yml", "refs/tags/"+regexp.QuoteMeta(tag), sha256.Sum256(template))] = true
+	g.attested[provenanceKey(repo, "tinfoil-release-publish.yml", "refs/tags/"+tag, sha256.Sum256(template))] = true
 	digest, _ := hex.DecodeString(image)
 	g.attested[provenanceKey(repo, "tinfoil-release.yml", "refs/heads/main", [32]byte(digest))] = true
 }
@@ -513,6 +512,33 @@ func TestConnectUnlocksALockedWorkspaceAndSignsInAgain(t *testing.T) {
 	r.connect(context.Background())
 	if locked, _ := r.fake.state(); locked {
 		t.Fatal("a formatted workspace did not unlock with its key")
+	}
+
+	// After unlocking, systemd may hold /run/nologin briefly so sshd rejects
+	// unprivileged logins until boot settles; Connect retries sign-in rather
+	// than failing the first command with BUNKER_UNAVAILABLE.
+	r = newRig(t, nil)
+	r.fake.locked, r.fake.rejectAuthUnlocked = true, 2
+	s := r.connect(context.Background())
+	if err := s.CreateChat(context.Background(), chat1); err != nil {
+		t.Fatalf("connect through transient post-unlock auth refusals: %v", err)
+	}
+
+	// A transient attestation relay 409/503 right after the Bunker reports
+	// running is retried with a fresh nonce rather than failing first use.
+	r = newRig(t, nil)
+	attempts := 0
+	origAttest := r.cp.ChatBunkers.Attest
+	r.cp.ChatBunkers.Attest = func(b cpstub.ChatBunker, nonce string) (int, []byte) {
+		attempts++
+		if attempts <= 2 {
+			return http.StatusConflict, []byte(`{"error":{"message":"private connection unavailable"}}`)
+		}
+		return origAttest(b, nonce)
+	}
+	r.connect(context.Background())
+	if attempts != 3 {
+		t.Fatalf("expected 3 attestation attempts after 2 transient 409s, got %d", attempts)
 	}
 }
 
@@ -925,6 +951,37 @@ func TestExistsNeedsNoChatToken(t *testing.T) {
 	if _, err := r.remote.Connect(context.Background(), tokenless, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" {
 		t.Fatalf("connect without a chat token: %v", err)
 	}
+	for _, header := range []string{"Basic Zm9vOmJhcg==", "Bearer "} {
+		req := httptest.NewRequest(http.MethodPost, controlplane.ChatBunkerPath+"/decommission", nil)
+		req.Header.Set(controlplane.HeaderClerkUserID, r.caller.Account.UserID)
+		req.Header.Set(controlplane.HeaderAuth, header)
+		w := httptest.NewRecorder()
+		r.cp.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("header %q: expected 401, got %d", header, w.Code)
+		}
+	}
+
+	sessionOnly := tokenless
+	sessionOnly.Account.JWT = "clerk-alice"
+	s, err := r.remote.Connect(context.Background(), sessionOnly, r.keys, testSealed)
+	if err != nil {
+		t.Fatalf("connect with a forwarded user session: %v", err)
+	}
+	s.Close()
+
+	r.cp.ChatBunkers.Mu.Lock()
+	r.cp.ChatBunkers.Subscribed = func(string, string) bool { return false }
+	r.cp.ChatBunkers.Mu.Unlock()
+	if _, err := r.remote.Connect(context.Background(), sessionOnly, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" {
+		t.Fatalf("connect without an active subscription: %v", err)
+	}
+	if err := r.remote.Decommission(context.Background(), sessionOnly); err != nil {
+		t.Fatalf("decommission without an active subscription: %v", err)
+	}
+	if exists, err := r.remote.Exists(context.Background(), tokenless); err != nil || exists {
+		t.Fatalf("decommissioned Bunker still exists: %v, %v", exists, err)
+	}
 }
 
 // Ensure starts the Bunker without waiting, keeping the sealed keys of the
@@ -980,5 +1037,69 @@ func TestConnectWaitsOutATornDownBunker(t *testing.T) {
 	defer r.cp.ChatBunkers.Mu.Unlock()
 	if b := r.cp.ChatBunkers.Bunkers[account]; b == nil || b.ID == "old" || b.OwnerPublicKey != r.keys.OwnerPublicKey() {
 		t.Fatalf("the account's Bunker is %+v", b)
+	}
+}
+
+func TestSSHProjectFileStagingAndPruning(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t, nil)
+	s := r.connect(ctx)
+	defer s.Close()
+	if err := s.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+	projKey := strings.Repeat("a", 32)
+	ver1 := strings.Repeat("1", 32)
+	ver2 := strings.Repeat("2", 32)
+
+	if listed, err := s.ProjectFiles(ctx, projKey); err != nil || len(listed) != 0 {
+		t.Fatalf("initial ProjectFiles: %v, %v", listed, err)
+	}
+	if err := s.PutProjectFile(ctx, projKey, ver1, "budget.csv", strings.NewReader("a,1\n")); err != nil {
+		t.Fatalf("PutProjectFile v1: %v", err)
+	}
+	if err := s.PutProjectFile(ctx, projKey, ver2, "budget.csv", strings.NewReader("a,2\n")); err != nil {
+		t.Fatalf("PutProjectFile v2: %v", err)
+	}
+	listed, err := s.ProjectFiles(ctx, projKey)
+	if err != nil || listed[ver1]["budget.csv"] != 4 || listed[ver2]["budget.csv"] != 4 {
+		t.Fatalf("ProjectFiles after stage: %v, %v", listed, err)
+	}
+	pf, err := s.GetProjectFile(ctx, projKey, ver2, "budget.csv")
+	if err != nil {
+		t.Fatalf("GetProjectFile v2: %v", err)
+	}
+	gotProjBytes, err := io.ReadAll(pf)
+	pf.Close()
+	if err != nil || string(gotProjBytes) != "a,2\n" {
+		t.Fatalf("GetProjectFile v2 bytes = %q, %v", string(gotProjBytes), err)
+	}
+	if _, err := s.GetProjectFile(ctx, projKey, ver2, "missing.csv"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("GetProjectFile missing = %v, want fs.ErrNotExist", err)
+	}
+	mount := ReadOnlyMount{ProjectKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
+	if _, err := s.RunCommand(ctx, chat1, "true", mount); err != nil {
+		t.Fatalf("RunCommand with mount: %v", err)
+	}
+	r.fake.mu.Lock()
+	lastSandbox := slices.Clone(r.fake.sandboxes[len(r.fake.sandboxes)-1])
+	r.fake.mu.Unlock()
+	src, _ := ProjectInputPath(projKey, ver2, "budget.csv")
+	dst, _ := SandboxProjectPath("budget.csv")
+	if !slices.Contains(lastSandbox, src) || !slices.Contains(lastSandbox, dst) {
+		t.Fatalf("sandbox args missed project mount: %v", lastSandbox)
+	}
+	if err := s.PruneProjectVersions(ctx, projKey, map[string]bool{ver2: true}); err != nil {
+		t.Fatalf("PruneProjectVersions keep v2: %v", err)
+	}
+	listed, err = s.ProjectFiles(ctx, projKey)
+	if err != nil || len(listed) != 1 || listed[ver2]["budget.csv"] != 4 {
+		t.Fatalf("ProjectFiles after prune: %v, %v", listed, err)
+	}
+	if err := s.DeleteAllChats(ctx); err != nil {
+		t.Fatalf("DeleteAllChats: %v", err)
+	}
+	if listed, err := s.ProjectFiles(ctx, projKey); err != nil || len(listed) != 0 {
+		t.Fatalf("ProjectFiles after DeleteAllChats: %v, %v", listed, err)
 	}
 }

@@ -126,7 +126,7 @@ func (eng *Engine) compact(ctx context.Context, r *Run, req *Request, reserved i
 	}
 	room := req.limit() - reserved - summaryReserve
 	for i := question; i < len(messages); i++ {
-		room -= messageCost(req, &messages[i])
+		room -= messageCost(req, i)
 	}
 	shown := slices.IndexFunc(messages, func(m domain.Message) bool { return m.ID == r.firstShown })
 	if shown < 0 {
@@ -210,7 +210,7 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 func keptFrom(req *Request, latest, question, shown, budget int) int {
 	kept, cost := question, 0
 	for i := question - 1; i >= max(latest+2, shown); i-- {
-		if cost += messageCost(req, &req.messages[i]); cost > budget {
+		if cost += messageCost(req, i); cost > budget {
 			break
 		}
 		if req.messages[i].Role == "user" {
@@ -221,9 +221,9 @@ func keptFrom(req *Request, latest, question, shown, budget int) int {
 }
 
 // messageCost is what a message of req fills of a prompt.
-func messageCost(req *Request, m *domain.Message) int {
+func messageCost(req *Request, index int) int {
 	cost := 0
-	for _, message := range RenderMessage(m, req.vision, req.policy, req.loc, req.drawn, req.speakers) {
+	for _, message := range renderMessage(req.named(&req.messages[index]), index, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, req.media) {
 		cost += req.messageTokens(message)
 	}
 	return cost

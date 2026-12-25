@@ -705,6 +705,33 @@ func (c *Client) HeadBlob(ctx context.Context, scope, id string, caller Caller) 
 	}, nil
 }
 
+const reserveTransferSuffix = "/reserve-transfer"
+
+// ReserveChatTransfer prevents a writer from changing the copied revision
+// between removal of the working directory and the conditional chat delete.
+func (c *Client) ReserveChatTransfer(ctx context.Context, caller Caller, id, revision string) error {
+	endpoint, err := c.urlFor("chat", id)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+reserveTransferSuffix, nil)
+	if err != nil {
+		return err
+	}
+	c.addAuth(req, caller)
+	req.Header.Set(HeaderIfMatch, revision)
+	resp, err := c.doRequest(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxChatBunkerResponseBytes))
+		return parseError(resp.StatusCode, body)
+	}
+	return nil
+}
+
 type DeleteBlobRequest struct {
 	Scope          string
 	ID             string

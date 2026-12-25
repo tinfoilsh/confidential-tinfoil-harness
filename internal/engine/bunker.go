@@ -43,17 +43,33 @@ type runBunker struct {
 	key         *auth.ContentKey
 	// files are the chat's files, which the run's first call copies in.
 	files []bunkerFile
+	// artifacts are the chat's drawn file-backed artifacts staged into the
+	// chat's working directory on the first Bunker call.
+	artifacts []bunkerArtifactFile
+	// pendingMu guards artifactNames and pendingArtifacts queued mid-run by
+	// read_artifact without waking a stopped Bunker.
+	pendingMu        sync.Mutex
+	artifactNames    map[string]string
+	pendingArtifacts []bunkerArtifactFile
+	// projectKey and projectFiles are the chat's project's documents, staged
+	// once per version and mounted read-only under /workspace/project.
+	projectKey       string
+	projectFiles     []bunkerProjectFile
+	pinnedVersions   func() map[string]bool
+	lockProjectCache func(context.Context) (func(), error)
+	releasePins      func()
 
 	// mu runs the run's calls one at a time, on session, which verified
 	// its Bunker as verified says; chatMade is whether the chat's
 	// directory was made on it, and copied whether files were copied in,
 	// leaving notCopied for the next remote_bash result to name.
-	mu        sync.Mutex
-	session   bunker.Session
-	verified  bunker.Attestation
-	chatMade  bool
-	copied    bool
-	notCopied []string
+	mu            sync.Mutex
+	session       bunker.Session
+	verified      bunker.Attestation
+	chatMade      bool
+	copied        bool
+	projectMounts []bunker.ReadOnlyMount
+	notCopied     []string
 	// lease guards renewed, when the lease was last renewed, which a
 	// call's renewals set while it runs.
 	lease   sync.Mutex
@@ -142,6 +158,9 @@ func (b *runBunker) onChat(ctx context.Context, do func(bunker.Session) error) e
 			return err
 		}
 		b.copied = true
+	}
+	if err := b.copyPendingArtifacts(ctx, b.session); err != nil {
+		return err
 	}
 	return do(b.session)
 }
@@ -241,6 +260,120 @@ func (b *runBunker) close() {
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	release := b.releasePins
+	b.releasePins = nil
 	b.drop()
+	b.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+type projectGate struct {
+	ch   chan struct{}
+	refs int
+}
+
+func projectGateKey(account, projectKey string) string {
+	return account + "\x00" + projectKey
+}
+
+// lockProjectCache serializes cache scan, staging, and pruning for one
+// account's project so a concurrent turn cannot prune a version another turn
+// just checked and is about to mount.
+func (eng *Engine) lockProjectCache(ctx context.Context, account, projectKey string) (func(), error) {
+	key := projectGateKey(account, projectKey)
+	eng.Live.mu.Lock()
+	if eng.Live.projectGates == nil {
+		eng.Live.projectGates = map[string]*projectGate{}
+	}
+	gate := eng.Live.projectGates[key]
+	if gate == nil {
+		gate = &projectGate{ch: make(chan struct{}, 1)}
+		eng.Live.projectGates[key] = gate
+	}
+	gate.refs++
+	eng.Live.mu.Unlock()
+
+	releaseRef := func() {
+		eng.Live.mu.Lock()
+		gate.refs--
+		if gate.refs == 0 && eng.Live.projectGates[key] == gate {
+			delete(eng.Live.projectGates, key)
+		}
+		eng.Live.mu.Unlock()
+	}
+
+	select {
+	case gate.ch <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-gate.ch
+				releaseRef()
+			})
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+func projectPinKey(account, projectKey, versionKey string) string {
+	return account + "\x00" + projectKey + "\x00" + versionKey
+}
+
+// pinProjectVersions holds a reference on each versionKey while a run is live
+// so concurrent project turns do not prune another run's mounted files.
+func (eng *Engine) pinProjectVersions(account, projectKey string, versions []string) func() {
+	if projectKey == "" || len(versions) == 0 {
+		return nil
+	}
+	unique := map[string]bool{}
+	keys := make([]string, 0, len(versions))
+	for _, v := range versions {
+		if v == "" || unique[v] {
+			continue
+		}
+		unique[v] = true
+		keys = append(keys, projectPinKey(account, projectKey, v))
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	eng.Live.mu.Lock()
+	if eng.Live.projectPins == nil {
+		eng.Live.projectPins = map[string]int{}
+	}
+	for _, k := range keys {
+		eng.Live.projectPins[k]++
+	}
+	eng.Live.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			eng.Live.mu.Lock()
+			defer eng.Live.mu.Unlock()
+			for _, k := range keys {
+				if n := eng.Live.projectPins[k]; n <= 1 {
+					delete(eng.Live.projectPins, k)
+				} else {
+					eng.Live.projectPins[k] = n - 1
+				}
+			}
+		})
+	}
+}
+
+func (eng *Engine) pinnedProjectVersions(account, projectKey string) map[string]bool {
+	prefix := account + "\x00" + projectKey + "\x00"
+	keep := map[string]bool{}
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	for k, n := range eng.Live.projectPins {
+		if n > 0 && len(k) > len(prefix) && k[:len(prefix)] == prefix {
+			keep[k[len(prefix):]] = true
+		}
+	}
+	return keep
 }

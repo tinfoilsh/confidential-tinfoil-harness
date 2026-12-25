@@ -222,6 +222,9 @@ func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth
 	s := eng.Live.threads[liveKey(p, id)]
 	// An ask's run holds its row, as a device chat's does.
 	held := local || source != nil
+	if !held && eng.Live.decommissioning[p.Scope()] {
+		return api.Err(409, "RUN_IN_FLIGHT", "Wait for the reply to finish and try again").WithAction(api.ActionRetry)
+	}
 	if s != nil && (s.deleted || s.local != held || !s.keyless && s.keyHash != key.Fingerprint()) {
 		return api.Err(404, "THREAD_NOT_FOUND", "The thread is unavailable")
 	}

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +35,7 @@ import (
 // out with bunker_export, which stores it as an attachment of the reply.
 
 const (
-	bunkerExportTool = "bunker_export"
+	bunkerExportTool = domain.BunkerExportTool
 	// MaxBunkerExport bounds a file bunker_export stores: the most a
 	// document upload may be.
 	MaxBunkerExport = attach.MaxUploadBytes
@@ -44,12 +46,17 @@ const (
 	// is not copied, and one past the run's bound waits for a later run.
 	maxCopiedFile = attach.MaxUploadBytes
 	maxCopiedRun  = 256 << 20
+	// projectInlineTotalLimit caps the combined extracted text of project
+	// documents included inline in <project_context> on Bunker turns; files
+	// past this limit are listed by path for remote_bash to read on demand.
+	projectInlineTotalLimit = 40_000
 )
 
 var bunkerExportDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": bunkerExportTool,
 	"description": "Give the user a file from this chat's working directory in a Tinfoil Bunker, a private computer for this chat, where remote_bash runs: it is attached to your reply, where the user can download it. " +
 		"Export a file whenever the user should receive it, such as a chart, a cleaned spreadsheet or a report you made. " +
+		"Exported files are attached for download and are not rendered as live previews in chat. " +
 		fmt.Sprintf("A file may be at most %d MB. ", MaxBunkerExport>>20) +
 		"The result is JSON with the stored attachment's attachmentId, fileName and size in bytes.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
@@ -107,6 +114,175 @@ func callBunkerExport(ctx context.Context, out *Stream, b *runBunker, call ToolC
 type bunkerFile struct {
 	attachment     domain.Attachment
 	name, textName string
+	inherited      bool
+}
+
+// bunkerProjectFile is a project document staged in the Bunker's versioned
+// project cache and mounted read-only under /workspace/project.
+type bunkerProjectFile struct {
+	doc        domain.ProjectDocument
+	versionKey string
+	name       string
+	textName   string
+}
+
+func projectCacheKey(projectID string) string {
+	sum := sha256.Sum256([]byte("project\x00" + projectID))
+	return hex.EncodeToString(sum[:16])
+}
+
+func projectDocumentVersionKey(doc domain.ProjectDocument) string {
+	h := sha256.New()
+	if doc.File != nil {
+		h.Write([]byte("file\x00"))
+		h.Write([]byte(doc.ProjectID))
+		h.Write([]byte{0})
+		h.Write([]byte(doc.ID))
+		h.Write([]byte{0})
+		h.Write([]byte(doc.File.ID))
+		h.Write([]byte{0})
+		h.Write([]byte(doc.Content))
+	} else {
+		h.Write([]byte("text\x00"))
+		h.Write([]byte(doc.ProjectID))
+		h.Write([]byte{0})
+		h.Write([]byte(doc.ID))
+		h.Write([]byte{0})
+		h.Write([]byte(doc.Content))
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// bunkerProjectFiles orders project documents stably by creation time and id
+// (which document replacement preserves) and assigns deterministic,
+// collision-free read-only filenames under /workspace/project.
+func bunkerProjectFiles(projectID string, docs []domain.ProjectDocument) (string, []bunkerProjectFile) {
+	slices.SortStableFunc(docs, func(a, b domain.ProjectDocument) int {
+		return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.ID, b.ID))
+	})
+	projectKey := projectCacheKey(projectID)
+	var files []bunkerProjectFile
+	taken, seen := map[string]bool{}, map[string]bool{}
+	for _, doc := range docs {
+		if doc.ID == "" || seen[doc.ID] || (doc.File == nil && doc.Content == "") {
+			continue
+		}
+		seen[doc.ID] = true
+		base := safeName(doc.Filename)
+		if doc.File == nil && !uploadedAsText(base) {
+			base = safeName(base + ".md")
+		}
+		converted := doc.File != nil && !uploadedAsText(doc.Filename) && doc.Content != ""
+		free := func(name string) bool { return !taken[name] && !(converted && taken[name+".md"]) }
+		name := base
+		idPrefix := doc.ID[:min(8, len(doc.ID))]
+		for _, other := range []string{safeName(idPrefix + "-" + base), safeName(doc.ID + "-" + base)} {
+			if free(name) {
+				break
+			}
+			name = other
+		}
+		for n := 2; !free(name); n++ {
+			name = safeName(fmt.Sprintf("%s-%d-%s", idPrefix, n, base))
+		}
+		f := bunkerProjectFile{doc: doc, versionKey: projectDocumentVersionKey(doc), name: name}
+		taken[name] = true
+		if converted {
+			f.textName = name + ".md"
+			taken[f.textName] = true
+		}
+		files = append(files, f)
+	}
+	return projectKey, files
+}
+
+func (b *runBunker) projectVersions() []string {
+	versions := make([]string, 0, len(b.projectFiles))
+	for _, f := range b.projectFiles {
+		versions = append(versions, f.versionKey)
+	}
+	return versions
+}
+
+// noteBunkerProjectFiles marks each project document with its read-only Bunker
+// path and caps inline project text on Bunker turns by both per-document and
+// combined byte limits.
+func noteBunkerProjectFiles(docs []domain.ProjectDocument, files []bunkerProjectFile) {
+	named := make(map[string]*bunkerProjectFile, len(files))
+	for i := range files {
+		named[files[i].doc.ID] = &files[i]
+	}
+	inlined := 0
+	for i := range docs {
+		f := named[docs[i].ID]
+		if f == nil {
+			continue
+		}
+		docs[i].BunkerName, docs[i].BunkerTextName = f.name, f.textName
+		textLen := len(docs[i].Content)
+		if textLen == 0 || textLen > attach.BunkerInlineLimit || inlined+textLen > projectInlineTotalLimit {
+			docs[i].NoteOnly = true
+		} else {
+			docs[i].NoteOnly = false
+			inlined += textLen
+		}
+	}
+}
+
+// BindForkExports follows the fork's copies of the attachments in the
+// retained prefix. The original paths may have changed since the fork point.
+func BindForkExports(fork, source *domain.Thread) {
+	fork.ForkExports = nil
+	for i := range fork.Messages {
+		m := &fork.Messages[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		copies := make(map[string]*domain.Attachment, len(m.Attachments))
+		for j := range m.Attachments {
+			copies[source.Messages[i].Attachments[j].ID] = &m.Attachments[j]
+		}
+		for j := range m.Timeline {
+			block := &m.Timeline[j]
+			if !domain.IsBunkerTool(block.Name) {
+				continue
+			}
+			if fork.ForkExports == nil {
+				fork.ForkExports = make(map[string]bool)
+			}
+			var result exportedFile
+			if block.Name != bunkerExportTool || json.Unmarshal(block.Result, &result) != nil || result.AttachmentID == "" {
+				continue
+			}
+			copied := copies[result.AttachmentID]
+			if copied == nil {
+				continue
+			}
+			fork.ForkExports[copied.ID] = true
+			result.AttachmentID = copied.ID
+			block.Result = api.Raw(result)
+			metadata := api.Obj(api.Parsed(block.Metadata))
+			if metadata == nil {
+				metadata = api.Object{}
+			}
+			metadata["attachment"] = domain.ViewAttachment(copied)
+			block.Metadata = api.Raw(metadata)
+		}
+	}
+}
+
+func forkFileNote(files []bunkerFile) string {
+	var names []string
+	for _, f := range files {
+		if f.inherited {
+			names = append(names, f.name)
+		}
+	}
+	note := "This chat fork started in a fresh working directory. Only uploads and exported files through the fork point were copied. Scratch files and paths from the original chat may be missing. Check the directory before using them."
+	if len(names) != 0 {
+		note += " Exported files from the original chat are staged under these names: " + string(api.Raw(names))
+	}
+	return note
 }
 
 // bunkerFiles are the files of t's questions, each once, in the order the
@@ -119,15 +295,13 @@ func bunkerFiles(t *domain.Thread) []bunkerFile {
 	var files []bunkerFile
 	taken, seen := map[string]bool{}, map[string]bool{}
 	for i := range t.Messages {
-		if t.Messages[i].Role != "user" {
-			continue
-		}
 		for _, a := range t.Messages[i].Attachments {
-			if a.ID == "" || seen[a.ID] {
+			inherited := t.Messages[i].Role == "assistant" && t.ForkExports[a.ID]
+			if a.ID == "" || seen[a.ID] || t.Messages[i].Role != "user" && !inherited {
 				continue
 			}
 			seen[a.ID] = true
-			converted := convertedText(&a)
+			converted := !inherited && convertedText(&a)
 			free := func(name string) bool { return !taken[name] && !(converted && taken[name+".md"]) }
 			base := safeName(attachmentName(&a))
 			name := base
@@ -137,7 +311,7 @@ func bunkerFiles(t *domain.Thread) []bunkerFile {
 				}
 				name = other
 			}
-			f := bunkerFile{attachment: a, name: name}
+			f := bunkerFile{attachment: a, name: name, inherited: inherited}
 			taken[name] = true
 			if converted {
 				f.textName = name + ".md"
@@ -182,56 +356,80 @@ func noteBunkerFiles(t *domain.Thread, files []bunkerFile) {
 // result to name (notCopied), and the call goes on; only a Bunker that
 // fails fails it, and the next call copies again.
 func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error {
-	if len(b.files) == 0 {
+	if len(b.files) == 0 && len(b.artifacts) == 0 && b.projectKey == "" {
 		return nil
-	}
-	listed, err := session.Files(ctx, b.chatID)
-	if err != nil {
-		return err
 	}
 	var missed []string
-	written, total := map[string]bool{}, 0
-	copyFile := func(name string, data []byte) error {
-		size, there := listed[name]
-		switch {
-		case written[name]:
-		case there && size == int64(len(data)):
-			return nil
-		case !there && len(data) <= maxCopiedFile && total+len(data) <= maxCopiedRun:
-			err := session.PutFile(ctx, b.chatID, name, bytes.NewReader(data))
-			if err == nil {
-				written[name], total = true, total+len(data)
-				return nil
+	total := 0
+	if len(b.files) > 0 || len(b.artifacts) > 0 {
+		listed, err := session.Files(ctx, b.chatID)
+		if err != nil {
+			return err
+		}
+		written := map[string]bool{}
+		copyFile := func(name string, data []byte) error {
+			size, there := listed[name]
+			switch {
+			case written[name]:
+			case there && size == int64(len(data)):
+				// A working file can have the same length as an unrelated upload.
+				existing, err := session.GetFile(ctx, b.chatID, name)
+				if err == nil {
+					var contents []byte
+					contents, err = io.ReadAll(io.LimitReader(existing, size+1))
+					existing.Close()
+					matches := err == nil && bytes.Equal(contents, data)
+					clear(contents)
+					if matches {
+						return nil
+					}
+				}
+				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
+					return cmp.Or(ctx.Err(), err)
+				}
+			case !there && len(data) <= maxCopiedFile && total+len(data) <= maxCopiedRun:
+				err := session.PutFile(ctx, b.chatID, name, bytes.NewReader(data))
+				if err == nil {
+					written[name], total = true, total+len(data)
+					listed[name] = int64(len(data))
+					return nil
+				}
+				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
+					return err
+				}
+				slog.Warn("a file could not be copied into the Bunker", "error", err)
 			}
-			if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
+			missed = append(missed, name)
+			return nil
+		}
+		for i := range b.files {
+			f := &b.files[i]
+			file, text, err := b.attachmentFiles(ctx, &f.attachment, f.textName != "")
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				slog.Warn("an attachment could not be read to copy it into the Bunker", "error", err)
+				missed = append(missed, f.name)
+				continue
+			}
+			err = copyFile(f.name, file)
+			if err == nil && f.textName != "" {
+				err = copyFile(f.textName, []byte(text))
+			}
+			clear(file)
+			if err != nil {
 				return err
 			}
-			slog.Warn("a file could not be copied into the Bunker", "error", err)
 		}
-		missed = append(missed, name)
-		return nil
-	}
-	for i := range b.files {
-		f := &b.files[i]
-		_, textThere := listed[f.textName]
-		if size, there := listed[f.name]; there && f.attachment.Size != nil && size == *f.attachment.Size && (f.textName == "" || textThere) {
-			continue
-		}
-		file, text, err := b.attachmentFiles(ctx, &f.attachment)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		if len(b.artifacts) > 0 {
+			if err := b.copyChatArtifacts(ctx, session, listed, &total, &missed); err != nil {
+				return err
 			}
-			slog.Warn("an attachment could not be read to copy it into the Bunker", "error", err)
-			missed = append(missed, f.name)
-			continue
 		}
-		err = copyFile(f.name, file)
-		if err == nil && f.textName != "" {
-			err = copyFile(f.textName, []byte(text))
-		}
-		clear(file)
-		if err != nil {
+	}
+	if b.projectKey != "" {
+		if err := b.copyProjectFiles(ctx, session, &total, &missed); err != nil {
 			return err
 		}
 	}
@@ -239,6 +437,104 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 		slog.Warn("files were not copied into the Bunker", "count", len(missed))
 	}
 	b.notCopied = append(b.notCopied, missed...)
+	return nil
+}
+
+func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session, total *int, missed *[]string) error {
+	if b.lockProjectCache != nil {
+		unlock, err := b.lockProjectCache(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	existing, err := session.ProjectFiles(ctx, b.projectKey)
+	if err != nil {
+		return err
+	}
+	mounts := make([]bunker.ReadOnlyMount, 0, len(b.projectFiles))
+	keep := map[string]bool{}
+	for i := range b.projectFiles {
+		f := &b.projectFiles[i]
+		keep[f.versionKey] = true
+		staged := existing[f.versionKey]
+		_, hasMain := staged[f.name]
+		hasText := f.textName == ""
+		if !hasText {
+			_, hasText = staged[f.textName]
+		}
+		if !hasMain {
+			var mainData []byte
+			var readErr error
+			if f.doc.File != nil {
+				mainData, readErr = b.store.DocumentFile(ctx, b.principal, &f.doc)
+				if readErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					slog.Warn("a project document file could not be read to stage it in the Bunker", "error", readErr)
+					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
+				}
+			} else {
+				mainData = []byte(f.doc.Content)
+			}
+			if readErr == nil {
+				if len(mainData) <= maxCopiedFile && *total+len(mainData) <= maxCopiedRun {
+					putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.name, bytes.NewReader(mainData))
+					clear(mainData)
+					if putErr != nil {
+						if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {
+							return putErr
+						}
+						slog.Warn("a project file could not be staged in the Bunker", "error", putErr)
+						*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
+					} else {
+						*total += len(mainData)
+						hasMain = true
+					}
+				} else {
+					clear(mainData)
+					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
+				}
+			}
+		}
+		if hasMain {
+			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.name, MountName: f.name})
+		}
+		if f.textName != "" && !hasText {
+			textData := []byte(f.doc.Content)
+			if len(textData) <= maxCopiedFile && *total+len(textData) <= maxCopiedRun {
+				putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.textName, bytes.NewReader(textData))
+				if putErr != nil {
+					if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {
+						return putErr
+					}
+					slog.Warn("a project document text copy could not be staged in the Bunker", "error", putErr)
+					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.textName)
+				} else {
+					*total += len(textData)
+					hasText = true
+				}
+			} else {
+				*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.textName)
+			}
+		}
+		if f.textName != "" && hasText {
+			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.textName, MountName: f.textName})
+		}
+	}
+	b.projectMounts = mounts
+	if b.pinnedVersions != nil {
+		for ver := range b.pinnedVersions() {
+			keep[ver] = true
+		}
+	}
+	if err := session.PruneProjectVersions(ctx, b.projectKey, keep); err != nil {
+		if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
+			return err
+		}
+		slog.Warn("stale project files could not be pruned from the Bunker", "error", err)
+	}
 	return nil
 }
 
@@ -252,8 +548,7 @@ func convertedText(a *domain.Attachment) bool {
 // file, and the text a document was converted to (convertedText); for an
 // attachment that kept no uploaded file, as one of a chat stored before
 // uploads kept them, its image, or its text as the file.
-func (b *runBunker) attachmentFiles(ctx context.Context, a *domain.Attachment) (file []byte, text string, err error) {
-	converted := !a.IsImage() && !uploadedAsText(a.FileName)
+func (b *runBunker) attachmentFiles(ctx context.Context, a *domain.Attachment, converted bool) (file []byte, text string, err error) {
 	if a.Original != nil {
 		if file, err = b.store.GetAttachment(ctx, b.principal, a.Original.ID, a.Original.EncryptionKey); err != nil {
 			return nil, "", err
@@ -484,6 +779,35 @@ func fileNote(a *domain.Attachment) string {
 		lines = append(lines, "Text: not included; read it from the working directory")
 	default:
 		lines = append(lines, "Text: included in this message")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// bunkerProjectFilesNote explains where read-only project documents appear in
+// the Bunker sandbox.
+const bunkerProjectFilesNote = "These project files are mounted read-only under " + bunker.SandboxProjectDir + " whenever " + remoteBashTool + " runs. Write any modified copies or outputs in the chat's working directory (.) and use " + bunkerExportTool + " to share them."
+
+func projectFileNote(doc *domain.ProjectDocument) string {
+	lines := []string{
+		"File: " + doc.Filename,
+		"Read-only in the Bunker at: " + bunker.SandboxProjectDir + "/" + doc.BunkerName,
+	}
+	if doc.BunkerTextName != "" {
+		lines = append(lines, "Text also at: "+bunker.SandboxProjectDir+"/"+doc.BunkerTextName)
+	}
+	if doc.File == nil {
+		lines = append(lines, "Original file: unavailable (extracted text only)")
+	}
+	if doc.ContentType != "" {
+		lines = append(lines, "Type: "+doc.ContentType)
+	}
+	if doc.SizeBytes > 0 {
+		lines = append(lines, "Size: "+strconv.Itoa(doc.SizeBytes)+" bytes")
+	}
+	if doc.NoteOnly {
+		lines = append(lines, "Text: not included; read it from "+bunker.SandboxProjectDir)
+	} else if doc.Content != "" {
+		lines = append(lines, "Text: included below")
 	}
 	return strings.Join(lines, "\n")
 }

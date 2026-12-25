@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/tinfoilsh/bunker-verifier"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"golang.org/x/crypto/ssh"
@@ -48,10 +49,12 @@ type Config struct {
 }
 
 const (
-	// A cold start is expected to take 20 to 30 seconds.
-	defaultStartWait     = 40 * time.Second
+	// A cold start typically takes 30 to 40 seconds before the SSH port and
+	// attestation endpoint settle.
+	defaultStartWait     = 60 * time.Second
 	defaultPoll          = 2 * time.Second
 	defaultReconnectWait = time.Minute
+	defaultAttestWait    = 15 * time.Second
 )
 
 // Remote is the bunker.Client that reaches real Bunkers: through the
@@ -120,17 +123,19 @@ func controlplaneError(err error) error {
 // A refusal to give one (a run whose access was not renewed) is returned as
 // it is.
 func chatToken(ctx context.Context, caller Caller) (string, error) {
-	if caller.ChatToken == nil {
-		return "", unavailable(errors.New("bunker: the caller holds no chat token"))
+	if caller.ChatToken != nil {
+		token, err := caller.ChatToken(ctx)
+		if err != nil {
+			return "", err
+		}
+		if token != "" {
+			return string(token), nil
+		}
 	}
-	token, err := caller.ChatToken(ctx)
-	if err != nil {
-		return "", err
+	if caller.Account.JWT != "" {
+		return "", nil
 	}
-	if token == "" {
-		return "", unavailable(errors.New("bunker: the caller holds no chat token"))
-	}
-	return string(token), nil
+	return "", unavailable(errors.New("bunker: the caller holds no chat token"))
 }
 
 // knownStatus is the status the control plane reported, a Bunker that is
@@ -203,6 +208,17 @@ func (r *Remote) StoredKeys(ctx context.Context, caller Caller) ([]byte, bool, e
 		return nil, false, controlplaneError(err)
 	}
 	return b.SealedKeys, true, nil
+}
+
+func (r *Remote) Decommission(ctx context.Context, caller Caller) error {
+	token, err := chatToken(ctx, caller)
+	if err != nil {
+		return err
+	}
+	if err := r.cfg.Controlplane.DecommissionChatBunker(ctx, caller.Account, token); err != nil {
+		return controlplaneError(err)
+	}
+	return nil
 }
 
 // Connect returns a session on the caller's Bunker over a new connection:
@@ -295,6 +311,26 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 // port, a path or anything a URL would add.
 var domainPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
 
+// isTransientAttestationError reports whether an attestation relay error is a
+// temporary startup or handoff failure worth retrying before giving up.
+func isTransientAttestationError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var cpe *controlplane.Error
+	if !errors.As(err, &cpe) {
+		return true
+	}
+	if cpe.Code == controlplane.StatusOwnerKeyMismatch || cpe.Code == controlplane.StatusStaleKey {
+		return false
+	}
+	switch cpe.StatusCode {
+	case http.StatusConflict, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
 // attest verifies the Bunker before anything is sent to it, as the CLI
 // does a bunker it reaches directly: its config is its release's
 // (resolveWorkload), it measures this account's owner key, the instance the
@@ -319,11 +355,24 @@ func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *con
 	if err := binding(w.env, b, owner); err != nil {
 		return refuse(err)
 	}
-	nonce := make([]byte, 32)
-	rand.Read(nonce)
-	doc, err := r.cfg.Controlplane.ChatBunkerAttestation(ctx, caller.Account, token, nonce)
-	if err != nil {
-		return nil, nil, controlplaneError(err)
+	attestWait := min(defaultAttestWait, r.cfg.ReconnectWait)
+	deadline := r.now().Add(attestWait)
+	wait := min(500*time.Millisecond, r.cfg.Poll)
+	var (
+		nonce []byte
+		doc   []byte
+	)
+	for {
+		nonce = make([]byte, 32)
+		rand.Read(nonce)
+		doc, err = r.cfg.Controlplane.ChatBunkerAttestation(ctx, caller.Account, token, nonce)
+		if err == nil {
+			break
+		}
+		if !isTransientAttestationError(err) || !r.pause(ctx, deadline, wait) {
+			return nil, nil, controlplaneError(err)
+		}
+		wait = min(2*wait, 2*time.Second)
 	}
 	attested, err := r.cfg.Verifier.Verify(doc, nonce, w.pin)
 	if err == nil && (attested == nil || attested.HostKey == nil) {
@@ -345,18 +394,11 @@ func (r *Remote) attest(ctx context.Context, caller Caller, token string, b *con
 // The CLI's ValidateSandboxNetwork is left out: it reads the row's network
 // policy, which the control plane reports and no attestation covers.
 func binding(env map[string]string, b *controlplane.ChatBunker, owner string) error {
-	instance := env[envInstance]
-	switch {
-	case !instancePattern.MatchString(instance):
-		return errors.New("bunker release lacks a measured instance ID")
-	case instance != b.InstanceID:
-		return fmt.Errorf("bunker: the Bunker measures instance %s, not the reported %s", instance, b.InstanceID)
-	case env[envNoMonitor] != "1":
-		return errors.New("bunker: the Bunker does not take SSH directly (NO_MONITOR)")
-	case env[envOwnerKey] != owner:
-		return errors.New("bunker: the Bunker measures another owner key")
-	}
-	return nil
+	// The env a chat Bunker's launch measures per instance: the owner key and
+	// instance the control plane binds into the release's template, and the
+	// direct-SSH switch every chat Bunker sets.
+	expected := bunkerverifier.Binding{Owner: owner, Instance: b.InstanceID, Direct: true}
+	return expected.Check(env)
 }
 
 // open signs in to the Bunker at addr, unlocking its workspace if it is
@@ -384,6 +426,7 @@ func (r *Remote) open(ctx context.Context, addr string, hostKey ssh.PublicKey, k
 			if err == nil {
 				conn.Close()
 				unlocked = true
+				r.pause(ctx, deadline, min(500*time.Millisecond, r.cfg.Poll))
 				continue
 			}
 			if !errors.Is(err, ErrConnectionLost) {
@@ -415,9 +458,14 @@ func (r *Remote) open(ctx context.Context, addr string, hostKey ssh.PublicKey, k
 }
 
 // signInRetrying signs in, trying again while the Bunker does not yet
-// answer, until deadline. A host key or owner key refusal ends it at once.
+// answer or while systemd boot transiently refuses unprivileged logins
+// (e.g. pam_nologin right after workspace unlock), until deadline. A host
+// key mismatch ends it at once.
 func (r *Remote) signInRetrying(ctx context.Context, addr string, hostKey ssh.PublicKey, owner *[32]byte, deadline time.Time) (*ssh.Client, error) {
-	wait := 500 * time.Millisecond
+	wait := min(500*time.Millisecond, r.cfg.Poll)
+	if wait <= 0 {
+		wait = 500 * time.Millisecond
+	}
 	for {
 		conn, err := signIn(ctx, r.cfg.Dial, addr, hostKey, owner)
 		if err == nil {
@@ -426,7 +474,7 @@ func (r *Remote) signInRetrying(ctx context.Context, addr string, hostKey ssh.Pu
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !errors.Is(err, ErrConnectionLost) || !r.pause(ctx, deadline, wait) {
+		if !(errors.Is(err, ErrConnectionLost) || errors.Is(err, errSignIn)) || !r.pause(ctx, deadline, wait) {
 			return nil, unavailable(err)
 		}
 		wait = min(2*wait, 3*time.Second)

@@ -47,6 +47,8 @@ type harness struct {
 	// bunker reaches the chat accounts' Bunkers, or is nil when the harness
 	// offers none (BUNKER_ENABLED unset or false).
 	bunker bunker.Client
+	// Cleanup must work even when new executions are disabled.
+	bunkerCleanup bunker.Client
 }
 
 // listenAddr is the shim's upstream port in tinfoil-config.yml, which also

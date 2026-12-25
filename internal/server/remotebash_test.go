@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -243,6 +244,11 @@ func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.
 				t.Fatalf("the turn asked the model %d times", len(sent)-before)
 			}
 			tools := offered(sent[before])
+			messages := api.Arr(sent[before]["messages"])
+			system := api.Str(api.Obj(messages[0])["content"])
+			if strings.Contains(system, "bunker_export") != tc.want || strings.Contains(system, "intermediate output") != tc.want {
+				t.Errorf("the file delivery and code instructions did not match tool availability: %s", system)
+			}
 			if slices.Contains(tools, "bunker_import") {
 				t.Errorf("bunker_import is offered: %v", tools)
 			}
@@ -253,6 +259,39 @@ func TestBunkerToolsAreOfferedOnlyToAStoredChatsTurnThatSendsTheKeys(t *testing.
 			}
 			if stub != nil && len(stub.Calls()) != 0 {
 				t.Errorf("a turn that used no Bunker tool reached a Bunker: %v", opsOf(stub))
+			}
+		})
+	}
+}
+
+// A Bunker turn tells the model to prefer render_artifact_preview for live
+// previews only when that widget is offered on the turn.
+func TestBunkerArtifactInstructionFollowsArtifactWidget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		widgets []any
+		want    bool
+	}{
+		{"artifact widget offered", []any{domain.ArtifactWidget}, true},
+		{"no artifact widget offered", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := scripted(contentChunk("ok"))
+			h, _, key := testChatHarness(t, model.ServeHTTP)
+			h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+			useBunker(h)
+			in := bunkerTurn(key)
+			if tc.widgets != nil {
+				in["widgets"] = tc.widgets
+			}
+			finishedRun(t, h, "/v1/threads/turn", in)
+			sent := model.sent()
+			if len(sent) != 1 {
+				t.Fatalf("the turn asked the model %d times", len(sent))
+			}
+			system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"])
+			if got := strings.Contains(system, "not rendered as live previews"); got != tc.want {
+				t.Errorf("bunker artifact instruction present: %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -618,6 +657,48 @@ func TestAWorkspaceTurnReachesTheWorkspacesBunker(t *testing.T) {
 	connects := stub.CallsOf("Connect")
 	if len(connects) != 1 || connects[0].Account != workspace || len(stub.Chats(workspace)) != 1 || stub.Chats("alice") != nil {
 		t.Fatalf("the workspace's turn reached %+v; the workspace's Bunker holds %v, alice's %v", connects, stub.Chats(workspace), stub.Chats("alice"))
+	}
+}
+
+func TestBunkerTurnUsesHigherLimitAndWrapUpNudge(t *testing.T) {
+	// Script MaxBunkerTurns tool calls followed by a final answer so we verify:
+	// 1. Bunker turns run past standard MaxTurns (16) with tools still offered.
+	// 2. BunkerWrapUpInstruction arrives with BunkerWrapUpTurns remaining while tools are still offered.
+	// 3. Past MaxBunkerTurns, tools are withheld and FinalAnswerInstruction arrives.
+	turns := make([]string, 0, engine.MaxBunkerTurns+1)
+	for i := range engine.MaxBunkerTurns {
+		turns = append(turns, remoteBashCall(0, fmt.Sprintf("step_%d", i+1), "echo ok", fmt.Sprintf("Running step %d", i+1)))
+	}
+	turns = append(turns, contentChunk("All done"))
+	model := scripted(turns...)
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 18
+	useBunker(h)
+
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
+
+	sent := model.sent()
+	if len(sent) != engine.MaxBunkerTurns+1 {
+		t.Fatalf("expected %d model turns, got %d", engine.MaxBunkerTurns+1, len(sent))
+	}
+	// Past standard MaxTurns (turn MaxTurns+1, 0-based index MaxTurns), tools must still be offered with no FinalAnswerInstruction.
+	afterStandard := sent[engine.MaxTurns]
+	if !slices.Contains(offered(afterStandard), "remote_bash") || strings.Contains(string(api.Raw(afterStandard["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("Bunker turn was capped at standard MaxTurns (%d); offered %v", engine.MaxTurns, offered(afterStandard))
+	}
+	// At wrap-up threshold (turn MaxBunkerTurns - BunkerWrapUpTurns + 1, 0-based index MaxBunkerTurns - BunkerWrapUpTurns),
+	// BunkerWrapUpInstruction must appear while tools remain offered.
+	wrapIdx := engine.MaxBunkerTurns - engine.BunkerWrapUpTurns
+	if !slices.Contains(offered(sent[wrapIdx]), "remote_bash") || !strings.Contains(string(api.Raw(sent[wrapIdx]["messages"])), engine.BunkerWrapUpInstruction) {
+		t.Fatalf("missing wrap-up nudge with tools at turn %d; offered %v", wrapIdx+1, offered(sent[wrapIdx]))
+	}
+	if strings.Contains(string(api.Raw(sent[wrapIdx-1]["messages"])), engine.BunkerWrapUpInstruction) {
+		t.Fatalf("wrap-up nudge appeared too early at turn %d", wrapIdx)
+	}
+	// On turn MaxBunkerTurns+1 (index MaxBunkerTurns), tools must be omitted and FinalAnswerInstruction injected.
+	last := sent[engine.MaxBunkerTurns]
+	if len(offered(last)) != 0 || !strings.Contains(string(api.Raw(last["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("Bunker turn did not enforce MaxBunkerTurns (%d) final answer cap; offered %v", engine.MaxBunkerTurns, offered(last))
 	}
 }
 

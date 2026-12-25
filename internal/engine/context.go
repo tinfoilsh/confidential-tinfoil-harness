@@ -81,13 +81,21 @@ type Request struct {
 
 	// artifacts are the caller's artifacts, which a run of a stored chat
 	// draws, finds and reads; nil for any other run. drawn is what the model
-	// reads as the result of each artifact the chat's replies drew.
+	// reads as the result of each artifact the chat's replies drew, and
+	// drawnArgs compacts superseded or Bunker-staged artifact source on replay.
 	artifacts *store.RunArtifacts
 	drawn     map[drawing]string
+	drawnArgs map[drawing]string
 
 	// bunker is the caller's Bunker, which the run's tools reach
 	// (Engine.bunkerFor); nil for a run that reaches none.
 	bunker *runBunker
+	// media is the image/page selection capping multimodal items for this
+	// prompt, reused by compaction cost calculations; nil when all media fits.
+	media *mediaSelection
+	// mediaExceeded is true when explicit image uploads in the latest user
+	// message alone exceed MaxRequestMediaItems.
+	mediaExceeded bool
 }
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
@@ -172,9 +180,18 @@ func projectPrompt(project *domain.Project, documents []domain.ProjectDocument) 
 		content += "\n### Instructions\n" + escapePrompt(s) + "\n"
 	}
 	if len(documents) > 0 {
+		var notes []string
+		for i := range documents {
+			if documents[i].BunkerName != "" {
+				notes = append(notes, escapePrompt(projectFileNote(&documents[i])))
+			}
+		}
 		content += "\n### Documents\n"
+		if len(notes) > 0 {
+			content += strings.Join(notes, "\n\n") + "\n\n" + escapePrompt(bunkerProjectFilesNote) + "\n\n"
+		}
 		for _, doc := range documents {
-			if doc.Content != "" {
+			if !doc.NoteOnly && doc.Content != "" {
 				content += "--- " + escapePrompt(doc.Filename) + " ---\n" + escapePrompt(doc.Content) + "\n\n"
 			}
 		}
@@ -395,20 +412,37 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	return req, picked, nil
 }
 
+// named is a message as the prompt reads it: a spoken question of a chat
+// that several people spoke in says who said each of its parts.
+func (req *Request) named(m *domain.Message) *domain.Message {
+	words := questionWords(m, req.speakers)
+	if words == m.Content {
+		return m
+	}
+	named := *m
+	named.Content = words
+	return &named
+}
+
 // render reads the chat into the history the model reads, from its latest
 // compaction marker on, and into the history the safeguards classify.
 func (req *Request) render() {
-	req.Groups, req.history, req.costs = nil, nil, nil
+	req.Groups, req.history, req.costs, req.media, req.mediaExceeded = nil, nil, nil, nil, false
 	latest := domain.LatestCompaction(req.messages)
+	media, exceeded := selectRequestMedia(req.messages, latest, req.vision, MaxRequestMediaItems)
+	req.media, req.mediaExceeded = media, exceeded
 	for i := range req.messages {
 		m := &req.messages[i]
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		group := RenderMessage(m, req.vision, req.policy, req.loc, req.drawn, req.speakers)
-		req.history = append(req.history, group)
+		m = req.named(m)
 		if i > latest {
+			group := renderMessage(m, i, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, media)
+			req.history = append(req.history, group)
 			req.Groups = append(req.Groups, group)
+		} else {
+			req.history = append(req.history, RenderMessage(m, req.vision, req.policy, req.loc, req.drawn))
 		}
 	}
 	if latest >= 0 {
@@ -441,11 +475,13 @@ func withSummary(groups [][]json.RawMessage, summary string) [][]json.RawMessage
 	return append([][]json.RawMessage{first}, groups[1:]...)
 }
 
-// RenderMessage is a message as the model reads it. With speakers, a spoken
-// question names who said each of its parts.
-func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string, speakers bool) []json.RawMessage {
+func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string) []json.RawMessage {
+	return renderMessage(message, -1, vision, policy, loc, drawn, nil, nil)
+}
+
+func renderMessage(message *domain.Message, msgIdx int, vision bool, policy string, loc *time.Location, drawn, drawnArgs map[drawing]string, media *mediaSelection) []json.RawMessage {
 	if message.Role == "user" {
-		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, vision, loc, speakers)})}
+		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, msgIdx, vision, loc, media)})}
 	}
 	content, reasoning := "", ""
 	calls, results := []api.Object{}, []json.RawMessage{}
@@ -466,7 +502,11 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 				continue
 			}
 			id := block.CallID()
-			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))}})
+			args := domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))
+			if compact, ok := drawnArgs[drawing{message.ID, id}]; ok {
+				args = compact
+			}
+			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": args}})
 			result := "executed"
 			if note, ok := drawn[drawing{message.ID, id}]; ok {
 				result = note
@@ -502,8 +542,8 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 	return append([]json.RawMessage{api.Raw(assistant)}, results...)
 }
 
-func userContent(message *domain.Message, vision bool, loc *time.Location, speakers bool) any {
-	text := questionWords(message, speakers)
+func userContent(message *domain.Message, msgIdx int, vision bool, loc *time.Location, media *mediaSelection) any {
+	text := message.Content
 	if quote := message.Quote; quote != "" {
 		prefix := "In reply to:\n> " + strings.ReplaceAll(quote, "\n", "\n> ")
 		if text != "" {
@@ -518,7 +558,7 @@ func userContent(message *domain.Message, vision bool, loc *time.Location, speak
 		}
 		text = answers
 	}
-	docs, descriptions, files := []string{}, []string{}, []string{}
+	docs, descriptions, omittedImages, files := []string{}, []string{}, []string{}, []string{}
 	parts, images := []api.Object{}, []api.Object{}
 	for i := range message.Attachments {
 		a := &message.Attachments[i]
@@ -526,7 +566,7 @@ func userContent(message *domain.Message, vision bool, loc *time.Location, speak
 			files = append(files, fileNote(a))
 		}
 		if a.IsImage() {
-			if vision && len(a.Tiles) > 0 {
+			if vision && len(a.Tiles) > 0 && media.allowsAttachment(msgIdx, i) {
 				if len(a.Tiles) > 1 {
 					images = append(images, api.Object{"type": "text", "text": fmt.Sprintf(imagePartsNote, a.FileName, len(a.Tiles))})
 				}
@@ -535,25 +575,42 @@ func userContent(message *domain.Message, vision bool, loc *time.Location, speak
 				}
 			} else if a.Description != "" {
 				descriptions = append(descriptions, "Image: "+a.FileName+"\nDescription:\n"+a.Description)
+			} else if vision && len(a.Tiles) > 0 {
+				omittedImages = append(omittedImages, fmt.Sprintf("[Image %s omitted to fit the %d-image request limit.]", a.FileName, MaxRequestMediaItems))
 			}
 		} else if a.NoteOnly {
 			// Its note stands for it; the model reads it from its file.
 		} else if vision && len(a.Pages) > 0 {
-			parts = append(parts, api.Object{"type": "text", "text": "[Attached file: " + a.FileName + "]"})
-			for _, page := range a.Pages {
+			omittedTextPages := 0
+			docParts := make([]api.Object, 0, len(a.Pages)*2+1)
+			for pageIdx, page := range a.Pages {
+				includeImage := page.Image != "" && media.allowsPage(msgIdx, i, pageIdx)
 				label := fmt.Sprintf("Page %d", page.Page)
 				if page.IsScanned {
 					label += " (scanned)"
+				}
+				if page.Image != "" && !includeImage {
+					if page.IsScanned || strings.TrimSpace(page.Text) == "" {
+						label += fmt.Sprintf(" (image omitted to fit the %d-image request limit)", MaxRequestMediaItems)
+					} else {
+						omittedTextPages++
+					}
 				}
 				label += ":"
 				if page.Text != "" {
 					label += "\n" + page.Text
 				}
-				parts = append(parts, api.Object{"type": "text", "text": label})
-				if page.Image != "" {
-					parts = append(parts, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/png;base64," + page.Image}})
+				docParts = append(docParts, api.Object{"type": "text", "text": label})
+				if includeImage {
+					docParts = append(docParts, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/png;base64," + page.Image}})
 				}
 			}
+			header := "[Attached file: " + a.FileName + "]"
+			if omittedTextPages > 0 {
+				header = fmt.Sprintf("[Attached file: %s (%d page images omitted to fit the %d-image request limit; extracted text included)]", a.FileName, omittedTextPages, MaxRequestMediaItems)
+			}
+			parts = append(parts, api.Object{"type": "text", "text": header})
+			parts = append(parts, docParts...)
 		} else if a.TextContent != "" {
 			docs = append(docs, "Document title: "+a.FileName+"\nDocument contents:\n"+a.TextContent)
 		}
@@ -566,6 +623,12 @@ func userContent(message *domain.Message, vision bool, loc *time.Location, speak
 	}
 	if len(descriptions) > 0 {
 		text += "\n\n[Treat these descriptions as if they are the raw images.]\n" + strings.Join(descriptions, "\n\n")
+	}
+	if len(omittedImages) > 0 {
+		if text != "" {
+			text += "\n\n"
+		}
+		text += strings.Join(omittedImages, "\n")
 	}
 	if sent := sentReminder(message.CreatedAt, loc); sent != "" {
 		if text != "" {
@@ -708,6 +771,9 @@ func promptOf(req *Request, searching bool) []json.RawMessage {
 // BudgetConversation is a turn's prompt, refused when it fills more of the
 // window than a prompt may.
 func BudgetConversation(req *Request, searching bool, definitions json.RawMessage) ([]json.RawMessage, error) {
+	if req.mediaExceeded {
+		return nil, errTooManyMedia()
+	}
 	if fixedCost(req, searching, definitions) > req.limit() {
 		if req.freeChat {
 			return nil, freeChatTooLong()
@@ -728,7 +794,7 @@ func BudgetConversation(req *Request, searching bool, definitions json.RawMessag
 // would not fit.
 func fitted(ctx context.Context, req *Request, searching bool, definitions json.RawMessage) ([]json.RawMessage, error) {
 	messages, err := BudgetConversation(req, searching, definitions)
-	if err == nil || fixedCost(req, searching, definitions) > req.limit() || req.compact == nil {
+	if err == nil || req.mediaExceeded || fixedCost(req, searching, definitions) > req.limit() || req.compact == nil {
 		return messages, err
 	}
 	compact := req.compact
@@ -788,6 +854,9 @@ const summaryReserve = 4096
 // whose question beside a summary of the messages before it, fill more of
 // the window than a prompt may.
 func preflightBudget(req *Request) error {
+	if req.mediaExceeded {
+		return errTooManyMedia()
+	}
 	definitions := api.Raw(req.rendered)
 	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil || req.freeChat {
 		return err

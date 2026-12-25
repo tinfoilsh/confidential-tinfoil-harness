@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
@@ -26,13 +29,14 @@ func (h *harness) bootBunker(getenv func(string) string) error {
 			return fmt.Errorf("BUNKER_ENABLED %q is neither true nor false", enabled)
 		}
 	}
-	if !on {
-		slog.Warn("Bunkers are off: BUNKER_ENABLED is not true")
-		return nil
-	}
 	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane})
 	if err != nil {
 		return err
+	}
+	if !on {
+		slog.Warn("Bunkers are off: BUNKER_ENABLED is not true")
+		h.bunkerCleanup = client
+		return nil
 	}
 	h.offerBunker(client)
 	return nil
@@ -42,6 +46,7 @@ func (h *harness) bootBunker(getenv func(string) string) error {
 // Bunkers through client.
 func (h *harness) offerBunker(client bunker.Client) {
 	h.bunker = client
+	h.bunkerCleanup = client
 	h.engine.Bunker = client
 }
 
@@ -57,14 +62,35 @@ func bunkerRefusal(err error) error {
 }
 
 // Cleanup can open an existing workspace but must never provision one.
-func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key auth.ContentKey, requested bool) (bunker.Session, error) {
+func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key auth.ContentKey, decommissionIDs []string) (bunker.Session, error) {
 	defer clear(key[:])
-	if !requested || h.bunker == nil {
+	if h.bunkerCleanup == nil {
 		return nil, nil
 	}
 	caller := bunker.Caller{Account: store.CallerOf(p), ChatToken: bunker.HeldToken(p.InferenceKey)}
-	session, err := h.store.ConnectBunker(ctx, p, key, h.bunker, caller, false)
+	session, err := h.store.ConnectBunker(ctx, p, key, h.bunkerCleanup, caller, false)
 	if err != nil {
+		var refused *controlplane.Error
+		if decommissionIDs != nil && errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired {
+			release, reserveErr := h.engine.ReserveAccountDecommission(p)
+			if reserveErr != nil {
+				return nil, reserveErr
+			}
+			defer release()
+			current, listErr := h.store.ChatIDs(ctx, p, "")
+			if listErr != nil {
+				return nil, listErr
+			}
+			for _, id := range current {
+				if !slices.Contains(decommissionIDs, id) {
+					return nil, bunkerRefusal(err)
+				}
+			}
+			if decommErr := h.bunkerCleanup.Decommission(ctx, caller); decommErr != nil {
+				return nil, bunkerRefusal(decommErr)
+			}
+			return nil, nil
+		}
 		return nil, bunkerRefusal(err)
 	}
 	return session, nil

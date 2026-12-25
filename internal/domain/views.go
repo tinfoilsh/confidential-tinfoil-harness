@@ -204,11 +204,12 @@ func ViewAttachment(a *Attachment) AttachmentView {
 // fields the harness owns.
 type DeviceTranscript struct {
 	Thread
-	ActiveRun    *ActiveRun    `json:"activeRun,omitempty"`
-	ProjectID    *string       `json:"projectId,omitempty"`
-	ContextUsage *ContextUsage `json:"contextUsage,omitempty"`
-	HiddenCount  int           `json:"harnessHiddenCount,omitempty"`
-	ImportedFrom *ImportOrigin `json:"_restore,omitempty"`
+	ActiveRun    *ActiveRun      `json:"activeRun,omitempty"`
+	ProjectID    *string         `json:"projectId,omitempty"`
+	ContextUsage *ContextUsage   `json:"contextUsage,omitempty"`
+	HiddenCount  int             `json:"harnessHiddenCount,omitempty"`
+	ImportedFrom *ImportOrigin   `json:"_restore,omitempty"`
+	ForkExports  map[string]bool `json:"_forkExports,omitempty"`
 }
 
 // SharePayload is what a share link opens, sealed under its key: each

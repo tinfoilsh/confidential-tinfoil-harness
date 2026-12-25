@@ -21,12 +21,18 @@ import (
 // ran, and the chat keeps the script and the result, as later turns read
 // them again.
 
-const remoteBashTool = "remote_bash"
+const remoteBashTool = domain.RemoteBashTool
+
+const bunkerInstructions = `Use remote_bash for work on files. Keep commands, code, intermediate output and debugging in the Bunker. Give each step a short, plain-language summary. Do not write progress updates or play-by-play narration in chat between tool calls; each call's summary shows progress, so write your chat reply once the work and exports are done. In chat, explain the result and any important limitations. Include code or detailed steps when the user asks for them.
+
+When the user requests a file, create it, verify the result, then call bunker_export for each requested deliverable before finishing your reply. Check that each export returned an attachmentId. A working path or a successful command alone does not deliver a file. If an export fails, fix the problem if possible or tell the user which files could not be attached. Never claim a file is attached without a successful export. Keep drafts, scratch files and unrelated inputs private.`
+
+const bunkerArtifactInstruction = "Exported files are attached for download and are not rendered as live previews. For a self-contained HTML page, interactive app, SVG picture, or Mermaid diagram that the user will view or run in chat, use " + domain.ArtifactWidget + " instead of (or in addition to, if they also asked for a downloadable file) " + bunkerExportTool + "."
 
 var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": remoteBashTool,
 	"description": "Run a bash script in this chat's private working directory in a Tinfoil Bunker, a private computer for this chat, which keeps its working files. " +
-		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. Files a script writes there are kept for later calls in this chat. " +
+		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. When this chat belongs to a project with documents, those files are mounted read-only under " + bunker.SandboxProjectDir + ". Files a script writes in the working directory are kept for later calls in this chat. " +
 		"To give the user a file you made, write it here and call bunker_export. " +
 		"Each call runs in a fresh sandbox: background processes do not outlive the call, and nothing outside the directory is kept. " +
 		"There is no network access and no sudo, so nothing can be installed; check that a program is there with command -v before relying on it. " +
@@ -148,6 +154,7 @@ func (b *runBunker) failure(ctx context.Context, err error, tool string) bunkerT
 	case code == bunker.ErrStarting.Code:
 		return bunkerToolFailure{Error: fmt.Sprintf(bunkerStarting, tool), Code: code}
 	case code == bunker.ErrUnavailable.Code:
+		slog.Warn("the Bunker could not be reached", "tool", tool, "error", err)
 		return bunkerToolFailure{Error: fmt.Sprintf(bunkerDown, tool), Code: code}
 	case code == bunker.ErrKeyMismatch.Code:
 		return bunkerToolFailure{Error: bunkerKeysOff, Code: code}
@@ -165,7 +172,7 @@ func (b *runBunker) run(ctx context.Context, script string) (bunker.Result, erro
 		commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
 		defer cancel()
 		var err error
-		result, err = session.RunCommand(commandCtx, b.chatID, script)
+		result, err = session.RunCommand(commandCtx, b.chatID, script, b.projectMounts...)
 		if err != nil && ctx.Err() == nil && errors.Is(context.Cause(commandCtx), errCommandTimeout) {
 			return errCommandTimeout
 		}
