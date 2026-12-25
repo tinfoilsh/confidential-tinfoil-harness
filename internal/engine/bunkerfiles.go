@@ -243,7 +243,7 @@ func BindForkExports(fork, source *domain.Thread) {
 		}
 		for j := range m.Timeline {
 			block := &m.Timeline[j]
-			if block.Name != remoteBashTool && block.Name != bunkerExportTool {
+			if !domain.IsBunkerTool(block.Name) {
 				continue
 			}
 			if fork.ForkExports == nil {

@@ -164,9 +164,15 @@ type Block struct {
 }
 
 const (
-	RemoteBashTool   = "remote_bash"
-	BunkerExportTool = "bunker_export"
+	RemoteBashTool      = "remote_bash"
+	BunkerExportTool    = "bunker_export"
+	BunkerViewImageTool = "bunker_view_image"
 )
+
+// IsBunkerTool reports whether name is one of the chat Bunker tools.
+func IsBunkerTool(name string) bool {
+	return name == RemoteBashTool || name == BunkerExportTool || name == BunkerViewImageTool
+}
 
 // PromptInjectionDisplay summarizes prompt-injection screening for a web
 // search or page fetch.

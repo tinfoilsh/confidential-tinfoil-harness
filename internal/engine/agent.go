@@ -144,8 +144,8 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		if capped {
 			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
 		}
-		if req.browser != nil {
-			conversation = append(conversation[:history], clearBrowserImages(conversation[history:])...)
+		if req.browser != nil || req.bunker != nil {
+			conversation = append(conversation[:history], clearEphemeralImages(conversation[history:])...)
 		}
 		conversation = append(conversation, replied(out, req, answer, calls))
 		conversation = append(conversation, execute(ctx, out, set, calls)...)
@@ -301,6 +301,9 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 	}
 	if set.bunker != nil {
 		defs = append(defs, remoteBashDeclaration, bunkerExportDeclaration)
+		if set.vision {
+			defs = append(defs, bunkerViewImageDeclaration)
+		}
 	}
 	if len(defs) == 0 {
 		return nil, nil
@@ -310,8 +313,11 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 
 func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) []json.RawMessage {
 	messages := make([]json.RawMessage, len(calls))
+	set.mu.Lock()
+	set.images = nil
+	set.viewedImages = 0
+	set.mu.Unlock()
 	if set.browser != nil {
-		set.images = nil
 		for i, call := range calls {
 			if set.failure != nil || ctx.Err() != nil {
 				messages[i] = answered(call.ID, `{"error":"not executed"}`)
@@ -348,7 +354,7 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 		}
 	}
 	wg.Wait()
-	return messages
+	return append(messages, set.images...)
 }
 
 func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (message json.RawMessage) {
@@ -388,6 +394,8 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		switch call.Name {
 		case remoteBashTool:
 			return callRemoteBash(ctx, out, set.bunker, call)
+		case bunkerViewImageTool:
+			return callBunkerViewImage(ctx, out, set, call)
 		default:
 			return callBunkerExport(ctx, out, set.bunker, call)
 		}

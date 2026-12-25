@@ -141,7 +141,8 @@ tags:
       generates the owner and workspace keys on the first Bunker tool call and
       seals them under the account's content key. It opens only keys it
       generated and never sends them to a client. A client cannot supply
-      Bunker keys. Eligible turns offer remote_bash and bunker_export. A chat's
+      Bunker keys. Eligible turns offer remote_bash and bunker_export, and
+      bunker_view_image on multimodal models. A chat's
       uploads stay in storage. A stored fork keeps independent copies of
       uploads and reply attachments through the chosen message. Its fresh
       working directory includes the exported files from those replies,
@@ -836,7 +837,7 @@ paths:
     post:
       operationId: shareOpen
       summary: Open a shared chat
-      description: Shared remote_bash and bunker_export steps carry only BunkerSharedArguments in their JSON arguments. They have no result or metadata. Show the summary without opening a command panel. Exported files remain on the reply.
+      description: Shared remote_bash, bunker_export, and bunker_view_image steps carry only BunkerSharedArguments in their JSON arguments. They have no result or metadata. Show the summary without opening a command panel. Exported files remain on the reply.
       tags: [shares]
       security: [{}, {identity: []}, {identity: [], chatAccess: [], workspace: []}]
       requestBody:
@@ -3481,7 +3482,7 @@ components:
         completionTokens: {type: integer}
 
     Block:
-      description: One step of a reply, text, reasoning, or a tool call. What a tool returned is kept as it came. A remote_bash call's arguments are RemoteBashArguments, and its result RemoteBashResult, and a bunker_export call's BunkerExportArguments and BunkerExportResult; either that did not run has a BunkerToolFailure as its result. A Bunker call's metadata is BunkerCallMetadata.
+      description: One step of a reply, text, reasoning, or a tool call. What a tool returned is kept as it came. A remote_bash call's arguments are RemoteBashArguments and its result RemoteBashResult, a bunker_export call's BunkerExportArguments and BunkerExportResult, and a bunker_view_image call's BunkerViewImageArguments and BunkerViewImageResult; any that did not run has a BunkerToolFailure as its result. A Bunker call's metadata is BunkerCallMetadata.
       type: object
       required: [id, type]
       properties:
@@ -3911,7 +3912,7 @@ components:
     # --- Bunker ---------------------------------------------------------------
 
     BunkerSharedArguments:
-      description: The public arguments of a shared remote_bash or bunker_export step.
+      description: The public arguments of a shared remote_bash, bunker_export, or bunker_view_image step.
       type: object
       required: [summary]
       properties:
@@ -3956,7 +3957,7 @@ components:
 
     BunkerCallMetadata:
       description: >-
-        The metadata of a remote_bash or bunker_export call's
+        The metadata of a remote_bash, bunker_export, or bunker_view_image call's
         TOOL_CALL_RESULT, kept as the block's metadata, which the model never
         reads. bunker is present once the call's run reached a Bunker it
         verified: configDigest is the lowercase hex SHA-256 of the Bunker's
@@ -3972,7 +3973,7 @@ components:
 
     BunkerToolFailure:
       description: >-
-        The result of a remote_bash or bunker_export call that
+        The result of a remote_bash, bunker_export, or bunker_view_image call that
         did not run or did not finish, as the model reads it: its arguments
         were missing, the Bunker was starting or could not be reached, the
         command ran out of time, the reply was stopped, or the file could not
@@ -4023,6 +4024,33 @@ components:
         attachmentId: {type: string}
         fileName: {type: string}
         size: {type: integer, description: "The file's size in bytes."}
+
+    BunkerViewImageArguments:
+      description: >-
+        The arguments of a bunker_view_image call, which loads an image file
+        from the chat's directory in the Bunker for the model to inspect on
+        the next step without attaching it to the reply or storing its bytes
+        in history. A client shows it as remote_bash's, by its summary.
+      type: object
+      required: [path, summary]
+      properties:
+        path: {type: string, description: "The image file's path within the chat's directory."}
+        summary: {type: string, description: "What image is being inspected, in a few plain words."}
+
+    BunkerViewImageResult:
+      description: >-
+        The result of a bunker_view_image call that ran, as the model reads it.
+        The converted JPEG tile(s) are passed to the vision model only for the
+        immediately following step and are never stored in the chat or shared.
+      type: object
+      required: [path, fileName, size, tiles]
+      properties:
+        path: {type: string}
+        fileName: {type: string}
+        size: {type: integer, description: "The source image file's size in bytes."}
+        width: {type: integer, description: "Rendered image width in pixels when shown as one image."}
+        height: {type: integer, description: "Rendered image height in pixels when shown as one image."}
+        tiles: {type: integer, description: "Number of JPEG tiles sent to the model."}
 
     # --- Profile --------------------------------------------------------------
 

@@ -50,7 +50,7 @@ type Service struct {
 func sharedTimeline(timeline []domain.Block) []domain.Block {
 	blocks := domain.CheckedWidgets(timeline)
 	for i, b := range blocks {
-		if b.Name != domain.RemoteBashTool && b.Name != domain.BunkerExportTool {
+		if !domain.IsBunkerTool(b.Name) {
 			continue
 		}
 		var args struct {
