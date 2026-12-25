@@ -223,7 +223,7 @@ func keptFrom(req *Request, latest, question, shown, budget int) int {
 // messageCost is what a message of req fills of a prompt.
 func messageCost(req *Request, index int) int {
 	cost := 0
-	for _, message := range renderMessage(&req.messages[index], index, req.vision, req.policy, req.loc, req.drawn, req.media) {
+	for _, message := range renderMessage(&req.messages[index], index, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, req.media) {
 		cost += req.messageTokens(message)
 	}
 	return cost

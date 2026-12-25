@@ -57,7 +57,10 @@ type fakeBunker struct {
 	// notReady is how many readiness checks of an unlocked Bunker answer
 	// not ready yet, as while workspace-prepare and systemd start.
 	notReady int
-	conns    map[ssh.Conn]bool
+	// rejectAuthUnlocked is how many SSH sign-in attempts fail auth once the
+	// workspace is unlocked, emulating pam_nologin while systemd boots.
+	rejectAuthUnlocked int
+	conns              map[ssh.Conn]bool
 	// handshakes counts connections signed in; commands every exec's
 	// command line; sandboxes the bubblewrap arguments of each sandboxed
 	// command; scripts the stdin of each.
@@ -135,7 +138,14 @@ func (f *fakeBunker) serve() {
 	config := &ssh.ServerConfig{PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 		f.mu.Lock()
 		owner := f.owner
+		reject := !f.locked && f.rejectAuthUnlocked > 0
+		if reject {
+			f.rejectAuthUnlocked--
+		}
 		f.mu.Unlock()
+		if reject {
+			return nil, errors.New("nologin during boot")
+		}
 		if meta.User() == User && bytes.Equal(key.Marshal(), owner.Marshal()) {
 			return nil, nil
 		}

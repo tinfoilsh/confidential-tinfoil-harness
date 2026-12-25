@@ -513,6 +513,33 @@ func TestConnectUnlocksALockedWorkspaceAndSignsInAgain(t *testing.T) {
 	if locked, _ := r.fake.state(); locked {
 		t.Fatal("a formatted workspace did not unlock with its key")
 	}
+
+	// After unlocking, systemd may hold /run/nologin briefly so sshd rejects
+	// unprivileged logins until boot settles; Connect retries sign-in rather
+	// than failing the first command with BUNKER_UNAVAILABLE.
+	r = newRig(t, nil)
+	r.fake.locked, r.fake.rejectAuthUnlocked = true, 2
+	s := r.connect(context.Background())
+	if err := s.CreateChat(context.Background(), chat1); err != nil {
+		t.Fatalf("connect through transient post-unlock auth refusals: %v", err)
+	}
+
+	// A transient attestation relay 409/503 right after the Bunker reports
+	// running is retried with a fresh nonce rather than failing first use.
+	r = newRig(t, nil)
+	attempts := 0
+	origAttest := r.cp.ChatBunkers.Attest
+	r.cp.ChatBunkers.Attest = func(b cpstub.ChatBunker, nonce string) (int, []byte) {
+		attempts++
+		if attempts <= 2 {
+			return http.StatusConflict, []byte(`{"error":{"message":"private connection unavailable"}}`)
+		}
+		return origAttest(b, nonce)
+	}
+	r.connect(context.Background())
+	if attempts != 3 {
+		t.Fatalf("expected 3 attestation attempts after 2 transient 409s, got %d", attempts)
+	}
 }
 
 // A workspace key that does not open the volume is refused, and the Bunker
@@ -1037,6 +1064,18 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	listed, err := s.ProjectFiles(ctx, projKey)
 	if err != nil || listed[ver1]["budget.csv"] != 4 || listed[ver2]["budget.csv"] != 4 {
 		t.Fatalf("ProjectFiles after stage: %v, %v", listed, err)
+	}
+	pf, err := s.GetProjectFile(ctx, projKey, ver2, "budget.csv")
+	if err != nil {
+		t.Fatalf("GetProjectFile v2: %v", err)
+	}
+	gotProjBytes, err := io.ReadAll(pf)
+	pf.Close()
+	if err != nil || string(gotProjBytes) != "a,2\n" {
+		t.Fatalf("GetProjectFile v2 bytes = %q, %v", string(gotProjBytes), err)
+	}
+	if _, err := s.GetProjectFile(ctx, projKey, ver2, "missing.csv"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("GetProjectFile missing = %v, want fs.ErrNotExist", err)
 	}
 	mount := ReadOnlyMount{ProjectKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
 	if _, err := s.RunCommand(ctx, chat1, "true", mount); err != nil {

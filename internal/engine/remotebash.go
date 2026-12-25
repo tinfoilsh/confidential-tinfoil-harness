@@ -154,6 +154,7 @@ func (b *runBunker) failure(ctx context.Context, err error, tool string) bunkerT
 	case code == bunker.ErrStarting.Code:
 		return bunkerToolFailure{Error: fmt.Sprintf(bunkerStarting, tool), Code: code}
 	case code == bunker.ErrUnavailable.Code:
+		slog.Warn("the Bunker could not be reached", "tool", tool, "error", err)
 		return bunkerToolFailure{Error: fmt.Sprintf(bunkerDown, tool), Code: code}
 	case code == bunker.ErrKeyMismatch.Code:
 		return bunkerToolFailure{Error: bunkerKeysOff, Code: code}

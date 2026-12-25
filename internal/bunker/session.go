@@ -418,6 +418,67 @@ func (s *sshSession) PutProjectFile(ctx context.Context, projectKey, versionKey,
 	return s.writeAtomic(ctx, files, dir, target, r)
 }
 
+func (s *sshSession) GetProjectFile(ctx context.Context, projectKey, versionKey, name string) (io.ReadCloser, error) {
+	target, err := ProjectInputPath(projectKey, versionKey, name)
+	if err != nil {
+		return nil, err
+	}
+	stop := closeOnDone(ctx, s.conn)
+	files, err := s.sftpClient()
+	if err != nil {
+		stop()
+		return nil, ended(ctx, err)
+	}
+	info, err := files.Lstat(target)
+	if errors.Is(err, fs.ErrNotExist) {
+		stop()
+		return nil, fs.ErrNotExist
+	}
+	if err != nil {
+		stop()
+		return nil, ended(ctx, s.fileError(err))
+	}
+	if !info.Mode().IsRegular() {
+		stop()
+		return nil, ErrNotFile
+	}
+	if err := s.confined(files, target); err != nil {
+		stop()
+		return nil, ended(ctx, err)
+	}
+	f, err := files.Open(target)
+	if err != nil {
+		stop()
+		return nil, ended(ctx, s.fileError(err))
+	}
+	return &projectFile{ctx: ctx, s: s, f: f, stop: stop}, nil
+}
+
+type projectFile struct {
+	ctx  context.Context
+	s    *sshSession
+	f    *sftp.File
+	stop func() bool
+	once sync.Once
+}
+
+func (p *projectFile) Read(b []byte) (int, error) {
+	n, err := p.f.Read(b)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, ended(p.ctx, p.s.fileError(err))
+	}
+	return n, err
+}
+
+func (p *projectFile) Close() error {
+	var err error
+	p.once.Do(func() {
+		err = p.f.Close()
+		p.stop()
+	})
+	return err
+}
+
 func (s *sshSession) PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error {
 	dir, err := ProjectInputDir(projectKey)
 	if err != nil {

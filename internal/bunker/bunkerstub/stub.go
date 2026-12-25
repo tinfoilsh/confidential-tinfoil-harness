@@ -677,6 +677,24 @@ func (x *session) PutProjectFile(ctx context.Context, projectKey, versionKey, na
 	return nil
 }
 
+func (x *session) GetProjectFile(ctx context.Context, projectKey, versionKey, name string) (io.ReadCloser, error) {
+	if _, err := bunker.ProjectInputPath(projectKey, versionKey, name); err != nil {
+		return nil, err
+	}
+	clean, _ := bunker.CleanPath(name)
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "GetProjectFile", Path: projectKey + "/" + versionKey + "/" + clean})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := b.projects[projectKey][versionKey][clean]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(slices.Clone(data))), nil
+}
+
 func (x *session) PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error {
 	x.stub.mu.Lock()
 	defer x.stub.mu.Unlock()
