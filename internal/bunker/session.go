@@ -116,8 +116,8 @@ func (s *sshSession) DeleteChat(ctx context.Context, chatID string) error {
 
 func (s *sshSession) DeleteAllChats(ctx context.Context) error {
 	return s.harnessCommand(ctx,
-		"[ ! -d "+shellQuote(ChatsDir)+" ] || find "+shellQuote(ChatsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +; "+
-			"[ ! -d "+shellQuote(ProjectInputsDir)+" ] || find "+shellQuote(ProjectInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +")
+		"([ ! -d "+shellQuote(ChatsDir)+" ] || find "+shellQuote(ChatsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
+			"([ ! -d "+shellQuote(ProjectInputsDir)+" ] || find "+shellQuote(ProjectInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +)")
 }
 
 // harnessCommand runs a command the harness built from checked chat ids,

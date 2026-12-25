@@ -372,6 +372,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		request.bunker.pinnedVersions = func() map[string]bool {
 			return eng.pinnedProjectVersions(account, projectKey)
 		}
+		request.bunker.lockProjectCache = func(ctx context.Context) (func(), error) {
+			return eng.lockProjectCache(ctx, account, projectKey)
+		}
 	}
 	go func() {
 		defer cancel()

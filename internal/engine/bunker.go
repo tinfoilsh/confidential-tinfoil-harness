@@ -45,10 +45,11 @@ type runBunker struct {
 	files []bunkerFile
 	// projectKey and projectFiles are the chat's project's documents, staged
 	// once per version and mounted read-only under /workspace/project.
-	projectKey     string
-	projectFiles   []bunkerProjectFile
-	pinnedVersions func() map[string]bool
-	releasePins    func()
+	projectKey       string
+	projectFiles     []bunkerProjectFile
+	pinnedVersions   func() map[string]bool
+	lockProjectCache func(context.Context) (func(), error)
+	releasePins      func()
 
 	// mu runs the run's calls one at a time, on session, which verified
 	// its Bunker as verified says; chatMade is whether the chat's
@@ -254,6 +255,56 @@ func (b *runBunker) close() {
 	b.mu.Unlock()
 	if release != nil {
 		release()
+	}
+}
+
+type projectGate struct {
+	ch   chan struct{}
+	refs int
+}
+
+func projectGateKey(account, projectKey string) string {
+	return account + "\x00" + projectKey
+}
+
+// lockProjectCache serializes cache scan, staging, and pruning for one
+// account's project so a concurrent turn cannot prune a version another turn
+// just checked and is about to mount.
+func (eng *Engine) lockProjectCache(ctx context.Context, account, projectKey string) (func(), error) {
+	key := projectGateKey(account, projectKey)
+	eng.Live.mu.Lock()
+	if eng.Live.projectGates == nil {
+		eng.Live.projectGates = map[string]*projectGate{}
+	}
+	gate := eng.Live.projectGates[key]
+	if gate == nil {
+		gate = &projectGate{ch: make(chan struct{}, 1)}
+		eng.Live.projectGates[key] = gate
+	}
+	gate.refs++
+	eng.Live.mu.Unlock()
+
+	releaseRef := func() {
+		eng.Live.mu.Lock()
+		gate.refs--
+		if gate.refs == 0 && eng.Live.projectGates[key] == gate {
+			delete(eng.Live.projectGates, key)
+		}
+		eng.Live.mu.Unlock()
+	}
+
+	select {
+	case gate.ch <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-gate.ch
+				releaseRef()
+			})
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
 	}
 }
 

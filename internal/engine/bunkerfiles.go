@@ -174,11 +174,15 @@ func bunkerProjectFiles(projectID string, docs []domain.ProjectDocument) (string
 		converted := doc.File != nil && !uploadedAsText(doc.Filename) && doc.Content != ""
 		free := func(name string) bool { return !taken[name] && !(converted && taken[name+".md"]) }
 		name := base
-		for _, other := range []string{safeName(doc.ID[:min(8, len(doc.ID))] + "-" + base), safeName(doc.ID + "-" + base)} {
+		idPrefix := doc.ID[:min(8, len(doc.ID))]
+		for _, other := range []string{safeName(idPrefix + "-" + base), safeName(doc.ID + "-" + base)} {
 			if free(name) {
 				break
 			}
 			name = other
+		}
+		for n := 2; !free(name); n++ {
+			name = safeName(fmt.Sprintf("%s-%d-%s", idPrefix, n, base))
 		}
 		f := bunkerProjectFile{doc: doc, versionKey: projectDocumentVersionKey(doc), name: name}
 		taken[name] = true
@@ -430,17 +434,19 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 }
 
 func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session, total *int, missed *[]string) error {
+	if b.lockProjectCache != nil {
+		unlock, err := b.lockProjectCache(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	existing, err := session.ProjectFiles(ctx, b.projectKey)
 	if err != nil {
 		return err
 	}
 	mounts := make([]bunker.ReadOnlyMount, 0, len(b.projectFiles))
 	keep := map[string]bool{}
-	if b.pinnedVersions != nil {
-		for ver := range b.pinnedVersions() {
-			keep[ver] = true
-		}
-	}
 	for i := range b.projectFiles {
 		f := &b.projectFiles[i]
 		keep[f.versionKey] = true
@@ -450,70 +456,72 @@ func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session
 		if !hasText {
 			_, hasText = staged[f.textName]
 		}
-		if hasMain && hasText {
-			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.name, MountName: f.name})
-			if f.textName != "" {
-				mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.textName, MountName: f.textName})
-			}
-			continue
-		}
-		var mainData []byte
 		if !hasMain {
+			var mainData []byte
+			var readErr error
 			if f.doc.File != nil {
-				mainData, err = b.store.DocumentFile(ctx, b.principal, &f.doc)
-				if err != nil {
+				mainData, readErr = b.store.DocumentFile(ctx, b.principal, &f.doc)
+				if readErr != nil {
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					slog.Warn("a project document file could not be read to stage it in the Bunker", "error", err)
+					slog.Warn("a project document file could not be read to stage it in the Bunker", "error", readErr)
 					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
-					continue
 				}
 			} else {
 				mainData = []byte(f.doc.Content)
 			}
-			if len(mainData) <= maxCopiedFile && *total+len(mainData) <= maxCopiedRun {
-				err = session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.name, bytes.NewReader(mainData))
-				clear(mainData)
-				if err != nil {
-					if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
-						return err
+			if readErr == nil {
+				if len(mainData) <= maxCopiedFile && *total+len(mainData) <= maxCopiedRun {
+					putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.name, bytes.NewReader(mainData))
+					clear(mainData)
+					if putErr != nil {
+						if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {
+							return putErr
+						}
+						slog.Warn("a project file could not be staged in the Bunker", "error", putErr)
+						*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
+					} else {
+						*total += len(mainData)
+						hasMain = true
 					}
-					slog.Warn("a project file could not be staged in the Bunker", "error", err)
+				} else {
+					clear(mainData)
 					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
-					continue
 				}
-				*total += len(mainData)
-				hasMain = true
-			} else {
-				clear(mainData)
-				*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
-				continue
 			}
 		}
 		if hasMain {
 			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.name, MountName: f.name})
 		}
-		if !hasText {
+		if f.textName != "" && !hasText {
 			textData := []byte(f.doc.Content)
 			if len(textData) <= maxCopiedFile && *total+len(textData) <= maxCopiedRun {
-				err = session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.textName, bytes.NewReader(textData))
-				if err != nil {
-					if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
-						return err
+				putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.textName, bytes.NewReader(textData))
+				if putErr != nil {
+					if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {
+						return putErr
 					}
-					slog.Warn("a project document text copy could not be staged in the Bunker", "error", err)
+					slog.Warn("a project document text copy could not be staged in the Bunker", "error", putErr)
 					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.textName)
-					continue
+				} else {
+					*total += len(textData)
+					hasText = true
 				}
-				*total += len(textData)
-				mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.textName, MountName: f.textName})
 			} else {
 				*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.textName)
 			}
 		}
+		if f.textName != "" && hasText {
+			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.textName, MountName: f.textName})
+		}
 	}
 	b.projectMounts = mounts
+	if b.pinnedVersions != nil {
+		for ver := range b.pinnedVersions() {
+			keep[ver] = true
+		}
+	}
 	if err := session.PruneProjectVersions(ctx, b.projectKey, keep); err != nil {
 		if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
 			return err
