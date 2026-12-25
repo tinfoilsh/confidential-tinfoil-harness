@@ -42,7 +42,7 @@ const (
 	// SpokenInstruction closes the prompt of a voice session's turn, and
 	// SpokenSourcesInstruction follows it when the turn may search the web,
 	// whose instructions ask for a link to each source.
-	SpokenInstruction        = "The user is talking with you by voice, and your reply is read aloud to them. Answer in plain spoken sentences, briefly unless they ask for more, without Markdown, lists, tables, code blocks, links or emoji, and write numbers, dates and symbols as they are said."
+	SpokenInstruction        = "The user is talking with you by voice, and your reply is read aloud to them. Answer in plain spoken sentences, briefly unless they ask for more, without Markdown, lists, tables, code blocks, links or emoji, and write numbers, dates and symbols as they are said. Their words reach you through speech recognition: a word can be wrong and a name misspelled, and where they speak of this product its name, Tinfoil, often comes out as ThinFile or Tin Foil. Read the words for what was most likely meant in the conversation, and neither repeat nor point out such a mistake. Words that have nothing to do with the conversation, in another language for instance, are likely one too: ask what was said rather than answer them."
 	SpokenSourcesInstruction = "Write none of the link citations asked for above: where a fact comes from a source, say the source's name in words."
 	// SpokenVoiceInstruction follows them when the voice harness told what
 	// voice the reply is read with: it says how that voice sounds.
