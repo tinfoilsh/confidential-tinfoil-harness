@@ -23,7 +23,7 @@ import (
 
 const remoteBashTool = domain.RemoteBashTool
 
-const bunkerInstructions = `Use remote_bash for work on files. Keep commands, code, intermediate output and debugging in the Bunker. Give each step a short, plain-language summary. In chat, explain the result and any important limitations. Include code or detailed steps when the user asks for them.
+const bunkerInstructions = `Use remote_bash for work on files. Keep commands, code, intermediate output and debugging in the Bunker. Give each step a short, plain-language summary. Do not write progress updates or play-by-play narration in chat between tool calls; each call's summary shows progress, so write your chat reply once the work and exports are done. In chat, explain the result and any important limitations. Include code or detailed steps when the user asks for them.
 
 When the user requests a file, create it, verify the result, then call bunker_export for each requested deliverable before finishing your reply. Check that each export returned an attachmentId. A working path or a successful command alone does not deliver a file. If an export fails, fix the problem if possible or tell the user which files could not be attached. Never claim a file is attached without a successful export. Keep drafts, scratch files and unrelated inputs private.`
 
