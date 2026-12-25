@@ -51,7 +51,10 @@ containers:
   - name: harness
     image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
     networks: [upstream, storage, voice, connectors]
+    memory: "48g"
+    pids_limit: 8192
     env:
+      - GOMEMLIMIT: "4GiB"
       - TINFOIL_CONTROLPLANE_URL: https://api.tinfoil.sh
       - CLERK_ISSUER: https://clerk.tinfoil.sh
       - TINFOIL_TOOLS_ENCLAVE: websearch.tinfoil.sh
@@ -108,6 +111,8 @@ containers:
     image: "ghcr.io/tinfoilsh/tinfoil-egress-sidecar@sha256:975365d0b1b9440f741ebda883e68ccec345fbf31a6a7f57d2f14e60e24b136a" # v0.0.2
     restart: always
     read_only: true
+    memory: "1g"
+    pids_limit: 256
     networks: [connectors, relay]
     env:
       - WIREGUARD_SLOT
@@ -139,11 +144,17 @@ containers:
   - name: "buckets"
     image: "ghcr.io/tinfoilsh/tinfoil-buckets-sidecar@sha256:03d43dd687a5ed352f3d4956db6af706ec9dee8ca2c0fbce651ee59317b2ede5"
     restart: always
+    read_only: true
+    memory: "4g"
+    pids_limit: 512
+    tmpfs:
+      /tmp: rw,noexec,nosuid,nodev,size=64m
     networks: [storage, buckets-egress]
     env:
       - PORT: "9000"
       - AWS_REGION: "us-east-2"
       - MULTITENANT: "true"
+      - JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75.0 -XX:-UsePerfData"
     secrets:
       - AWS_ACCESS_KEY_ID
       - AWS_SECRET_ACCESS_KEY
@@ -158,8 +169,10 @@ containers:
   - name: "safeguards"
     image: "ghcr.io/tinfoilsh/confidential-safeguards@sha256:a997c930958d657f9851fb08b250eb67788533983287b0ba2d20e64bee0c8b4d" # v0.1.4
     restart: always
+    read_only: true
     networks: [upstream]
     memory: "4g"
+    pids_limit: 512
     env:
       - SAFEGUARD_MODEL: "gpt-oss-safeguard-120b"
       - SAFEGUARD_REVIEW_MODEL: "kimi-k3-1-pro"
@@ -221,6 +234,6 @@ containers:
     pids_limit: 2048
     env:
       - TINFOIL_ROUTER_ENCLAVE: inference.tinfoil.sh
-      - VOICE_RESPONDER_URL: "http://harness:8081/internal/voice/chat/completions"
-      - VOICE_CREDENTIAL_URL: "http://harness:8081/internal/voice/credential"
+      - VOICE_RESPONDER_URL: "http://harness:8082/internal/voice/chat/completions"
+      - VOICE_CREDENTIAL_URL: "http://harness:8082/internal/voice/credential"
       - VOICE_MAX_SESSIONS: "128"
