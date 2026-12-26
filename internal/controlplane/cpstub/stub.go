@@ -154,7 +154,8 @@ type Store struct {
 	// ResearchStarts are when each user last started a deep research, by
 	// user id, or by chat account in a workspace's store; the stub allows one
 	// a researchWindow, as the control plane does.
-	ResearchStarts map[string]time.Time
+	ResearchStarts        map[string][]time.Time
+	ResearchStartsPerHour int
 	// RenewChatToken answers a renewal of the chat token a user's run holds
 	// with the next token, or with the status and code the control plane
 	// refuses it by. Unset, every renewal is refused as not found.
@@ -240,7 +241,7 @@ func New() *Store {
 		RegisterAttachmentIndexFailures: map[string][]int{},
 		AttachmentOwnerFailures:         map[string][]int{},
 		ReserveAttachmentPurges:         map[string]int{},
-		ResearchStarts:                  map[string]time.Time{},
+		ResearchStarts:                  map[string][]time.Time{},
 		purgeClaims:                     map[string]string{},
 		searchClaims:                    map[string]string{},
 		answered:                        map[string]idempotentAnswer{},
@@ -394,13 +395,18 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 // researchWindow is how long after a user starts a deep research the
 // control plane refuses them another.
 const researchWindow = time.Hour
+const defaultResearchStartsPerHour = 1
 
 // researchLimit is when a user's last deep research stops refusing another,
 // and whether it still does.
 func (s *Store) researchLimit(user string) (time.Time, bool) {
-	started, ok := s.ResearchStarts[user]
-	resets := started.Add(researchWindow)
-	return resets, ok && time.Now().Before(resets)
+	limit := max(s.ResearchStartsPerHour, defaultResearchStartsPerHour)
+	starts := s.ResearchStarts[user]
+	if len(starts) < limit {
+		return time.Time{}, false
+	}
+	resets := starts[len(starts)-limit].Add(researchWindow)
+	return resets, time.Now().Before(resets)
 }
 
 func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) {
@@ -419,8 +425,9 @@ func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
 			"resets_at": resets.UTC().Format(time.RFC3339), "retry_after_seconds": int64(time.Until(resets).Seconds()) + 1})
 		return
 	}
-	s.ResearchStarts[user] = time.Now()
-	writeJSON(w, http.StatusOK, map[string]string{"started_at": s.ResearchStarts[user].UTC().Format(time.RFC3339)})
+	now := time.Now()
+	s.ResearchStarts[user] = append(s.ResearchStarts[user], now)
+	writeJSON(w, http.StatusOK, map[string]string{"started_at": now.UTC().Format(time.RFC3339)})
 }
 
 func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
