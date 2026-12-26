@@ -768,10 +768,39 @@ func (at *Service) transcribe(ctx context.Context, filename string, data []byte)
 	}
 	ctx, cancel := context.WithTimeout(ctx, TranscriptionDeadline)
 	defer cancel()
-	b, err := multipartCall(ctx, router, "/v1/audio/transcriptions", "file", filename, data, map[string]string{"model": "voxtral-small-24b", "response_format": "text"})
+	// The sampled transcript is made beside the one that is kept. One that
+	// could not be made checks nothing: the recording's transcript is then
+	// returned as the model wrote it.
+	type second struct {
+		text string
+		made bool
+	}
+	sampled := make(chan second, 1)
+	go func() {
+		text, err := transcript(ctx, router, filename, data, map[string]string{"temperature": sampledTemperature})
+		sampled <- second{text, err == nil}
+	}()
+	text, err := transcript(ctx, router, filename, data, nil)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "", api.Err(http.StatusGatewayTimeout, "UPSTREAM_REFUSED", "The recording took too long to transcribe")
 	}
+	if err != nil {
+		return "", err
+	}
+	if again := <-sampled; again.made && !heard(text, again.text) {
+		return "", nil
+	}
+	return text, nil
+}
+
+// transcript asks the speech model for a recording's words, with the form
+// fields a caller adds to the request.
+func transcript(ctx context.Context, router *inference.Service, filename string, data []byte, with map[string]string) (string, error) {
+	fields := map[string]string{"model": "voxtral-small-24b", "response_format": "text"}
+	for name, value := range with {
+		fields[name] = value
+	}
+	b, err := multipartCall(ctx, router, "/v1/audio/transcriptions", "file", filename, data, fields)
 	if err != nil {
 		return "", err
 	}
