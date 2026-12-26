@@ -259,17 +259,72 @@ func TestDocumentConversionStopsWaitingWithItsCaller(t *testing.T) {
 }
 
 func TestRecordingsTranscribeThroughTheRouter(t *testing.T) {
+	var plain, sampled atomic.Int32
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		file, header, err := r.FormFile("file")
 		data, _ := io.ReadAll(file)
 		if err != nil || r.URL.Path != "/v1/audio/transcriptions" || r.FormValue("model") != "voxtral-small-24b" || r.FormValue("response_format") != "text" || header.Filename != "memo.mp3" || string(data) != "ID3 audio" || r.Header.Get("Authorization") != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
 			t.Errorf("router got %s %s model %q auth %q", r.Method, r.URL.Path, r.FormValue("model"), r.Header.Get("Authorization"))
 		}
+		switch r.FormValue("temperature") {
+		case "":
+			plain.Add(1)
+		case "0.5":
+			sampled.Add(1)
+		default:
+			t.Errorf("router got the temperature %q", r.FormValue("temperature"))
+		}
 		io.WriteString(w, "the transcript\n")
 	})
 	response := uploadRoute(h, "/v1/transcriptions", "memo.mp3", []byte("ID3 audio"), nil, "alice")
 	if response.Code != 200 || response.Body.String() != "{\"text\":\"the transcript\\n\"}\n" {
 		t.Fatalf("HTTP %d %s", response.Code, response.Body.String())
+	}
+	// The recording is read once as the model reads it best and once with
+	// its choices sampled.
+	if plain.Load() != 1 || sampled.Load() != 1 {
+		t.Fatalf("the router transcribed the recording %d times plainly and %d times sampled", plain.Load(), sampled.Load())
+	}
+}
+
+// For a recording without speech the speech model writes a sentence of its
+// own, and another one when its choices are sampled: such a recording
+// answers no text, and one whose words come out the same both times answers
+// them as the model read them best.
+func TestARecordingsTranscriptIsKeptOnlyWhenItIsRepeated(t *testing.T) {
+	for name, tc := range map[string]struct {
+		plain, sampled string
+		unchecked      bool
+		text           string
+	}{
+		"silence":         {"La mayoría de los casos de la enfermedad de Lyme se producen en el noreste de los Estados Unidos.", "Cuando la intención es hacer de una empresa rentable, se divide en seis cuerpos.", false, ""},
+		"no words":        {".", ".", false, ""},
+		"speech":          {"Please remind me to call my sister.", "please remind me to call my sister", false, "Please remind me to call my sister."},
+		"no second read":  {"Please remind me to call my sister.", "", true, "Please remind me to call my sister."},
+		"the product":     {"I use ThinFile every day, a thin file and all.", "I use ThinFile every day, a thin file and all.", false, "I use Tinfoil every day, a thin file and all."},
+		"its name alone":  {"ThinFile.", "Tinfoil.", false, "Tinfoil."},
+		"nothing sampled": {"Bye.", "", false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+				r.FormFile("file")
+				switch {
+				case r.FormValue("temperature") == "":
+					io.WriteString(w, tc.plain)
+				case tc.unchecked:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				default:
+					io.WriteString(w, tc.sampled)
+				}
+			})
+			response := uploadRoute(h, "/v1/transcriptions", "memo.webm", []byte("webm audio"), nil, "alice")
+			var body struct {
+				Text *string `json:"text"`
+			}
+			if json.Unmarshal(response.Body.Bytes(), &body); response.Code != 200 || body.Text == nil || *body.Text != tc.text {
+				t.Fatalf("HTTP %d %s, want the text %q", response.Code, response.Body.String(), tc.text)
+			}
+		})
 	}
 }
 
