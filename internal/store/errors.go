@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
@@ -109,11 +110,19 @@ func FromControlplane(err error) *api.Error {
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
 	case controlplane.StatusChatRepliesBusy, controlplane.StatusChatTokenRate:
-		message := "Wait for another reply to finish before starting a new one."
-		if cpe.Code == controlplane.StatusChatTokenRate {
-			message = "You reached the Chat token limit for this minute. Please try again shortly."
+		display := &api.ErrorDisplay{
+			Title:      "Chat token limit reached",
+			Suggestion: "Your chats share a token limit that resets at the start of each minute. Try sending your message again after it resets.",
 		}
-		e := api.Err(http.StatusTooManyRequests, "RATE_LIMITED", message)
+		if cpe.Code == controlplane.StatusChatRepliesBusy {
+			display.Title = "Too many replies in progress"
+			if cpe.MaxActiveReplies > 0 {
+				display.Title = "You already have " + strconv.Itoa(cpe.MaxActiveReplies) + " replies in progress"
+			}
+			display.Suggestion = "Wait for one to finish or stop a reply in another chat, then resend your message."
+		}
+		e := api.Err(http.StatusTooManyRequests, "RATE_LIMITED", display.Title+". "+display.Suggestion)
+		e.Display = display
 		e.RetryAfter = int(cpe.RetryAfterSeconds)
 		return e
 	case controlplane.StatusChatSeatRequired:

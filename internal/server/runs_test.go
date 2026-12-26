@@ -83,7 +83,7 @@ func TestChatReplyLimitsApplyOnlyWhenStartingAReply(t *testing.T) {
 		case "start":
 			starts++
 			if active != "" {
-				return &controlplane.Error{StatusCode: 429, Code: "CHAT_REPLIES_BUSY", RetryAfterSeconds: 5}
+				return &controlplane.Error{StatusCode: 429, Code: "CHAT_REPLIES_BUSY", RetryAfterSeconds: 5, MaxActiveReplies: 4}
 			}
 			if starts > 1 {
 				return &controlplane.Error{StatusCode: 429, Code: "CHAT_TOKEN_RATE", RetryAfterSeconds: 17}
@@ -120,15 +120,21 @@ func TestChatReplyLimitsApplyOnlyWhenStartingAReply(t *testing.T) {
 		t.Fatal("a queued or reattached turn took a slot, or the private run id left the harness")
 	}
 	w := postRoute(h, "/v1/threads/turn", sendInput(key), "alice")
-	if e := refusalOf(w); w.Code != 429 || e.Code != "RATE_LIMITED" || e.Action != "retry" || e.RetryAfter != 5 || w.Header().Get("Retry-After") != "5" {
+	e := refusalOf(w)
+	if w.Code != 429 || e.Code != "RATE_LIMITED" || e.Action != "retry" || e.RetryAfter != 5 || w.Header().Get("Retry-After") != "5" ||
+		e.Display == nil || e.Display.Title != "You already have 4 replies in progress" || !strings.Contains(e.Display.Suggestion, "stop a reply") {
 		t.Fatalf("concurrent start: HTTP %d %s", w.Code, w.Body.String())
 	}
 	release()
 	<-next.Finished
 	_, frames, _, _, _, done := next.Log.Frames.Read(0)
 	defer done()
-	var last event
-	if json.Unmarshal(frames[len(frames)-1], &last) != nil || last.Type != "RUN_ERROR" || last.Code != "RATE_LIMITED" || last.RetryAfter != 17 || calls.Load() != 1 {
+	var last struct {
+		Type string `json:"type"`
+		api.Error
+	}
+	if json.Unmarshal(frames[len(frames)-1], &last) != nil || last.Type != "RUN_ERROR" || last.Code != "RATE_LIMITED" || last.RetryAfter != 17 || calls.Load() != 1 ||
+		last.Display == nil || last.Display.Title != "Chat token limit reached" || !strings.Contains(last.Display.Suggestion, "each minute") {
 		t.Fatalf("queued turn ended with %+v after %d model calls", last, calls.Load())
 	}
 }

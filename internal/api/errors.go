@@ -7,9 +7,10 @@ import (
 )
 
 type Error struct {
-	HTTP    int    `json:"-"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	HTTP    int           `json:"-"`
+	Code    string        `json:"code"`
+	Message string        `json:"message"`
+	Display *ErrorDisplay `json:"display,omitempty"`
 	// Action is what a client does about the error when it has no handling
 	// of its own for the code.
 	Action     string `json:"action"`
@@ -23,6 +24,12 @@ type Error struct {
 	RateLimit *RateLimit `json:"rateLimit,omitempty"`
 
 	Missing []string `json:"-"` // attachment ids the control plane did not find under the pushed chat
+}
+
+// ErrorDisplay is plain text written by the harness, never an upstream diagnostic.
+type ErrorDisplay struct {
+	Title      string `json:"title"`
+	Suggestion string `json:"suggestion"`
 }
 
 // The actions protocol/openapi.yaml describes as ErrorAction.

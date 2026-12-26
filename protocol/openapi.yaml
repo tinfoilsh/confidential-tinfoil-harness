@@ -2326,6 +2326,14 @@ components:
       properties:
         error: {$ref: "#/components/schemas/ErrorBody"}
 
+    ErrorDisplay:
+      description: Plain text written by the harness for the error card. When present, show this title and suggestion instead of generic copy and omit duplicate diagnostic details. Code, action and retryAfter still determine behavior.
+      type: object
+      required: [title, suggestion]
+      properties:
+        title: {type: string, minLength: 1}
+        suggestion: {type: string, minLength: 1}
+
     ErrorBody:
       description: |
         Why a request or a run failed. A client may handle a code it knows in
@@ -2336,6 +2344,7 @@ components:
       properties:
         code: {$ref: "#/components/schemas/ErrorCode"}
         message: {type: string, description: "A description for logs and developers, in English. Clients choose what to show from the code and action."}
+        display: {$ref: "#/components/schemas/ErrorDisplay"}
         action: {$ref: "#/components/schemas/ErrorAction"}
         kind: {type: string, description: "For QUOTA_EXHAUSTED, the kind of quota: free_daily, hourly, or credits for a chat paid with API credits that can no longer pay. For CONTEXT_TOO_LARGE, ATTACHMENT_TOO_LARGE, MODEL_UNAVAILABLE or SUBSCRIPTION_REQUIRED, free_chat identifies a free plan restriction. Shorten the full prompt (including history, attachments and tools), choose a model the session offers, or start a new chat instead of compacting."}
         retryAfter: {type: integer, description: "Seconds to wait before retrying."}
@@ -3254,6 +3263,7 @@ components:
         runId: {type: string}
         code: {$ref: "#/components/schemas/ErrorCode"}
         message: {type: string}
+        display: {$ref: "#/components/schemas/ErrorDisplay"}
         action: {$ref: "#/components/schemas/ErrorAction"}
         kind: {type: string, description: "As on a refusal, free_chat identifies a free plan restriction."}
         retryAfter: {type: integer}
