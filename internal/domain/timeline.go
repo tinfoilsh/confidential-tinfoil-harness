@@ -192,6 +192,7 @@ func isTraceBlock(block Block) bool {
 	}
 	return block.Name == "web_search" ||
 		block.Name == "web_fetch" ||
+		block.Name == BrowserTool ||
 		IsBunkerTool(block.Name) ||
 		(block.Display != nil && block.Display.Connector != nil)
 }

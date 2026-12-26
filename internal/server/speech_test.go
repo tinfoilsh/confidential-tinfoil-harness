@@ -347,6 +347,17 @@ func TestSpeechExcludesFoldedMidWorkNarration(t *testing.T) {
 				},
 			},
 			api.Object{
+				"id":      "browser-reply",
+				"role":    "assistant",
+				"content": "Clicking the next button.The form is submitted.",
+				"timeline": []any{
+					api.Object{"id": "br1", "type": "tool_call", "toolCallId": "br1", "name": domain.BrowserTool, "arguments": `{"action":"read","tabId":1}`},
+					api.Object{"id": "bc1", "type": "content", "content": "Clicking the next button."},
+					api.Object{"id": "br2", "type": "tool_call", "toolCallId": "br2", "name": domain.BrowserTool, "arguments": `{"action":"click","tabId":1,"ref":"e1"}`},
+					api.Object{"id": "bc2", "type": "content", "content": "The form is submitted."},
+				},
+			},
+			api.Object{
 				"id":      "only-folded",
 				"role":    "assistant",
 				"content": "Stopped mid-work.",
@@ -382,6 +393,9 @@ func TestSpeechExcludesFoldedMidWorkNarration(t *testing.T) {
 	}
 	if got := read(api.Object{"key": keyBase64(key), "threadId": "chat-bunker", "messageId": "separated-output"}, "alice"); !slices.Equal(got, []string{"Intro. Here is the preview:\nFinal answer."}) {
 		t.Fatalf("separated output read as %q", got)
+	}
+	if got := read(api.Object{"key": keyBase64(key), "threadId": "chat-bunker", "messageId": "browser-reply"}, "alice"); !slices.Equal(got, []string{"The form is submitted."}) {
+		t.Fatalf("browser reply read as %q", got)
 	}
 	if w := postRoute(h, "/v1/speech", api.Object{"key": keyBase64(key), "threadId": "chat-bunker", "messageId": "only-folded"}, "alice"); w.Code != 400 || !strings.Contains(w.Body.String(), "NOTHING_TO_READ") {
 		t.Fatalf("all-folded reply returned HTTP %d %s", w.Code, w.Body.String())
