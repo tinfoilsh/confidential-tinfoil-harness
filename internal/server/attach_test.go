@@ -298,6 +298,7 @@ func TestARecordingsTranscriptIsKeptOnlyWhenItIsRepeated(t *testing.T) {
 		"no words":        {".", ".", false, ""},
 		"speech":          {"Please remind me to call my sister.", "please remind me to call my sister", false, "Please remind me to call my sister."},
 		"no second read":  {"Please remind me to call my sister.", "", true, "Please remind me to call my sister."},
+		"the product":     {"I use ThinFile every day, a thin file and all.", "I use ThinFile every day, a thin file and all.", false, "I use Tinfoil every day, a thin file and all."},
 		"nothing sampled": {"Bye.", "", false, ""},
 	} {
 		t.Run(name, func(t *testing.T) {

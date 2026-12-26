@@ -790,7 +790,7 @@ func (at *Service) transcribe(ctx context.Context, filename string, data []byte)
 	if again := <-sampled; again.made && !heard(text, again.text) {
 		return "", nil
 	}
-	return text, nil
+	return misheard.ReplaceAllString(text, productName), nil
 }
 
 // transcript asks the speech model for a recording's words, with the form

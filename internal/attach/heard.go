@@ -1,9 +1,17 @@
 package attach
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 )
+
+// productName is this product's name, and misheard how the speech model has
+// written it for a user who said it: as one word that is none in any
+// language.
+const productName = "Tinfoil"
+
+var misheard = regexp.MustCompile(`(?i)\bthin-?file\b`)
 
 // The speech model writes a sentence of its own for a recording that holds
 // no speech: the same one each time it reads the recording as it thinks
