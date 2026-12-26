@@ -159,6 +159,7 @@ type Store struct {
 	// with the next token, or with the status and code the control plane
 	// refuses it by. Unset, every renewal is refused as not found.
 	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
+	ChatReply      func(user, id, action string) *controlplane.Error
 	// TradeFreeKey answers the trade of the free key a chat app holds with
 	// the key the enclaves accept in its place, or with the status and code
 	// the control plane refuses it by. Unset, every free key is unknown.
@@ -307,6 +308,7 @@ func New() *Store {
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
+	s.mux.HandleFunc("POST "+controlplane.ChatReplyPath, s.handleChatReply)
 	s.mux.HandleFunc("POST "+controlplane.FreeKeyPath, s.handleTradeFreeKey)
 	s.mux.HandleFunc("POST "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
 	s.mux.HandleFunc("DELETE "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
@@ -353,6 +355,24 @@ func (s *Store) handleTradeFreeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": inner})
+}
+
+func (s *Store) handleChatReply(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID     string `json:"reply_id"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" || r.Header.Get(controlplane.HeaderChatToken) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if s.ChatReply != nil {
+		if refused := s.ChatReply(r.Header.Get(controlplane.HeaderClerkUserID), in.ID, in.Action); refused != nil {
+			writeJSON(w, refused.StatusCode, refused)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
@@ -439,7 +459,7 @@ var beforeTheGate = []string{
 	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath, controlplane.NotifyReplyOutcomePath,
 	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
 	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath, controlplane.FreeKeyPath,
-	controlplane.FreeChatTurnPath,
+	controlplane.FreeChatTurnPath, controlplane.ChatReplyPath,
 }
 
 // gated is whether the control plane serves path for the workspace a request

@@ -108,6 +108,14 @@ func FromControlplane(err error) *api.Error {
 		return rowTooLarge()
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
+	case controlplane.StatusChatRepliesBusy, controlplane.StatusChatTokenRate:
+		message := "Wait for another reply to finish before starting a new one."
+		if cpe.Code == controlplane.StatusChatTokenRate {
+			message = "You reached the Chat token limit for this minute. Please try again shortly."
+		}
+		e := api.Err(http.StatusTooManyRequests, "RATE_LIMITED", message)
+		e.RetryAfter = int(cpe.RetryAfterSeconds)
+		return e
 	case controlplane.StatusChatSeatRequired:
 		return SeatRequired()
 	}
