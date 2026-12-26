@@ -32,6 +32,9 @@ const (
 	groundedShare = 0.5
 	// comparedWords bounds the words of each transcript that are compared,
 	// so that a long recording's transcripts are compared in little time.
+	// The question is whether a recording holds speech at all: one that
+	// begins with it keeps its transcript, whatever a later stretch of
+	// silence added to it.
 	comparedWords = 400
 )
 
@@ -51,8 +54,8 @@ func spokenWords(transcript string) []string {
 		}
 	}
 	for _, r := range transcript {
-		if len(words) == comparedWords {
-			return words
+		if len(words) >= comparedWords {
+			break
 		}
 		switch {
 		case unicode.In(r, unspaced...):

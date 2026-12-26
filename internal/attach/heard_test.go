@@ -1,6 +1,9 @@
 package attach
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The pairs are transcripts the speech model gave for one recording, first
 // as it read it best and then sampled.
@@ -41,5 +44,10 @@ func TestOnlyTheFirstWordsOfALongTranscriptAreCompared(t *testing.T) {
 	}
 	if !heard(long, other) || len(spokenWords(long)) != comparedWords {
 		t.Fatalf("a long transcript was compared over %d words", len(spokenWords(long)))
+	}
+	// A word and a character without a space after it end at the bound too.
+	mixed := strings.Repeat("same ", comparedWords-2) + "last明日の午後"
+	if got := spokenWords(mixed); len(got) != comparedWords || got[comparedWords-1] != "明" {
+		t.Fatalf("a transcript of two scripts was compared over %d words, the last %q", len(got), got[len(got)-1])
 	}
 }
