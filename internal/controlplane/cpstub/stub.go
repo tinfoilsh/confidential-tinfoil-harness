@@ -242,7 +242,6 @@ func New() *Store {
 		AttachmentOwnerFailures:         map[string][]int{},
 		ReserveAttachmentPurges:         map[string]int{},
 		ResearchStarts:                  map[string][]time.Time{},
-		ResearchStartsPerHour:           1,
 		purgeClaims:                     map[string]string{},
 		searchClaims:                    map[string]string{},
 		answered:                        map[string]idempotentAnswer{},
@@ -396,15 +395,17 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 // researchWindow is how long after a user starts a deep research the
 // control plane refuses them another.
 const researchWindow = time.Hour
+const defaultResearchStartsPerHour = 1
 
 // researchLimit is when a user's last deep research stops refusing another,
 // and whether it still does.
 func (s *Store) researchLimit(user string) (time.Time, bool) {
+	limit := max(s.ResearchStartsPerHour, defaultResearchStartsPerHour)
 	starts := s.ResearchStarts[user]
-	if len(starts) < s.ResearchStartsPerHour {
+	if len(starts) < limit {
 		return time.Time{}, false
 	}
-	resets := starts[len(starts)-s.ResearchStartsPerHour].Add(researchWindow)
+	resets := starts[len(starts)-limit].Add(researchWindow)
 	return resets, time.Now().Before(resets)
 }
 
