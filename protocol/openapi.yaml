@@ -248,7 +248,7 @@ paths:
       operationId: turn
       summary: Run a turn
       tags: [runs]
-      description: Starts a run that carries out one user action on a chat, and streams it. A run lasts at most thirty minutes; one whose time runs out ends with RUN_TIMEOUT, keeping what it replied. While the enclave is low on memory, a new turn is refused with SERVICE_BUSY and a retryAfter, so the replies already running can finish; a request sent again for a turn already started still follows its run. First-party Chat allows four active replies per user across devices and workspaces. Once reported uncached input and output reach 1,000,000 tokens in a clock minute across models, new replies wait until the next minute. Either limit refuses a new start with HTTP 429, RATE_LIMITED and retryAfter. Queued turns are checked when they start and report a refusal through RUN_ERROR.
+      description: Starts a run that carries out one user action on a chat, and streams it. A run lasts at most thirty minutes; one whose time runs out ends with RUN_TIMEOUT, keeping what it replied. While the enclave is low on memory, a new turn is refused with SERVICE_BUSY and a retryAfter, so the replies already running can finish; a request sent again for a turn already started still follows its run. First-party Chat allows four active replies per user across devices and workspaces. Once reported uncached input and output reach 512,000 tokens in a clock minute across models, new replies wait until the next minute. Either limit refuses a new start with HTTP 429, RATE_LIMITED and retryAfter. Queued turns are checked when they start and report a refusal through RUN_ERROR.
       requestBody:
         required: true
         content:
