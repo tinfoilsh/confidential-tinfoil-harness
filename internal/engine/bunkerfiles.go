@@ -58,6 +58,7 @@ var bunkerExportDeclaration = api.Raw(api.Object{"type": "function", "function":
 		"Export a file whenever the user should receive it, such as a chart, a cleaned spreadsheet or a report you made. " +
 		"Exported files are attached for download and are not rendered as live previews in chat. " +
 		fmt.Sprintf("A file may be at most %d MB. ", MaxBunkerExport>>20) +
+		"An exported image is displayed with the reply automatically; do not call render_image for it. The attachmentId and working-directory path are identifiers, not image URLs. " +
 		"The result is JSON with the stored attachment's attachmentId, fileName and size in bytes.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
 		"path":    api.Object{"type": "string", "description": "The file's path, relative to the working directory."},
