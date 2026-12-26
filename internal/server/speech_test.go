@@ -296,6 +296,98 @@ func TestSpeechAsksAgainForAPieceThatFailedBeforeItsAudio(t *testing.T) {
 	}
 }
 
+func TestSpeechExcludesFoldedMidWorkNarration(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input string `json:"input"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		asked = append(asked, body.Input)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "audio/pcm")
+		io.WriteString(w, "<"+body.Input+">")
+	})
+	rows := h.store.Rows.(*memoryRows)
+	key := rows.key
+	thread := api.Object{
+		"id":    "chat-bunker",
+		"title": "Charts",
+		"messages": []any{
+			api.Object{"id": "u1", "role": "user", "content": "Build charts"},
+			api.Object{
+				"id":      "bunker-reply",
+				"role":    "assistant",
+				"content": "That crop caught only the bottom.All six files are written.Here are your six charts.",
+				"timeline": []any{
+					api.Object{"id": "t0", "type": "thinking", "content": "Plan the layout."},
+					api.Object{"id": "b1", "type": "tool_call", "toolCallId": "b1", "name": domain.RemoteBashTool, "arguments": `{"script":"python3 plot.py","summary":"Rendering"}`},
+					api.Object{"id": "c1", "type": "content", "content": "That crop caught only the bottom."},
+					api.Object{"id": "b2", "type": "tool_call", "toolCallId": "b2", "name": domain.BunkerViewImageTool, "arguments": `{"path":"chart.png","summary":"Checking"}`},
+					api.Object{"id": "c2", "type": "content", "content": "All six files are written."},
+					api.Object{"id": "b3", "type": "tool_call", "toolCallId": "b3", "name": domain.BunkerExportTool, "arguments": `{"path":"chart.png","summary":"Exporting"}`},
+					api.Object{"id": "c3", "type": "content", "content": "Here are your six charts."},
+				},
+			},
+			api.Object{
+				"id":      "separated-output",
+				"role":    "assistant",
+				"content": "Intro.Mid-work note.Here is the preview:Final answer.",
+				"timeline": []any{
+					api.Object{"id": "c0", "type": "content", "content": "Intro."},
+					api.Object{"id": "s1", "type": "tool_call", "toolCallId": "s1", "name": "web_search", "arguments": `{"query":"one"}`},
+					api.Object{"id": "c1", "type": "content", "content": "Mid-work note."},
+					api.Object{"id": "s2", "type": "tool_call", "toolCallId": "s2", "name": "web_search", "arguments": `{"query":"two"}`},
+					api.Object{"id": "c2", "type": "content", "content": "Here is the preview:"},
+					api.Object{"id": "w1", "type": "tool_call", "toolCallId": "w1", "name": domain.ArtifactWidget, "arguments": `{}`},
+					api.Object{"id": "c3", "type": "content", "content": "Final "},
+					api.Object{"id": "c4", "type": "content", "content": "answer."},
+				},
+			},
+			api.Object{
+				"id":      "only-folded",
+				"role":    "assistant",
+				"content": "Stopped mid-work.",
+				"timeline": []any{
+					api.Object{"id": "b1", "type": "tool_call", "toolCallId": "b1", "name": domain.RemoteBashTool, "arguments": `{"script":"echo 1","summary":"Step 1"}`},
+					api.Object{"id": "c1", "type": "content", "content": "Stopped mid-work."},
+					api.Object{"id": "b2", "type": "tool_call", "toolCallId": "b2", "name": domain.RemoteBashTool, "arguments": `{"script":"echo 2","summary":"Step 2"}`},
+				},
+			},
+		},
+	}
+	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-bunker")] = domain.StoredRow{ID: "chat-bunker", ETag: "1", Data: api.Raw(thread)}
+
+	read := func(in api.Object, user string) []string {
+		t.Helper()
+		mu.Lock()
+		asked = nil
+		mu.Unlock()
+		w := postRoute(h, "/v1/speech", in, user)
+		if w.Code != 200 {
+			t.Fatalf("HTTP %d %s", w.Code, w.Body.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(asked)
+	}
+
+	if got := read(api.Object{"key": keyBase64(key), "threadId": "chat-bunker", "messageId": "bunker-reply"}, "alice"); !slices.Equal(got, []string{"Here are your six charts."}) {
+		t.Fatalf("cloud Bunker reply read as %q", got)
+	}
+	if got := read(api.Object{"local": true, "thread": thread, "messageId": "bunker-reply"}, ""); !slices.Equal(got, []string{"Here are your six charts."}) {
+		t.Fatalf("device Bunker reply read as %q", got)
+	}
+	if got := read(api.Object{"key": keyBase64(key), "threadId": "chat-bunker", "messageId": "separated-output"}, "alice"); !slices.Equal(got, []string{"Intro. Here is the preview:\nFinal answer."}) {
+		t.Fatalf("separated output read as %q", got)
+	}
+	if w := postRoute(h, "/v1/speech", api.Object{"key": keyBase64(key), "threadId": "chat-bunker", "messageId": "only-folded"}, "alice"); w.Code != 400 || !strings.Contains(w.Body.String(), "NOTHING_TO_READ") {
+		t.Fatalf("all-folded reply returned HTTP %d %s", w.Code, w.Body.String())
+	}
+}
+
 // A test tone: toneSeconds of toneHertz, as the speech service streams it,
 // and how far a test lets its length and pitch drift.
 const (
