@@ -346,7 +346,7 @@ func TestAResearchCountsAgainstItsWorkspace(t *testing.T) {
 	rows.cp.Seat("alice", "org_b", true)
 	started := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Second)
 	rows.cp.Mu.Lock()
-	rows.cp.ResearchStarts["alice"] = started
+	rows.cp.ResearchStarts["alice"] = []time.Time{started}
 	rows.cp.Mu.Unlock()
 	if w := workspaceRoute(h, "/v1/threads/turn", researchInput(key), "alice", ""); refusalOf(w).Code != "RESEARCH_LIMIT_REACHED" {
 		t.Fatalf("a personal research within the hour: HTTP %d %s", w.Code, w.Body.String())

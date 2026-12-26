@@ -41,7 +41,7 @@ func refusedByControlplane(err error) bool {
 // ResearchLimit refuses a deep research its caller started another of within
 // the hour, until resetsAt.
 func ResearchLimit(resetsAt string, retryAfter int64) *api.Error {
-	e := api.Err(429, "RESEARCH_LIMIT_REACHED", "A deep research was already started within the hour")
+	e := api.Err(429, "RESEARCH_LIMIT_REACHED", "Hourly Deep Research limit reached")
 	e.ResetsAt, e.RetryAfter = resetsAt, int(retryAfter)
 	return e
 }

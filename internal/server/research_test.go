@@ -90,8 +90,11 @@ func lighthouses(t *testing.T, content string) {
 func researchStarted(rows *memoryRows) (time.Time, bool) {
 	rows.cp.Mu.Lock()
 	defer rows.cp.Mu.Unlock()
-	started, ok := rows.cp.ResearchStarts["alice"]
-	return started, ok
+	starts := rows.cp.ResearchStarts["alice"]
+	if len(starts) == 0 {
+		return time.Time{}, false
+	}
+	return starts[len(starts)-1], true
 }
 
 // A research plans and searches with what it writes shown as its thinking,
@@ -280,7 +283,7 @@ func TestAResearchIsRefusedWithinTheHourAndWithoutASubscription(t *testing.T) {
 	h, rows, key := testChatHarness(t, model.ServeHTTP)
 	started := time.Now().Add(-10 * time.Minute).UTC().Truncate(time.Second)
 	rows.cp.Mu.Lock()
-	rows.cp.ResearchStarts["alice"] = started
+	rows.cp.ResearchStarts["alice"] = []time.Time{started}
 	rows.cp.Mu.Unlock()
 	in := researchInput(key)
 	w := postRoute(h, "/v1/threads/turn", in, "alice")
@@ -310,6 +313,37 @@ func TestAResearchIsRefusedWithinTheHourAndWithoutASubscription(t *testing.T) {
 	h.summarizeWith(func(string, string) (string, error) { return "", nil })
 	if subscriber, visitor := offers("alice"), offers(""); subscriber != true || visitor != false {
 		t.Fatalf("research is offered to a subscriber: %v, to a visitor: %v", subscriber, visitor)
+	}
+}
+
+func TestResearchHonorsTheAccountsRemainingStarts(t *testing.T) {
+	for _, limit := range []int{3, 5} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			lighthouses(t, "Maine has 65 lighthouses.")
+			model := scripted(
+				toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`),
+				contentChunk("Covered."),
+				contentChunk("Covered."),
+				contentChunk("Maine has 65 lighthouses."),
+			)
+			h, rows, key := testChatHarness(t, model.ServeHTTP)
+			first := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Minute)
+			rows.cp.Mu.Lock()
+			rows.cp.ResearchStartsPerHour = limit
+			for i := range limit - 1 {
+				rows.cp.ResearchStarts["alice"] = append(rows.cp.ResearchStarts["alice"], first.Add(time.Duration(i)*time.Minute))
+			}
+			rows.cp.Mu.Unlock()
+			finishedRun(t, h, "/v1/threads/turn", researchInput(key))
+			asked := len(model.sent())
+			w := postRoute(h, "/v1/threads/turn", researchInput(key), "alice")
+			refusal := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])
+			if w.Code != http.StatusTooManyRequests || refusal["code"] != "RESEARCH_LIMIT_REACHED" ||
+				refusal["resetsAt"] != first.Add(time.Hour).Format(time.RFC3339) || len(model.sent()) != asked {
+				t.Fatalf("research past the account limit: HTTP %d %s", w.Code, w.Body.String())
+			}
+			finishedRun(t, h, "/v1/threads/turn", sendInput(key))
+		})
 	}
 }
 
