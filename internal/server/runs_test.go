@@ -165,6 +165,12 @@ func TestChatReplyReturnsSlotOnFailedStartAndCancellation(t *testing.T) {
 	if w := postRoute(h, "/v1/threads/turn", missing, "alice"); w.Code != 404 {
 		t.Fatalf("missing thread: HTTP %d %s", w.Code, w.Body.String())
 	}
+	rows.cp.Mu.Lock()
+	returned := releases == 1 && active == ""
+	rows.cp.Mu.Unlock()
+	if !returned {
+		t.Fatal("failed preparation did not return its slot")
+	}
 	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
 	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](sendInput(key)))
 	if err != nil {
@@ -178,6 +184,36 @@ func TestChatReplyReturnsSlotOnFailedStartAndCancellation(t *testing.T) {
 	if releases != 2 || active != "" {
 		t.Fatalf("got %d releases, slot still held: %t", releases, active != "")
 	}
+}
+
+func TestChatReplyCannotBeCancelledDuringRelease(t *testing.T) {
+	model, finish := heldModel()
+	h, rows, key := testChatHarness(t, model)
+	t.Cleanup(finish)
+	releasing, allow := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(allow) })
+	t.Cleanup(unblock)
+	rows.cp.ChatReply = func(_, _, action string) *controlplane.Error {
+		if action == controlplane.ChatReplyRelease {
+			close(releasing)
+			<-allow
+		}
+		return nil
+	}
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](sendInput(key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	finish()
+	<-releasing
+	cancel := requestOf[engine.RunRequest](api.Object{"key": keyBase64(key), "threadId": run.Thread.ID, "runId": run.Log.ID})
+	if _, err := h.engine.CancelThread(t.Context(), p, key, cancel); err == nil || api.AsError(err).Code != "RUN_IN_FLIGHT" {
+		t.Fatalf("late cancellation: %v", err)
+	}
+	unblock()
+	awaitFrame(t, run.Log, "RUN_FINISHED")
 }
 
 func TestFreeTurnRetryFollowsTheLastReplyButAQueuedTurnNeedsItsOwnAllowance(t *testing.T) {

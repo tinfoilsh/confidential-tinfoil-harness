@@ -22,12 +22,12 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	if r.titleDone != nil {
 		<-r.titleDone
 	}
-	lease.release()
 	s := r.Thread
 	eng.Live.mu.Lock()
 	r.ending = true
 	p, cancelled, deleted, held := r.Principal, r.cancelled, s.deleted, r.credential.Limit
 	eng.Live.mu.Unlock()
+	lease.release()
 	ctx, cancel := context.WithTimeout(context.Background(), CommitTimeout)
 	defer cancel()
 	ctx = auth.WithCaller(ctx, r.access)
