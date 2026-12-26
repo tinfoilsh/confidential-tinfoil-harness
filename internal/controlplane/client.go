@@ -175,6 +175,7 @@ type Error struct {
 	// pushed chat referenced that the controlplane does not hold.
 	MissingAttachments []string        `json:"missing_attachments,omitempty"`
 	RetryAfterSeconds  int64           `json:"retry_after_seconds,omitempty"`
+	MaxActiveReplies   int             `json:"max_active_replies,omitempty"`
 	Raw                json.RawMessage `json:"-"`
 }
 

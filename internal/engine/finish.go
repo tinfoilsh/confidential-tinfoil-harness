@@ -15,7 +15,7 @@ import (
 // chat to the next queued turn. Its slower work, the notification its caller
 // asked for and the safeguards submission, follows the terminal frame and
 // holds no lock.
-func (eng *Engine) finishRun(r *Run, runErr error) {
+func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	defer eng.Live.activeWork.Add(-1)
 	defer eng.Live.working.Done()
 	defer close(r.Finished)
@@ -27,6 +27,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	r.ending = true
 	p, cancelled, deleted, held := r.Principal, r.cancelled, s.deleted, r.credential.Limit
 	eng.Live.mu.Unlock()
+	lease.release()
 	ctx, cancel := context.WithTimeout(context.Background(), CommitTimeout)
 	defer cancel()
 	ctx = auth.WithCaller(ctx, r.access)
