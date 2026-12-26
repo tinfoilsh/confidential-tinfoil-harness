@@ -131,7 +131,7 @@ func (at *Service) speechText(ctx context.Context, p *auth.Principal, in *speech
 		if index < 0 {
 			return "", api.Err(404, "THREAD_NOT_FOUND", "The message was not found")
 		}
-		source = thread.Messages[index].Content
+		source = domain.VisibleReplyText(thread.Messages[index])
 	}
 	if utf8.RuneCountInString(source) > MaxSpeechText {
 		return "", api.Err(413, "PAYLOAD_TOO_LARGE", "The text is too long to read aloud")

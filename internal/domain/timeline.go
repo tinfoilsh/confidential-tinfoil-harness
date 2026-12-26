@@ -180,6 +180,89 @@ func ReplaceReplyText(message *Message, text string) {
 	}
 }
 
+// isTraceBlock reports whether block is an internal reasoning or work step
+// that clients fold into a collapsible work group rather than rendering as
+// final output.
+func isTraceBlock(block Block) bool {
+	if block.Type == "thinking" {
+		return strings.TrimSpace(block.Content) != ""
+	}
+	if block.Type != "tool_call" {
+		return false
+	}
+	return block.Name == "web_search" ||
+		block.Name == "web_fetch" ||
+		block.Name == BrowserTool ||
+		IsBunkerTool(block.Name) ||
+		(block.Display != nil && block.Display.Connector != nil)
+}
+
+// VisibleReplyText returns the message text shown outside collapsible work
+// groups. Content blocks between trace steps (with no widget in between) are
+// excluded as intermediate narration; messages without folded narration keep
+// their stored Content verbatim.
+func VisibleReplyText(message Message) string {
+	if len(message.Timeline) == 0 {
+		return message.Content
+	}
+	var parts []string
+	var pending []string
+	inWork := false
+	lastWasText := false
+	folded := false
+
+	flushPending := func() {
+		for _, text := range pending {
+			if lastWasText && len(parts) > 0 {
+				parts[len(parts)-1] += text
+			} else {
+				parts = append(parts, text)
+			}
+			lastWasText = true
+		}
+		pending = nil
+	}
+
+	for _, block := range message.Timeline {
+		switch block.Type {
+		case "content":
+			if strings.TrimSpace(block.Content) == "" {
+				continue
+			}
+			if inWork {
+				pending = append(pending, block.Content)
+			} else {
+				if lastWasText && len(parts) > 0 {
+					parts[len(parts)-1] += block.Content
+				} else {
+					parts = append(parts, block.Content)
+				}
+				lastWasText = true
+			}
+		default:
+			if isTraceBlock(block) {
+				if len(pending) > 0 {
+					folded = true
+					pending = nil
+				}
+				inWork = true
+				lastWasText = false
+				continue
+			}
+			if block.Type == "tool_call" && strings.HasPrefix(block.Name, WidgetPrefix) {
+				flushPending()
+				inWork = false
+				lastWasText = false
+			}
+		}
+	}
+	flushPending()
+	if !folded {
+		return message.Content
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 // LastBlock is the block a reply streams into now, if any.
 func (a *MessageAssembler) LastBlock(id string) *Block {
 	m := a.byID[id]
