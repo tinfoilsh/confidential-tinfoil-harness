@@ -266,10 +266,13 @@ func TestRecordingsTranscribeThroughTheRouter(t *testing.T) {
 		if err != nil || r.URL.Path != "/v1/audio/transcriptions" || r.FormValue("model") != "voxtral-small-24b" || r.FormValue("response_format") != "text" || header.Filename != "memo.mp3" || string(data) != "ID3 audio" || r.Header.Get("Authorization") != "Bearer "+tradedTokenOf(chatTokenOf("alice")) {
 			t.Errorf("router got %s %s model %q auth %q", r.Method, r.URL.Path, r.FormValue("model"), r.Header.Get("Authorization"))
 		}
-		if r.FormValue("temperature") != "" {
-			sampled.Add(1)
-		} else {
+		switch r.FormValue("temperature") {
+		case "":
 			plain.Add(1)
+		case "0.5":
+			sampled.Add(1)
+		default:
+			t.Errorf("router got the temperature %q", r.FormValue("temperature"))
 		}
 		io.WriteString(w, "the transcript\n")
 	})
