@@ -49,7 +49,7 @@ attested-keys:
 
 containers:
   - name: harness
-    image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:ad98d34d75d46d69d4ea381d84ba62b43615d4854ffe3af15b1fd32682968993" # v0.2.82
     networks: [upstream, storage, voice, connectors]
     memory: "48g"
     pids_limit: 8192
