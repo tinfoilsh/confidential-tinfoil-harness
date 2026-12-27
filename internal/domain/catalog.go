@@ -25,6 +25,9 @@ var voiceJSON []byte
 //go:embed prompt.json
 var promptJSON []byte
 
+//go:embed connector_catalog.json
+var connectorCatalogJSON []byte
+
 // chatPrompt is the system prompt every chat is built from. It is part of the
 // measured image; the only text the control plane adds to it is the model's
 // name from the catalog.
@@ -99,6 +102,38 @@ var BuiltInVoices = sync.OnceValue(func() *VoiceCatalog {
 		panic("unknown default voice: " + c.DefaultVoice)
 	}
 	return &c
+})
+
+// ConnectorCatalogEntry is a remote MCP server the harness lists for clients to
+// connect.
+type ConnectorCatalogEntry struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	URL         string   `json:"url"`
+	Vendor      string   `json:"vendor"`
+	Website     string   `json:"website"`
+	Description string   `json:"description"`
+	Categories  []string `json:"categories"`
+}
+
+// BuiltInConnectorCatalog is the compiled connector catalog, validated once.
+var BuiltInConnectorCatalog = sync.OnceValue(func() []ConnectorCatalogEntry {
+	var entries []ConnectorCatalogEntry
+	if err := json.Unmarshal(connectorCatalogJSON, &entries); err != nil {
+		panic("invalid compiled connector catalog: " + err.Error())
+	}
+	ids := make(map[string]bool, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		if entry.ID == "" || entry.Name == "" || entry.URL == "" || ids[entry.ID] {
+			panic("invalid compiled connector catalog entry: " + entry.ID)
+		}
+		if entry.Categories == nil {
+			entry.Categories = []string{}
+		}
+		ids[entry.ID] = true
+	}
+	return entries
 })
 
 type Widget struct {
