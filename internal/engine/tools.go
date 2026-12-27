@@ -276,7 +276,9 @@ func (f *toolEnclave) dial(ctx context.Context, header http.Header, progress fun
 		// json.RawMessage, since a []byte in a map would marshal as base64.
 		def, _ := json.Marshal(map[string]any{"type": "function", "function": map[string]any{
 			"name": t.as, "description": serves.Description, "parameters": json.RawMessage(schema)}})
-		s.remote[t.as], s.schemas[t.as], s.defsByName[t.as] = t.remote, schemas[t.remote], def
+		if !t.optional || header.Get("X-Tinfoil-Tool-Download") == "true" {
+			s.remote[t.as], s.schemas[t.as], s.defsByName[t.as] = t.remote, schemas[t.remote], def
+		}
 		if !t.optional {
 			s.defs = append(s.defs, def)
 		}

@@ -842,13 +842,23 @@ func TestBunkerResearchDownloadsPrimaryFilesAndStripsBase64FromEvents(t *testing
 		t.Fatalf("expected download archive path without base64 in model prompt, got %s", promptAfterDownload)
 	}
 	reply := storedChat(t, rows, key, chatID).Messages[1]
+	if strings.Contains(string(api.Raw(reply)), encodedPDF) {
+		t.Fatal("raw base64 PDF payload persisted in stored chat")
+	}
 	if len(reply.Annotations) != 1 || reply.Annotations[0].URLCitation.URL != "https://uscg.test/files/maine-lights-2026.pdf" {
 		t.Fatalf("expected final_url citation annotation on reply, got %+v", reply.Annotations)
 	}
 }
 
 func TestFreshContextCriticRejectsPrematureCompletionUntilGapsAreClosed(t *testing.T) {
-	lighthouses(t, "65 lighthouses.")
+	serveWebsearch(t, func(_ string, args map[string]any) (*mcp.CallToolResult, any) {
+		query := api.Str(args["query"])
+		count := "65"
+		if query == "vermont" {
+			count = "9"
+		}
+		return nil, api.Object{"results": []api.Object{{"title": "Lighthouses of " + query, "url": "https://lights.test/" + query, "content": query + " has " + count + " lighthouses."}}}
+	})
 	model := scripted(
 		toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`),
 		contentChunk("Checked Maine."),

@@ -317,7 +317,8 @@ func NormalizeToolResult(name, arguments, content string) any {
 		pages, failed := []api.Object{}, []api.Object{}
 		if api.Str(res["status"]) == "completed" {
 			preview := take(strings.TrimSpace(api.Str(res["markdown"])))
-			shown["text"] = preview
+			// Shown twice, as the result and in pages, so spent twice.
+			shown["text"] = take(preview)
 			if finalURL != "" {
 				shown["finalUrl"] = finalURL
 			}
@@ -344,6 +345,9 @@ func NormalizeToolResult(name, arguments, content string) any {
 				entry["injectionCheck"] = check
 			}
 			failed = append(failed, entry)
+		}
+		if len(failed) > 0 {
+			shown["error"] = failed[0]["error"]
 		}
 		shown["pages"], shown["failed"] = pages, failed
 		if pi := promptInjectionReport(value["prompt_injection"]); pi != nil {

@@ -584,7 +584,8 @@ func formatCritiqueInstruction(critique string) string {
 	return "An independent review of your research found gaps that must be addressed before writing the report:\n\n<research_critique>\n" + safe + "\n</research_critique>\n\nCarry out the required next steps with your research tools now. Only reply without tools if none of those checks can yield new evidence."
 }
 
-func researchQuestionPrompt(messages []domain.Message) string {
+func researchQuestionPrompt(req *Request) string {
+	messages := req.messages
 	q := lastQuestion(messages)
 	if q < 0 {
 		return ""
@@ -592,17 +593,9 @@ func researchQuestionPrompt(messages []domain.Message) string {
 	var parts []string
 	for i := q; i >= 0; i-- {
 		if messages[i].Role == "user" {
-			text := strings.TrimSpace(messages[i].Content)
-			if len(messages[i].Answers) > 0 {
-				ans := strings.TrimSpace(domain.AnswersPrompt(messages[i].Answers))
-				if text != "" {
-					text = ans + "\n\n" + text
-				} else {
-					text = ans
-				}
-			}
-			if text != "" {
-				parts = append([]string{text}, parts...)
+			rendered := strings.TrimSpace(flattenContent(userContent(&messages[i], i, false, req.loc, nil)))
+			if rendered != "" {
+				parts = append([]string{rendered}, parts...)
 			}
 			if messages[i].Research != nil && i < q {
 				break
@@ -640,7 +633,7 @@ func (eng *Engine) critiqueResearch(ctx context.Context, req *Request, s *resear
 		return false, "", false
 	}
 	var docs []summarize.Document
-	if q := researchQuestionPrompt(req.messages); q != "" {
+	if q := researchQuestionPrompt(req); q != "" {
 		docs = append(docs, summarize.Document{Kind: "request", Text: q})
 	}
 	if manifest := s.vault.manifest(); manifest != "" {
