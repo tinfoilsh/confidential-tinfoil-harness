@@ -308,6 +308,48 @@ func NormalizeToolResult(name, arguments, content string) any {
 			shown["promptInjection"] = pi
 		}
 		return shown
+	case WebDownloadTool:
+		res := api.Obj(value["result"])
+		rawURL := cmp.Or(strings.TrimSpace(api.Str(res["url"])), strings.TrimSpace(api.Str(args["url"])))
+		finalURL := strings.TrimSpace(api.Str(res["final_url"]))
+		check := strings.TrimSpace(api.Str(res["injection_check"]))
+		shown := api.Object{"url": rawURL, "title": "Downloaded file", "text": ""}
+		pages, failed := []api.Object{}, []api.Object{}
+		if api.Str(res["status"]) == "completed" {
+			preview := take(strings.TrimSpace(api.Str(res["markdown"])))
+			shown["text"] = preview
+			if finalURL != "" {
+				shown["finalUrl"] = finalURL
+			}
+			if ct := strings.TrimSpace(api.Str(res["content_type"])); ct != "" {
+				shown["contentType"] = ct
+			}
+			if size := api.Int(res["size_bytes"]); size > 0 {
+				shown["sizeBytes"] = size
+			}
+			if sum := strings.TrimSpace(api.Str(res["sha256"])); sum != "" {
+				shown["sha256"] = sum
+			}
+			pageURL := cmp.Or(finalURL, rawURL)
+			if pageURL != "" {
+				entry := api.Object{"url": pageURL, "title": "Downloaded file", "text": preview}
+				if check != "" {
+					entry["injectionCheck"] = check
+				}
+				pages = append(pages, entry)
+			}
+		} else if rawURL != "" || api.Str(res["error"]) != "" {
+			entry := api.Object{"url": rawURL, "error": cmp.Or(api.Str(res["error"]), "download failed")}
+			if check != "" {
+				entry["injectionCheck"] = check
+			}
+			failed = append(failed, entry)
+		}
+		shown["pages"], shown["failed"] = pages, failed
+		if pi := promptInjectionReport(value["prompt_injection"]); pi != nil {
+			shown["promptInjection"] = pi
+		}
+		return shown
 	case "present":
 		if _, ok := value["filename"]; ok {
 			return value

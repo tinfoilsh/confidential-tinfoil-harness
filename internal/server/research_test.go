@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -751,5 +752,158 @@ func TestABunkerResearchArchivesSourcesChecksCitationsAndPublishesReport(t *test
 	}
 	if left := stub.ResearchSources(aliceAccount, chatID); len(left) != 0 {
 		t.Fatalf("expected research sources deleted with chat, left %v", left)
+	}
+}
+
+func criticResponse(verdict, unanswered, weak, nextSteps string) string {
+	return fmt.Sprintf("## Verdict\n%s\n\n## Unanswered questions\n%s\n\n## Weak or unverified claims\n%s\n\n## Required next steps\n%s\n",
+		verdict, unanswered, weak, nextSteps)
+}
+
+func TestBunkerResearchDownloadsPrimaryFilesAndStripsBase64FromEvents(t *testing.T) {
+	rawPDF := []byte("%PDF-1.7\n% Maine Coast Guard Registry: 65 active lights\n%%EOF\n")
+	encodedPDF := base64.StdEncoding.EncodeToString(rawPDF)
+
+	serveWebsearch(t, func(name string, args map[string]any) (*mcp.CallToolResult, any) {
+		switch name {
+		case "search":
+			return nil, api.Object{"results": []api.Object{{"title": "USCG Light List", "url": "https://uscg.test/redirect-pdf", "content": "Annual PDF registry"}}}
+		case "download":
+			return nil, api.Object{"result": api.Object{
+				"url":          api.Str(args["url"]),
+				"final_url":    "https://uscg.test/files/maine-lights-2026.pdf",
+				"status":       "completed",
+				"content_type": "application/pdf",
+				"size_bytes":   len(rawPDF),
+				"base64":       encodedPDF,
+				"markdown":     "# USCG Light List 2026\nMaine total: 65 active lights.",
+			}}
+		}
+		return nil, api.Object{}
+	})
+
+	model := scripted(
+		toolCallChunk(0, "s1", "web_search", `{"query":"maine light list pdf"}`),
+		toolCallChunk(0, "d1", domain.WebDownloadTool, `{"url":"https://uscg.test/redirect-pdf"}`),
+		remoteBashCall(0, "b1", "inspect-pdf", "Inspecting downloaded PDF bytes"),
+		contentChunk("Verified PDF bytes and Markdown."),
+		contentChunk("Ready to report."),
+		contentChunk("Maine operates 65 active lights according to the USCG Light List [USCG 2026 PDF](https://uscg.test/files/maine-lights-2026.pdf)."),
+	)
+
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	stub := useBunker(h)
+
+	var foundPDF, foundSidecar bool
+	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		for name, data := range stub.ResearchSources(c.Account, c.ChatID) {
+			if strings.HasSuffix(name, ".pdf") && string(data) == string(rawPDF) {
+				foundPDF = true
+			}
+			if strings.HasSuffix(name, ".pdf.md") && strings.Contains(string(data), "Maine total: 65 active lights.") {
+				foundSidecar = true
+			}
+		}
+		return bunker.Result{Stdout: []byte("verified\n")}, nil
+	}
+
+	// Non-Bunker research must NOT be offered web_download.
+	nonBunkerModel := scripted(
+		toolCallChunk(0, "s0", "web_search", `{"query":"maine"}`),
+		contentChunk("Done."),
+		contentChunk("Done."),
+		contentChunk("Report."),
+	)
+	hNonBunker, _, keyNonBunker := testChatHarness(t, nonBunkerModel.ServeHTTP)
+	finishedRun(t, hNonBunker, "/v1/threads/turn", researchInput(keyNonBunker))
+	if slices.Contains(offered(nonBunkerModel.sent()[0]), domain.WebDownloadTool) {
+		t.Fatalf("expected %s omitted without Bunker, got %v", domain.WebDownloadTool, offered(nonBunkerModel.sent()[0]))
+	}
+
+	in := bunkerTurn(key)
+	api.Obj(in["options"])["research"] = true
+	chatID := api.Str(in["threadId"])
+	w := postRoute(h, "/v1/threads/turn", in, "alice")
+	if strings.Contains(w.Body.String(), encodedPDF) {
+		t.Fatal("raw base64 PDF payload leaked into SSE stream")
+	}
+	events := eventsIn(t, w)
+	if events[len(events)-1].Type != "RUN_FINISHED" {
+		t.Fatalf("expected RUN_FINISHED, got %+v", events[len(events)-1])
+	}
+	if !slices.Contains(offered(model.sent()[0]), domain.WebDownloadTool) {
+		t.Fatalf("expected %s offered on Bunker research turn, got %v", domain.WebDownloadTool, offered(model.sent()[0]))
+	}
+	if !foundPDF || !foundSidecar {
+		t.Fatalf("expected raw PDF and .pdf.md sidecar staged in Bunker sources (pdf=%v sidecar=%v): %v", foundPDF, foundSidecar, stub.ResearchSources(aliceAccount, chatID))
+	}
+	promptAfterDownload := string(api.Raw(model.sent()[2]["messages"]))
+	if strings.Contains(promptAfterDownload, encodedPDF) || !strings.Contains(promptAfterDownload, ".pdf") {
+		t.Fatalf("expected download archive path without base64 in model prompt, got %s", promptAfterDownload)
+	}
+	reply := storedChat(t, rows, key, chatID).Messages[1]
+	if len(reply.Annotations) != 1 || reply.Annotations[0].URLCitation.URL != "https://uscg.test/files/maine-lights-2026.pdf" {
+		t.Fatalf("expected final_url citation annotation on reply, got %+v", reply.Annotations)
+	}
+}
+
+func TestFreshContextCriticRejectsPrematureCompletionUntilGapsAreClosed(t *testing.T) {
+	lighthouses(t, "65 lighthouses.")
+	model := scripted(
+		toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`),
+		contentChunk("Checked Maine."),
+		contentChunk("I think I am done."),
+		toolCallChunk(0, "s2", "web_search", `{"query":"vermont"}`),
+		contentChunk("Checked Vermont too."),
+		contentChunk("Both states checked."),
+		contentChunk("Maine has 65 [Lighthouses of maine](https://lights.test/maine) and Vermont has 9 [Lighthouses of vermont](https://lights.test/vermont)."),
+	)
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+
+	var criticCalls int
+	var criticInputs []string
+	var mu sync.Mutex
+	h.compactOn(accountFunc(func(_ context.Context, c inference.Completion) (inference.Completed, error) {
+		if c.Task != summarize.ResearchCritic.Name {
+			return inference.Completed{Text: "Lighthouses", FinishReason: "stop"}, nil
+		}
+		mu.Lock()
+		criticCalls++
+		n := criticCalls
+		criticInputs = append(criticInputs, c.User)
+		mu.Unlock()
+		if n == 1 {
+			return inference.Completed{
+				Text:         criticResponse("CONTINUE — Vermont has not been researched yet.", "Vermont lighthouse count is missing.", "None.", "Search for Vermont lighthouses."),
+				FinishReason: "stop",
+			}, nil
+		}
+		return inference.Completed{
+			Text:         criticResponse("PASS — Both Maine and Vermont are supported by retrieved sources.", "None.", "None.", "None."),
+			FinishReason: "stop",
+		}, nil
+	}))
+
+	in := researchInput(key)
+	in["content"] = "Compare lighthouse counts in Maine and Vermont."
+	events := finishedRun(t, h, "/v1/threads/turn", in)
+	mu.Lock()
+	calls := criticCalls
+	inputs := slices.Clone(criticInputs)
+	mu.Unlock()
+
+	if calls != 2 {
+		t.Fatalf("expected 2 fresh-context critic evaluations across 2 waves, got %d", calls)
+	}
+	if !strings.Contains(inputs[0], "Compare lighthouse counts in Maine and Vermont.") || !strings.Contains(inputs[1], `query="vermont"`) {
+		t.Fatalf("unexpected critic inputs: %v", inputs)
+	}
+	sent := model.sent()
+	if len(sent) != 7 || !strings.Contains(lastMessage(sent[3]), "<research_critique>") || !strings.Contains(lastMessage(sent[3]), "Search for Vermont lighthouses.") {
+		t.Fatalf("expected critic feedback injected before wave 2, got %d turns; turn 4=%q", len(sent), lastMessage(sent[3]))
+	}
+	reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+	if len(reply.Annotations) != 2 {
+		t.Fatalf("expected 2 verified citations after critic follow-up wave, got %+v", reply.Annotations)
 	}
 }

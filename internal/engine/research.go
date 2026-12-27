@@ -243,6 +243,11 @@ func explorationToolDefs(set *Toolset, extra []json.RawMessage) (json.RawMessage
 	var defs []json.RawMessage
 	if set.search != nil {
 		defs = append(defs, set.search.defs...)
+		if set.bunker != nil {
+			if dl := set.search.defsByName[domain.WebDownloadTool]; len(dl) > 0 {
+				defs = append(defs, dl)
+			}
+		}
 	}
 	defs = append(defs, extra...)
 	if set.bunker != nil {
@@ -373,6 +378,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 
 	urged, wrapReminded, writing, drawn := false, false, false, false
 	drafts, reviewWaves, idleSinceTools, forcedDeepenings := 0, 0, 0, 0
+	toolWaves, criticRounds, lastCritiquedWave := 0, 0, -1
 	var searchesRun, fetchesRun int
 
 	defer out.muse(false)
@@ -479,6 +485,17 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 				idleSinceTools++
 				forcedDeepenings++
 				s.pending = fmt.Sprintf(researchForceDepth, formatResearchMinutes(remaining), formatResearchMinutes(exploration), fetchesRun)
+			case r.researched && budgetRemains && criticRounds < maxReviews && lastCritiquedWave != toolWaves && eng.Summaries.Ready(summarize.ResearchCritic):
+				lastCritiquedWave = toolWaves
+				approved, critique, ok := eng.critiqueResearch(c.ctx, req, s)
+				if ok && !approved {
+					criticRounds++
+					idleSinceTools++
+					s.pending = formatCritiqueInstruction(critique)
+					continue
+				}
+				req.bunker.flushVault(c.ctx)
+				writing, s.pending = true, report
 			default:
 				req.bunker.flushVault(c.ctx)
 				writing, s.pending = true, report
@@ -497,11 +514,12 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			req.bunker.prewarm()
 		}
 		idleSinceTools = 0
+		toolWaves++
 		for _, call := range calls {
 			switch call.Name {
 			case "web_search":
 				searchesRun++
-			case "web_fetch":
+			case "web_fetch", domain.WebDownloadTool:
 				fetchesRun++
 			}
 		}
@@ -557,6 +575,90 @@ func (eng *Engine) fold(ctx context.Context, notes string, exchange []json.RawMe
 	}
 	result, err := eng.Summaries.Summarize(ctx, summarize.ResearchNotes, summarize.Input{Earlier: notes, Documents: readings(exchange)})
 	return result.Text, err
+}
+
+var critiqueTags = regexp.MustCompile(`(?i)<(/?research_critique)`)
+
+func formatCritiqueInstruction(critique string) string {
+	safe := critiqueTags.ReplaceAllString(strings.TrimSpace(critique), "&lt;$1")
+	return "An independent review of your research found gaps that must be addressed before writing the report:\n\n<research_critique>\n" + safe + "\n</research_critique>\n\nCarry out the required next steps with your research tools now. Only reply without tools if none of those checks can yield new evidence."
+}
+
+func researchQuestionPrompt(messages []domain.Message) string {
+	q := lastQuestion(messages)
+	if q < 0 {
+		return ""
+	}
+	var parts []string
+	for i := q; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			text := strings.TrimSpace(messages[i].Content)
+			if len(messages[i].Answers) > 0 {
+				ans := strings.TrimSpace(domain.AnswersPrompt(messages[i].Answers))
+				if text != "" {
+					text = ans + "\n\n" + text
+				} else {
+					text = ans
+				}
+			}
+			if text != "" {
+				parts = append([]string{text}, parts...)
+			}
+			if messages[i].Research != nil && i < q {
+				break
+			}
+			if len(messages[i].Answers) == 0 {
+				break
+			}
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func criticVerdict(text string) (approved bool, ok bool) {
+	_, after, found := strings.Cut(text, "## Verdict")
+	if !found {
+		return false, false
+	}
+	if next := strings.Index(after, "\n## "); next >= 0 {
+		after = after[:next]
+	}
+	trimmed := strings.TrimLeft(strings.TrimSpace(after), "*_`- \t>")
+	upper := strings.ToUpper(trimmed)
+	switch {
+	case strings.HasPrefix(upper, "PASS"):
+		return true, true
+	case strings.HasPrefix(upper, "CONTINUE"):
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func (eng *Engine) critiqueResearch(ctx context.Context, req *Request, s *researching) (approved bool, critique string, ok bool) {
+	if !eng.Summaries.Ready(summarize.ResearchCritic) {
+		return false, "", false
+	}
+	var docs []summarize.Document
+	if q := researchQuestionPrompt(req.messages); q != "" {
+		docs = append(docs, summarize.Document{Kind: "request", Text: q})
+	}
+	if manifest := s.vault.manifest(); manifest != "" {
+		docs = append(docs, summarize.Document{Kind: "sources", Text: manifest})
+	}
+	docs = append(docs, readings(s.exchange)...)
+	if len(docs) == 0 && strings.TrimSpace(s.notes) == "" {
+		return false, "", false
+	}
+	res, err := eng.Summaries.Summarize(ctx, summarize.ResearchCritic, summarize.Input{Earlier: s.notes, Documents: docs})
+	if err != nil {
+		return false, "", false
+	}
+	approved, valid := criticVerdict(res.Text)
+	if !valid {
+		return false, "", false
+	}
+	return approved, res.Text, true
 }
 
 // readings are what a fold reads of a research's exchange: what the model

@@ -5,12 +5,15 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -35,7 +38,7 @@ const (
 	maxManifestPreviewEntries  = 25
 )
 
-const researchBunkerInstructions = "This research has a private Tinfoil Bunker workspace. Every web_search and web_fetch result is automatically archived read-only under " + bunker.SandboxSourcesDir + " alongside " + bunker.SandboxSourcesDir + "/" + researchIndexFile + ". Any attached chat files are in the current working directory (.), and any project documents are mounted read-only under " + bunker.SandboxProjectDir + ". Use remote_bash (which runs in an air-gapped sandbox with no network access) to search and cross-reference archived full-text sources with rg, jq, sqlite3, or Python, verify calculations and tables instead of estimating in text, and maintain working notes (such as plan.md, notes/, and report.md) in the working directory."
+const researchBunkerInstructions = "This research has a private Tinfoil Bunker workspace. Every web_search, web_fetch, and web_download result is automatically archived read-only under " + bunker.SandboxSourcesDir + " alongside " + bunker.SandboxSourcesDir + "/" + researchIndexFile + ". Use web_download when a primary source is a PDF paper, regulatory filing, CSV/TSV/JSON/XLSX/Parquet dataset, or structured file you want to analyze or render in full. Any attached chat files are in the current working directory (.), and any project documents are mounted read-only under " + bunker.SandboxProjectDir + ". Use remote_bash (which runs in an air-gapped sandbox with no network access) to search and cross-reference archived full-text and downloaded sources with rg, jq, sqlite3, Poppler/MuPDF, or Python, verify calculations and tables instead of estimating in text, and maintain working notes (such as plan.md, notes/, and report.md) in the working directory."
 
 type researchSourceEntry struct {
 	ID            int    `json:"id"`
@@ -207,8 +210,108 @@ func (v *researchVault) recordToolOutput(toolName, rawArgs, rawContent string) s
 			notes = append(notes, fmt.Sprintf("[Archived in Tinfoil Bunker at %s/%s (%d bytes)]", bunker.SandboxSourcesDir, file, len(body)))
 		}
 		return strings.Join(notes, "\n")
+
+	case domain.WebDownloadTool:
+		res := api.Obj(payload["result"])
+		if api.Str(res["status"]) != "completed" {
+			return ""
+		}
+		encoded := strings.TrimSpace(api.Str(res["base64"]))
+		if encoded == "" {
+			return ""
+		}
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(raw) == 0 {
+			return ""
+		}
+		v.pages++
+		u := cmp.Or(strings.TrimSpace(api.Str(res["final_url"])), strings.TrimSpace(api.Str(res["url"])), strings.TrimSpace(api.Str(args["url"])))
+		ct := strings.TrimSpace(api.Str(res["content_type"]))
+		norm := normalizeURL(u)
+		digest := cmp.Or(strings.TrimSpace(api.Str(res["sha256"])), sha256Hex(raw))
+		dedupKey := "download\x00" + norm + "\x00" + digest
+		if existing, seen := v.byPageHash[dedupKey]; seen {
+			return fmt.Sprintf("[Downloaded file available in Tinfoil Bunker at %s/%s (%d bytes)]", bunker.SandboxSourcesDir, existing, len(raw))
+		}
+		ext, needsTextSidecar := downloadExtension(ct, u)
+		file, ok := v.enqueueLocked("file", sourceSlug(cmp.Or(u, "download")), ext, researchSourceEntry{
+			Kind:          "download",
+			URL:           u,
+			NormalizedURL: norm,
+			Title:         ct,
+			FetchedAt:     nowStr,
+			SHA256:        digest,
+			Bytes:         len(raw),
+		}, raw)
+		if !ok {
+			return ""
+		}
+		v.byPageHash[dedupKey] = file
+		note := fmt.Sprintf("[Downloaded into Tinfoil Bunker at %s/%s (%d bytes", bunker.SandboxSourcesDir, file, len(raw))
+		if ct != "" {
+			note += ", " + ct
+		}
+		note += ")"
+		if md := strings.TrimSpace(api.Str(res["markdown"])); md != "" && needsTextSidecar {
+			sidecar := safeName(file + ".md")
+			mdBytes := []byte(fmt.Sprintf("URL: %s\nFetched: %s\n\n%s\n", u, nowStr, md))
+			if v.totalBytes+len(mdBytes) <= maxResearchVaultBytes && len(mdBytes) <= maxResearchSourceBytes {
+				v.pending = append(v.pending, pendingSourceFile{name: sidecar, data: mdBytes})
+				v.totalBytes += len(mdBytes)
+				note += fmt.Sprintf("; extracted Markdown at %s/%s", bunker.SandboxSourcesDir, sidecar)
+			}
+		}
+		return note + "]"
 	}
 	return ""
+}
+
+var mimeExtensions = map[string]string{
+	"application/pdf":           ".pdf",
+	"text/csv":                  ".csv",
+	"application/csv":           ".csv",
+	"text/tab-separated-values": ".tsv",
+	"application/json":          ".json",
+	"application/ld+json":       ".json",
+	"application/xml":           ".xml",
+	"text/xml":                  ".xml",
+	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+	"application/vnd.apache.parquet":                                    ".parquet",
+	"application/x-parquet":                                             ".parquet",
+	"text/html":                                                         ".html",
+	"text/markdown":                                                     ".md",
+	"text/plain":                                                        ".txt",
+	"image/png":                                                         ".png",
+	"image/jpeg":                                                        ".jpg",
+}
+
+func downloadExtension(contentType, rawURL string) (ext string, needsTextSidecar bool) {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err == nil {
+		ext = mimeExtensions[strings.ToLower(mediaType)]
+	}
+	if ext == "" {
+		if parsed, parseErr := url.Parse(rawURL); parseErr == nil {
+			candidate := strings.ToLower(path.Ext(parsed.Path))
+			if len(candidate) >= 2 && len(candidate) <= 10 {
+				valid := true
+				for _, r := range candidate[1:] {
+					if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					ext = candidate
+				}
+			}
+		}
+	}
+	if ext == "" {
+		ext = ".bin"
+	}
+	plainText := slices.Contains([]string{".txt", ".md", ".csv", ".tsv", ".json", ".xml"}, ext)
+	return ext, !plainText
 }
 
 func (v *researchVault) enqueueLocked(prefix, slug, ext string, entry researchSourceEntry, body []byte) (string, bool) {

@@ -36,7 +36,10 @@ type toolEnclave struct {
 	client *http.Client // nil unless the enclave verified at startup
 }
 
-type tool struct{ remote, as string }
+type tool struct {
+	remote, as string
+	optional   bool
+}
 
 // WebSearchReady reports whether a verified web search enclave serves runs.
 func WebSearchReady() bool { return webSearch.client != nil }
@@ -51,7 +54,7 @@ func UseWebSearch(enclave string, client *http.Client) (restore func()) {
 
 var webSearch = &toolEnclave{
 	repo:  "tinfoilsh/confidential-websearch",
-	tools: []tool{{"search", "web_search"}, {"fetch", "web_fetch"}},
+	tools: []tool{{"search", "web_search", false}, {"fetch", "web_fetch", false}, {"download", domain.WebDownloadTool, true}},
 }
 
 const (
@@ -189,10 +192,11 @@ func (t *Toolset) wasPublished(id string) bool {
 }
 
 type session struct {
-	mcp     *mcp.ClientSession
-	remote  map[string]string
-	schemas map[string]*jsonschema.Schema // what each tool's arguments are coerced to
-	defs    []json.RawMessage
+	mcp        *mcp.ClientSession
+	remote     map[string]string
+	schemas    map[string]*jsonschema.Schema // what each tool's arguments are coerced to
+	defs       []json.RawMessage
+	defsByName map[string]json.RawMessage
 }
 
 func openTools(ctx context.Context, req *Request, model string, progress func(string, string, float64)) (*Toolset, error) {
@@ -213,6 +217,9 @@ func openTools(ctx context.Context, req *Request, model string, progress func(st
 	header := http.Header{"X-Tinfoil-Tool-Model": {model}, "X-Tinfoil-Tool-Route": {"/v1/threads/turn"}, "X-Tinfoil-Tool-Streaming": {"true"}}
 	header.Set("X-Tinfoil-Tool-PII-Check", strconv.FormatBool(req.piiCheck))
 	header.Set("X-Tinfoil-Tool-Injection-Check", strconv.FormatBool(req.injectionCheck))
+	if req.research && req.bunker != nil {
+		header.Set("X-Tinfoil-Tool-Download", "true")
+	}
 	opened, err := webSearch.dial(ctx, header, progress)
 	if err != nil {
 		set.close()
@@ -251,10 +258,13 @@ func (f *toolEnclave) dial(ctx context.Context, header http.Header, progress fun
 		published[t.Name] = t
 	}
 	schemas := domain.SchemaLookup(found.Tools)
-	s := &session{mcp: opened, remote: map[string]string{}, schemas: map[string]*jsonschema.Schema{}}
+	s := &session{mcp: opened, remote: map[string]string{}, schemas: map[string]*jsonschema.Schema{}, defsByName: map[string]json.RawMessage{}}
 	for _, t := range f.tools {
 		serves, ok := published[t.remote]
 		if !ok {
+			if t.optional {
+				continue
+			}
 			opened.Close()
 			return nil, fmt.Errorf("enclave does not serve %q", t.remote)
 		}
@@ -266,8 +276,10 @@ func (f *toolEnclave) dial(ctx context.Context, header http.Header, progress fun
 		// json.RawMessage, since a []byte in a map would marshal as base64.
 		def, _ := json.Marshal(map[string]any{"type": "function", "function": map[string]any{
 			"name": t.as, "description": serves.Description, "parameters": json.RawMessage(schema)}})
-		s.remote[t.as], s.schemas[t.as] = t.remote, schemas[t.remote]
-		s.defs = append(s.defs, def)
+		s.remote[t.as], s.schemas[t.as], s.defsByName[t.as] = t.remote, schemas[t.remote], def
+		if !t.optional {
+			s.defs = append(s.defs, def)
+		}
 	}
 	return s, nil
 }

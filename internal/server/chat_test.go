@@ -1782,11 +1782,18 @@ func withScreeningReport(name string, header http.Header, structured any) any {
 	}
 	report := api.Object{"status": "disabled"}
 	if header.Get("X-Tinfoil-Tool-Injection-Check") != "false" {
-		items := content["results"]
-		if name == "fetch" {
-			items = content["pages"]
+		passed := len(api.Arr(content["results"]))
+		switch name {
+		case "fetch":
+			passed = len(api.Arr(content["pages"]))
+		case "download":
+			if api.Str(api.Obj(content["result"])["status"]) == "completed" {
+				passed = 1
+			} else {
+				passed = 0
+			}
 		}
-		report = api.Object{"status": "passed", "passed": len(api.Arr(items))}
+		report = api.Object{"status": "passed", "passed": passed}
 	}
 	reported := maps.Clone(content)
 	reported["prompt_injection"] = report
@@ -1803,6 +1810,10 @@ func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.
 		URLs            []string `json:"urls"`
 		MaxContentChars int      `json:"max_content_chars,omitempty"`
 	}
+	type downloadArgs struct {
+		URL      string `json:"url"`
+		MaxBytes int    `json:"max_bytes,omitempty"`
+	}
 	recorded := &recordedCalls{}
 	record := func(req *mcp.CallToolRequest) (*mcp.CallToolResult, any, error) {
 		var args map[string]any
@@ -1816,7 +1827,7 @@ func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.
 		}
 		return result, structured, nil
 	}
-	server := httptest.NewTLSServer(shim(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+	server := httptest.NewTLSServer(shim(mcp.NewStreamableHTTPHandler(func(httpReq *http.Request) *mcp.Server {
 		s := mcp.NewServer(&mcp.Implementation{Name: "confidential-websearch", Version: "test"}, nil)
 		mcp.AddTool(s, &mcp.Tool{Name: "search", Description: "Search the web."}, func(_ context.Context, req *mcp.CallToolRequest, _ searchArgs) (*mcp.CallToolResult, any, error) {
 			return record(req)
@@ -1824,6 +1835,11 @@ func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.
 		mcp.AddTool(s, &mcp.Tool{Name: "fetch", Description: "Fetch pages."}, func(_ context.Context, req *mcp.CallToolRequest, _ fetchArgs) (*mcp.CallToolResult, any, error) {
 			return record(req)
 		})
+		if httpReq != nil && httpReq.Header.Get("X-Tinfoil-Tool-Download") == "true" {
+			mcp.AddTool(s, &mcp.Tool{Name: "download", Description: "Download a primary file with zero data retention."}, func(_ context.Context, req *mcp.CallToolRequest, _ downloadArgs) (*mcp.CallToolResult, any, error) {
+				return record(req)
+			})
+		}
 		return s
 	}, &mcp.StreamableHTTPOptions{Stateless: true})))
 	t.Cleanup(server.Close)
