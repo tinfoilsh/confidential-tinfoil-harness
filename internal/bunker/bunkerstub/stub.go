@@ -519,35 +519,37 @@ func (x *session) DeleteAllChats(ctx context.Context) error {
 	return nil
 }
 
+func checkProjectMounts(b *fakeBunker, mounts []bunker.ReadOnlyMount) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	mounted := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		if _, pathErr := bunker.ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName); pathErr != nil {
+			return pathErr
+		}
+		if _, dstErr := bunker.SandboxProjectPath(m.MountName); dstErr != nil {
+			return dstErr
+		}
+		if mounted[m.MountName] {
+			return fmt.Errorf("bunkerstub: duplicate mount %q", m.MountName)
+		}
+		if _, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]; !ok {
+			return fmt.Errorf("bunkerstub: missing project mount %s/%s/%s: %w", m.ProjectKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
+		}
+		mounted[m.MountName] = true
+	}
+	return nil
+}
+
 func (x *session) RunCommand(ctx context.Context, chatID, script string, mounts ...bunker.ReadOnlyMount) (bunker.Result, error) {
 	x.stub.mu.Lock()
 	b, err := x.open(ctx, Call{Op: "RunCommand", ChatID: chatID, Script: script, Mounts: slices.Clone(mounts)})
 	if err == nil {
 		_, err = chat(b, chatID)
 	}
-	var mounted map[string][]byte
-	if err == nil && len(mounts) > 0 {
-		mounted = make(map[string][]byte, len(mounts))
-		for _, m := range mounts {
-			if _, pathErr := bunker.ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName); pathErr != nil {
-				err = pathErr
-				break
-			}
-			if _, dstErr := bunker.SandboxProjectPath(m.MountName); dstErr != nil {
-				err = dstErr
-				break
-			}
-			if _, dup := mounted[m.MountName]; dup {
-				err = fmt.Errorf("bunkerstub: duplicate mount %q", m.MountName)
-				break
-			}
-			data, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]
-			if !ok {
-				err = fmt.Errorf("bunkerstub: missing project mount %s/%s/%s: %w", m.ProjectKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
-				break
-			}
-			mounted[m.MountName] = slices.Clone(data)
-		}
+	if err == nil {
+		err = checkProjectMounts(b, mounts)
 	}
 	answer := x.stub.Answer
 	x.stub.mu.Unlock()
@@ -576,6 +578,9 @@ func (x *session) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, scri
 	b, err := x.open(ctx, Call{Op: "RunSubtaskCommand", ChatID: chatID, Path: subtaskID, Script: script, Mounts: slices.Clone(mounts)})
 	if err == nil {
 		_, err = chat(b, chatID)
+	}
+	if err == nil {
+		err = checkProjectMounts(b, mounts)
 	}
 	answer := x.stub.Answer
 	x.stub.mu.Unlock()

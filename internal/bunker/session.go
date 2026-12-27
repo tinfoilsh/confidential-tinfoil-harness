@@ -192,10 +192,12 @@ func (s *sshSession) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, s
 		return Result{}, err
 	}
 	subDir, _ := SubtaskDir(chatID, subtaskID)
+	stop := closeOnDone(ctx, s.conn)
+	defer stop()
 	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(subDir)); err != nil {
 		return Result{}, ended(ctx, err)
 	}
-	return s.execSandboxed(ctx, command, script, nil)
+	return s.execSandboxed(ctx, command, script, stop)
 }
 
 func (s *sshSession) execSandboxed(ctx context.Context, command, script string, stop func() bool) (Result, error) {

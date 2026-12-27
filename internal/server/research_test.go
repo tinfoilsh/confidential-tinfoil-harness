@@ -1010,6 +1010,11 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 	chatID := api.Str(in["threadId"])
 	events := finishedRun(t, h, "/v1/threads/turn", in)
 
+	ranSubtasks := []string{<-entered, <-entered}
+	slices.Sort(ranSubtasks)
+	if !slices.Equal(ranSubtasks, []string{"maine", "vermont"}) {
+		t.Fatalf("expected isolated subtask executions for maine and vermont, got %v", ranSubtasks)
+	}
 	files := stub.Files(aliceAccount, chatID)
 	if !strings.Contains(string(files["subtasks/maine/findings.md"]), "65 lighthouses") ||
 		!strings.Contains(string(files["subtasks/vermont/findings.md"]), "9 lighthouses") {
@@ -1117,10 +1122,18 @@ func TestLiveResearchSteeringRedirectsExplorationAndScreensSteeredNotes(t *testi
 		t.Fatalf("bob steering alice's run: HTTP %d %s", w.Code, w.Body.String())
 	}
 	// Alice steers + retries idempotently; conflicting content under same nonce fails 409.
-	for range 2 {
-		if w := postRoute(h, "/v1/threads/steer", steerBody, "alice"); w.Code != http.StatusOK {
+	var steerResp string
+	for i := range 2 {
+		w := postRoute(h, "/v1/threads/steer", steerBody, "alice")
+		if w.Code != http.StatusOK || api.Obj(api.Parsed(w.Body.Bytes()))["accepted"] != true {
 			close(allowWave1Finish)
-			t.Fatalf("alice steer: HTTP %d %s", w.Code, w.Body.String())
+			t.Fatalf("alice steer attempt %d: HTTP %d %s", i+1, w.Code, w.Body.String())
+		}
+		if i == 0 {
+			steerResp = w.Body.String()
+		} else if w.Body.String() != steerResp {
+			close(allowWave1Finish)
+			t.Fatalf("idempotent steer retry body %q != first %q", w.Body.String(), steerResp)
 		}
 	}
 	conflictBody := maps.Clone(steerBody)
@@ -1147,11 +1160,14 @@ func TestLiveResearchSteeringRedirectsExplorationAndScreensSteeredNotes(t *testi
 	}
 
 	reply := storedChat(t, rows, key, chatID).Messages[1]
-	hasSteerBlock := slices.ContainsFunc(reply.Timeline, func(b domain.Block) bool {
-		return b.Name == domain.ResearchSteerTool && strings.Contains(b.Arguments, "Include New Hampshire harbor lights.")
-	})
-	if !hasSteerBlock {
-		t.Fatalf("expected %s block recorded on timeline, got %+v", domain.ResearchSteerTool, reply.Timeline)
+	steerBlockCount := 0
+	for _, b := range reply.Timeline {
+		if b.Name == domain.ResearchSteerTool && strings.Contains(b.Arguments, "Include New Hampshire harbor lights.") {
+			steerBlockCount++
+		}
+	}
+	if steerBlockCount != 1 {
+		t.Fatalf("expected exactly 1 %s block recorded on timeline after idempotent retry, got %d (%+v)", domain.ResearchSteerTool, steerBlockCount, reply.Timeline)
 	}
 
 	// Verify steered user content reached safeguards classification.

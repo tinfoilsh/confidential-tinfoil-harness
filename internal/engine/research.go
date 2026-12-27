@@ -519,11 +519,27 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 					s.pending = formatCritiqueInstruction(critique)
 					continue
 				}
-				r.steerer.close()
+				if notes, closed := r.steerer.closeIfEmpty(); !closed {
+					s.pending = applySteeringNotes(out, notes)
+					idleSinceTools = 0
+					lastCritiquedWave = -1
+					continue
+				}
 				req.bunker.flushVault(c.ctx)
 				writing, s.pending = true, report
 			default:
-				r.steerer.close()
+				if budgetRemains {
+					if notes, closed := r.steerer.closeIfEmpty(); !closed {
+						s.pending = applySteeringNotes(out, notes)
+						idleSinceTools = 0
+						lastCritiquedWave = -1
+						continue
+					}
+				} else if late := r.steerer.closeAndDrain(); len(late) > 0 {
+					report = applySteeringNotes(out, late) + "\n\n" + report
+				} else {
+					r.steerer.close()
+				}
 				req.bunker.flushVault(c.ctx)
 				writing, s.pending = true, report
 			}
@@ -555,9 +571,12 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		}
 		s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
 		if turn >= maxTurns || !eng.now().Before(deadline) {
-			r.steerer.close()
+			nextReport := researchSpent + " " + report
+			if late := r.steerer.closeAndDrain(); len(late) > 0 {
+				nextReport = applySteeringNotes(out, late) + "\n\n" + nextReport
+			}
 			req.bunker.flushVault(c.ctx)
-			writing, s.pending = true, researchSpent+" "+report
+			writing, s.pending = true, nextReport
 		}
 	}
 }

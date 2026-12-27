@@ -63,71 +63,32 @@ var sandboxRoot = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", 
 // dotfiles do not land among the chat's files. The command after "--" ends
 // the script, read from stdin, at timeout.
 func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...ReadOnlyMount) ([]string, error) {
-	dir, err := ChatDir(chatID)
-	if err != nil {
-		return nil, err
-	}
-	sourceDir, err := ResearchSourceDir(chatID)
-	if err != nil {
-		return nil, err
-	}
-	seconds := int((timeout + time.Second - 1) / time.Second)
-	if seconds < 1 {
-		seconds = 1
-	}
-	args := []string{
-		"--unshare-all", "--unshare-user", "--die-with-parent", "--new-session", "--disable-userns", "--cap-drop", "ALL",
-		"--clearenv", "--setenv", "PATH", sandboxPath, "--setenv", "HOME", "/tmp", "--setenv", "LANG", "C.UTF-8",
-	}
-	for _, path := range sandboxRoot {
-		args = append(args, "--ro-bind-try", path, path)
-	}
-	bind := "--bind"
-	if !writable {
-		bind = "--ro-bind"
-	}
-	args = append(args,
-		"--proc", "/proc", "--dev", "/dev",
-		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		bind, dir, dir,
-		"--ro-bind-try", sourceDir, SandboxSourcesDir,
-	)
-	if len(mounts) > 0 {
-		args = append(args, "--dir", SandboxProjectDir)
-		seen := make(map[string]bool, len(mounts))
-		for _, m := range mounts {
-			src, err := ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName)
-			if err != nil {
-				return nil, err
-			}
-			dst, err := SandboxProjectPath(m.MountName)
-			if err != nil {
-				return nil, err
-			}
-			if seen[dst] {
-				return nil, errPath
-			}
-			seen[dst] = true
-			args = append(args, "--ro-bind", src, dst)
-		}
-	}
-	return append(args,
-		"--remount-ro", "/", "--chdir", dir,
-		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-s",
-	), nil
+	return buildSandboxArgs(chatID, "", timeout, writable, mounts...)
 }
 
 // SandboxArgsForSubtask builds bubblewrap arguments for an isolated parallel
 // subtask: the chat's root directory is mounted read-only while
 // subtasks/<subtaskID> is mounted writable on top as the working directory.
 func SandboxArgsForSubtask(chatID, subtaskID string, timeout time.Duration, mounts ...ReadOnlyMount) ([]string, error) {
+	if err := CheckSubtaskID(subtaskID); err != nil {
+		return nil, err
+	}
+	return buildSandboxArgs(chatID, subtaskID, timeout, true, mounts...)
+}
+
+func buildSandboxArgs(chatID, subtaskID string, timeout time.Duration, writable bool, mounts ...ReadOnlyMount) ([]string, error) {
 	dir, err := ChatDir(chatID)
 	if err != nil {
 		return nil, err
 	}
-	subDir, err := SubtaskDir(chatID, subtaskID)
-	if err != nil {
-		return nil, err
+	workDir := dir
+	var subDir string
+	if subtaskID != "" {
+		subDir, err = SubtaskDir(chatID, subtaskID)
+		if err != nil {
+			return nil, err
+		}
+		workDir = subDir
 	}
 	sourceDir, err := ResearchSourceDir(chatID)
 	if err != nil {
@@ -147,10 +108,17 @@ func SandboxArgsForSubtask(chatID, subtaskID string, timeout time.Duration, moun
 	args = append(args,
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		"--ro-bind", dir, dir,
-		"--bind", subDir, subDir,
-		"--ro-bind-try", sourceDir, SandboxSourcesDir,
 	)
+	if subDir != "" {
+		args = append(args, "--ro-bind", dir, dir, "--bind", subDir, subDir)
+	} else {
+		bind := "--bind"
+		if !writable {
+			bind = "--ro-bind"
+		}
+		args = append(args, bind, dir, dir)
+	}
+	args = append(args, "--ro-bind-try", sourceDir, SandboxSourcesDir)
 	if len(mounts) > 0 {
 		args = append(args, "--dir", SandboxProjectDir)
 		seen := make(map[string]bool, len(mounts))
@@ -171,7 +139,7 @@ func SandboxArgsForSubtask(chatID, subtaskID string, timeout time.Duration, moun
 		}
 	}
 	return append(args,
-		"--remount-ro", "/", "--chdir", subDir,
+		"--remount-ro", "/", "--chdir", workDir,
 		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-s",
 	), nil
 }

@@ -152,10 +152,7 @@ func callResearchSubtopics(ctx context.Context, eng *Engine, out *Stream, req *R
 	}
 
 	out.activity(call)
-	timeout := defaultSubtopicTimeout
-	if remaining > 0 {
-		timeout = min(timeout, remaining+2*time.Minute)
-	}
+	timeout := min(defaultSubtopicTimeout, max(2*time.Minute, remaining+2*time.Minute))
 	maxTurns := cmp.Or(eng.SubtopicMaxTurns, defaultSubtopicMaxTurns)
 
 	outcomes := make([]subtopicModelTask, len(tasks))
@@ -214,7 +211,6 @@ func (eng *Engine) runOneSubtopic(ctx context.Context, out *Stream, req *Request
 		return res
 	}
 	defer subSet.close()
-	subSet.bunker = req.bunker
 	subSet.vault = vault
 
 	var defs []json.RawMessage
@@ -559,12 +555,59 @@ func (g *researchSteerer) all() []string {
 	return slices.Clone(g.notes)
 }
 
+// closeIfEmpty atomically closes the steerer when no pending steering notes
+// remain; if notes arrived before the lock was acquired, it drains and returns
+// them while keeping the steerer open for further exploration.
+func (g *researchSteerer) closeIfEmpty() ([]steeredNote, bool) {
+	if g == nil {
+		return nil, true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) > 0 {
+		out := slices.Clone(g.pending)
+		g.pending = nil
+		return out, false
+	}
+	g.closed = true
+	return nil, true
+}
+
+// closeAndDrain atomically closes the steerer and returns any remaining notes
+// accepted before closure so they are included in the report phase.
+func (g *researchSteerer) closeAndDrain() []steeredNote {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.closed = true
+	if len(g.pending) == 0 {
+		return nil
+	}
+	out := slices.Clone(g.pending)
+	g.pending = nil
+	return out
+}
+
 func (g *researchSteerer) close() {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	g.closed = true
+	g.mu.Unlock()
+}
+
+func (g *researchSteerer) scrub() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.closed = true
+	clear(g.seen)
+	g.pending = nil
+	g.notes = nil
 	g.mu.Unlock()
 }
 
