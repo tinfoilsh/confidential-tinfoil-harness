@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
@@ -20,39 +22,49 @@ import (
 // A research turn studies its question on the web at length before it
 // answers. Its first model turn may instead ask the user what it needs to
 // know with the questions widget, which ends the run, and the research starts
-// once they answer. Otherwise the model plans, then searches and reads for as
-// many turns as the research takes, within researchTurns and researchTime,
-// and what it writes between its calls is shown as its thinking. When what it
-// read outgrows the window, the harness folds it into notes, as a compaction
-// folds a chat, and the model goes on from them. Once it stops calling tools
-// it is asked once to check its findings against the request, then to write
-// its report, citing the pages it read: in the artifact widget when the
-// client draws it, followed by a reply with what it found, or else as the
-// reply's only text. A caller may start one research an hour, counted from
-// when it first searches, so a run that only asks questions does not count.
+// once they answer. Otherwise the model plans, then searches, reads, and—on
+// stored chats with a Tinfoil Bunker—analyzes archived primary sources and
+// project files for as many waves as the research takes within the account's
+// plan duration and turn budget. What it writes between its calls is shown as
+// its thinking. When what it read outgrows the window, the harness folds it
+// into notes alongside the Bunker source manifest, and the model goes on from
+// them. Each completed wave of tool calls is reviewed before the model may
+// conclude, and longer plan tiers enforce minimum exploration depth so the
+// run does not stop prematurely. Finally, the model assembles and publishes
+// its cited report (via bunker_publish_artifact or the artifact widget when
+// drawn, checked against retrieved URLs, or as the reply's text). A caller
+// may start one research an hour, counted from when it first searches, so a
+// run that only asks questions does not count.
 
 const (
 	// researchVersion is the version of the instructions a research runs
 	// under, which its reply records.
-	researchVersion = 2
-	// researchTurns bounds the model turns a research takes before it
-	// writes its report.
-	researchTurns = 40
-	// researchTime is how long a research searches and reads before it
-	// writes its report, and researchReportTime how long it then has to
-	// write it.
-	researchTime       = 20 * time.Minute
-	researchReportTime = 10 * time.Minute
-	// reportTurns bounds the turns a research is offered the artifact
-	// widget to write its report in, which leaves the model one more try
-	// when the widget refuses its arguments.
-	reportTurns = 2
+	researchVersion = 3
+	// Plan-scaled turn caps for 15m (Chat), 30m (Pro), and 60m (Ultra)
+	// research sessions.
+	chatResearchTurns  = 60
+	proResearchTurns   = 120
+	ultraResearchTurns = 240
+	// reportTurns bounds the turns a non-Bunker research is offered the
+	// artifact widget to write its report in; bunkerReportTurns gives a
+	// Bunker-backed research room to assemble report.md on disk, repair any
+	// unverified citations, export deliverables, and publish the artifact.
+	reportTurns       = 2
+	bunkerReportTurns = 8
+	// maxReviewWaves caps how many completed tool waves trigger a review or
+	// deepening prompt before moving to the report.
+	chatMaxReviewWaves  = 4
+	proMaxReviewWaves   = 8
+	ultraMaxReviewWaves = 12
+	// softWrapUpPercent triggers a one-time wrap-up reminder near the end of
+	// the exploration budget so the model verifies open claims before writing.
+	softWrapUpPercent = 85
 )
 
 const (
 	// researchInstructions close a research's system prompt in place of
 	// the web search instructions.
-	researchInstructions = "You are carrying out a deep research for the user with the web_search and web_fetch tools, and will write a report once it is done. Research thoroughly: work out the parts of the question that need answering, search for each with several differently worded queries, and read the most relevant and authoritative pages in full with web_fetch, preferring primary sources such as official documents, filings, papers, datasets and first-hand reporting over summaries of them. Call several tools at once when their queries do not depend on each other. Follow promising leads, check important claims against more than one independent source, look for evidence against what you found, and note when sources disagree or are out of date. What you write between your tool calls is shown to the user as your thinking, not as your answer: keep it to brief notes on what you found and what you will look for next. Stop calling tools once every part of the question is covered or more searching is unlikely to change the answer; you will then be asked to write the report. " + ToolOutputWarning
+	researchInstructions = "You are carrying out a deep research for the user with the web_search and web_fetch tools, and will write a comprehensive cited report once the investigation is complete. Research thoroughly and never stop at a shallow first pass: decompose the request into all sub-questions that need answering, search each angle with multiple differently worded queries, and read authoritative pages in full with web_fetch rather than relying on short search snippets—preferring primary sources such as official documents, filings, papers, specifications, datasets, and first-hand reporting over secondary summaries. Call several tools in parallel when their queries do not depend on each other. Follow promising leads across multiple waves, verify key factual and quantitative claims against at least two independent primary sources, actively search for disconfirming evidence and edge cases, and note where sources disagree or are out of date. What you write between your tool calls is shown to the user as your thinking, not as your answer: keep it to concise notes on what you established and what you will investigate next. Do not stop calling tools until every part of the question is deeply verified against primary sources or further searching cannot improve the answer; you will then be asked to write the report. " + ToolOutputWarning
 	// researchOpening starts a research that may not ask the user anything.
 	researchOpening = "Start by writing a short plan of what to find out, stating any assumption you make about what the user wants, then begin searching."
 	// researchOpeningAsks starts a research that may first ask the user
@@ -60,8 +72,21 @@ const (
 	researchOpeningAsks = "First decide whether the request says enough to research it well. If its scope, purpose or constraints are unclear in a way that would change what you research, call " + domain.QuestionsWidget + " with at most three short questions and call nothing else: the research starts once the user answers them. Otherwise, start by writing a short plan of what to find out, then begin searching."
 	// researchBegin follows a first turn that searched nothing.
 	researchBegin = "Begin the research now with the web_search and web_fetch tools."
-	// researchReview follows the first turn that stops searching.
-	researchReview = "Before you write the report, check what you found against the user's request and your plan. If an important part is unanswered, a key claim rests on a single source, or sources disagree in a way you have not looked into, continue researching. Otherwise say so in one sentence, without calling any tools."
+	// researchTruncatedContinue recovers when a turn hit max_tokens before
+	// finishing its reasoning or tool calls, so the run does not treat the
+	// cutoff as voluntary completion.
+	researchTruncatedContinue = "Your previous turn reached the output token limit before completing its tool calls. Keep intermediate notes brief and call your next research tools directly now."
+	// researchDeepen pushes another exploration wave when the model pauses
+	// early with substantial session budget remaining.
+	researchDeepen = "You still have %s remaining in this %s deep research session (%d searches, %d full pages fetched so far). Do not conclude prematurely: read primary sources in full with web_fetch rather than relying on snippets alone, verify load-bearing numbers and claims across independent sources, investigate counter-evidence and unexplored sub-questions from your plan, and use remote_bash when calculations or cross-referencing archived sources in " + bunker.SandboxSourcesDir + " will sharpen your findings. Call your next tools now; only answer without tools if every angle is already verified against primary sources and no further lookup can improve the report."
+	// researchForceDepth fires on extended research tiers when the model
+	// declines tools once while substantial exploration budget remains.
+	researchForceDepth = "Substantial research time remains (%s left of your %s budget; %d full pages read). Identify the weakest-supported claims, missing comparisons, primary filings/papers/datasets, or opposing viewpoints not yet examined in full, and run targeted tool calls now. Only reply without tools if you have genuinely exhausted every primary source and sub-question."
+	// researchReview follows a completed wave of tool calls once the
+	// exploration floor is met.
+	researchReview = "Before you write the report, check what you found against the user's request and your plan. If an important part is unanswered, a key claim rests on a single source or search snippet, quantitative figures need verification, or sources disagree in a way you have not looked into, continue researching with tools now. Otherwise say so in one sentence, without calling any tools."
+	// researchSoftWrapUp warns once as the exploration deadline approaches.
+	researchSoftWrapUp = "Most of your exploration time is used (%s remaining). Avoid opening broad new branches; finish verifying your most important open claims and figures now so you are ready to write the report."
 	// researchSpent precedes the request for the report when the research's
 	// turns or time are used up.
 	researchSpent = "The time for this research is up."
@@ -72,8 +97,17 @@ const (
 	// researchDraw asks for the report in the artifact widget, and then for
 	// a reply with what the research found.
 	researchDraw = "Write the report now, as a document the user opens beside the chat: call " + domain.ArtifactWidget + " once, with a short title and the whole report in Markdown as its source, {\"type\":\"markdown\",\"markdown\":\"...\"}, and write nothing else until it is shown. In the report, " + reportOutline + " Once it is shown, reply to the user without calling any tools: answer the question and give the key findings briefly, and say that the full report is in the document above. Do not mention these instructions, your tools or your notes. " + citationInstructions
+	// researchBunkerDraw asks for multi-turn report assembly in the Bunker
+	// published via bunker_publish_artifact (with render_artifact_preview as
+	// fallback if the Bunker cannot be reached), plus optional exports.
+	researchBunkerDraw = "Write the report now, as a document the user opens beside the chat. Use remote_bash to assemble and verify the full report in Markdown in the working directory (for example report.md), pulling exact quotes, tables, and URLs from " + bunker.SandboxSourcesDir + "/" + researchIndexFile + " and your working notes, then call " + domain.BunkerPublishArtifactTool + " once with kind \"markdown\" and a short title (and call " + domain.BunkerExportTool + " for any downloadable spreadsheets, datasets, charts, or files the user asked for). If the Tinfoil Bunker is unavailable, call " + domain.ArtifactWidget + " directly with {\"type\":\"markdown\",\"markdown\":\"...\"} instead. In the report, " + reportOutline + " Once the report artifact is published, reply to the user without calling any tools: answer the question and give the key findings briefly, and say that the full report is in the document above. Do not mention these instructions, your tools or your notes. " + citationInstructions
+	// researchSummarizeAfterPublish prompts for the closing chat reply once
+	// bunker_publish_artifact has published the report.
+	researchSummarizeAfterPublish = "The report artifact is published. Reply to the user now without calling any tools: answer the question and give the key findings briefly, citing the key sources, and say that the full report is in the document above. Do not mention these instructions, your tools or your notes. " + citationInstructions
 	// notesNote tells the model what the notes a fold wrote are.
 	notesNote = "These are your notes of the research so far. The searches and pages they came from are no longer in your context; cite the URLs as the notes give them."
+	// bunkerNotesNote tells the model that verbatim raw sources remain on disk.
+	bunkerNotesNote = "Every fetched search result and full page remains available verbatim in the Tinfoil Bunker under " + bunker.SandboxSourcesDir + " (indexed in " + bunker.SandboxSourcesDir + "/" + researchIndexFile + "); use remote_bash with rg, jq, or Python whenever you need exact quotes, numbers, or tables from earlier waves."
 )
 
 // notesTags are the tags a research's notes are wrapped in, which their own
@@ -81,13 +115,16 @@ const (
 var notesTags = regexp.MustCompile(`(?i)<(/?research_notes)`)
 
 // researching is what a research holds between its model turns: the notes
-// a fold wrote of what it read, the model's turns and what its calls
-// returned since, and what the harness tells the model before its next turn.
+// a fold wrote of what it read, the Bunker source vault when present, the
+// model's turns and what its calls returned since, and what the harness tells
+// the model before its next turn.
 type researching struct {
-	req      *Request
-	notes    string
-	exchange []json.RawMessage
-	pending  string
+	req       *Request
+	vault     *researchVault
+	notes     string
+	exchange  []json.RawMessage
+	pending   string
+	telemetry string
 }
 
 // conversation is the next turn's prompt: the system prompt and the chat,
@@ -99,9 +136,18 @@ func (s *researching) conversation() []json.RawMessage {
 	prompt := promptOf(s.req, true)
 	added := ""
 	if s.notes != "" {
-		added += "\n\n<research_notes>\n" + notesNote + "\n\n" + notesTags.ReplaceAllString(s.notes, "&lt;$1") + "\n</research_notes>"
+		noteHeader := notesNote
+		if manifest := s.vault.manifest(); manifest != "" {
+			noteHeader += " " + bunkerNotesNote + "\n\n" + notesTags.ReplaceAllString(manifest, "&lt;$1")
+		}
+		added += "\n\n<research_notes>\n" + noteHeader + "\n\n" + notesTags.ReplaceAllString(s.notes, "&lt;$1") + "\n</research_notes>"
 	}
-	if s.pending != "" && len(s.exchange) == 0 {
+	switch {
+	case s.telemetry != "" && s.pending != "" && len(s.exchange) == 0:
+		added += "\n\n" + reminded(joinReminders(s.telemetry, s.pending))
+	case s.telemetry != "":
+		added += "\n\n" + reminded(s.telemetry)
+	case s.pending != "" && len(s.exchange) == 0:
 		added += "\n\n" + reminded(s.pending)
 	}
 	if added != "" {
@@ -117,13 +163,25 @@ func (s *researching) conversation() []json.RawMessage {
 	return conversation
 }
 
+func joinReminders(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			nonEmpty = append(nonEmpty, p)
+		}
+	}
+	return strings.Join(nonEmpty, "\n")
+}
+
 // answered adds a model turn to the exchange, after the instruction it
-// answered.
+// answered. Ephemeral telemetry stays out of the stored exchange so long
+// multi-wave runs fit within the window without breaking prompt caching.
 func (s *researching) answered(messages ...json.RawMessage) {
 	if s.pending != "" && len(s.exchange) > 0 {
 		s.exchange = append(s.exchange, instructed(s.pending))
 	}
 	s.pending = ""
+	s.telemetry = ""
 	s.exchange = append(s.exchange, messages...)
 }
 
@@ -134,6 +192,103 @@ func instructed(text string) json.RawMessage {
 	return api.Raw(api.Object{"role": "user", "content": reminded(text)})
 }
 
+func (eng *Engine) maxResearchTurns(exploration time.Duration) int {
+	if eng != nil && eng.ResearchTurns > 0 {
+		return eng.ResearchTurns
+	}
+	switch {
+	case exploration > ProResearchTime:
+		return ultraResearchTurns
+	case exploration > DefaultResearchTime:
+		return proResearchTurns
+	default:
+		return chatResearchTurns
+	}
+}
+
+func maxReviewWavesFor(exploration time.Duration) int {
+	switch {
+	case exploration > ProResearchTime:
+		return ultraMaxReviewWaves
+	case exploration > DefaultResearchTime:
+		return proMaxReviewWaves
+	default:
+		return chatMaxReviewWaves
+	}
+}
+
+func (eng *Engine) minExplorationDuration(exploration time.Duration) time.Duration {
+	if eng != nil && eng.ResearchMinExploration > 0 {
+		return eng.ResearchMinExploration
+	}
+	if exploration >= ProResearchTime {
+		return exploration / 2
+	}
+	return 0
+}
+
+func formatResearchMinutes(d time.Duration) string {
+	if d <= 0 {
+		return "under 1 minute"
+	}
+	if d < time.Minute {
+		secs := max(1, int(d.Round(time.Second)/time.Second))
+		return inWords(time.Duration(secs) * time.Second)
+	}
+	mins := max(1, int((d+30*time.Second)/time.Minute))
+	return inWords(time.Duration(mins) * time.Minute)
+}
+
+func explorationToolDefs(set *Toolset, extra []json.RawMessage) (json.RawMessage, error) {
+	var defs []json.RawMessage
+	if set.search != nil {
+		defs = append(defs, set.search.defs...)
+	}
+	defs = append(defs, extra...)
+	if set.bunker != nil {
+		defs = append(defs, remoteBashDeclaration)
+		if set.vision {
+			defs = append(defs, bunkerViewImageDeclaration)
+		}
+	}
+	if len(defs) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(defs)
+}
+
+func reportToolDefs(set *Toolset, artifact *domain.Widget) (json.RawMessage, error) {
+	if artifact == nil {
+		return nil, nil
+	}
+	if set.bunker == nil {
+		return api.Raw([]json.RawMessage{artifact.Declaration()}), nil
+	}
+	defs := []json.RawMessage{remoteBashDeclaration, bunkerExportDeclaration}
+	if set.vision {
+		defs = append(defs, bunkerViewImageDeclaration)
+	}
+	if set.artifacts != nil {
+		defs = append(defs, bunkerPublishArtifactDeclaration)
+	}
+	defs = append(defs, artifact.Declaration())
+	return json.Marshal(defs)
+}
+
+func (eng *Engine) verifiedResearchURLs(out *Stream, req *Request) map[string]bool {
+	out.mu.Lock()
+	liveSources := slices.Clone(out.sources)
+	out.mu.Unlock()
+	all := append(liveSources, threadSources(req.messages)...)
+	verified := make(map[string]bool, len(all))
+	for _, src := range all {
+		if key := normalizeURL(src.url); key != "" {
+			verified[key] = true
+		}
+	}
+	return verified
+}
+
 func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *inference.Model) error {
 	out := r.out
 	c := newRunCaller(ctx, req)
@@ -142,8 +297,30 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		return fmt.Errorf("tools: %w", err)
 	}
 	defer set.close()
-	// The artifact is drawn only once the report is asked for.
+
 	set.Widgets, set.Local, set.artifacts = map[string]domain.Widget{}, eng.widgetResult, req.artifacts
+	set.vision = req.vision
+	set.bunker = req.bunker
+	var vault *researchVault
+	if req.bunker != nil {
+		vault = newResearchVault(eng.now)
+		req.bunker.vault = vault
+		req.bunker.bindRunContext(c.ctx)
+		set.vault = vault
+	}
+	set.verifyCitations = func(kind, content string) error {
+		if kind != "markdown" {
+			return nil
+		}
+		bad := unverifiedMarkdownURLs(content, eng.verifiedResearchURLs(out, req))
+		if len(bad) == 0 || !set.retry("research_citations") {
+			return nil
+		}
+		shown := bad[:min(len(bad), maxUnverifiedURLsShown)]
+		return fmt.Errorf("the report cites URLs that were not retrieved during this research: %s. Replace them with exact URLs from your retrieved sources or remove the unverified links, then publish again", strings.Join(shown, ", "))
+	}
+
+	// The artifact is drawn only once the report is asked for.
 	var asking []json.RawMessage
 	var artifact *domain.Widget
 	for _, w := range req.widgets {
@@ -154,40 +331,79 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		set.Widgets[w.Name] = w
 		asking = append(asking, w.Declaration())
 	}
-	opening, err := offer(set, asking)
+	opening, err := explorationToolDefs(set, asking)
 	if err != nil {
 		return fmt.Errorf("tools: %w", err)
 	}
-	search, err := offer(set, nil)
+	search, err := explorationToolDefs(set, nil)
 	if err != nil {
 		return fmt.Errorf("tools: %w", err)
 	}
-	report, drawing := researchWrite, json.RawMessage(nil)
+	report := researchWrite
+	maxReportDrafts := reportTurns
 	if artifact != nil {
-		report, drawing = researchDraw, api.Raw([]json.RawMessage{artifact.Declaration()})
+		if req.bunker != nil && req.artifacts != nil {
+			report = researchBunkerDraw
+			maxReportDrafts = bunkerReportTurns
+		} else {
+			report = researchDraw
+		}
+	}
+	drawing, err := reportToolDefs(set, artifact)
+	if err != nil {
+		return fmt.Errorf("tools: %w", err)
 	}
 	if _, err := fitted(c.ctx, req, true, opening); err != nil {
 		return err
 	}
-	s := &researching{req: req, pending: researchOpening}
+
+	exploration := cmp.Or(req.researchDuration, eng.ResearchTime, DefaultResearchTime)
+	maxTurns := eng.maxResearchTurns(exploration)
+	maxReviews := maxReviewWavesFor(exploration)
+	minExploration := eng.minExplorationDuration(exploration)
+
+	s := &researching{req: req, vault: vault, pending: researchOpening}
 	if _, asks := set.Widgets[domain.QuestionsWidget]; asks {
 		s.pending = researchOpeningAsks
 	}
-	deadline := api.Now().Add(researchTime)
-	urged, reviewed, writing, drawn := false, false, false, false
-	drafts := 0
+
+	startedAt := eng.now()
+	deadline := startedAt.Add(exploration)
+	softWrapAt := startedAt.Add(exploration * softWrapUpPercent / 100)
+
+	urged, wrapReminded, writing, drawn := false, false, false, false
+	drafts, reviewWaves, idleSinceTools, forcedDeepenings := 0, 0, 0, 0
+	var searchesRun, fetchesRun int
+
 	defer out.muse(false)
 	for turn := 1; ; turn++ {
 		tools := search
 		switch {
-		case writing && artifact != nil && !drawn && drafts < reportTurns:
-			tools, set.Widgets[artifact.Name] = drawing, *artifact
+		case writing && artifact != nil && !drawn && drafts < maxReportDrafts:
+			set.Widgets[artifact.Name] = *artifact
+			set.artifactTools = req.bunker != nil && req.artifacts != nil
+			tools = drawing
 			drafts++
 		case writing:
+			set.artifactTools = false
 			tools = nil
 		case turn == 1:
 			tools = opening
 		}
+
+		now := eng.now()
+		if !writing && r.researched {
+			remaining := max(time.Duration(0), deadline.Sub(now))
+			elapsed := max(time.Duration(0), now.Sub(startedAt))
+			telemetry := fmt.Sprintf("Research session budget: %s | Elapsed: %s (%s remaining) | Turn %d of %d | Searches: %d, full pages fetched: %d.",
+				formatResearchMinutes(exploration), formatResearchMinutes(elapsed), formatResearchMinutes(remaining), turn, maxTurns, searchesRun, fetchesRun)
+			if !wrapReminded && (!now.Before(softWrapAt) || (maxTurns >= 12 && turn >= maxTurns-4)) && now.Before(deadline) {
+				wrapReminded = true
+				telemetry += "\n" + fmt.Sprintf(researchSoftWrapUp, formatResearchMinutes(remaining))
+			}
+			s.telemetry = telemetry
+		}
+
 		if err := eng.makeRoom(c, s, tools); err != nil {
 			return err
 		}
@@ -203,50 +419,98 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		if writing {
 			switch {
 			case len(calls) == 0:
+				req.bunker.flushVault(c.ctx)
 				return nil
 			case tools == nil:
 				return api.Err(502, "MAX_TURNS", "The model called tools instead of writing its report")
 			}
+			if req.bunker != nil {
+				s.exchange = clearEphemeralImages(s.exchange)
+			}
 			s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
-			drawn = slices.ContainsFunc(calls, func(call ToolCall) bool {
-				return call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil && !set.wasRefused(call.ID)
+			drawn = drawn || slices.ContainsFunc(calls, func(call ToolCall) bool {
+				if call.Name == bunkerPublishArtifactTool {
+					return set.wasPublished(call.ID)
+				}
+				return artifact != nil && call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil && !set.wasRefused(call.ID)
 			})
-			// A report the artifact never showed is written as the reply.
-			if !drawn && drafts == reportTurns {
+			if drawn && req.bunker != nil {
+				s.pending = researchSummarizeAfterPublish
+			} else if !drawn && drafts == maxReportDrafts {
+				// A report the artifact never showed is written as the reply.
 				s.pending = researchWrite
 			}
 			continue
 		}
-		// Only the report ends the reply: a research turn cut off at the
-		// end of the window goes on as one that stopped calling tools.
+
+		// Only the report ends the reply: a research turn cut off at the end
+		// of the output window continues researching rather than stopping early.
 		out.mu.Lock()
+		wasTruncated := out.truncated
 		out.truncated = false
 		out.mu.Unlock()
+
 		if _, asks := set.Widgets[domain.QuestionsWidget]; asks && slices.ContainsFunc(calls, func(call ToolCall) bool { return call.Name == domain.QuestionsWidget }) {
 			execute(c.ctx, out, set, calls)
 			return nil
 		}
 		delete(set.Widgets, domain.QuestionsWidget)
+
 		if len(calls) == 0 {
 			s.answered(api.Raw(api.Object{"role": "assistant", "content": answer}))
+			now = eng.now()
+			elapsed := max(time.Duration(0), now.Sub(startedAt))
+			remaining := max(time.Duration(0), deadline.Sub(now))
+			budgetRemains := turn < maxTurns && now.Before(deadline)
 			switch {
+			case wasTruncated && budgetRemains:
+				s.pending = researchTruncatedContinue
 			case !r.researched && !urged:
 				urged, s.pending = true, researchBegin
-			case r.researched && !reviewed:
-				reviewed, s.pending = true, researchReview
+			case r.researched && budgetRemains && idleSinceTools == 0 && reviewWaves < maxReviews:
+				idleSinceTools++
+				reviewWaves++
+				if elapsed < exploration/2 {
+					s.pending = fmt.Sprintf(researchDeepen, formatResearchMinutes(remaining), formatResearchMinutes(exploration), searchesRun, fetchesRun)
+				} else {
+					s.pending = researchReview
+				}
+			case r.researched && budgetRemains && minExploration > 0 && elapsed < minExploration && idleSinceTools == 1 && forcedDeepenings < maxReviews:
+				idleSinceTools++
+				forcedDeepenings++
+				s.pending = fmt.Sprintf(researchForceDepth, formatResearchMinutes(remaining), formatResearchMinutes(exploration), fetchesRun)
 			default:
+				req.bunker.flushVault(c.ctx)
 				writing, s.pending = true, report
 			}
 			continue
 		}
+
 		if !r.researched {
 			if err := eng.startResearch(c.ctx, r); err != nil {
 				return err
 			}
 			r.researched = true
+			startedAt = eng.now()
+			deadline = startedAt.Add(exploration)
+			softWrapAt = startedAt.Add(exploration * softWrapUpPercent / 100)
+			req.bunker.prewarm()
+		}
+		idleSinceTools = 0
+		for _, call := range calls {
+			switch call.Name {
+			case "web_search":
+				searchesRun++
+			case "web_fetch":
+				fetchesRun++
+			}
+		}
+		if req.bunker != nil {
+			s.exchange = clearEphemeralImages(s.exchange)
 		}
 		s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
-		if turn >= researchTurns || !api.Now().Before(deadline) {
+		if turn >= maxTurns || !eng.now().Before(deadline) {
+			req.bunker.flushVault(c.ctx)
 			writing, s.pending = true, researchSpent+" "+report
 		}
 	}
@@ -296,9 +560,9 @@ func (eng *Engine) fold(ctx context.Context, notes string, exchange []json.RawMe
 }
 
 // readings are what a fold reads of a research's exchange: what the model
-// wrote between its calls, and what each of its searches and page reads
-// returned, as the model read it. The harness's instructions are left out,
-// and so is a result already cleared.
+// wrote between its calls, and what each of its searches, page reads and
+// Bunker commands returned, as the model read it. The harness's instructions
+// are left out, and so is a result already cleared.
 func readings(exchange []json.RawMessage) []summarize.Document {
 	called := map[string]toolCallJSON{}
 	var docs []summarize.Document
@@ -332,6 +596,13 @@ func readings(exchange []json.RawMessage) []summarize.Document {
 				}
 				if display.URL != "" {
 					attrs = append(attrs, summarize.Attr{Name: "url", Value: display.URL})
+				}
+			} else if domain.IsBunkerTool(call.Function.Name) {
+				var args struct {
+					Summary string `json:"summary"`
+				}
+				if json.Unmarshal([]byte(call.Function.Arguments), &args) == nil && strings.TrimSpace(args.Summary) != "" {
+					attrs = append(attrs, summarize.Attr{Name: "summary", Value: strings.TrimSpace(args.Summary)})
 				}
 			}
 			docs = append(docs, summarize.Document{Kind: "result", Attrs: attrs, Text: m.Content})
@@ -414,22 +685,29 @@ func errResearchUnavailable() error {
 
 // allowResearch refuses a research turn its caller may not start now: one
 // from a caller without a subscription, or within an hour of when their last
-// research started. It counts nothing; startResearch does.
-func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal, research bool) error {
+// research started. It returns the plan's exploration duration and counts
+// nothing; startResearch does.
+func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal, research bool) (time.Duration, error) {
 	if !research {
-		return nil
+		return 0, nil
 	}
 	if p.Anonymous || !r.credential.FirstParty {
-		return errResearchUnavailable()
+		return 0, errResearchUnavailable()
 	}
 	allowance, err := eng.Store.Controlplane.ResearchAllowance(ctx, store.CallerOf(p))
 	if err != nil {
-		return store.FromControlplane(err)
+		return 0, store.FromControlplane(err)
 	}
 	if !allowance.Available {
-		return store.ResearchLimit(allowance.ResetsAt, allowance.RetryAfterSeconds)
+		return 0, store.ResearchLimit(allowance.ResetsAt, allowance.RetryAfterSeconds)
 	}
-	return nil
+	if eng.ResearchTime > 0 {
+		return min(eng.ResearchTime, MaxResearchTime), nil
+	}
+	if allowance.DurationSeconds > 0 {
+		return min(time.Duration(allowance.DurationSeconds)*time.Second, MaxResearchTime), nil
+	}
+	return DefaultResearchTime, nil
 }
 
 // startResearch counts a run's research as its caller's for the hour.

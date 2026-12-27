@@ -20,6 +20,14 @@ const ProjectInputsDir = "/workspace/project-inputs"
 // documents, separate from the chat's writable working directory.
 const SandboxProjectDir = "/workspace/project"
 
+// ResearchSourcesDir holds each chat's harness-archived research sources
+// outside any writable chat directory.
+const ResearchSourcesDir = "/workspace/research-sources"
+
+// SandboxSourcesDir is where a chat's sandbox mounts its harness-archived
+// research sources read-only when present.
+const SandboxSourcesDir = "/workspace/sources"
+
 // maxPath bounds a file's path within its chat's directory.
 const maxPath = 1024
 
@@ -135,4 +143,35 @@ func SandboxProjectPath(name string) (string, error) {
 		return "", err
 	}
 	return SandboxProjectDir + "/" + clean, nil
+}
+
+// ResearchSourceDir is the host directory of a chat's archived research sources.
+func ResearchSourceDir(chatID string) (string, error) {
+	if err := CheckChatID(chatID); err != nil {
+		return "", err
+	}
+	return ResearchSourcesDir + "/" + chatID, nil
+}
+
+// ResearchSourcePath is the absolute host path of one archived research source.
+func ResearchSourcePath(chatID, name string) (string, error) {
+	dir, err := ResearchSourceDir(chatID)
+	if err != nil {
+		return "", err
+	}
+	clean, err := cleanPlainName(name)
+	if err != nil {
+		return "", err
+	}
+	return dir + "/" + clean, nil
+}
+
+// SandboxSourcePath is the read-only path inside a chat's sandbox for one
+// archived research source.
+func SandboxSourcePath(name string) (string, error) {
+	clean, err := cleanPlainName(name)
+	if err != nil {
+		return "", err
+	}
+	return SandboxSourcesDir + "/" + clean, nil
 }

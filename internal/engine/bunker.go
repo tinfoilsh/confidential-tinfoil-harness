@@ -58,6 +58,13 @@ type runBunker struct {
 	pinnedVersions   func() map[string]bool
 	lockProjectCache func(context.Context) (func(), error)
 	releasePins      func()
+	vault            *researchVault
+
+	keepAlive     bool
+	runCtx        context.Context
+	stopBg        context.CancelFunc
+	keepaliveOnce sync.Once
+	bg            sync.WaitGroup
 
 	// mu runs the run's calls one at a time, on session, which verified
 	// its Bunker as verified says; chatMade is whether the chat's
@@ -85,18 +92,71 @@ const (
 	renewTimeout = 30 * time.Second
 )
 
-// Only opted-in stored turns that run the agent loop get Bunker tools.
+// Only opted-in stored turns that run the agent loop or deep research get
+// Bunker tools.
 func (eng *Engine) bunkerFor(r *Run, p *auth.Principal, t *domain.Thread, turn *TurnRequest) *runBunker {
 	s := r.Thread
 	if eng.Bunker == nil || p.Anonymous || s.local || s.keyless || !r.input.Bunker {
 		return nil
 	}
-	if turn.Kind == "ask" || turn.Kind == "compact" || r.input.Kind == "retryToolCall" || researches(t, turn.Kind) {
+	if turn.Kind == "ask" || turn.Kind == "compact" || r.input.Kind == "retryToolCall" {
 		return nil
 	}
 	return &runBunker{client: eng.Bunker, caller: bunker.Caller{Account: store.CallerOf(p), ChatToken: r.access.Key}, chatID: s.ID,
 		timeout: cmp.Or(eng.RemoteBashTimeout, bunker.CommandTimeout), renewal: cmp.Or(eng.BunkerRenewal, DefaultBunkerRenewal),
-		store: eng.Store, attachments: eng.Attachments, principal: p, key: &r.key}
+		store: eng.Store, attachments: eng.Attachments, principal: p, key: &r.key, keepAlive: researches(t, turn.Kind)}
+}
+
+func (b *runBunker) bindRunContext(ctx context.Context) {
+	if b == nil {
+		return
+	}
+	b.runCtx, b.stopBg = context.WithCancel(ctx)
+}
+
+// prewarm creates or starts the account's Bunker asynchronously so cold-start
+// latency overlaps with a research run's opening web searches.
+func (b *runBunker) prewarm() {
+	if b == nil || b.runCtx == nil {
+		return
+	}
+	ctx := b.runCtx
+	keyCopy := *b.key
+	b.bg.Go(func() {
+		defer clear(keyCopy[:])
+		defer func() { api.Rescued("Bunker prewarm", recover()) }()
+		ensureCtx, cancel := context.WithTimeout(ctx, renewTimeout)
+		defer cancel()
+		if _, err := b.store.EnsureBunker(ensureCtx, b.principal, keyCopy, b.client, b.caller); err != nil {
+			return
+		}
+		b.lease.Lock()
+		b.renewed = time.Now()
+		b.lease.Unlock()
+		b.ensureKeepalive()
+	})
+}
+
+func (b *runBunker) ensureKeepalive() {
+	if b == nil || !b.keepAlive || b.runCtx == nil {
+		return
+	}
+	ctx := b.runCtx
+	b.keepaliveOnce.Do(func() {
+		b.bg.Go(func() {
+			defer func() { api.Rescued("Bunker keepalive", recover()) }()
+			tick := time.NewTicker(b.renewal)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					b.renew(ctx)
+				}
+			}
+		})
+	})
 }
 
 // use hands do the run's session, with the chat's directory made, opening
@@ -141,6 +201,7 @@ func (b *runBunker) connect(ctx context.Context) error {
 	b.lease.Lock()
 	b.renewed = time.Now()
 	b.lease.Unlock()
+	b.ensureKeepalive()
 	return nil
 }
 
@@ -162,7 +223,21 @@ func (b *runBunker) onChat(ctx context.Context, do func(bunker.Session) error) e
 	if err := b.copyPendingArtifacts(ctx, b.session); err != nil {
 		return err
 	}
+	if b.vault != nil {
+		if err := b.vault.flush(ctx, b.session, b.chatID); err != nil {
+			return err
+		}
+	}
 	return do(b.session)
+}
+
+// flushVault persists any queued research sources when a Bunker session is
+// already open or can be opened cleanly before the run ends.
+func (b *runBunker) flushVault(ctx context.Context) {
+	if b == nil || b.vault == nil || !b.vault.hasPending() {
+		return
+	}
+	_ = b.use(ctx, func(bunker.Session) error { return nil })
 }
 
 // takeNotCopied are the files the run could not copy in, which a
@@ -260,6 +335,10 @@ func (b *runBunker) close() {
 	if b == nil {
 		return
 	}
+	if b.stopBg != nil {
+		b.stopBg()
+	}
+	b.bg.Wait()
 	b.mu.Lock()
 	release := b.releasePins
 	b.releasePins = nil

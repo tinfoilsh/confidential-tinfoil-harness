@@ -148,6 +148,12 @@ type Session interface {
 	// PruneProjectVersions removes staged version directories under projectKey
 	// whose names are not in keep, removing the project directory when keep is empty.
 	PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error
+	// ResearchSources lists staged research source files for chatID by name -> size.
+	ResearchSources(ctx context.Context, chatID string) (map[string]int64, error)
+	// PutResearchSource writes one harness-archived research source file for chatID.
+	PutResearchSource(ctx context.Context, chatID, name string, r io.Reader) error
+	// GetResearchSource reads one harness-archived research source file for chatID.
+	GetResearchSource(ctx context.Context, chatID, name string) (io.ReadCloser, error)
 	// Attestation is what the session's connection verified of its Bunker
 	// as it opened; zero for a session opened without attestation.
 	Attestation() Attestation

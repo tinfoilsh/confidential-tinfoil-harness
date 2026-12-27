@@ -1765,6 +1765,7 @@ const ResearchPath = "/api/sync/deep-research"
 // not, when they may.
 type ResearchAllowance struct {
 	Available         bool   `json:"available"`
+	DurationSeconds   int    `json:"duration_seconds,omitempty"`
 	ResetsAt          string `json:"resets_at,omitempty"`
 	RetryAfterSeconds int64  `json:"retry_after_seconds,omitempty"`
 }

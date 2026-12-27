@@ -46,9 +46,25 @@ type Engine struct {
 	// DefaultBunkerRenewal.
 	RemoteBashTimeout time.Duration
 	BunkerRenewal     time.Duration
+	// Now returns the current UTC time; nil uses api.Now.
+	Now func() time.Time
+	// ResearchTime overrides the fallback exploration duration when the
+	// control plane omits duration_seconds; ResearchTurns overrides the
+	// plan-derived model turn cap when positive; ResearchMinExploration
+	// overrides the minimum exploration floor before an unreviewed idle exit.
+	ResearchTime           time.Duration
+	ResearchTurns          int
+	ResearchMinExploration time.Duration
 	// Voice is the voice harness beside this one, which carries spoken
 	// conversations; nil when the enclave has none.
 	Voice *Voice
+}
+
+func (eng *Engine) now() time.Time {
+	if eng != nil && eng.Now != nil {
+		return eng.Now().UTC()
+	}
+	return api.Now()
 }
 
 // liveRuns holds what this instance is executing: each chat's running reply

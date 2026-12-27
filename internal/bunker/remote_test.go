@@ -593,7 +593,9 @@ func TestRunCommandRunsTheScriptInTheChatsSandbox(t *testing.T) {
 		"--ro-bind-try", "/nix/var/nix/profiles", "/nix/var/nix/profiles", "--ro-bind-try", "/tinfoil/models/nix", "/tinfoil/models/nix",
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1, "--remount-ro", "/", "--chdir", "/workspace/chats/" + chat1,
+		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1,
+		"--ro-bind-try", "/workspace/research-sources/" + chat1, "/workspace/sources",
+		"--remount-ro", "/", "--chdir", "/workspace/chats/" + chat1,
 		"--", "/usr/bin/timeout", "-s", "KILL", "310", "/bin/bash", "-s",
 	}
 	if len(sandboxes) != 1 || !slices.Equal(sandboxes[0], want) {
@@ -1101,5 +1103,55 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	}
 	if listed, err := s.ProjectFiles(ctx, projKey); err != nil || len(listed) != 0 {
 		t.Fatalf("ProjectFiles after DeleteAllChats: %v, %v", listed, err)
+	}
+}
+
+func TestResearchSourceStagingAndCleanup(t *testing.T) {
+	r := newRig(t, nil)
+	ctx := context.Background()
+	s := r.connect(ctx)
+	defer s.Close()
+
+	if listed, err := s.ResearchSources(ctx, chat1); err != nil || len(listed) != 0 {
+		t.Fatalf("empty ResearchSources = %v, %v", listed, err)
+	}
+	for _, bad := range []string{"", "../index.jsonl", "sub/page.md", "/etc/passwd"} {
+		if err := s.PutResearchSource(ctx, chat1, bad, strings.NewReader("x")); err == nil {
+			t.Fatalf("PutResearchSource accepted unsafe name %q", bad)
+		}
+	}
+	if err := s.PutResearchSource(ctx, chat1, "0001-source.md", strings.NewReader("# Maine\n65 lights\n")); err != nil {
+		t.Fatalf("PutResearchSource chat1: %v", err)
+	}
+	if err := s.PutResearchSource(ctx, chat2, "0001-other.md", strings.NewReader("# Other\n")); err != nil {
+		t.Fatalf("PutResearchSource chat2: %v", err)
+	}
+	listed, err := s.ResearchSources(ctx, chat1)
+	if err != nil || len(listed) != 1 || listed["0001-source.md"] != 18 {
+		t.Fatalf("ResearchSources chat1 = %v, %v", listed, err)
+	}
+	rc, err := s.GetResearchSource(ctx, chat1, "0001-source.md")
+	if err != nil {
+		t.Fatalf("GetResearchSource: %v", err)
+	}
+	raw, readErr := io.ReadAll(rc)
+	rc.Close()
+	if readErr != nil || string(raw) != "# Maine\n65 lights\n" {
+		t.Fatalf("GetResearchSource bytes = %q, %v", string(raw), readErr)
+	}
+	if err := s.DeleteChat(ctx, chat1); err != nil {
+		t.Fatalf("DeleteChat chat1: %v", err)
+	}
+	if listed, err := s.ResearchSources(ctx, chat1); err != nil || len(listed) != 0 {
+		t.Fatalf("ResearchSources chat1 after DeleteChat = %v, %v", listed, err)
+	}
+	if listed, err := s.ResearchSources(ctx, chat2); err != nil || len(listed) != 1 {
+		t.Fatalf("DeleteChat chat1 touched chat2 sources: %v, %v", listed, err)
+	}
+	if err := s.DeleteAllChats(ctx); err != nil {
+		t.Fatalf("DeleteAllChats: %v", err)
+	}
+	if listed, err := s.ResearchSources(ctx, chat2); err != nil || len(listed) != 0 {
+		t.Fatalf("ResearchSources chat2 after DeleteAllChats = %v, %v", listed, err)
 	}
 }

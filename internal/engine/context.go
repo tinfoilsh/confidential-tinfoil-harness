@@ -54,6 +54,7 @@ type Request struct {
 	webFetchMaxChars            int
 	searchBilled                bool // the caller pays for the run's web search, as an API request's caller does
 	research                    bool // the turn researches its question on the web before it answers
+	researchDuration            time.Duration
 	// apps are the user's connectors the run offers the tools of, and
 	// appsHint what the system prompt says of those it opened.
 	apps     *runApps

@@ -68,6 +68,44 @@ func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.C
 	return client.Connect(ctx, caller, keys, bunker.SealedKeys{Sealed: kept, KeyID: keyID(key)})
 }
 
+// EnsureBunker creates or starts the account's Bunker and renews its lease
+// without waiting for SSH readiness.
+func (s *Store) EnsureBunker(ctx context.Context, p *auth.Principal, key auth.ContentKey, client bunker.Client, caller bunker.Caller) (bunker.Status, error) {
+	defer clear(key[:])
+	kept, exists, err := client.StoredKeys(ctx, caller)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		keys := new(bunker.Keys)
+		defer keys.Zero()
+		rand.Read(keys.Owner[:])
+		rand.Read(keys.Workspace[:])
+		sealed, err := sealBunkerKeys(p, key, keys)
+		if err != nil {
+			return "", err
+		}
+		status, _, err := client.Ensure(ctx, caller, keys, sealed)
+		if !errors.Is(err, bunker.ErrKeyMismatch) {
+			return status, err
+		}
+		kept, exists, err = client.StoredKeys(ctx, caller)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return "", bunker.ErrUnavailable
+		}
+	}
+	keys, err := openBunkerKeys(p, key, kept)
+	if err != nil {
+		return "", err
+	}
+	defer keys.Zero()
+	status, _, err := client.Ensure(ctx, caller, keys, bunker.SealedKeys{Sealed: kept, KeyID: keyID(key)})
+	return status, err
+}
+
 // SealBunkerKeys seals keys under the content key, for the account's
 // Bunker to keep.
 func sealBunkerKeys(p *auth.Principal, key auth.ContentKey, keys *bunker.Keys) (bunker.SealedKeys, error) {

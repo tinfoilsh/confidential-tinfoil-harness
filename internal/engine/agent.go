@@ -439,6 +439,16 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 			return answered(call.ID, string(failure))
 		}
 		if call.Name == domain.ArtifactWidget {
+			if set.verifyCitations != nil {
+				if kind, _, _, _, content, ok := extractArtifactSource(call.Args); ok {
+					if err := set.verifyCitations(kind, content); err != nil {
+						refused := artifactRefusal(err.Error())
+						set.refuse(call.ID)
+						out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: refused})
+						return answered(call.ID, string(refused))
+					}
+				}
+			}
 			shown, read, refused := drawArtifact(ctx, set.artifacts, out.replyID, call)
 			if refused != nil {
 				set.refuse(call.ID)
@@ -481,6 +491,10 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 	// The model reads search results as cited text, the caller as data.
 	read, sources := modelCopy(call.Name, content)
 	out.cite(sources)
+	var archiveNote string
+	if err == nil && set.vault != nil {
+		archiveNote = set.vault.recordToolOutput(call.Name, call.Args, content)
+	}
 	var shown any
 	if err != nil {
 		// The model reads the failure and can retry rather than the turn dying;
@@ -499,7 +513,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 	if call.Name == "web_fetch" && set.fetchReadTokens > 0 && len(read) > limit {
 		limit = max(limit, len(inference.Prefix(read, set.fetchReadTokens)))
 	}
-	return answered(call.ID, clip(read, limit))
+	clipped := clip(read, limit)
+	if archiveNote != "" {
+		clipped += "\n\n" + archiveNote
+	}
+	return answered(call.ID, clipped)
 }
 
 // shortenResults halves the longest tool result of the exchange from

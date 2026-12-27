@@ -24,7 +24,7 @@ const (
 	foundArtifacts = 20
 	// maxArtifactRead bounds the source the model reads of an artifact, so
 	// that a long document can still be revised whole.
-	maxArtifactRead = 120000
+	maxArtifactRead = 300000
 	// compactArtifactReplayThreshold keeps tiny artifacts (short diagrams or
 	// snippets) inline on Bunker turns so follow-up questions need not wake
 	// the Bunker, while compacting larger Bunker-staged artifacts on replay.

@@ -18,13 +18,18 @@ const (
 	runLogBudget = 32 << 20
 	// mergedFrameBytes bounds a frame a checkpoint merges deltas into.
 	mergedFrameBytes = 1 << 20
-	// RunTimeout bounds a reply, and researchTimeout one that researches.
+	// RunTimeout bounds a reply, and researchRunBudget one that researches.
 	// What a run holds for as long as it lasts is sized from them: its
 	// deadline and the marker that tells other clients a reply is
-	// streaming from its own, and its storage grant from the longer.
-	RunTimeout      = 30 * time.Minute
-	researchTimeout = researchTime + researchReportTime
-	longestRun      = max(RunTimeout, researchTimeout)
+	// streaming from its own, and its storage grant from the longest plan.
+	RunTimeout          = 30 * time.Minute
+	DefaultResearchTime = 15 * time.Minute
+	ProResearchTime     = 30 * time.Minute
+	MaxResearchTime     = time.Hour
+	researchReportTime  = 15 * time.Minute
+	researchTimeout     = DefaultResearchTime + researchReportTime
+	maxResearchTimeout  = MaxResearchTime + researchReportTime
+	longestRun          = max(RunTimeout, maxResearchTimeout)
 	// runNeeds is how long the grant of a turn about to start must last:
 	// through its start, the longest run, and its last writes.
 	runNeeds = CommitTimeout + longestRun + CommitTimeout
@@ -33,6 +38,18 @@ const (
 	// without asking again.
 	runGrant = 2 * runNeeds
 )
+
+// researchRunBudget is how long a research run with exploration budget d may
+// last, including its report phase.
+func researchRunBudget(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = DefaultResearchTime
+	}
+	if d > MaxResearchTime {
+		d = MaxResearchTime
+	}
+	return d + researchReportTime
+}
 
 // runBudget is how long a run may last.
 func runBudget(research bool) time.Duration {
@@ -49,7 +66,15 @@ var errRunTimeout = api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", "The reply
 // runContext is what a run carries out its turn under: done once the run is
 // stopped, or once its time runs out.
 func runContext(stopped context.Context, research bool) (context.Context, context.CancelFunc) {
-	return context.WithTimeoutCause(stopped, runBudget(research), errRunTimeout)
+	return runContextFor(stopped, research, 0)
+}
+
+func runContextFor(stopped context.Context, research bool, exploration time.Duration) (context.Context, context.CancelFunc) {
+	budget := RunTimeout
+	if research {
+		budget = researchRunBudget(exploration)
+	}
+	return context.WithTimeoutCause(stopped, budget, errRunTimeout)
 }
 
 // endedWith is what a run ends with: errRunTimeout for one its time ran out

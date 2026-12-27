@@ -591,21 +591,32 @@ func storedThreadRow(t *testing.T, rows *memoryRows, key auth.ContentKey, id str
 	return mustRead(domain.ReadThreadRow(row))
 }
 
-// Only a turn whose reply is offered the Bunker tools lists its files in
-// notes: a research, which offers none, reads a large document's text as
-// it did before Bunkers, keys or not.
-func TestAResearchWithBunkerKeysReadsLargeFilesAsBefore(t *testing.T) {
+// A research turn that opts into the Bunker lists large uploaded files in
+// the working directory so remote_bash can inspect them; one from a client
+// that does not send bunker: true still reads the full text inline.
+func TestAResearchStagesLargeFilesInBunkerWhenOptedInAndInlinesOtherwise(t *testing.T) {
 	lighthouses(t, "Maine has 65 lighthouses.")
 	h, _, key, prompts, _ := filesHarness(t)
 	useBunker(h)
-	in := bunkerTurn(key)
-	api.Obj(in["options"])["research"] = true
-	in["content"] = "first question"
-	in["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
-	finishedRun(t, h, "/v1/threads/turn", in)
-	text, _ := question(t, prompts()[0], "first question")
-	if !strings.Contains(text, largeTail) || strings.Contains(text, "In the working directory as") {
-		t.Fatalf("a research read its large file as:\n%.400s", text)
+
+	withBunker := bunkerTurn(key)
+	api.Obj(withBunker["options"])["research"] = true
+	withBunker["content"] = "first question"
+	withBunker["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
+	finishedRun(t, h, "/v1/threads/turn", withBunker)
+	bunkerPromptText, _ := question(t, prompts()[0], "first question")
+	if strings.Contains(bunkerPromptText, largeTail) || !strings.Contains(bunkerPromptText, "In the working directory as: large.txt") {
+		t.Fatalf("a Bunker research read its large file as:\n%.400s", bunkerPromptText)
+	}
+
+	before := len(prompts())
+	withoutBunker := researchInput(key)
+	withoutBunker["content"] = "second question"
+	withoutBunker["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
+	finishedRun(t, h, "/v1/threads/turn", withoutBunker)
+	inlineText, _ := question(t, prompts()[before], "second question")
+	if !strings.Contains(inlineText, largeTail) || strings.Contains(inlineText, "In the working directory as") {
+		t.Fatalf("a non-Bunker research read its large file as:\n%.400s", inlineText)
 	}
 }
 

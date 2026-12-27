@@ -116,12 +116,31 @@ func projectViewPath(requested string) (string, bool) {
 	return clean, true
 }
 
+// sourceViewPath checks whether requested names a read-only archived research
+// source file under /workspace/sources/<name>, returning its plain filename.
+func sourceViewPath(requested string) (string, bool) {
+	trimmed := strings.TrimSpace(requested)
+	rest, ok := strings.CutPrefix(trimmed, bunker.SandboxSourcesDir+"/")
+	if !ok {
+		return "", false
+	}
+	clean, err := bunker.CleanPath(rest)
+	if err != nil || strings.Contains(clean, "/") {
+		return "", false
+	}
+	return clean, true
+}
+
 func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.RawMessage) {
 	projectName, isProject := projectViewPath(requested)
+	sourceName, isSource := sourceViewPath(requested)
 	var name string
-	if isProject {
+	switch {
+	case isProject:
 		name = bunker.SandboxProjectDir + "/" + projectName
-	} else {
+	case isSource:
+		name = bunker.SandboxSourcesDir + "/" + sourceName
+	default:
 		var ok bool
 		name, ok = exportPath(b.chatID, requested)
 		if !ok {
@@ -134,7 +153,8 @@ func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.
 			file io.ReadCloser
 			err  error
 		)
-		if isProject {
+		switch {
+		case isProject:
 			var found *bunker.ReadOnlyMount
 			for i := range b.projectMounts {
 				if b.projectMounts[i].MountName == projectName {
@@ -146,7 +166,9 @@ func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.
 				return errors.Join(errKept, fs.ErrNotExist)
 			}
 			file, err = session.GetProjectFile(ctx, found.ProjectKey, found.VersionKey, found.SourceName)
-		} else {
+		case isSource:
+			file, err = session.GetResearchSource(ctx, b.chatID, sourceName)
+		default:
 			file, err = session.GetFile(ctx, b.chatID, name)
 		}
 		if err == nil {

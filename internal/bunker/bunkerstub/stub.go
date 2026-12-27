@@ -87,6 +87,7 @@ type fakeBunker struct {
 	sealed     []byte
 	chats      map[string]map[string][]byte
 	projects   map[string]map[string]map[string][]byte
+	sources    map[string]map[string][]byte
 }
 
 var _ bunker.Client = (*Stub)(nil)
@@ -204,6 +205,22 @@ func (s *Stub) Files(account, chatID string) map[string][]byte {
 	return files
 }
 
+// ResearchSources are a copy of a chat's archived research source files by
+// filename, or nil when nothing was archived.
+func (s *Stub) ResearchSources(account, chatID string) map[string][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.bunkers[account]
+	if b == nil || b.sources[chatID] == nil {
+		return nil
+	}
+	files := make(map[string][]byte, len(b.sources[chatID]))
+	for name, data := range b.sources[chatID] {
+		files[name] = slices.Clone(data)
+	}
+	return files
+}
+
 // ProjectVersions are a copy of the staged files under projectKey, by
 // versionKey and filename, or nil when nothing is staged.
 func (s *Stub) ProjectVersions(account, projectKey string) map[string]map[string][]byte {
@@ -282,7 +299,8 @@ func (s *Stub) Put(account, chatID, name string, data []byte, keys *bunker.Keys)
 func (s *Stub) create(account string, keys *bunker.Keys, sealed []byte) *fakeBunker {
 	b := &fakeBunker{owner: keys.OwnerPublicKey(), workspace: sha256.Sum256(keys.Workspace[:]), status: bunker.StatusStopped, sealed: slices.Clone(sealed),
 		chats:    map[string]map[string][]byte{},
-		projects: map[string]map[string]map[string][]byte{}}
+		projects: map[string]map[string]map[string][]byte{},
+		sources:  map[string]map[string][]byte{}}
 	s.bunkers[account] = b
 	return b
 }
@@ -484,6 +502,7 @@ func (x *session) DeleteChat(ctx context.Context, chatID string) error {
 		return err
 	}
 	delete(b.chats, chatID)
+	delete(b.sources, chatID)
 	return nil
 }
 
@@ -496,6 +515,7 @@ func (x *session) DeleteAllChats(ctx context.Context) error {
 	}
 	clear(b.chats)
 	clear(b.projects)
+	clear(b.sources)
 	return nil
 }
 
@@ -720,6 +740,66 @@ func (x *session) PruneProjectVersions(ctx context.Context, projectKey string, k
 		}
 	}
 	return nil
+}
+
+func (x *session) ResearchSources(ctx context.Context, chatID string) (map[string]int64, error) {
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "ResearchSources", ChatID: chatID})
+	if err != nil {
+		return nil, err
+	}
+	if err := bunker.CheckChatID(chatID); err != nil {
+		return nil, err
+	}
+	out := make(map[string]int64, len(b.sources[chatID]))
+	for name, data := range b.sources[chatID] {
+		out[name] = int64(len(data))
+	}
+	return out, nil
+}
+
+func (x *session) PutResearchSource(ctx context.Context, chatID, name string, r io.Reader) error {
+	if _, err := bunker.ResearchSourcePath(chatID, name); err != nil {
+		x.stub.mu.Lock()
+		x.stub.record(Call{Op: "PutResearchSource", Account: x.account, ChatID: chatID, Path: name})
+		x.stub.mu.Unlock()
+		return err
+	}
+	clean, _ := bunker.CleanPath(name)
+	data, readErr := io.ReadAll(r)
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "PutResearchSource", ChatID: chatID, Path: clean})
+	if err != nil {
+		return err
+	}
+	if readErr != nil {
+		return readErr
+	}
+	if b.sources[chatID] == nil {
+		b.sources[chatID] = map[string][]byte{}
+	}
+	b.sources[chatID][clean] = data
+	return nil
+}
+
+func (x *session) GetResearchSource(ctx context.Context, chatID, name string) (io.ReadCloser, error) {
+	if _, err := bunker.ResearchSourcePath(chatID, name); err != nil {
+		return nil, err
+	}
+	clean, _ := bunker.CleanPath(name)
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "GetResearchSource", ChatID: chatID, Path: clean})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := b.sources[chatID][clean]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(slices.Clone(data))), nil
 }
 
 // The attestation every stub session reports.

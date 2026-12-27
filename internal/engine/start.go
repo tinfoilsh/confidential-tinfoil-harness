@@ -190,11 +190,15 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.noteArtifacts(ctx, &working)
 	}
 	if reached != nil {
-		request.System += "\n\n" + bunkerInstructions
+		if request.research {
+			request.System += "\n\n" + researchBunkerInstructions
+		} else {
+			request.System += "\n\n" + bunkerInstructions
+		}
 		if request.vision {
 			request.System += " " + bunkerVisionInstructions
 		}
-		if slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
+		if !request.research && slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
 			request.System += "\n\n" + bunkerArtifactInstruction
 			if request.artifacts != nil {
 				request.System += " " + bunkerArtifactInstructions
@@ -303,6 +307,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		}()
 	}
 	var plan *turnPlan
+	var researchDuration time.Duration
 	// A chat another writer changed since it was read takes the turn again.
 	// One that writer removed was deleted, so only a first attempt creates it.
 	for attempt := 1; ; attempt++ {
@@ -314,9 +319,14 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		// before it is, so a research the caller may not start leaves their
 		// chat as it was.
 		if attempt == 1 {
-			if err := eng.allowResearch(ctx, r, p, plan.request.research); err != nil {
+			researchDuration, err = eng.allowResearch(ctx, r, p, plan.request.research)
+			if err != nil {
 				return err
 			}
+		}
+		if plan.request.research {
+			plan.request.researchDuration = researchDuration
+			plan.row.ActiveRun = activeRun(r.Log.ID, researchRunBudget(researchDuration))
 		}
 		if s.local {
 			break
@@ -381,7 +391,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	eng.Live.working.Add(1)
 	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := runContext(stopped, request.research)
+	runCtx, cancel := runContextFor(stopped, request.research, request.researchDuration)
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)

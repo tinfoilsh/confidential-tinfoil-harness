@@ -65,6 +65,10 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...
 	if err != nil {
 		return nil, err
 	}
+	sourceDir, err := ResearchSourceDir(chatID)
+	if err != nil {
+		return nil, err
+	}
 	seconds := int((timeout + time.Second - 1) / time.Second)
 	if seconds < 1 {
 		seconds = 1
@@ -84,6 +88,7 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
 		bind, dir, dir,
+		"--ro-bind-try", sourceDir, SandboxSourcesDir,
 	)
 	if len(mounts) > 0 {
 		args = append(args, "--dir", SandboxProjectDir)

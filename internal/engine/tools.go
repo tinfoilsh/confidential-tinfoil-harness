@@ -103,10 +103,13 @@ type Toolset struct {
 	artifacts     *store.RunArtifacts
 	artifactTools bool
 	refused       map[string]bool // artifact drawings refused, by call id
+	published     map[string]bool // bunker_publish_artifact calls that published an artifact, by call id
 
 	// bunker is the caller's Bunker, which remote_bash runs commands in;
 	// nil unless the run's request reaches one.
-	bunker *runBunker
+	bunker          *runBunker
+	vault           *researchVault
+	verifyCitations func(kind, content string) error
 
 	// loc is the turn's timezone for resolving wall-clock timer schedules.
 	loc *time.Location
@@ -168,6 +171,21 @@ func (t *Toolset) wasRefused(id string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.refused[id]
+}
+
+func (t *Toolset) markPublished(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.published == nil {
+		t.published = map[string]bool{}
+	}
+	t.published[id] = true
+}
+
+func (t *Toolset) wasPublished(id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.published[id]
 }
 
 type session struct {
@@ -328,9 +346,12 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 	domain.SanitizeToolCallArguments(arguments)
 	domain.CoerceArgumentsToSchema(name, arguments, s.schemas)
 	if s.remote[name] == "fetch" {
-		if t.webFetchMaxChars != 0 && t.webFetchMaxChars != domain.DefaultWebFetchMaxChars {
+		switch {
+		case t.webFetchMaxChars != 0 && t.webFetchMaxChars != domain.DefaultWebFetchMaxChars:
 			arguments["max_content_chars"] = t.webFetchMaxChars
-		} else {
+		case t.vault != nil:
+			arguments["max_content_chars"] = researchVaultFetchMaxChars
+		default:
 			delete(arguments, "max_content_chars")
 		}
 	}

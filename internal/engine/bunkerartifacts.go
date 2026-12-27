@@ -26,7 +26,7 @@ const (
 	// MaxBunkerArtifact bounds a UTF-8 text file published via
 	// bunker_publish_artifact so the resulting artifact fits inside
 	// maxArtifactRead and keeps follow-up turns within the context window.
-	MaxBunkerArtifact = 100 << 10
+	MaxBunkerArtifact = 256 << 10
 )
 
 const bunkerArtifactInstructions = "For substantial HTML pages, SVG illustrations, Mermaid diagrams, Markdown documents, or complete code files you build or edit in the Bunker, publish them to the user's inline artifact preview with bunker_publish_artifact (passing artifactId to revise an existing artifact) instead of printing the full source into render_artifact_preview."
@@ -521,6 +521,11 @@ func callBunkerPublishArtifact(ctx context.Context, out *Stream, set *Toolset, c
 	}
 
 	content := string(data)
+	if set.verifyCitations != nil {
+		if err := set.verifyCitations(kind, content); err != nil {
+			return fail(err.Error())
+		}
+	}
 	var source api.Object
 	switch kind {
 	case "html":
@@ -578,6 +583,7 @@ func callBunkerPublishArtifact(ctx context.Context, out *Stream, set *Toolset, c
 	// Finish the bunker_publish_artifact step first, then emit the standard
 	// render_artifact_preview block so all clients render the inline preview
 	// card and store.SaveThread persists and indexes the artifact version.
+	set.markPublished(call.ID)
 	reply := answerBunkerCall(out, call, result, set.bunker.metadata(nil))
 	out.emit(domain.ToolCallStart{ToolCallID: previewCallID, ToolCallName: domain.ArtifactWidget, ParentMessageID: out.replyID})
 	out.emit(domain.ToolCallArgs{ToolCallID: previewCallID, Delta: widgetArgs})
