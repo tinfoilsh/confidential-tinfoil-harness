@@ -18,6 +18,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
 )
@@ -119,7 +120,7 @@ func (v *researchVault) recordToolOutput(toolName, rawArgs, rawContent string) s
 		return ""
 	}
 	var args api.Object
-	_ = json.Unmarshal([]byte(rawArgs), &args)
+	_ = json.Unmarshal([]byte(domain.HistoryArgs(rawArgs)), &args)
 
 	nowStr := v.now().UTC().Format(time.RFC3339)
 
@@ -186,7 +187,7 @@ func (v *researchVault) recordToolOutput(toolName, rawArgs, rawContent string) s
 			fmt.Fprintf(&doc, "URL: %s\nFetched: %s\n\n%s\n", u, nowStr, text)
 			body := []byte(doc.String())
 			digest := sha256Hex(body)
-			dedupKey := norm + "\x00" + digest
+			dedupKey := norm + "\x00" + sha256Hex([]byte(text))
 			if existing, seen := v.byPageHash[dedupKey]; seen {
 				notes = append(notes, fmt.Sprintf("[Archived in Tinfoil Bunker at %s/%s (%d bytes)]", bunker.SandboxSourcesDir, existing, len(body)))
 				continue
@@ -260,6 +261,7 @@ func (v *researchVault) flush(ctx context.Context, session bunker.Session, chatI
 					return cmp.Or(ctx.Err(), err)
 				}
 				slog.Warn("a research source could not be archived in the Bunker", "file", next.name, "error", err)
+				return nil
 			}
 			v.mu.Lock()
 			if len(v.pending) > 0 && v.pending[0].name == next.name {

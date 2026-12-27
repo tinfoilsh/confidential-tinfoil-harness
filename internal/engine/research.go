@@ -246,7 +246,7 @@ func explorationToolDefs(set *Toolset, extra []json.RawMessage) (json.RawMessage
 	}
 	defs = append(defs, extra...)
 	if set.bunker != nil {
-		defs = append(defs, remoteBashDeclaration)
+		defs = append(defs, remoteBashDeclaration, bunkerExportDeclaration)
 		if set.vision {
 			defs = append(defs, bunkerViewImageDeclaration)
 		}
@@ -313,7 +313,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			return nil
 		}
 		bad := unverifiedMarkdownURLs(content, eng.verifiedResearchURLs(out, req))
-		if len(bad) == 0 || !set.retry("research_citations") {
+		if len(bad) == 0 {
 			return nil
 		}
 		shown := bad[:min(len(bad), maxUnverifiedURLsShown)]
@@ -701,11 +701,12 @@ func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal,
 	if !allowance.Available {
 		return 0, store.ResearchLimit(allowance.ResetsAt, allowance.RetryAfterSeconds)
 	}
+	if allowance.DurationSeconds > 0 {
+		maxSeconds := int(MaxResearchTime / time.Second)
+		return time.Duration(min(allowance.DurationSeconds, maxSeconds)) * time.Second, nil
+	}
 	if eng.ResearchTime > 0 {
 		return min(eng.ResearchTime, MaxResearchTime), nil
-	}
-	if allowance.DurationSeconds > 0 {
-		return min(time.Duration(allowance.DurationSeconds)*time.Second, MaxResearchTime), nil
 	}
 	return DefaultResearchTime, nil
 }
