@@ -315,11 +315,23 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		display, window = cmp.Or(c.DisplayName(name), name), api.Int(def["budgetWindow"])
 		reason := api.Obj(api.Obj(def["chatConfig"])["reasoningConfig"])
 		policy = api.FirstString(reason["reasoningHistoryPolicy"], "none")
-		effort := cmp.Or(options.ReasoningEffort, domain.ValueOr(profile.ReasoningEffort, ""), "medium")
+		effort := cmp.Or(options.ReasoningEffort, domain.ValueOr(thread.ReasoningEffort, ""), domain.ValueOr(profile.ReasoningEffort, ""), "medium")
 		if !slices.Contains(domain.ReasoningEfforts, effort) {
 			return nil, nil, api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
 		}
-		req.params = domain.ModelParams(def, domain.ValueOr(options.Thinking, domain.ValueOr(profile.ThinkingEnabled, api.Bool(reason["defaultEnabled"], true))), effort)
+		thinking := api.Bool(reason["defaultEnabled"], true)
+		if profile.ThinkingEnabled != nil {
+			thinking = *profile.ThinkingEnabled
+		}
+		if thread.ThinkingEnabled != nil {
+			thinking = *thread.ThinkingEnabled
+		} else if thread.ReasoningEffort != nil && api.Bool(reason["supportsEffort"], false) {
+			thinking = true
+		}
+		if options.Thinking != nil {
+			thinking = *options.Thinking
+		}
+		req.params = domain.ModelParams(def, thinking, effort)
 	}
 	if freeChat {
 		req.params["max_completion_tokens"] = freeCompletionTokens

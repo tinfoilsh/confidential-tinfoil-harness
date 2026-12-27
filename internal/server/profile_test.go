@@ -216,11 +216,11 @@ func TestAPromptUpdateChangesOnlyWhatItNames(t *testing.T) {
 	var session struct {
 		Features map[string]bool `json:"features"`
 	}
-	if json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); !session.Features["promptPresetUpdates"] {
-		t.Fatalf("the session does not offer prompt updates: %v", session.Features)
+	if json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); !session.Features["promptPresetUpdates"] || !session.Features["promptPresetReasoning"] {
+		t.Fatalf("the session does not offer prompt updates or reasoning overrides: %v", session.Features)
 	}
 	p := &auth.Principal{ID: "alice"}
-	stored := api.Object{"customPromptPresets": []any{api.Object{"id": "user:a", "name": "A", "systemPrompt": "first", "model": "glm-5-3", "webSearchEnabled": false, "createdAt": 1, "updatedAt": 1}}}
+	stored := api.Object{"customPromptPresets": []any{api.Object{"id": "user:a", "name": "A", "systemPrompt": "first", "model": "glm-5-3", "webSearchEnabled": false, "thinkingEnabled": true, "reasoningEffort": "high", "createdAt": 1, "updatedAt": 1}}}
 	rows.rows[rowMapKey(p, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(stored)}
 	update := func(fields api.Object) api.Object {
 		profileOf(t, postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "updatePromptPresets": []any{fields}}, "alice"))
@@ -228,24 +228,30 @@ func TestAPromptUpdateChangesOnlyWhatItNames(t *testing.T) {
 		return presetsByID(rowJSON(row))["user:a"]
 	}
 	if renamed := update(api.Object{"id": "user:a", "name": "A2", "updatedAt": 5}); renamed["name"] != "A2" || renamed["systemPrompt"] != "first" ||
-		renamed["model"] != "glm-5-3" || renamed["webSearchEnabled"] != false || renamed["updatedAt"] != float64(5) {
+		renamed["model"] != "glm-5-3" || renamed["webSearchEnabled"] != false || renamed["thinkingEnabled"] != true || renamed["reasoningEffort"] != "high" || renamed["updatedAt"] != float64(5) {
 		t.Fatalf("renaming the prompt stored %v", renamed)
 	}
-	if cleared := update(api.Object{"id": "user:a", "model": nil, "webSearchEnabled": true}); cleared["model"] != nil || cleared["webSearchEnabled"] != true || cleared["name"] != "A2" {
-		t.Fatalf("clearing the model and turning web search on stored %v", cleared)
+	if cleared := update(api.Object{"id": "user:a", "model": nil, "webSearchEnabled": true, "thinkingEnabled": false, "reasoningEffort": nil}); cleared["model"] != nil || cleared["webSearchEnabled"] != true || cleared["thinkingEnabled"] != false || cleared["reasoningEffort"] != nil || cleared["name"] != "A2" {
+		t.Fatalf("clearing the model/effort and updating web search/thinking stored %v", cleared)
+	}
+	if restored := update(api.Object{"id": "user:a", "thinkingEnabled": nil, "reasoningEffort": "low"}); restored["thinkingEnabled"] != nil || restored["reasoningEffort"] != "low" {
+		t.Fatalf("clearing thinking and setting effort stored %v", restored)
 	}
 	// A prompt another device deleted stays deleted.
 	if profile := profileOf(t, postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "updatePromptPresets": []any{api.Object{"id": "user:gone", "name": "Back"}}}, "alice")); presetsByID(profile)["user:gone"] != nil {
 		t.Fatalf("an update brought back a deleted prompt: %v", profile["customPromptPresets"])
 	}
-	for _, refused := range []api.Object{{"id": "user:a", "name": ""}, {"id": "user:a", "model": 3}} {
+	for _, refused := range []api.Object{{"id": "user:a", "name": ""}, {"id": "user:a", "model": 3}, {"id": "user:a", "reasoningEffort": "extreme"}, {"id": "user:a", "thinkingEnabled": "yes"}} {
 		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "updatePromptPresets": []any{refused}}, "alice"); w.Code != 400 {
 			t.Fatalf("the update %v: HTTP %d", refused, w.Code)
 		}
 		row, _ := rows.Load(context.Background(), p, key, "profile", "profile")
-		if kept := presetsByID(rowJSON(row))["user:a"]; kept["name"] != "A2" || kept["webSearchEnabled"] != true {
+		if kept := presetsByID(rowJSON(row))["user:a"]; kept["name"] != "A2" || kept["webSearchEnabled"] != true || kept["reasoningEffort"] != "low" {
 			t.Fatalf("the refused update %v stored %v", refused, kept)
 		}
+	}
+	if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "savePromptPresets": []any{api.Object{"id": "user:bad", "name": "Bad", "reasoningEffort": "max"}}}, "alice"); w.Code != 400 {
+		t.Fatalf("saving a prompt with an unknown effort: HTTP %d", w.Code)
 	}
 }
 

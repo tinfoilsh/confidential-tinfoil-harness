@@ -258,6 +258,12 @@ func (c *Catalog) ApplyPreset(t *Thread, profile *Profile, id *string) {
 		t.Model = model
 	}
 	t.WebSearchEnabled = ValueOr(saved.WebSearchEnabled, t.WebSearchEnabled)
+	if saved.ThinkingEnabled != nil {
+		t.ThinkingEnabled = new(*saved.ThinkingEnabled)
+	}
+	if saved.ReasoningEffort != nil && slices.Contains(ReasoningEfforts, *saved.ReasoningEffort) {
+		t.ReasoningEffort = new(*saved.ReasoningEffort)
+	}
 }
 
 // retired reports whether the control plane no longer lists a chat model.

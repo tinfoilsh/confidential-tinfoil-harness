@@ -60,6 +60,8 @@ type CustomPreset struct {
 	SystemPrompt     *string         `json:"systemPrompt,omitempty"`
 	Model            *string         `json:"model,omitempty"`
 	WebSearchEnabled *bool           `json:"webSearchEnabled,omitempty"`
+	ThinkingEnabled  *bool           `json:"thinkingEnabled,omitempty"`
+	ReasoningEffort  *string         `json:"reasoningEffort,omitempty"`
 	CreatedAt        json.RawMessage `json:"createdAt,omitempty"`
 	UpdatedAt        json.RawMessage `json:"updatedAt,omitempty"`
 }
@@ -339,10 +341,23 @@ func (p *Profile) dropInvalid() *api.Error {
 		refuse("A custom preset requires an id and name")
 		p.CustomPromptPresets = slices.DeleteFunc(slices.Clone(p.CustomPromptPresets), unnamedPreset)
 	}
+	if slices.ContainsFunc(p.CustomPromptPresets, invalidPresetEffort) {
+		refuse("Invalid reasoningEffort")
+		p.CustomPromptPresets = slices.Clone(p.CustomPromptPresets)
+		for i := range p.CustomPromptPresets {
+			if invalidPresetEffort(p.CustomPromptPresets[i]) {
+				p.CustomPromptPresets[i].ReasoningEffort = nil
+			}
+		}
+	}
 	return first
 }
 
 func unnamedPreset(preset CustomPreset) bool { return preset.ID == "" || preset.Name == "" }
+
+func invalidPresetEffort(preset CustomPreset) bool {
+	return preset.ReasoningEffort != nil && !slices.Contains(ReasoningEfforts, *preset.ReasoningEffort)
+}
 
 // Apply sets every field the patch sets.
 func (p *Profile) Apply(patch Profile) {
@@ -441,6 +456,8 @@ type PresetUpdate struct {
 	SystemPrompt     *string              `json:"systemPrompt,omitempty"`
 	Model            api.Nullable[string] `json:"model,omitzero"`
 	WebSearchEnabled api.Nullable[bool]   `json:"webSearchEnabled,omitzero"`
+	ThinkingEnabled  api.Nullable[bool]   `json:"thinkingEnabled,omitzero"`
+	ReasoningEffort  api.Nullable[string] `json:"reasoningEffort,omitzero"`
 	UpdatedAt        json.RawMessage      `json:"updatedAt,omitempty"`
 }
 
@@ -460,6 +477,12 @@ func (u PresetUpdate) applied(preset CustomPreset) CustomPreset {
 	if u.WebSearchEnabled.Set {
 		preset.WebSearchEnabled = u.WebSearchEnabled.Value
 	}
+	if u.ThinkingEnabled.Set {
+		preset.ThinkingEnabled = u.ThinkingEnabled.Value
+	}
+	if u.ReasoningEffort.Set {
+		preset.ReasoningEffort = u.ReasoningEffort.Value
+	}
 	if len(u.UpdatedAt) > 0 {
 		preset.UpdatedAt = u.UpdatedAt
 	}
@@ -475,6 +498,9 @@ func (e *PromptEdits) Validate() error {
 	if slices.ContainsFunc(e.SavePromptPresets, unnamedPreset) {
 		return api.Err(400, "BAD_REQUEST", "A custom preset requires an id and name")
 	}
+	if slices.ContainsFunc(e.SavePromptPresets, invalidPresetEffort) {
+		return api.Err(400, "BAD_REQUEST", "Invalid reasoningEffort")
+	}
 	for _, update := range e.UpdatePromptPresets {
 		if update.ID == "" || update.Name != nil && *update.Name == "" {
 			return api.Err(400, "BAD_REQUEST", "A custom preset requires an id and name")
@@ -484,6 +510,15 @@ func (e *PromptEdits) Validate() error {
 		}
 		if err := update.WebSearchEnabled.Check("webSearchEnabled"); err != nil {
 			return err
+		}
+		if err := update.ThinkingEnabled.Check("thinkingEnabled"); err != nil {
+			return err
+		}
+		if err := update.ReasoningEffort.Check("reasoningEffort"); err != nil {
+			return err
+		}
+		if update.ReasoningEffort.Value != nil && !slices.Contains(ReasoningEfforts, *update.ReasoningEffort.Value) {
+			return api.Err(400, "BAD_REQUEST", "Invalid reasoningEffort")
 		}
 	}
 	for _, ids := range [][]string{e.DeletePromptPresetIDs, e.AddFavoritePromptPresetIDs, e.RemoveFavoritePromptPresetIDs} {
