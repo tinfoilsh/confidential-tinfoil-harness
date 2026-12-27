@@ -22,10 +22,9 @@ import (
 const (
 	ProjectExportFormat    = "tinfoil-project-export"
 	projectExportVersion   = 1
-	maxProjectArchiveSlug  = 64
+	projectExportFilename  = "tinfoil-project-export.zip"
 	maxChatSlug            = 60
 	maxArtifactSlug        = 60
-	defaultProjectSlug     = "tinfoil-project"
 	projectReadmePath      = "README.md"
 	projectMetadataPath    = "project.json"
 	projectArtifactsIndex  = "artifacts/artifacts.json"
@@ -851,10 +850,6 @@ func renderChatMarkdown(chat projectExportChat) string {
 		}
 	}
 	return b.String()
-}
-
-func projectArchiveFilename(name string) string {
-	return slugify(name, defaultProjectSlug, maxProjectArchiveSlug) + "-export.zip"
 }
 
 func fallbackTextFilename(filename string) string {

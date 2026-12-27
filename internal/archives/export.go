@@ -370,7 +370,7 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 			api.Respond(w, nil, err)
 			return
 		}
-		streamArchive(w, projectArchiveFilename(project.Name), func(out *archiveResponse) error {
+		streamArchive(w, projectExportFilename, func(out *archiveResponse) error {
 			return ar.writeProjectExport(ctx, p, *key, project, out, started)
 		})
 	default:
