@@ -1338,6 +1338,236 @@ func decodedOr(encoded string, fallback []byte) []byte {
 	return b
 }
 
+func TestProjectExportProducesOpenArchive(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	alice := &auth.Principal{ID: "alice"}
+
+	var signedIn, anon struct {
+		Features map[string]bool `json:"features"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &signedIn)
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &anon)
+	if !signedIn.Features["projectExport"] || anon.Features["projectExport"] {
+		t.Fatalf("projectExport feature flags: signedIn=%v anon=%v", signedIn.Features["projectExport"], anon.Features["projectExport"])
+	}
+
+	// Missing key, missing projectId, and unknown projectId fail before streaming.
+	if w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "projectId": "proj-1"})); w.Code != 401 {
+		t.Fatalf("missing key: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "key": keyBase64(key)})); w.Code != 400 {
+		t.Fatalf("missing projectId: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "projectId": "missing", "key": keyBase64(key)})); w.Code != 404 {
+		t.Fatalf("missing project: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	projectID := "proj-1"
+	rows.rows[rowMapKey(alice, "project", projectID)] = domain.StoredRow{
+		ID:   projectID,
+		ETag: "1",
+		Data: api.Raw(api.Object{
+			"id":                 projectID,
+			"name":               "Atmos Research",
+			"description":        "Notes on TrueHD decoders.",
+			"systemInstructions": "Cite sources clearly.",
+			"color":              "teal",
+			"createdAt":          "2026-10-01T10:00:00Z",
+			"updatedAt":          "2026-10-05T12:00:00Z",
+		}),
+	}
+
+	// One document with original bytes in buckets and one legacy document with extracted text only.
+	docBytes := []byte("%PDF-1.4 sample spec bytes")
+	docFile, err := h.store.PutDocumentFile(context.Background(), alice, projectID, "doc-pdf", docBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows.rows[rowMapKey(alice, "project_document", projectID+"/doc-pdf")] = domain.StoredRow{
+		ID:         projectID + "/doc-pdf",
+		ETag:       "1",
+		Project:    &projectID,
+		ProjectSet: true,
+		Data: api.Raw(domain.StoredDocument{
+			ProjectDocument: domain.ProjectDocument{
+				ID:          "doc-pdf",
+				ProjectID:   projectID,
+				Filename:    "spec.pdf",
+				ContentType: "application/pdf",
+				SizeBytes:   len(docBytes),
+				Content:     "Extracted PDF text",
+				CreatedAt:   "2026-10-01T10:05:00Z",
+				UpdatedAt:   "2026-10-01T10:05:00Z",
+			},
+			File:          docFile,
+			RecordVersion: domain.RecordVersion,
+		}),
+	}
+	rows.rows[rowMapKey(alice, "project_document", projectID+"/doc-legacy")] = domain.StoredRow{
+		ID:         projectID + "/doc-legacy",
+		ETag:       "1",
+		Project:    &projectID,
+		ProjectSet: true,
+		Data: api.Raw(api.Object{
+			"id":          "doc-legacy",
+			"projectId":   projectID,
+			"filename":    "notes.docx",
+			"contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			"sizeBytes":   18,
+			"content":     "# Legacy notes\n",
+			"createdAt":   "2026-10-02T10:00:00Z",
+			"updatedAt":   "2026-10-02T10:00:00Z",
+		}),
+	}
+
+	// Project chat with an image attachment, thinking, two versions of an HTML artifact, and a Python artifact.
+	photoBytes := pngFixture(t, 2, 2, 1)
+	imgKey := randomKey()
+	rows.storeAttachment("alice", "chat-proj", "img-1", imgKey[:], photoBytes)
+
+	v1Args := string(api.Raw(api.Object{
+		"title":       "Decoder Dashboard",
+		"description": "First draft",
+		"source":      api.Object{"type": "html", "html": "<h1>v1</h1>"},
+	}))
+	artID, err := store.DrawnArtifactID(key, "chat-proj", "m-2", "tc-v1", v1Args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Args := string(api.Raw(api.Object{
+		"artifactId":  artID,
+		"title":       "Decoder Dashboard",
+		"description": "Final draft",
+		"source":      api.Object{"type": "html", "html": "<h1>v2</h1>"},
+	}))
+	pyArgs := string(api.Raw(api.Object{
+		"title":  "Parser Script",
+		"source": api.Object{"type": "code", "language": "python", "code": "print('ok')\n"},
+	}))
+
+	projChat := domain.Thread{
+		ID:               "chat-proj",
+		Title:            "Decoder Findings",
+		TitleState:       "manual",
+		CreatedAt:        "2026-10-03T09:00:00Z",
+		UpdatedAt:        "2026-10-03T09:10:00Z",
+		Model:            "kimi-k3",
+		ProjectID:        &projectID,
+		WebSearchEnabled: true,
+		RecordVersion:    domain.RecordVersion,
+		Messages: []domain.Message{
+			{
+				ID:        "m-1",
+				Role:      "user",
+				CreatedAt: "2026-10-03T09:00:00Z",
+				Content:   "Summarize this diagram.",
+				Attachments: []domain.Attachment{
+					{ID: "img-1", Kind: "image", FileName: "diagram.png", MimeType: "image/png", Size: new(int64(len(photoBytes))), EncryptionKey: keyBase64(imgKey)},
+				},
+			},
+			{
+				ID:               "m-2",
+				Role:             "assistant",
+				CreatedAt:        "2026-10-03T09:01:00Z",
+				Model:            "kimi-k3",
+				ModelDisplayName: "Kimi K3",
+				Content:          "Here is the first draft.",
+				Timeline: []domain.Block{
+					{ID: "b-think", Type: "thinking", Content: "Checking layout details."},
+					{ID: "b-text", Type: "content", Content: "Here is the first draft."},
+					{ID: "b-art1", Type: "tool_call", ToolCallID: "tc-v1", Name: domain.ArtifactWidget, Arguments: v1Args, Complete: true},
+				},
+			},
+			{
+				ID:               "m-3",
+				Role:             "assistant",
+				CreatedAt:        "2026-10-03T09:05:00Z",
+				Model:            "kimi-k3",
+				ModelDisplayName: "Kimi K3",
+				Content:          "Updated the dashboard and added a parser.",
+				Timeline: []domain.Block{
+					{ID: "b-text2", Type: "content", Content: "Updated the dashboard and added a parser."},
+					{ID: "b-art2", Type: "tool_call", ToolCallID: "tc-v2", Name: domain.ArtifactWidget, Arguments: v2Args, Complete: true},
+					{ID: "b-art3", Type: "tool_call", ToolCallID: "tc-py", Name: domain.ArtifactWidget, Arguments: pyArgs, Complete: true},
+				},
+			},
+		},
+	}
+	rows.rows[rowMapKey(alice, "chat", projChat.ID)] = domain.StoredRow{ID: projChat.ID, ETag: "1", Data: api.Raw(projChat), Project: &projectID, ProjectSet: true}
+
+	// An unrelated chat outside the project must not be included.
+	otherProject := "proj-other"
+	otherChat := domain.Thread{
+		ID:            "chat-other",
+		Title:         "Private Other Chat",
+		TitleState:    "manual",
+		CreatedAt:     "2026-10-04T09:00:00Z",
+		UpdatedAt:     "2026-10-04T09:00:00Z",
+		Model:         "kimi-k3",
+		ProjectID:     &otherProject,
+		RecordVersion: domain.RecordVersion,
+		Messages:      []domain.Message{{ID: "om-1", Role: "user", CreatedAt: "2026-10-04T09:00:00Z", Content: "Secret"}},
+	}
+	rows.rows[rowMapKey(alice, "chat", otherChat.ID)] = domain.StoredRow{ID: otherChat.ID, ETag: "1", Data: api.Raw(otherChat), Project: &otherProject, ProjectSet: true}
+
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "projectId": projectID, "key": keyBase64(key)}))
+	if w.Code != 200 {
+		t.Fatalf("project export: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if cd := w.Header().Get("Content-Disposition"); !strings.Contains(cd, "atmos-research-export.zip") {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+
+	entries, _ := unzipped(t, w.Body.Bytes())
+	var manifest archives.ProjectExportManifest
+	if err := json.Unmarshal(entries[archives.ManifestPath], &manifest); err != nil {
+		t.Fatalf("manifest json: %v", err)
+	}
+	if manifest.Format != archives.ProjectExportFormat || !manifest.Complete || manifest.ProjectID != projectID ||
+		manifest.Counts.Documents != 2 || manifest.Counts.Chats != 1 || manifest.Counts.Attachments != 1 ||
+		manifest.Counts.Artifacts != 2 || manifest.Counts.ArtifactVersions != 3 {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	for _, f := range manifest.Files {
+		data, ok := entries[f.Path]
+		if !ok {
+			t.Fatalf("manifest names missing entry %s", f.Path)
+		}
+		if api.HashHex(data) != f.SHA256 {
+			t.Fatalf("checksum mismatch for %s", f.Path)
+		}
+	}
+	if !bytes.Equal(entries["documents/spec.pdf"], docBytes) {
+		t.Fatalf("original PDF bytes mismatch: %q", entries["documents/spec.pdf"])
+	}
+	if string(entries["documents/notes.docx.md"]) != "# Legacy notes\n" {
+		t.Fatalf("legacy doc fallback mismatch: %q", entries["documents/notes.docx.md"])
+	}
+	if !bytes.Equal(entries["chats/attachments/2026-10-03-decoder-findings/diagram.png"], photoBytes) {
+		t.Fatalf("chat attachment bytes mismatch")
+	}
+	if string(entries["artifacts/decoder-dashboard.html"]) != "<h1>v2</h1>" {
+		t.Fatalf("latest html artifact mismatch: %q", entries["artifacts/decoder-dashboard.html"])
+	}
+	if string(entries["artifacts/history/decoder-dashboard-v1.html"]) != "<h1>v1</h1>" {
+		t.Fatalf("historical html artifact mismatch: %q", entries["artifacts/history/decoder-dashboard-v1.html"])
+	}
+	if string(entries["artifacts/parser-script.py"]) != "print('ok')\n" {
+		t.Fatalf("python artifact mismatch: %q", entries["artifacts/parser-script.py"])
+	}
+	readme := string(entries["README.md"])
+	if !strings.Contains(readme, "# Atmos Research") || !strings.Contains(readme, "Cite sources clearly.") || strings.Contains(readme, "Private Other Chat") {
+		t.Fatalf("unexpected README.md:\n%s", readme)
+	}
+	chatMD := string(entries["chats/2026-10-03-decoder-findings.md"])
+	if !strings.Contains(chatMD, "Checking layout details.") || !strings.Contains(chatMD, "diagram.png") || !strings.Contains(chatMD, "Decoder Dashboard") {
+		t.Fatalf("unexpected chat markdown:\n%s", chatMD)
+	}
+	if strings.Contains(string(entries["project.json"]), "chat-other") {
+		t.Fatalf("other project's chat leaked into project.json")
+	}
+}
+
 // An export without the content key holds the chats its client sends, and
 // nothing is read from the cloud for it.
 func TestAnExportWithoutTheKeyHoldsOnlyItsDeviceChats(t *testing.T) {

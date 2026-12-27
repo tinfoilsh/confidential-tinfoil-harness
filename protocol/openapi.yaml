@@ -2072,7 +2072,8 @@ paths:
                     type: object
                     properties:
                       key: {type: string, description: "The account's content key, base64. Absent for device chats and signed-out callers."}
-                      format: {type: string, enum: [native, conversations]}
+                      format: {type: string, enum: [native, conversations, claude-projects, project]}
+                      projectId: {type: string, description: "The project to export when format is project."}
                 thread: {type: array, items: {type: string, contentMediaType: application/json}, description: "Device chats, one per part."}
                 file: {type: array, items: {type: string, contentMediaType: application/octet-stream}, description: "Original files of device attachments, named by attachment id."}
       responses:
@@ -2523,6 +2524,7 @@ components:
             connectorCatalog is true while /v1/connectors/catalog lists the directory of connectors clients offer for discovery.
             githubConnector is true when the caller may connect GitHub at https://api.githubcopilot.com/mcp/ using the registered GitHub App.
             promptPresetReasoning is true while saved prompts keep thinkingEnabled and reasoningEffort overrides, which apply to a chat when selected.
+            projectExport is true while /v1/export accepts format project with a projectId for a signed-in caller.
           type: object
           additionalProperties: {type: boolean}
 
