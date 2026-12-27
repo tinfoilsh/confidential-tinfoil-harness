@@ -4,7 +4,7 @@ Package `main` starts `internal/server`, which holds the routes, wiring, and int
 
 # Harness-Owned Configuration
 
-Anything shared across chat clients that can be configured or served by the harness — such as the system prompt, models, voices, presets, the connector catalog, limits, defaults, and feature flags — belongs in the harness and is served over its API rather than hardcoded in web, iOS, or Android clients. Keep a single source of truth here so all clients stay in sync without client releases.
+Anything shared across chat clients that can be configured by the harness belongs in the harness rather than hardcoded in web, iOS, or Android clients: internal behavior such as the system prompt stays embedded in the measured image, while client-facing configuration — models, voices, presets, the connector catalog, limits, defaults, and feature flags — is served over the harness API. Keep a single source of truth here so all clients stay in sync without client releases.
 
 # Protocol
 

@@ -136,6 +136,10 @@ var BuiltInConnectorCatalog = sync.OnceValue(func() []ConnectorCatalogEntry {
 	return entries
 })
 
+func init() {
+	_ = BuiltInConnectorCatalog()
+}
+
 type Widget struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
