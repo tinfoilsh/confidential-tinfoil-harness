@@ -32,11 +32,13 @@ const SandboxSourcesDir = "/workspace/sources"
 const maxPath = 1024
 
 var (
-	cacheKeyPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	cacheKeyPattern  = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	subtaskIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
-	errChatID   = api.Err(400, "BAD_REQUEST", "The chat id is malformed")
-	errPath     = api.Err(400, "BAD_REQUEST", "A Bunker file's path must stay within its chat's directory")
-	errCacheKey = api.Err(400, "BAD_REQUEST", "The Bunker project cache key is malformed")
+	errChatID    = api.Err(400, "BAD_REQUEST", "The chat id is malformed")
+	errPath      = api.Err(400, "BAD_REQUEST", "A Bunker file's path must stay within its chat's directory")
+	errCacheKey  = api.Err(400, "BAD_REQUEST", "The Bunker project cache key is malformed")
+	errSubtaskID = api.Err(400, "BAD_REQUEST", "The Bunker subtask id is malformed")
 )
 
 // CheckChatID refuses an id that is not one a client gives a chat it
@@ -174,4 +176,40 @@ func SandboxSourcePath(name string) (string, error) {
 		return "", err
 	}
 	return SandboxSourcesDir + "/" + clean, nil
+}
+
+// CheckSubtaskID refuses a subtask identifier that is not a bounded lowercase
+// slug before it names a directory or command argument.
+func CheckSubtaskID(subtaskID string) error {
+	if !subtaskIDPattern.MatchString(subtaskID) {
+		return errSubtaskID
+	}
+	return nil
+}
+
+// SubtaskDir is the isolated writable working directory of one parallel
+// research subtask inside chatID's directory.
+func SubtaskDir(chatID, subtaskID string) (string, error) {
+	dir, err := ChatDir(chatID)
+	if err != nil {
+		return "", err
+	}
+	if err := CheckSubtaskID(subtaskID); err != nil {
+		return "", err
+	}
+	return dir + "/subtasks/" + subtaskID, nil
+}
+
+// SubtaskFilePath is the absolute path of one plain file inside subtaskID's
+// directory.
+func SubtaskFilePath(chatID, subtaskID, name string) (string, error) {
+	dir, err := SubtaskDir(chatID, subtaskID)
+	if err != nil {
+		return "", err
+	}
+	clean, err := cleanPlainName(name)
+	if err != nil {
+		return "", err
+	}
+	return dir + "/" + clean, nil
 }

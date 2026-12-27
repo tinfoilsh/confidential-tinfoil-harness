@@ -110,9 +110,10 @@ type Toolset struct {
 
 	// bunker is the caller's Bunker, which remote_bash runs commands in;
 	// nil unless the run's request reaches one.
-	bunker          *runBunker
-	vault           *researchVault
-	verifyCitations func(kind, content string) error
+	bunker            *runBunker
+	vault             *researchVault
+	verifyCitations   func(kind, content string) error
+	researchSubtopics func(context.Context, *Stream, ToolCall) json.RawMessage
 
 	// loc is the turn's timezone for resolving wall-clock timer schedules.
 	loc *time.Location

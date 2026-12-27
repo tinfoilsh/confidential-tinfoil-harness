@@ -55,6 +55,7 @@ type Engine struct {
 	ResearchTime           time.Duration
 	ResearchTurns          int
 	ResearchMinExploration time.Duration
+	SubtopicMaxTurns       int
 	// Voice is the voice harness beside this one, which carries spoken
 	// conversations; nil when the enclave has none.
 	Voice *Voice
@@ -302,6 +303,7 @@ type Run struct {
 	screening                *screening
 	compacted                *compaction // what the run's compaction left, once it compacted
 	researched               bool        // the run started a research, which its reply records
+	steerer                  *researchSteerer
 	browser                  *browserSession
 	approvals                *approvalGate // the calls waiting for the user's approval, once the run offers connectors
 
@@ -329,7 +331,7 @@ func (r *Run) HoldsKey() bool { return r.key != (auth.ContentKey{}) }
 // release drops what a run holds of its caller once nothing reads it.
 func (r *Run) release() {
 	clear(r.key[:])
-	r.input, r.turn, r.retryTarget, r.assembler, r.screening, r.profile = nil, nil, nil, nil, nil, nil
+	r.input, r.turn, r.retryTarget, r.assembler, r.screening, r.profile, r.steerer = nil, nil, nil, nil, nil, nil, nil
 	r.replacement = domain.ReplacedWidget{}
 	r.Principal = &auth.Principal{ID: r.Principal.ID, Org: r.Principal.Org, AnonymousID: r.Principal.AnonymousID, Anonymous: r.Principal.Anonymous}
 	r.credential.Key, r.credential.FreeKey, r.access = "", "", nil

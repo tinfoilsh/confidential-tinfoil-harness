@@ -60,6 +60,7 @@ func (h *harness) runOperations() map[string]jsonEndpoint {
 		"/v1/threads/notify":         decoded(h.engine.NotifyThread),
 		"/v1/threads/browser/result": decoded(h.engine.SubmitBrowserResult),
 		"/v1/threads/approve":        decoded(h.engine.SubmitApproval),
+		"/v1/threads/steer":          decoded(h.engine.SteerResearch),
 		"/v1/threads/queue/send":     decoded(h.engine.SendQueued), "/v1/threads/queue/remove": decoded(h.engine.RemoveQueued)}
 }
 
@@ -104,6 +105,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	}
 	session.Features["bunkerManagedKeys"] = session.Features["bunker"]
 	session.Features["connectorCatalog"] = session.Features["connectors"]
+	session.Features["researchSteer"] = session.Features["research"]
 	session.Features["githubConnector"] = session.Features["connectors"] && h.connectors.GitHubReady()
 	if freeChat {
 		session.Features["compaction"], session.Features["manualCompaction"], session.Features["compactLatest"] = false, false, false

@@ -110,4 +110,31 @@ func TestProjectInputPathsAndSandboxMounts(t *testing.T) {
 	if _, err := SandboxArgs(chat, time.Minute, true, mounts[0], mounts[0]); err == nil {
 		t.Fatal("duplicate mount destination was accepted")
 	}
+
+	for _, bad := range []string{"", "../escape", "UPPER", "a/b", "-bad"} {
+		if _, err := SandboxArgsForSubtask(chat, bad, time.Minute); err == nil {
+			t.Fatalf("unsafe subtask id %q was accepted", bad)
+		}
+	}
+	subArgs, err := SandboxArgsForSubtask(chat, "eu-filings", time.Minute, mounts...)
+	if err != nil {
+		t.Fatalf("SandboxArgsForSubtask: %v", err)
+	}
+	chatDir, _ := ChatDir(chat)
+	subDir, _ := SubtaskDir(chat, "eu-filings")
+	roChat, rwSub, chdirSub := false, false, false
+	for i := 0; i+2 < len(subArgs); i++ {
+		if subArgs[i] == "--ro-bind" && subArgs[i+1] == chatDir && subArgs[i+2] == chatDir {
+			roChat = true
+		}
+		if subArgs[i] == "--bind" && subArgs[i+1] == subDir && subArgs[i+2] == subDir {
+			rwSub = true
+		}
+		if subArgs[i] == "--chdir" && subArgs[i+1] == subDir {
+			chdirSub = true
+		}
+	}
+	if !roChat || !rwSub || !chdirSub {
+		t.Fatalf("subtask sandbox must bind chat ro (%v), subtask rw (%v), and chdir subtask (%v): %v", roChat, rwSub, chdirSub, subArgs)
+	}
 }

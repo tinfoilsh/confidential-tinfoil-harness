@@ -412,6 +412,9 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
 		return callArtifactTool(ctx, out, set.artifacts, set.bunker, call)
 	}
+	if call.Name == domain.ResearchSubtopicsTool && set.researchSubtopics != nil {
+		return set.researchSubtopics(ctx, out, call)
+	}
 	if set.usesBunker(call) {
 		switch call.Name {
 		case remoteBashTool:

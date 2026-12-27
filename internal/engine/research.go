@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -64,7 +65,7 @@ const (
 const (
 	// researchInstructions close a research's system prompt in place of
 	// the web search instructions.
-	researchInstructions = "You are carrying out a deep research for the user with the web_search and web_fetch tools, and will write a comprehensive cited report once the investigation is complete. Research thoroughly and never stop at a shallow first pass: decompose the request into all sub-questions that need answering, search each angle with multiple differently worded queries, and read authoritative pages in full with web_fetch rather than relying on short search snippets—preferring primary sources such as official documents, filings, papers, specifications, datasets, and first-hand reporting over secondary summaries. Call several tools in parallel when their queries do not depend on each other. Follow promising leads across multiple waves, verify key factual and quantitative claims against at least two independent primary sources, actively search for disconfirming evidence and edge cases, and note where sources disagree or are out of date. What you write between your tool calls is shown to the user as your thinking, not as your answer: keep it to concise notes on what you established and what you will investigate next. Do not stop calling tools until every part of the question is deeply verified against primary sources or further searching cannot improve the answer; you will then be asked to write the report. " + ToolOutputWarning
+	researchInstructions = "You are carrying out a deep research for the user with the web_search, web_fetch, and research_subtopics tools, and will write a comprehensive cited report once the investigation is complete. Research thoroughly and never stop at a shallow first pass: decompose the request into all sub-questions that need answering, delegate independent angles or entities in parallel with research_subtopics when covering multiple sub-questions, search each angle with multiple differently worded queries, and read authoritative pages in full with web_fetch rather than relying on short search snippets—preferring primary sources such as official documents, filings, papers, specifications, datasets, and first-hand reporting over secondary summaries. Call several tools in parallel when their queries do not depend on each other. Follow promising leads across multiple waves, verify key factual and quantitative claims against at least two independent primary sources, actively search for disconfirming evidence and edge cases, and note where sources disagree or are out of date. What you write between your tool calls is shown to the user as your thinking, not as your answer: keep it to concise notes on what you established and what you will investigate next. Do not stop calling tools until every part of the question is deeply verified against primary sources or further searching cannot improve the answer; you will then be asked to write the report. " + ToolOutputWarning
 	// researchOpening starts a research that may not ask the user anything.
 	researchOpening = "Start by writing a short plan of what to find out, stating any assumption you make about what the user wants, then begin searching."
 	// researchOpeningAsks starts a research that may first ask the user
@@ -248,6 +249,7 @@ func explorationToolDefs(set *Toolset, extra []json.RawMessage) (json.RawMessage
 				defs = append(defs, dl)
 			}
 		}
+		defs = append(defs, researchSubtopicsDeclaration)
 	}
 	defs = append(defs, extra...)
 	if set.bunker != nil {
@@ -295,6 +297,7 @@ func (eng *Engine) verifiedResearchURLs(out *Stream, req *Request) map[string]bo
 }
 
 func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *inference.Model) error {
+	defer r.steerer.close()
 	out := r.out
 	c := newRunCaller(ctx, req)
 	set, err := openTools(c.ctx, req, m.Name, out.progress)
@@ -379,10 +382,24 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	urged, wrapReminded, writing, drawn := false, false, false, false
 	drafts, reviewWaves, idleSinceTools, forcedDeepenings := 0, 0, 0, 0
 	toolWaves, criticRounds, lastCritiquedWave := 0, 0, -1
-	var searchesRun, fetchesRun int
+	var searchesRun, fetchesRun atomic.Int64
+	set.researchSubtopics = func(callCtx context.Context, stream *Stream, call ToolCall) json.RawMessage {
+		rem := max(time.Duration(0), deadline.Sub(eng.now()))
+		msg, subSearches, subPages := callResearchSubtopics(callCtx, eng, stream, req, m, vault, call, rem)
+		searchesRun.Add(int64(subSearches))
+		fetchesRun.Add(int64(subPages))
+		return msg
+	}
 
 	defer out.muse(false)
 	for turn := 1; ; turn++ {
+		if !writing {
+			if notes := r.steerer.drain(); len(notes) > 0 {
+				s.pending = joinReminders(s.pending, applySteeringNotes(out, notes))
+				idleSinceTools = 0
+				lastCritiquedWave = -1
+			}
+		}
 		tools := search
 		switch {
 		case writing && artifact != nil && !drawn && drafts < maxReportDrafts:
@@ -402,7 +419,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			remaining := max(time.Duration(0), deadline.Sub(now))
 			elapsed := max(time.Duration(0), now.Sub(startedAt))
 			telemetry := fmt.Sprintf("Research session budget: %s | Elapsed: %s (%s remaining) | Turn %d of %d | Searches: %d, full pages fetched: %d.",
-				formatResearchMinutes(exploration), formatResearchMinutes(elapsed), formatResearchMinutes(remaining), turn, maxTurns, searchesRun, fetchesRun)
+				formatResearchMinutes(exploration), formatResearchMinutes(elapsed), formatResearchMinutes(remaining), turn, maxTurns, searchesRun.Load(), fetchesRun.Load())
 			if !wrapReminded && (!now.Before(softWrapAt) || (maxTurns >= 12 && turn >= maxTurns-4)) && now.Before(deadline) {
 				wrapReminded = true
 				telemetry += "\n" + fmt.Sprintf(researchSoftWrapUp, formatResearchMinutes(remaining))
@@ -468,6 +485,14 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			elapsed := max(time.Duration(0), now.Sub(startedAt))
 			remaining := max(time.Duration(0), deadline.Sub(now))
 			budgetRemains := turn < maxTurns && now.Before(deadline)
+			if budgetRemains {
+				if notes := r.steerer.drain(); len(notes) > 0 {
+					s.pending = applySteeringNotes(out, notes)
+					idleSinceTools = 0
+					lastCritiquedWave = -1
+					continue
+				}
+			}
 			switch {
 			case wasTruncated && budgetRemains:
 				s.pending = researchTruncatedContinue
@@ -477,26 +502,28 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 				idleSinceTools++
 				reviewWaves++
 				if elapsed < exploration/2 {
-					s.pending = fmt.Sprintf(researchDeepen, formatResearchMinutes(remaining), formatResearchMinutes(exploration), searchesRun, fetchesRun)
+					s.pending = fmt.Sprintf(researchDeepen, formatResearchMinutes(remaining), formatResearchMinutes(exploration), searchesRun.Load(), fetchesRun.Load())
 				} else {
 					s.pending = researchReview
 				}
 			case r.researched && budgetRemains && minExploration > 0 && elapsed < minExploration && idleSinceTools == 1 && forcedDeepenings < maxReviews:
 				idleSinceTools++
 				forcedDeepenings++
-				s.pending = fmt.Sprintf(researchForceDepth, formatResearchMinutes(remaining), formatResearchMinutes(exploration), fetchesRun)
+				s.pending = fmt.Sprintf(researchForceDepth, formatResearchMinutes(remaining), formatResearchMinutes(exploration), fetchesRun.Load())
 			case r.researched && budgetRemains && criticRounds < maxReviews && lastCritiquedWave != toolWaves && eng.Summaries.Ready(summarize.ResearchCritic):
 				lastCritiquedWave = toolWaves
-				approved, critique, ok := eng.critiqueResearch(c.ctx, req, s)
+				approved, critique, ok := eng.critiqueResearch(c.ctx, req, s, r.steerer)
 				if ok && !approved {
 					criticRounds++
 					idleSinceTools++
 					s.pending = formatCritiqueInstruction(critique)
 					continue
 				}
+				r.steerer.close()
 				req.bunker.flushVault(c.ctx)
 				writing, s.pending = true, report
 			default:
+				r.steerer.close()
 				req.bunker.flushVault(c.ctx)
 				writing, s.pending = true, report
 			}
@@ -518,9 +545,9 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		for _, call := range calls {
 			switch call.Name {
 			case "web_search":
-				searchesRun++
+				searchesRun.Add(1)
 			case "web_fetch", domain.WebDownloadTool:
-				fetchesRun++
+				fetchesRun.Add(1)
 			}
 		}
 		if req.bunker != nil {
@@ -528,6 +555,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		}
 		s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
 		if turn >= maxTurns || !eng.now().Before(deadline) {
+			r.steerer.close()
 			req.bunker.flushVault(c.ctx)
 			writing, s.pending = true, researchSpent+" "+report
 		}
@@ -584,7 +612,7 @@ func formatCritiqueInstruction(critique string) string {
 	return "An independent review of your research found gaps that must be addressed before writing the report:\n\n<research_critique>\n" + safe + "\n</research_critique>\n\nCarry out the required next steps with your research tools now. Only reply without tools if none of those checks can yield new evidence."
 }
 
-func researchQuestionPrompt(req *Request) string {
+func researchQuestionPrompt(req *Request, steerer *researchSteerer) string {
 	messages := req.messages
 	q := lastQuestion(messages)
 	if q < 0 {
@@ -604,6 +632,9 @@ func researchQuestionPrompt(req *Request) string {
 				break
 			}
 		}
+	}
+	if notes := steerer.all(); len(notes) > 0 {
+		parts = append(parts, "Live steering instructions from the user:\n- "+strings.Join(notes, "\n- "))
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -628,12 +659,12 @@ func criticVerdict(text string) (approved bool, ok bool) {
 	}
 }
 
-func (eng *Engine) critiqueResearch(ctx context.Context, req *Request, s *researching) (approved bool, critique string, ok bool) {
+func (eng *Engine) critiqueResearch(ctx context.Context, req *Request, s *researching, steerer *researchSteerer) (approved bool, critique string, ok bool) {
 	if !eng.Summaries.Ready(summarize.ResearchCritic) {
 		return false, "", false
 	}
 	var docs []summarize.Document
-	if q := researchQuestionPrompt(req); q != "" {
+	if q := researchQuestionPrompt(req, steerer); q != "" {
 		docs = append(docs, summarize.Document{Kind: "request", Text: q})
 	}
 	if manifest := s.vault.manifest(); manifest != "" {

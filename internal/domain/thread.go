@@ -171,6 +171,8 @@ const (
 	BunkerViewImageTool       = "bunker_view_image"
 	BunkerPublishArtifactTool = "bunker_publish_artifact"
 	WebDownloadTool           = "web_download"
+	ResearchSubtopicsTool     = "research_subtopics"
+	ResearchSteerTool         = "research_steer"
 )
 
 // IsBunkerTool reports whether name is one of the chat Bunker tools.

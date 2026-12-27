@@ -15,12 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 )
@@ -139,10 +141,11 @@ func TestAResearchShowsItsWorkAsThinkingAndAnswersWithACitedReport(t *testing.T)
 		t.Fatalf("the model took %d turns", len(sent))
 	}
 	system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"])
-	if !strings.Contains(system, "deep research") || strings.Contains(system, "Avoid repeating equivalent searches") || !reflect.DeepEqual(offered(sent[0]), []string{"web_search", "web_fetch"}) {
+	wantTools := []string{"web_search", "web_fetch", domain.ResearchSubtopicsTool}
+	if !strings.Contains(system, "deep research") || strings.Contains(system, "Avoid repeating equivalent searches") || !reflect.DeepEqual(offered(sent[0]), wantTools) {
 		t.Fatalf("the research was offered %v under the system prompt %q", offered(sent[0]), system)
 	}
-	if !strings.Contains(lastMessage(sent[2]), "Do not conclude prematurely") || !reflect.DeepEqual(offered(sent[2]), []string{"web_search", "web_fetch"}) {
+	if !strings.Contains(lastMessage(sent[2]), "Do not conclude prematurely") || !reflect.DeepEqual(offered(sent[2]), wantTools) {
 		t.Fatalf("the third turn was told %q", lastMessage(sent[2]))
 	}
 	if !strings.Contains(lastMessage(sent[3]), "Write the report now") || sent[3]["tools"] != nil {
@@ -179,7 +182,8 @@ func TestAResearchWritesItsReportInAnArtifactAndRepliesWithWhatItFound(t *testin
 	h, rows, key := testChatHarness(t, model.ServeHTTP)
 	events := finishedRun(t, h, "/v1/threads/turn", artifactResearch(h, key))
 	sent := model.sent()
-	if len(sent) != 5 || !reflect.DeepEqual(offered(sent[0]), []string{"web_search", "web_fetch"}) || !reflect.DeepEqual(offered(sent[2]), []string{"web_search", "web_fetch"}) {
+	wantTools := []string{"web_search", "web_fetch", domain.ResearchSubtopicsTool}
+	if len(sent) != 5 || !reflect.DeepEqual(offered(sent[0]), wantTools) || !reflect.DeepEqual(offered(sent[2]), wantTools) {
 		t.Fatalf("the research took %d turns, offered %v first", len(sent), offered(sent[0]))
 	}
 	if !reflect.DeepEqual(offered(sent[3]), []string{domain.ArtifactWidget}) || !strings.Contains(lastMessage(sent[3]), "call "+domain.ArtifactWidget) || sent[4]["tools"] != nil {
@@ -915,5 +919,252 @@ func TestFreshContextCriticRejectsPrematureCompletionUntilGapsAreClosed(t *testi
 	reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
 	if len(reply.Annotations) != 2 {
 		t.Fatalf("expected 2 verified citations after critic follow-up wave, got %+v", reply.Annotations)
+	}
+}
+
+func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.T) {
+	serveWebsearch(t, func(name string, args map[string]any) (*mcp.CallToolResult, any) {
+		if name == "search" {
+			q := api.Str(args["query"])
+			count := "65"
+			if strings.Contains(q, "vermont") {
+				count = "9"
+			}
+			return nil, api.Object{"results": []api.Object{{"title": "Registry " + q, "url": "https://lights.test/" + q, "content": q + " has " + count + " lighthouses."}}}
+		}
+		return nil, api.Object{}
+	})
+
+	leadTurn := 0
+	var leadMu sync.Mutex
+	subStep := map[string]int{}
+	modelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		msgs := api.Arr(body["messages"])
+		sys := api.Str(api.Obj(msgs[0])["content"])
+		if strings.Contains(sys, "focused sub-researcher") {
+			subID := "maine"
+			if strings.Contains(sys, "subtasks/vermont/") {
+				subID = "vermont"
+			}
+			leadMu.Lock()
+			subStep[subID]++
+			step := subStep[subID]
+			leadMu.Unlock()
+			switch step {
+			case 1:
+				io.WriteString(w, toolCallChunk(0, "sub-s-"+subID, "web_search", fmt.Sprintf(`{"query":%q}`, subID))+
+					remoteBashCall(1, "sub-b-"+subID, "compute-"+subID, "Computing "+subID+" stats")+"data: [DONE]\n\n")
+			default:
+				count := "65"
+				if subID == "vermont" {
+					count = "9"
+				}
+				io.WriteString(w, contentChunk(fmt.Sprintf("%s has %s lighthouses [Registry %s](https://lights.test/%s).", strings.Title(subID), count, subID, subID))+"data: [DONE]\n\n")
+			}
+			return
+		}
+		leadMu.Lock()
+		leadTurn++
+		turn := leadTurn
+		leadMu.Unlock()
+		switch turn {
+		case 1:
+			subtopicsArgs := `{"tasks":[{"id":"maine","title":"Maine registry","question":"Count Maine lighthouses."},{"id":"vermont","title":"Vermont registry","question":"Count Vermont lighthouses."}]}`
+			io.WriteString(w, toolCallChunk(0, "fan1", domain.ResearchSubtopicsTool, subtopicsArgs)+"data: [DONE]\n\n")
+		case 2:
+			io.WriteString(w, contentChunk("Synthesizing both state reports.")+"data: [DONE]\n\n")
+		case 3:
+			io.WriteString(w, contentChunk("All states verified.")+"data: [DONE]\n\n")
+		default:
+			io.WriteString(w, contentChunk("Maine has 65 [Registry maine](https://lights.test/maine) and Vermont has 9 [Registry vermont](https://lights.test/vermont).")+"data: [DONE]\n\n")
+		}
+	})
+
+	h, rows, key := testChatHarness(t, modelHandler)
+	stub := useBunker(h)
+
+	// Barrier proves both subtask remote_bash commands run concurrently under RLock.
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	stub.Answer = func(ctx context.Context, c bunkerstub.Command) (bunker.Result, error) {
+		if c.SubtaskID != "" {
+			entered <- c.SubtaskID
+			if len(entered) == 2 {
+				releaseOnce.Do(func() { close(release) })
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return bunker.Result{}, ctx.Err()
+			}
+			return bunker.Result{Stdout: []byte("subtask=" + c.SubtaskID + "\n")}, nil
+		}
+		return bunker.Result{Stdout: []byte("ok\n")}, nil
+	}
+
+	in := bunkerTurn(key)
+	api.Obj(in["options"])["research"] = true
+	chatID := api.Str(in["threadId"])
+	events := finishedRun(t, h, "/v1/threads/turn", in)
+
+	files := stub.Files(aliceAccount, chatID)
+	if !strings.Contains(string(files["subtasks/maine/findings.md"]), "65 lighthouses") ||
+		!strings.Contains(string(files["subtasks/vermont/findings.md"]), "9 lighthouses") {
+		t.Fatalf("expected persisted subtask findings.md files in Bunker, got %v", maps.Keys(files))
+	}
+	sources := stub.ResearchSources(aliceAccount, chatID)
+	if len(sources["index.jsonl"]) == 0 || len(sources) < 3 {
+		t.Fatalf("expected shared /workspace/sources populated by sub-researchers, got %v", sources)
+	}
+	hasProgress := slices.ContainsFunc(events, func(e event) bool {
+		return e.Type == "ACTIVITY_DELTA" && strings.Contains(string(api.Raw(e.Patch)), "Maine registry")
+	})
+	if !hasProgress {
+		t.Fatal("expected live ACTIVITY_DELTA progress frames for parallel sub-researchers")
+	}
+	reply := storedChat(t, rows, key, chatID).Messages[1]
+	if len(reply.Annotations) != 2 {
+		t.Fatalf("expected sub-researcher sources registered for final reply citations, got %+v", reply.Annotations)
+	}
+}
+
+func TestLiveResearchSteeringRedirectsExplorationAndScreensSteeredNotes(t *testing.T) {
+	serveWebsearch(t, func(_ string, args map[string]any) (*mcp.CallToolResult, any) {
+		q := api.Str(args["query"])
+		return nil, api.Object{"results": []api.Object{{"title": "Lights of " + q, "url": "https://lights.test/" + q, "content": "Official data for " + q}}}
+	})
+
+	wave1Started := make(chan struct{})
+	allowWave1Finish := make(chan struct{})
+	var turnMu sync.Mutex
+	var prompts []string
+	turnCount := 0
+
+	modelHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		turnMu.Lock()
+		turnCount++
+		n := turnCount
+		prompts = append(prompts, lastMessage(body))
+		turnMu.Unlock()
+		switch n {
+		case 1:
+			io.WriteString(w, toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`)+"data: [DONE]\n\n")
+		case 2:
+			close(wave1Started)
+			<-allowWave1Finish
+			io.WriteString(w, contentChunk("Initial Maine findings.")+"data: [DONE]\n\n")
+		case 3:
+			io.WriteString(w, toolCallChunk(0, "s2", "web_search", `{"query":"new-hampshire"}`)+"data: [DONE]\n\n")
+		case 4:
+			io.WriteString(w, contentChunk("Covered Maine and steered New Hampshire.")+"data: [DONE]\n\n")
+		case 5:
+			io.WriteString(w, contentChunk("All covered.")+"data: [DONE]\n\n")
+		default:
+			io.WriteString(w, contentChunk("Maine and New Hampshire lighthouses [Lights of maine](https://lights.test/maine) [Lights of new-hampshire](https://lights.test/new-hampshire).")+"data: [DONE]\n\n")
+		}
+	})
+
+	h, rows, key := testChatHarness(t, modelHandler)
+	screened := screenedBy(t, h)
+	var criticSawSteer bool
+	h.compactOn(accountFunc(func(_ context.Context, c inference.Completion) (inference.Completed, error) {
+		if c.Task == summarize.ResearchCritic.Name {
+			if strings.Contains(c.User, "Include New Hampshire harbor lights.") {
+				criticSawSteer = true
+			}
+			return inference.Completed{
+				Text:         criticResponse("PASS — Both Maine and steered New Hampshire are covered.", "None.", "None.", "None."),
+				FinishReason: "stop",
+			}, nil
+		}
+		return inference.Completed{Text: "Lighthouses", FinishReason: "stop"}, nil
+	}))
+
+	// Session advertises researchSteer alongside research.
+	sess := api.Obj(api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))["features"])
+	if sess["researchSteer"] != true {
+		t.Fatalf("expected features.researchSteer=true for subscriber, got %v", sess["researchSteer"])
+	}
+
+	in := researchInput(key)
+	chatID := api.Str(in["threadId"])
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+	if err != nil {
+		t.Fatalf("AcceptTurn: %v", err)
+	}
+	t.Cleanup(run.Log.Frames.Detach)
+	runID := run.Log.ID
+
+	<-wave1Started
+
+	steerID := uuid.NewString()
+	steerBody := api.Object{
+		"key":             keyBase64(key),
+		"threadId":        chatID,
+		"runId":           runID,
+		"clientRequestId": steerID,
+		"content":         "Include New Hampshire harbor lights.",
+	}
+	// Another user cannot steer Alice's run.
+	if w := postRoute(h, "/v1/threads/steer", steerBody, "bob"); w.Code != http.StatusNotFound {
+		close(allowWave1Finish)
+		t.Fatalf("bob steering alice's run: HTTP %d %s", w.Code, w.Body.String())
+	}
+	// Alice steers + retries idempotently; conflicting content under same nonce fails 409.
+	for range 2 {
+		if w := postRoute(h, "/v1/threads/steer", steerBody, "alice"); w.Code != http.StatusOK {
+			close(allowWave1Finish)
+			t.Fatalf("alice steer: HTTP %d %s", w.Code, w.Body.String())
+		}
+	}
+	conflictBody := maps.Clone(steerBody)
+	conflictBody["content"] = "Different text under same nonce"
+	if w := postRoute(h, "/v1/threads/steer", conflictBody, "alice"); w.Code != http.StatusConflict {
+		close(allowWave1Finish)
+		t.Fatalf("expected 409 REVISION_CONFLICT on nonce reuse, got HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	close(allowWave1Finish)
+	followEvents := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"key": keyBase64(key), "threadId": chatID, "runId": runID}, "alice"))
+	<-run.Finished
+	if last := followEvents[len(followEvents)-1]; last.Type != "RUN_FINISHED" {
+		t.Fatalf("expected RUN_FINISHED, got %+v", last)
+	}
+
+	turnMu.Lock()
+	sawSteerPrompt := slices.ContainsFunc(prompts, func(p string) bool {
+		return strings.Contains(p, "<user_steering>") && strings.Contains(p, "Include New Hampshire harbor lights.")
+	})
+	turnMu.Unlock()
+	if !sawSteerPrompt || !criticSawSteer {
+		t.Fatalf("expected steering injected into lead prompt (%v) and critic (%v)", sawSteerPrompt, criticSawSteer)
+	}
+
+	reply := storedChat(t, rows, key, chatID).Messages[1]
+	hasSteerBlock := slices.ContainsFunc(reply.Timeline, func(b domain.Block) bool {
+		return b.Name == domain.ResearchSteerTool && strings.Contains(b.Arguments, "Include New Hampshire harbor lights.")
+	})
+	if !hasSteerBlock {
+		t.Fatalf("expected %s block recorded on timeline, got %+v", domain.ResearchSteerTool, reply.Timeline)
+	}
+
+	// Verify steered user content reached safeguards classification.
+	submissions := screened()
+	sawScreenedSteer := false
+	for _, sub := range submissions {
+		for _, m := range sub.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, "Include New Hampshire harbor lights.") {
+				sawScreenedSteer = true
+			}
+		}
+	}
+	if !sawScreenedSteer {
+		t.Fatalf("expected steered user text in safeguards submission, got %+v", submissions)
 	}
 }

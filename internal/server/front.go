@@ -1342,6 +1342,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 		"/v1/threads/notify",
 		"/v1/threads/browser/result",
 		"/v1/threads/approve",
+		"/v1/threads/steer",
 		"/v1/threads/queue/send",
 		"/v1/threads/queue/remove",
 	} {

@@ -131,6 +131,12 @@ type Session interface {
 	// ErrUnavailable and ErrInterrupted: the script may have partly run, so it
 	// must not be run again unasked.
 	RunCommand(ctx context.Context, chatID, script string, mounts ...ReadOnlyMount) (Result, error)
+	// RunSubtaskCommand runs script in an isolated subtask sandbox where only
+	// subtasks/<subtaskID> is writable and the parent chat directory, research
+	// sources, and project mounts are read-only.
+	RunSubtaskCommand(ctx context.Context, chatID, subtaskID, script string, mounts ...ReadOnlyMount) (Result, error)
+	// PutSubtaskFile writes one plain file inside subtasks/<subtaskID>/.
+	PutSubtaskFile(ctx context.Context, chatID, subtaskID, name string, r io.Reader) error
 	// PutFile writes a file at name, a plain name with no directory, at
 	// the top of the chat's directory.
 	PutFile(ctx context.Context, chatID, name string, r io.Reader) error

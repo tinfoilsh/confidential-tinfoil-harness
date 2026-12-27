@@ -374,6 +374,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}
 	snapshot := fittedSnapshot(shown.Messages, shown.HasOlder)
 	r.row, r.running = row, true
+	if request.research {
+		r.steerer = newResearchSteerer()
+	}
 	if request.apps != nil {
 		r.approvals = request.apps.approvals
 	}

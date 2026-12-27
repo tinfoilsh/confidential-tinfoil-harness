@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -66,11 +68,9 @@ type runBunker struct {
 	keepaliveOnce sync.Once
 	bg            sync.WaitGroup
 
-	// mu runs the run's calls one at a time, on session, which verified
-	// its Bunker as verified says; chatMade is whether the chat's
-	// directory was made on it, and copied whether files were copied in,
-	// leaving notCopied for the next remote_bash result to name.
-	mu            sync.Mutex
+	// mu runs top-level calls one at a time on session and allows isolated
+	// subtask commands to share an initialized session concurrently under RLock.
+	mu            sync.RWMutex
 	session       bunker.Session
 	verified      bunker.Attestation
 	chatMade      bool
@@ -238,6 +238,67 @@ func (b *runBunker) flushVault(ctx context.Context) {
 		return
 	}
 	_ = b.use(ctx, func(bunker.Session) error { return nil })
+}
+
+func (b *runBunker) readyForSubtaskLocked() bool {
+	if b.session == nil || !b.chatMade || !b.copied {
+		return false
+	}
+	if b.vault != nil && b.vault.hasPending() {
+		return false
+	}
+	b.pendingMu.Lock()
+	pendingArts := len(b.pendingArtifacts) > 0
+	b.pendingMu.Unlock()
+	return !pendingArts
+}
+
+// runSubtask prepares the chat's workspace and source vault when needed, then
+// executes script inside subtasks/<subtaskID> under RLock so parallel
+// sub-researchers run concurrently without blocking one another while b.close
+// still waits for all in-flight subtasks.
+func (b *runBunker) runSubtask(ctx context.Context, subtaskID, script string) (bunker.Result, error) {
+	b.mu.RLock()
+	ready := b.readyForSubtaskLocked()
+	b.mu.RUnlock()
+	if !ready {
+		if err := b.use(ctx, func(bunker.Session) error { return nil }); err != nil {
+			return bunker.Result{}, err
+		}
+	}
+	b.renew(ctx)
+	b.mu.RLock()
+	session := b.session
+	mounts := slices.Clone(b.projectMounts)
+	if session == nil {
+		b.mu.RUnlock()
+		return bunker.Result{}, bunker.ErrUnavailable
+	}
+	commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
+	result, err := session.RunSubtaskCommand(commandCtx, b.chatID, subtaskID, script, mounts...)
+	cancel()
+	b.mu.RUnlock()
+
+	if err != nil && ctx.Err() == nil && errors.Is(context.Cause(commandCtx), errCommandTimeout) {
+		return result, errCommandTimeout
+	}
+	if err != nil && ctx.Err() == nil && !errors.Is(err, errKept) {
+		b.mu.Lock()
+		if b.session == session {
+			b.drop()
+		}
+		b.mu.Unlock()
+	}
+	return result, err
+}
+
+func (b *runBunker) putSubtaskFile(ctx context.Context, subtaskID, name string, data []byte) error {
+	if b == nil {
+		return nil
+	}
+	return b.use(ctx, func(session bunker.Session) error {
+		return session.PutSubtaskFile(ctx, b.chatID, subtaskID, name, bytes.NewReader(data))
+	})
 }
 
 // takeNotCopied are the files the run could not copy in, which a

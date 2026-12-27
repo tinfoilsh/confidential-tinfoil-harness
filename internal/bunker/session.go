@@ -183,6 +183,22 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 	if err := s.chatDirExists(files, dir); err != nil {
 		return Result{}, ended(ctx, err)
 	}
+	return s.execSandboxed(ctx, command, script, stop)
+}
+
+func (s *sshSession) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, script string, mounts ...ReadOnlyMount) (Result, error) {
+	command, err := subtaskSandboxCommand(chatID, subtaskID, mounts...)
+	if err != nil {
+		return Result{}, err
+	}
+	subDir, _ := SubtaskDir(chatID, subtaskID)
+	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(subDir)); err != nil {
+		return Result{}, ended(ctx, err)
+	}
+	return s.execSandboxed(ctx, command, script, nil)
+}
+
+func (s *sshSession) execSandboxed(ctx context.Context, command, script string, stop func() bool) (Result, error) {
 	session, err := s.conn.NewSession()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -206,7 +222,7 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 	done := make(chan error, 1)
 	go func() { done <- session.Wait() }()
 	kill := func() { abandon(s.conn, session, done) }
-	if !stop() {
+	if stop != nil && !stop() {
 		// ctx ended as the command started, and closed the connection.
 		kill()
 		return Result{}, ctx.Err()
@@ -238,6 +254,26 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 		return Result{}, s.interrupted(err)
 	}
 	return result, nil
+}
+
+func (s *sshSession) PutSubtaskFile(ctx context.Context, chatID, subtaskID, name string, r io.Reader) error {
+	target, err := SubtaskFilePath(chatID, subtaskID, name)
+	if err != nil {
+		return err
+	}
+	subDir, _ := SubtaskDir(chatID, subtaskID)
+	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(subDir)); err != nil {
+		return err
+	}
+	defer closeOnDone(ctx, s.conn)()
+	files, err := s.sftpClient()
+	if err != nil {
+		return ended(ctx, err)
+	}
+	if err := s.confined(files, subDir); err != nil {
+		return ended(ctx, err)
+	}
+	return s.writeAtomic(ctx, files, subDir, target, r)
 }
 
 // exitCode is a command's exit status, or 128 plus the signal that ended
