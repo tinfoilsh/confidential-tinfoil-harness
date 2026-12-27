@@ -590,7 +590,10 @@ func (ar *Service) writeProjectExport(ctx context.Context, p *auth.Principal, ke
 			JSONPath:         jsonPath,
 		})
 		w.counts.Chats++
-		return w.zip.Flush()
+		if err := w.zip.Flush(); err != nil {
+			return err
+		}
+		return w.out.Flush()
 	})
 	if err != nil {
 		return err
