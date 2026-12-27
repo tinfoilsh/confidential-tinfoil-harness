@@ -1514,7 +1514,7 @@ func TestProjectExportProducesOpenArchive(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("project export: HTTP %d %s", w.Code, w.Body.String())
 	}
-	if cd := w.Header().Get("Content-Disposition"); !strings.Contains(cd, "tinfoil-project-export.zip") || strings.Contains(strings.ToLower(cd), "atmos") {
+	if cd := w.Header().Get("Content-Disposition"); cd != "attachment; filename=tinfoil-project-export.zip" {
 		t.Fatalf("unexpected Content-Disposition (must be fixed generic name without project title): %q", cd)
 	}
 
