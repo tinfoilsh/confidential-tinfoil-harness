@@ -495,49 +495,51 @@ func (eng *Engine) subtopicTurn(ctx context.Context, out *Stream, m *inference.M
 // Live mid-run user steering for active research sessions.
 
 type steeredNote struct {
-	id      string
+	callID  string
 	content string
 }
+
+const steeringCallPrefix = "steer_"
 
 type researchSteerer struct {
 	mu         sync.Mutex
 	isResearch bool
 	closed     bool
-	seen       map[string]string
+	seen       map[string]steeredNote
 	pending    []steeredNote
 	notes      []string
 }
 
 func newRunSteerer(isResearch bool) *researchSteerer {
-	return &researchSteerer{isResearch: isResearch, seen: map[string]string{}}
+	return &researchSteerer{isResearch: isResearch, seen: map[string]steeredNote{}}
 }
 
-func (g *researchSteerer) submit(requestID, content string) error {
-	digest := api.HashHex([]byte(content))
+func (g *researchSteerer) submit(requestID, content string) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if prev, ok := g.seen[requestID]; ok {
-		if prev != digest {
-			return api.Err(409, "REVISION_CONFLICT", "The request nonce was already used")
+		if prev.content != content {
+			return "", api.Err(409, "REVISION_CONFLICT", "The request nonce was already used")
 		}
-		return nil
+		return prev.callID, nil
 	}
 	if g.closed {
 		if g.isResearch {
-			return api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
+			return "", api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
 		}
-		return api.Err(409, "RUN_IN_FLIGHT", "This reply is already finishing")
+		return "", api.Err(409, "RUN_IN_FLIGHT", "This reply is already finishing")
 	}
 	if len(g.notes) >= maxSteeringNotes {
 		if g.isResearch {
-			return api.Err(429, "QUEUE_FULL", "Too many steering updates for one research session")
+			return "", api.Err(429, "QUEUE_FULL", "Too many steering updates for one research session")
 		}
-		return api.Err(429, "QUEUE_FULL", "Too many steering updates for one reply")
+		return "", api.Err(429, "QUEUE_FULL", "Too many steering updates for one reply")
 	}
-	g.seen[requestID] = digest
-	g.pending = append(g.pending, steeredNote{id: requestID, content: content})
+	note := steeredNote{callID: steeringCallPrefix + api.Token(), content: content}
+	g.seen[requestID] = note
+	g.pending = append(g.pending, note)
 	g.notes = append(g.notes, content)
-	return nil
+	return note.callID, nil
 }
 
 func (g *researchSteerer) drain() []steeredNote {
@@ -627,7 +629,7 @@ func applySteeringNotes(out *Stream, notes []steeredNote, isResearch bool) strin
 	}
 	var lines []string
 	for _, n := range notes {
-		callID := "steer_" + api.Token()
+		callID := n.callID
 		args := string(api.Raw(api.Object{"content": n.content}))
 		out.callStart(callID, domain.ResearchSteerTool, out.replyID)
 		out.callArgs(callID, args)
@@ -688,8 +690,9 @@ func (eng *Engine) SteerResearch(ctx context.Context, p *auth.Principal, _ auth.
 	if !active || steerer == nil {
 		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is not accepting live steering")
 	}
-	if err := steerer.submit(in.ClientRequestID, in.Content); err != nil {
+	callID, err := steerer.submit(in.ClientRequestID, in.Content)
+	if err != nil {
 		return nil, err
 	}
-	return api.Object{"accepted": true}, nil
+	return api.Object{"accepted": true, "toolCallId": callID}, nil
 }

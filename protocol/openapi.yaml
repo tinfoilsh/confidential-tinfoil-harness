@@ -346,14 +346,15 @@ paths:
             schema: {$ref: "#/components/schemas/SteerInput"}
       responses:
         "200":
-          description: The steering instruction was accepted.
+          description: The steering instruction was accepted. An identical retry returns the same toolCallId.
           content:
             application/json:
               schema:
                 type: object
-                required: [accepted]
+                required: [accepted, toolCallId]
                 properties:
                   accepted: {const: true}
+                  toolCallId: {type: string, minLength: 1, description: "The ID of the research_steer timeline block emitted when the instruction is applied."}
         default: {$ref: "#/components/responses/Error"}
 
   /v1/threads/follow:

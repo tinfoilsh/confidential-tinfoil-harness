@@ -957,6 +957,9 @@ func TestBunkerLiveSteeringDeliversMidRunNoteAndRejectsUnauthorized(t *testing.T
 	if steerBlocks != 1 {
 		t.Fatalf("expected 1 %s timeline block, got %d (%+v)", domain.ResearchSteerTool, steerBlocks, reply.Timeline)
 	}
+	if id := api.Str(api.Obj(api.Parsed([]byte(steerResp)))["toolCallId"]); id == "" || id != reply.Timeline[1].CallID() {
+		t.Fatalf("steering receipt %q did not identify the saved note %q", id, reply.Timeline[1].CallID())
+	}
 	// Steering after completion must be rejected.
 	lateBody := maps.Clone(steerBody)
 	lateBody["clientRequestId"] = uuid.NewString()
