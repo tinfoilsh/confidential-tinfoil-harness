@@ -34,6 +34,8 @@ type Thread struct {
 	PresetID         *string       `json:"presetId"`
 	Pinned           bool          `json:"pinned"`
 	WebSearchEnabled bool          `json:"webSearchEnabled"`
+	ReasoningEffort  *string       `json:"reasoningEffort,omitempty"`
+	ThinkingEnabled  *bool         `json:"thinkingEnabled,omitempty"`
 	Messages         []Message     `json:"messages"`
 	LastRequestID    string        `json:"lastRequestId,omitempty"`
 	LastRequestKind  string        `json:"lastRequestKind,omitempty"` // what that request's turn did, which a retry repeats
@@ -388,6 +390,14 @@ func (t *Thread) Clone() Thread {
 	if t.ContextUsage != nil {
 		usage := *t.ContextUsage
 		copy.ContextUsage = &usage
+	}
+	if t.ReasoningEffort != nil {
+		effort := *t.ReasoningEffort
+		copy.ReasoningEffort = &effort
+	}
+	if t.ThinkingEnabled != nil {
+		thinking := *t.ThinkingEnabled
+		copy.ThinkingEnabled = &thinking
 	}
 	return copy
 }

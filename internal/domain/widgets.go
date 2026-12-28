@@ -124,6 +124,9 @@ func WidgetFailure(w Widget, args string) json.RawMessage {
 		if err == nil && w.Name == VoiceTool {
 			err = checkVoiceCall(args)
 		}
+		if err == nil && w.Name == SetTimerTool {
+			err = checkSetTimerCall(args)
+		}
 		if err == nil {
 			return nil
 		}

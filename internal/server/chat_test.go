@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -2944,4 +2945,33 @@ func (h *harness) useAuth(a *auth.Authenticator) {
 // plane over plain HTTP at url; the store keeps its stub.
 func (h *harness) atControlplane(url string) {
 	h.controlplane, h.models.Controlplane, h.archives.Controlplane = url, url, url
+}
+
+// A route handler that panics answers with a structured refusal and logs only
+// the stack, never the panic value, which may hold caller plaintext.
+func TestARoutePanicReturnsRefusalWithoutLoggingThePanicValue(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	const secret = "caller-private-plaintext-7f9a2c"
+	handler := rescuedHandler("POST /v1/profile/get", func(http.ResponseWriter, *http.Request) {
+		panic(secret)
+	})
+	w := httptest.NewRecorder()
+	handler(w, httptest.NewRequest("POST", "/v1/profile/get", nil))
+
+	var body struct {
+		Error api.Error `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusBadGateway || body.Error.Code != "UPSTREAM_REFUSED" {
+		t.Fatalf("panicking route answered HTTP %d: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), secret) || strings.Contains(logs.String(), secret) {
+		t.Fatalf("panic value leaked into response or logs: %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "recovered a panic") {
+		t.Fatalf("panic was not logged: %s", logs.String())
+	}
 }

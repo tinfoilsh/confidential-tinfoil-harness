@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
@@ -106,6 +107,9 @@ type Toolset struct {
 	// bunker is the caller's Bunker, which remote_bash runs commands in;
 	// nil unless the run's request reaches one.
 	bunker *runBunker
+
+	// loc is the turn's timezone for resolving wall-clock timer schedules.
+	loc *time.Location
 }
 
 // retry counts a widget call whose arguments failed validation, reporting
@@ -387,7 +391,12 @@ func output(result *mcp.CallToolResult) string {
 // Web search is opt-in per run, so an enclave that is not configured or does
 // not verify is skipped, not fatal.
 func AttestWebSearch(ctx context.Context, usageSecret string) {
-	webSearch.enclave = os.Getenv("TINFOIL_TOOLS_ENCLAVE")
+	AttestWebSearchAt(ctx, os.Getenv("TINFOIL_TOOLS_ENCLAVE"), usageSecret)
+}
+
+// AttestWebSearchAt verifies the web search enclave at host.
+func AttestWebSearchAt(ctx context.Context, host, usageSecret string) {
+	webSearch.enclave = host
 	if webSearch.enclave == "" {
 		slog.Warn("no web search enclave is configured")
 		return

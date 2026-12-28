@@ -1205,3 +1205,40 @@ func TestStalledUploadsFreeTheirSlots(t *testing.T) {
 		t.Fatalf("an upload whose body kept arriving: HTTP %d %s", r.StatusCode, body)
 	}
 }
+
+// Stalled requests without valid credentials are refused before taking an
+// upload slot, so they cannot starve authenticated uploads.
+func TestUnauthenticatedUploadsTakeNoSlot(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	server := httptest.NewServer(h.routes())
+	t.Cleanup(server.Close)
+
+	conns := make([]net.Conn, cap(uploadSlots)+2)
+	for i := range conns {
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		fmt.Fprintf(conn, "POST /v1/attachments/upload HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer invalid-session\r\nContent-Type: multipart/form-data; boundary=stall\r\nContent-Length: 65536\r\n\r\n--stall\r\n")
+		conns[i] = conn
+	}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	file, _ := writer.CreateFormFile("file", "notes.txt")
+	file.Write([]byte("still available"))
+	writer.Close()
+	valid := postRaw(t, server, "/v1/attachments/upload", writer.FormDataContentType(), form.Len())
+	valid.Write(form.Bytes())
+	if r, body := rawResponse(t, valid); r.StatusCode != http.StatusOK || !strings.Contains(body, "still available") {
+		t.Fatalf("authenticated upload while unauthenticated ones stalled: HTTP %d %s", r.StatusCode, body)
+	}
+	for _, conn := range conns {
+		if r, _ := rawResponse(t, conn); r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated upload: HTTP %d", r.StatusCode)
+		}
+	}
+	if len(uploadSlots) != 0 {
+		t.Fatalf("unauthenticated uploads left %d slots held", len(uploadSlots))
+	}
+}

@@ -201,6 +201,7 @@ func (b *runBunker) leased(ctx context.Context, do func(bunker.Session) error) e
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
+		defer func() { api.Rescued("Bunker lease renewal", recover()) }()
 		tick := time.NewTicker(b.renewal)
 		defer tick.Stop()
 		for {

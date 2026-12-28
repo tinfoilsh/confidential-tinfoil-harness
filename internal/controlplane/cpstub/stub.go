@@ -154,11 +154,13 @@ type Store struct {
 	// ResearchStarts are when each user last started a deep research, by
 	// user id, or by chat account in a workspace's store; the stub allows one
 	// a researchWindow, as the control plane does.
-	ResearchStarts map[string]time.Time
+	ResearchStarts        map[string][]time.Time
+	ResearchStartsPerHour int
 	// RenewChatToken answers a renewal of the chat token a user's run holds
 	// with the next token, or with the status and code the control plane
 	// refuses it by. Unset, every renewal is refused as not found.
 	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
+	ChatReply      func(user, id, action string) *controlplane.Error
 	// TradeFreeKey answers the trade of the free key a chat app holds with
 	// the key the enclaves accept in its place, or with the status and code
 	// the control plane refuses it by. Unset, every free key is unknown.
@@ -239,7 +241,7 @@ func New() *Store {
 		RegisterAttachmentIndexFailures: map[string][]int{},
 		AttachmentOwnerFailures:         map[string][]int{},
 		ReserveAttachmentPurges:         map[string]int{},
-		ResearchStarts:                  map[string]time.Time{},
+		ResearchStarts:                  map[string][]time.Time{},
 		purgeClaims:                     map[string]string{},
 		searchClaims:                    map[string]string{},
 		answered:                        map[string]idempotentAnswer{},
@@ -307,6 +309,7 @@ func New() *Store {
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
+	s.mux.HandleFunc("POST "+controlplane.ChatReplyPath, s.handleChatReply)
 	s.mux.HandleFunc("POST "+controlplane.FreeKeyPath, s.handleTradeFreeKey)
 	s.mux.HandleFunc("POST "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
 	s.mux.HandleFunc("DELETE "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
@@ -355,6 +358,24 @@ func (s *Store) handleTradeFreeKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": inner})
 }
 
+func (s *Store) handleChatReply(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID     string `json:"reply_id"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" || r.Header.Get(controlplane.HeaderChatToken) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if s.ChatReply != nil {
+		if refused := s.ChatReply(r.Header.Get(controlplane.HeaderClerkUserID), in.ID, in.Action); refused != nil {
+			writeJSON(w, refused.StatusCode, refused)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Token string `json:"token"`
@@ -374,13 +395,18 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 // researchWindow is how long after a user starts a deep research the
 // control plane refuses them another.
 const researchWindow = time.Hour
+const defaultResearchStartsPerHour = 1
 
 // researchLimit is when a user's last deep research stops refusing another,
 // and whether it still does.
 func (s *Store) researchLimit(user string) (time.Time, bool) {
-	started, ok := s.ResearchStarts[user]
-	resets := started.Add(researchWindow)
-	return resets, ok && time.Now().Before(resets)
+	limit := max(s.ResearchStartsPerHour, defaultResearchStartsPerHour)
+	starts := s.ResearchStarts[user]
+	if len(starts) < limit {
+		return time.Time{}, false
+	}
+	resets := starts[len(starts)-limit].Add(researchWindow)
+	return resets, time.Now().Before(resets)
 }
 
 func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) {
@@ -399,8 +425,9 @@ func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
 			"resets_at": resets.UTC().Format(time.RFC3339), "retry_after_seconds": int64(time.Until(resets).Seconds()) + 1})
 		return
 	}
-	s.ResearchStarts[user] = time.Now()
-	writeJSON(w, http.StatusOK, map[string]string{"started_at": s.ResearchStarts[user].UTC().Format(time.RFC3339)})
+	now := time.Now()
+	s.ResearchStarts[user] = append(s.ResearchStarts[user], now)
+	writeJSON(w, http.StatusOK, map[string]string{"started_at": now.UTC().Format(time.RFC3339)})
 }
 
 func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -439,7 +466,7 @@ var beforeTheGate = []string{
 	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath, controlplane.NotifyReplyOutcomePath,
 	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
 	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath, controlplane.FreeKeyPath,
-	controlplane.FreeChatTurnPath,
+	controlplane.FreeChatTurnPath, controlplane.ChatReplyPath,
 }
 
 // gated is whether the control plane serves path for the workspace a request

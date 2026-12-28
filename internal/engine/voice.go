@@ -114,6 +114,12 @@ type Voice struct {
 	TicketTTL, Lease, Leave, RunWait time.Duration
 	Sessions                         int
 
+	// AdmitGlobal and ReleaseGlobal, when set in a per-caller worker process,
+	// register and release opaque session and ticket routing entries in the
+	// front process while enforcing the enclave-wide voice session bound.
+	AdmitGlobal   func(sessionID string, ticketHash [sha256.Size]byte, replacedID string, replacedHash [sha256.Size]byte) bool
+	ReleaseGlobal func(sessionID string, ticketHash [sha256.Size]byte)
+
 	mu sync.Mutex
 	// sessions holds the open sessions by the hash of their ticket, and named
 	// holds them by their id.
@@ -227,6 +233,10 @@ func voiceSecret() string {
 // for it again, and stops the reply it was being written.
 // v.mu is held. A replacement can beat an expiry already waiting for v.mu.
 func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSession) <-chan struct{} {
+	return eng.endVoiceWithGlobal(v, key, session, true)
+}
+
+func (eng *Engine) endVoiceWithGlobal(v *Voice, key [sha256.Size]byte, session *voiceSession, releaseGlobal bool) <-chan struct{} {
 	if session.over {
 		return nil
 	}
@@ -239,6 +249,12 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 	eng.Metrics.EndVoiceSession(session.taken)
 	// A turn can hold session.turns while saving its chat and take v.mu
 	// itself. Neither the session registry nor a new call waits for it.
+	// Release outside v.mu when the session ends without being replaced in
+	// AdmitGlobal.
+	if releaseGlobal && v.ReleaseGlobal != nil {
+		id := session.id
+		go v.ReleaseGlobal(id, key)
+	}
 	released := make(chan struct{})
 	go eng.finishVoice(session, released)
 	return released
@@ -246,6 +262,7 @@ func (eng *Engine) endVoice(v *Voice, key [sha256.Size]byte, session *voiceSessi
 
 func (eng *Engine) finishVoice(session *voiceSession, released chan struct{}) {
 	defer close(released)
+	defer func() { api.Rescued("voice session cleanup", recover()) }()
 	// A reply that would start now is refused its chat.
 	session.turns.Lock()
 	clear(session.key[:])
@@ -264,21 +281,7 @@ func (eng *Engine) finishVoice(session *voiceSession, released chan struct{}) {
 // slot. Only a session that lost its last connection has a reconnect deadline.
 // v.mu is held through insertion of the new session.
 func (eng *Engine) makeRoomForVoice(v *Voice, next *voiceSession) bool {
-	own := 0
-	var oldest *voiceSession
-	var key [sha256.Size]byte
-	for k, session := range v.sessions {
-		if session.owner != next.owner {
-			continue
-		}
-		own++
-		if session.connections != 0 || session.gone.IsZero() {
-			continue
-		}
-		if oldest == nil || session.gone.Before(oldest.gone) {
-			oldest, key = session, k
-		}
-	}
+	own, oldest, key := v.oldestDisconnectedLocked(next.owner)
 	if own < MaxVoiceSessionsPerCaller && len(v.sessions) < v.Sessions {
 		return true
 	}
@@ -290,6 +293,22 @@ func (eng *Engine) makeRoomForVoice(v *Voice, next *voiceSession) bool {
 		next.released = released
 	}
 	return true
+}
+
+func (v *Voice) oldestDisconnectedLocked(owner string) (own int, oldest *voiceSession, key [sha256.Size]byte) {
+	for k, session := range v.sessions {
+		if session.owner != owner {
+			continue
+		}
+		own++
+		if session.connections != 0 || session.gone.IsZero() {
+			continue
+		}
+		if oldest == nil || session.gone.Before(oldest.gone) {
+			oldest, key = session, k
+		}
+	}
+	return own, oldest, key
 }
 
 // held returns the session a ticket names, and extends its lease: the voice
@@ -410,9 +429,7 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 		usageID: "voice_" + api.Token(), turn: *turn, key: content, started: make(chan struct{}), asked: -1}
 	ticket, expires := voiceSecret(), api.Now().Add(v.TicketTTL)
 	key := sha256.Sum256([]byte(ticket))
-	v.mu.Lock()
-	room := eng.makeRoomForVoice(v, session)
-	if room {
+	insertSessionLocked := func() {
 		v.sessions[key], v.named[session.id] = session, session
 		session.timer = time.AfterFunc(v.TicketTTL, func() {
 			v.mu.Lock()
@@ -420,7 +437,61 @@ func (eng *Engine) HandleVoiceSession(w http.ResponseWriter, r *http.Request) {
 			eng.endVoice(v, key, session)
 		})
 	}
-	v.mu.Unlock()
+	room := false
+	if v.AdmitGlobal == nil {
+		v.mu.Lock()
+		if eng.makeRoomForVoice(v, session) {
+			insertSessionLocked()
+			room = true
+		}
+		v.mu.Unlock()
+	} else if v.AdmitGlobal(session.id, key, "", [sha256.Size]byte{}) {
+		v.mu.Lock()
+		if eng.makeRoomForVoice(v, session) {
+			insertSessionLocked()
+			room = true
+		}
+		v.mu.Unlock()
+		if !room && v.ReleaseGlobal != nil {
+			v.ReleaseGlobal(session.id, key)
+		}
+	} else {
+		// Global voice capacity is full; swap in this caller's oldest disconnected
+		// reconnectable session without releasing its global slot separately.
+		var replacedID string
+		var replacedKey [sha256.Size]byte
+		v.mu.Lock()
+		_, oldest, oldKey := v.oldestDisconnectedLocked(session.owner)
+		if oldest != nil {
+			replacedID, replacedKey = oldest.id, oldKey
+		}
+		v.mu.Unlock()
+		if replacedID != "" && v.AdmitGlobal(session.id, key, replacedID, replacedKey) {
+			var restoreOld bool
+			v.mu.Lock()
+			if cur := v.sessions[replacedKey]; cur != nil && !cur.over && cur.connections == 0 && !cur.gone.IsZero() {
+				released := eng.endVoiceWithGlobal(v, replacedKey, cur, false)
+				if cur.turn.ThreadID == session.turn.ThreadID {
+					session.released = released
+				}
+				insertSessionLocked()
+				room = true
+			} else if cur != nil && !cur.over {
+				restoreOld = true
+			} else if eng.makeRoomForVoice(v, session) {
+				insertSessionLocked()
+				room = true
+			}
+			v.mu.Unlock()
+			if !room {
+				if restoreOld {
+					_ = v.AdmitGlobal(replacedID, replacedKey, session.id, key)
+				} else if v.ReleaseGlobal != nil {
+					v.ReleaseGlobal(session.id, key)
+				}
+			}
+		}
+	}
 	if !room {
 		clear(session.key[:])
 		api.Respond(w, nil, errVoiceBusy)

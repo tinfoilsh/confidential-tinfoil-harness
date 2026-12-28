@@ -40,9 +40,20 @@ type Service struct {
 	Store        *store.Store
 	// Imports runs each caller's cloud import.
 	Imports *jobs.Runner[ImportReport]
+	// Delegated marks a single-use archive worker whose concurrency slot was
+	// already acquired by the front process before spawning the worker.
+	Delegated        bool
+	ClaimCloudImport func() bool
+	CloudImportEnded func()
 	// anonymousExports are the signed-out callers with an export running,
 	// and imports the accounts with an import running.
 	anonymousExports, imports runningArchives
+}
+
+// Busy reports whether this archive service holds a running or retained cloud
+// import job.
+func (ar *Service) Busy() bool {
+	return ar != nil && ar.Imports.Busy()
 }
 
 // Only the user-facing summary of a Bunker call belongs in the sealed share.
@@ -255,7 +266,8 @@ const (
 
 type exportOptions struct {
 	api.KeyRequest
-	Format string `json:"format"`
+	Format    string `json:"format"`
+	ProjectID string `json:"projectId,omitempty"`
 }
 
 // exportForm is an export request: its options, and its device chats and
@@ -283,12 +295,14 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 	limit := int64(maxExportBody)
 	if p.Anonymous {
 		limit = maxAnonymousExportBody
-		end, err := ar.anonymousExports.start(p, maxAnonymousExports)
-		if err != nil {
-			api.Respond(w, nil, err)
-			return
+		if !ar.Delegated {
+			end, err := ar.anonymousExports.start(p, maxAnonymousExports)
+			if err != nil {
+				api.Respond(w, nil, err)
+				return
+			}
+			defer end()
 		}
-		defer end()
 	}
 	size, err := requestSize(r, limit)
 	if err != nil {
@@ -342,8 +356,25 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", `attachment; filename="projects.json"`)
 		}
 		api.Respond(w, projects, err)
+	case "project":
+		if key == nil {
+			api.Respond(w, nil, api.Err(401, "KEY_REQUIRED", "A content key is required"))
+			return
+		}
+		if err := api.RequireID("projectId", form.options.ProjectID); err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		project, err := ar.Store.LoadProject(ctx, p, *key, form.options.ProjectID)
+		if err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		streamArchive(w, projectExportFilename, func(out *archiveResponse) error {
+			return ar.writeProjectExport(ctx, p, *key, project, out, started)
+		})
 	default:
-		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "format must be native, conversations or claude-projects"))
+		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "format must be native, conversations, claude-projects or project"))
 	}
 }
 
@@ -674,10 +705,14 @@ func (ar *Service) writeBackup(ctx context.Context, p *auth.Principal, key *auth
 // of each chat's attachments, leaving out those skip, when given, names. It
 // names each chat this harness or the key cannot read.
 func (ar *Service) eachStoredChat(ctx context.Context, p *auth.Principal, key *auth.ContentKey, unreadable func(id string), skip func(*domain.Thread) bool, write func(t *domain.Thread, image func(*domain.Attachment) ([]byte, error), document func(*domain.Attachment) error) error) error {
+	return ar.eachStoredChatInProject(ctx, p, key, "", unreadable, skip, write)
+}
+
+func (ar *Service) eachStoredChatInProject(ctx context.Context, p *auth.Principal, key *auth.ContentKey, projectID string, unreadable func(id string), skip func(*domain.Thread) bool, write func(t *domain.Thread, image func(*domain.Attachment) ([]byte, error), document func(*domain.Attachment) error) error) error {
 	if err := ar.renewGrant(ctx, p, key); err != nil {
 		return err
 	}
-	return ar.Store.EachPage(ctx, p, *key, "chat", "", func(rows []domain.StoredRow, unopened []string) error {
+	return ar.Store.EachPage(ctx, p, *key, "chat", projectID, func(rows []domain.StoredRow, unopened []string) error {
 		for _, id := range unopened {
 			unreadable(id)
 		}

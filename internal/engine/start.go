@@ -131,6 +131,15 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	options := r.input.Options
 	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
+	if t.ReasoningEffort != nil && options.ReasoningEffort != "" {
+		if !slices.Contains(domain.ReasoningEfforts, options.ReasoningEffort) {
+			return nil, api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
+		}
+		t.ReasoningEffort = new(options.ReasoningEffort)
+	}
+	if t.ThinkingEnabled != nil && options.Thinking != nil {
+		t.ThinkingEnabled = new(*options.Thinking)
+	}
 	freeChat := r.credential.FreeKey != ""
 	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {
 		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model needs Premium. Choose another model to keep going for free.")
@@ -266,6 +275,21 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		return err
 	}
 	handedOff := false
+	stopped := r.stopped
+	var lease *replyLease
+	if r.credential.FirstParty {
+		var err error
+		lease, err = eng.reserveReply(ctx, r, p)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if !handedOff {
+				lease.release()
+			}
+		}()
+		stopped = lease.keep(stopped)
+	}
 	if r.credential.FreeKey != "" {
 		if err := eng.reserveFreeTurn(ctx, r, p); err != nil {
 			return err
@@ -355,8 +379,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	r.out.mu.Unlock()
 	titlePrincipal := *r.Principal
 	eng.Live.working.Add(1)
+	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := runContext(r.stopped, request.research)
+	runCtx, cancel := runContext(stopped, request.research)
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
@@ -393,7 +418,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			if err := api.Rescued("chat run", recover()); err != nil {
 				runErr = err
 			}
-			eng.finishRun(r, runErr)
+			eng.finishRun(r, runErr, lease)
 		}()
 		if r.retryTarget != nil {
 			runErr = eng.retryWidget(runCtx, r, request, model)
@@ -405,6 +430,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			runErr = eng.loop(runCtx, r.out, request, model)
 		}
 		runErr = endedWith(runCtx, runErr)
+		if cause, ok := context.Cause(stopped).(*api.Error); ok {
+			runErr = cause
+		}
 	}()
 	handedOff = true
 	return nil

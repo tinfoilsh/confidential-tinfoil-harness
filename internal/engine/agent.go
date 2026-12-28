@@ -81,6 +81,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
 	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
 	set.bunker = req.bunker
+	set.loc = req.loc
 
 	defs, err := offer(set, req.rendered)
 	if err != nil {
@@ -355,18 +356,20 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 	// starts from the voice the one before left. Its other calls run beside
 	// them.
 	var wg sync.WaitGroup
-	var commands, revoices []int
+	var commands, revoices, timers []int
 	for i, call := range calls {
 		switch {
 		case set.usesBunker(call), set.bunker != nil && set.artifactTools && call.Name == readArtifactTool:
 			commands = append(commands, i)
 		case call.Name == domain.VoiceTool:
 			revoices = append(revoices, i)
+		case call.Name == domain.SetTimerTool, call.Name == domain.CancelTimerTool:
+			timers = append(timers, i)
 		default:
 			wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
 		}
 	}
-	for _, ordered := range [][]int{commands, revoices} {
+	for _, ordered := range [][]int{commands, revoices, timers} {
 		if len(ordered) > 0 {
 			wg.Go(func() {
 				for _, i := range ordered {
@@ -453,6 +456,16 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		}
 		if call.Name == domain.VoiceTool {
 			result, read := set.revoice(call.Args)
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
+			return answered(call.ID, read)
+		}
+		if call.Name == domain.SetTimerTool {
+			result, read := domain.ScheduleTimer(api.Now(), set.loc, call.Args)
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
+			return answered(call.ID, read)
+		}
+		if call.Name == domain.CancelTimerTool {
+			result, read := domain.CancelTimer()
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
 			return answered(call.ID, read)
 		}

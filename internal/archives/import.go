@@ -89,12 +89,14 @@ func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
 		api.Respond(w, nil, err)
 		return
 	}
-	end, err := ar.imports.start(p, maxImports)
-	if err != nil {
-		api.Respond(w, nil, err)
-		return
+	if !ar.Delegated {
+		end, err := ar.imports.start(p, maxImports)
+		if err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		defer end()
 	}
-	defer end()
 	size, err := requestSize(r, maxImportBody)
 	if err != nil {
 		api.Respond(w, nil, err)
