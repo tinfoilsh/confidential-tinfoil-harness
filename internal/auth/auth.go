@@ -508,6 +508,10 @@ func (a *Authenticator) chatClaims(userID, org string, token Secret, audiences .
 }
 
 func chatCredential(token Secret, claims *chatTokenClaims) Credential {
+	if LocalDev {
+		// Models refuse a local signature, so cmd/localstack names the developer's API key as the token's id.
+		token = Secret(claims.ID)
+	}
 	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true, Credits: claims.Billing == ChatTokenBillingCredits}
 }
 

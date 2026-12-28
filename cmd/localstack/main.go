@@ -4,7 +4,9 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
@@ -27,6 +29,7 @@ import (
 	"github.com/MicahParks/jwkset"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/buckets/bucketstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
@@ -42,6 +45,7 @@ const (
 	measuredConfig = "tinfoil-config.yml"
 	localUser      = "user_local"
 	sessionKeyID   = "local"
+	chatKeyID      = "local-chat"
 	sessionTTL     = time.Hour
 	freeKeyTTL     = 24 * time.Hour
 	freeTurnsLeft  = 1000
@@ -63,7 +67,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	for _, off := range []string{"SAFEGUARDS_URL", "VOICE_URL", "BUNKER_ENABLED", "CONNECTOR_CLIENT_ID", "CONNECTOR_REDIRECT_URL", "CONNECTOR_PROXY_URL"} {
+	for _, off := range []string{"SAFEGUARDS_URL", "VOICE_URL", "CONNECTOR_CLIENT_ID", "CONNECTOR_REDIRECT_URL", "CONNECTOR_PROXY_URL"} {
 		env[off] = ""
 	}
 	self := "http://" + listenAddr
@@ -76,7 +80,20 @@ func run() error {
 		"SYNC_ENCLAVE_SECRET":      api.Token(),
 		"CONTEXT_DEV_API_KEY":      cmp.Or(os.Getenv("CONTEXT_DEV_API_KEY"), "unset"),
 	})
-	handler, err := standIns(env, self, apiKey)
+	dir, err := os.MkdirTemp("", "localstack-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	storage := cpstub.New()
+	if _, err := exec.LookPath("podman"); err != nil {
+		slog.Warn("Bunkers are off: podman is not installed")
+		env["BUNKER_ENABLED"] = ""
+	} else if err := runBunkers(storage.ChatBunkers, dir); err != nil {
+		return err
+	}
+	defer exec.Command("podman", "rm", "--force", "--ignore", bunkerContainer).Run()
+	handler, err := standIns(env, storage, self, apiKey)
 	if err != nil {
 		return err
 	}
@@ -88,11 +105,6 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	dir, err := os.MkdirTemp("", "localstack-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
 	// The harness finds its image converter beside its own executable.
 	build := exec.CommandContext(ctx, "go", "build", "-tags", "localdev", "-o", dir, ".", "./cmd/image-convert")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -142,7 +154,7 @@ func measuredEnv() (map[string]string, error) {
 	return env, nil
 }
 
-func standIns(env map[string]string, issuer, apiKey string) (http.Handler, error) {
+func standIns(env map[string]string, storage *cpstub.Store, issuer, apiKey string) (http.Handler, error) {
 	sessionKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -151,18 +163,42 @@ func standIns(env map[string]string, issuer, apiKey string) (http.Handler, error
 	if err != nil {
 		return nil, err
 	}
+	chatPublic, chatKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	chatJWK, err := jwkset.NewJWKFromKey(crypto.PublicKey(chatPublic), jwkset.JWKOptions{Metadata: jwkset.JWKMetadataOptions{KID: chatKeyID}})
+	if err != nil {
+		return nil, err
+	}
+	chatToken := func(audience, id string) (string, time.Time, error) {
+		now := time.Now()
+		token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, jwt.MapClaims{
+			"iss": issuer, "sub": localUser, "aud": audience, "jti": id, "iat": now.Unix(), "exp": now.Add(sessionTTL).Unix(),
+			"client_id": auth.ChatTokenClient, "scope": auth.ChatTokenScope, "product": auth.ChatTokenProduct,
+		})
+		token.Header["kid"], token.Header["typ"] = chatKeyID, auth.ChatTokenType
+		signed, err := token.SignedString(chatKey)
+		return signed, now.Add(sessionTTL), err
+	}
 	public, err := url.Parse(publicAPI)
 	if err != nil {
 		return nil, err
 	}
 	freeKey := "free_" + api.Token()
-	storage := cpstub.New()
 	storage.Secret = env["SYNC_ENCLAVE_SECRET"]
 	storage.TradeFreeKey = func(key string) (string, *controlplane.Error) {
 		if key != freeKey {
 			return "", &controlplane.Error{StatusCode: http.StatusNotFound}
 		}
 		return apiKey, nil
+	}
+	storage.RenewChatToken = func(string, string) (string, *controlplane.Error) {
+		token, _, err := chatToken(auth.ChatTokenAudience, apiKey)
+		if err != nil {
+			return "", &controlplane.Error{StatusCode: http.StatusInternalServerError}
+		}
+		return token, nil
 	}
 	storage.FreeChatTurn = func(string, string, string, bool) (int, *controlplane.Error) { return freeTurnsLeft, nil }
 
@@ -178,7 +214,7 @@ func standIns(env map[string]string, issuer, apiKey string) (http.Handler, error
 
 	// Clerk, whose keys also stand for the control plane's.
 	mux.HandleFunc("GET /.well-known/jwks.json", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, map[string]any{"keys": []any{jwk.Marshal()}})
+		reply(w, map[string]any{"keys": []any{jwk.Marshal(), chatJWK.Marshal()}})
 	})
 	mux.HandleFunc("GET /api/local/session-token", func(w http.ResponseWriter, r *http.Request) {
 		token := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{Issuer: issuer, Subject: localUser, ExpiresAt: jwt.NewNumericDate(time.Now().Add(sessionTTL))})
@@ -191,8 +227,15 @@ func standIns(env map[string]string, issuer, apiKey string) (http.Handler, error
 		io.WriteString(w, signed)
 	})
 
-	// The control plane, for an account without a subscription.
-	mux.HandleFunc("GET /api/chat/token", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusPaymentRequired) })
+	// The control plane, for a subscriber.
+	mux.HandleFunc("GET /api/chat/token", func(w http.ResponseWriter, r *http.Request) {
+		token, expires, err := chatToken(auth.ChatServiceAudience, api.Token())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		reply(w, map[string]any{"key": token, "expires_at": expires.Format(time.RFC3339)})
+	})
 	mux.HandleFunc("GET /api/keys/chat", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, map[string]any{"key": freeKey, "is_free_tier": true, "expires_at": time.Now().Add(freeKeyTTL).Format(time.RFC3339)})
 	})
