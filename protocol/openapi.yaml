@@ -2977,8 +2977,11 @@ components:
 
             The turn's question is stored with research, so a client may show
             that it asked for deep research. An edit, regenerate or retry of
-            such a question researches it again without this option, and a
-            continue goes on with its report without researching.
+            such a question normally researches it again without this option.
+            If the investigation ran but returned EMPTY_REPLY without a report,
+            retry writes the report from the saved results without running
+            tools or using another research allowance. A continue goes on
+            with the report without researching.
 
             On a stored chat when the harness offers Bunkers, the research
             also archives retrieved search results, full pages, and

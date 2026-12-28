@@ -348,7 +348,7 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	req.clock, req.compacts = timeReminder(api.Now(), loc), !freeChat && eng.Summaries.Ready(summarize.Compaction)
 	// As the web client does, the continue instruction shares the reminder's
 	// turn: some chat templates refuse two user messages in a row.
-	if in.Kind == "continue" {
+	if in.Kind == "continue" && !in.reportOnly {
 		req.instruction += "\n\n" + ContinueInstruction
 	}
 	// A spoken turn's instruction follows the history as well: the chat it
@@ -362,6 +362,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		req.instruction += "\n\n" + askInstruction
 	}
 	req.System = systemPrompt(c, thread, profile, project, documents, display, zone, options.Locale)
+	if in.reportOnly {
+		req.System += "\n\n" + ToolOutputWarning
+	}
 	if in.Browser != nil {
 		req.System += "\n\n" + domain.BrowserInstructions
 		req.rendered = append(req.rendered, domain.BrowserDeclaration())

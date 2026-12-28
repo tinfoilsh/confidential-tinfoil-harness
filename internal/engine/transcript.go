@@ -94,6 +94,9 @@ func retried(t *domain.Thread, in *TurnRequest) (*TurnRequest, error) {
 		turn.Kind, turn.MessageID = "compact", ""
 	case last.Role == "user":
 		turn.Kind, turn.MessageID = "answer", ""
+	case t.LastRequestKind == missingReport && !in.Local && last.Role == "assistant" && domain.ValueOr(last.IsError, false) && last.Research == nil && researches(t, "answer"):
+		turn.Kind, turn.MessageID, turn.reportOnly = "continue", last.ID, true
+		turn.Widgets, turn.Options.WebSearch, turn.Options.Timers = nil, new(false), false
 	case t.LastRequestKind == "continue" && (domain.ValueOr(last.IsError, false) || domain.ValueOr(last.IsInterrupted, false)):
 		turn.Kind, turn.MessageID = "continue", last.ID
 	default:

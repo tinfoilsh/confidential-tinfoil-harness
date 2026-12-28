@@ -101,6 +101,8 @@ type TurnRequest struct {
 	// session's turns are made by the harness.
 	spoken bool
 	voice  *domain.Voice
+	// Only a retry of a stored research that finished without a report can set this.
+	reportOnly bool
 }
 
 type turnOptions struct {

@@ -74,6 +74,8 @@ const (
 	lengthFinish = "length"
 )
 
+var errEmptyReply = api.Err(http.StatusBadGateway, "EMPTY_REPLY", "The model returned no answer")
+
 func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.Model) error {
 	out, steerer := r.out, r.steerer
 	defer steerer.close()
@@ -255,7 +257,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 				}
 			}
 			if !out.hasReply.Load() {
-				return api.Err(http.StatusBadGateway, "EMPTY_REPLY", "The model returned no answer")
+				return errEmptyReply
 			}
 			return nil
 		}
