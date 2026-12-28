@@ -305,6 +305,7 @@ type Run struct {
 	compacted                *compaction // what the run's compaction left, once it compacted
 	researchRun              bool        // the run is a deep research turn
 	researched               bool        // the run started a research, which its reply records
+	reportDrawn              bool        // a published report stands on its own if the closing text fails
 	steerer                  *researchSteerer
 	browser                  *browserSession
 	approvals                *approvalGate // the calls waiting for the user's approval, once the run offers connectors

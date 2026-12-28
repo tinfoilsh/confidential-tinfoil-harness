@@ -224,6 +224,31 @@ func TestAPublishedArtifactCanBeTheWholeResearchReport(t *testing.T) {
 	}
 }
 
+func TestRetryAfterACallInsteadOfAReportUsesOnlyRecordedResults(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	model := scripted(
+		toolCallChunk(0, "searched", "web_search", `{"query":"maine"}`),
+		contentChunk("Found the count."), contentChunk("Checked."),
+		toolCallChunk(0, "unexecuted", "web_search", `{"query":"ohio"}`),
+		contentChunk("Maine has 65 lighthouses."),
+	)
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", researchInput(key), "alice"))
+	if last := events[len(events)-1]; last.Code != "MAX_TURNS" {
+		t.Fatalf("unexpected end of research: %s %s", last.Type, last.Code)
+	}
+	retry := continueTurn(key, events[0].ThreadID, "")
+	retry["kind"] = "retry"
+	finishedRun(t, h, "/v1/threads/turn", retry)
+	sent := model.sent()
+	last := sent[len(sent)-1]
+	messages := api.Arr(last["messages"])
+	if last["tools"] != nil || !strings.Contains(toolMessage(messages, "searched"), "65 lighthouses") ||
+		strings.Contains(string(api.Raw(messages)), "unexecuted") {
+		t.Fatalf("unexpected evidence on retry: %v", messages)
+	}
+}
+
 // artifactResearch is the first turn of a new chat, researched by a client
 // that draws the artifact widget.
 func artifactResearch(h *harness, key auth.ContentKey) api.Object {

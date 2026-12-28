@@ -381,10 +381,14 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	deadline := startedAt.Add(exploration)
 	softWrapAt := startedAt.Add(exploration * softWrapUpPercent / 100)
 
-	urged, wrapReminded, writing, drawn := false, false, false, false
+	urged, wrapReminded, writing := false, false, false
 	if r.turn.reportOnly {
-		reply := &r.row.Messages[len(r.row.Messages)-1]
-		s.exchange = RenderMessage(reply, false, req.policy, req.loc, nil)
+		reply := r.row.Messages[len(r.row.Messages)-1]
+		// A rejected draft or an unexecuted call must not read back as "executed".
+		reply.Timeline = slices.DeleteFunc(slices.Clone(reply.Timeline), func(b domain.Block) bool {
+			return b.Type == "tool_call" && (b.Name == domain.ArtifactWidget || len(b.Result) == 0 || string(b.Result) == "null")
+		})
+		s.exchange = RenderMessage(&reply, false, req.policy, req.loc, nil)
 		s.pending = researchWrite
 		writing, r.researched = true, true
 	}
@@ -410,7 +414,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		}
 		tools := search
 		switch {
-		case writing && artifact != nil && !drawn && drafts < maxReportDrafts:
+		case writing && artifact != nil && !r.reportDrawn && drafts < maxReportDrafts:
 			set.Widgets[artifact.Name] = *artifact
 			set.artifactTools = req.bunker != nil && req.artifacts != nil
 			tools = drawing
@@ -451,7 +455,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			switch {
 			case len(calls) == 0:
 				req.bunker.flushVault(c.ctx)
-				if !drawn && strings.TrimSpace(answer) == "" {
+				if !r.reportDrawn && strings.TrimSpace(answer) == "" {
 					return errEmptyReply
 				}
 				return nil
@@ -462,15 +466,15 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 				s.exchange = clearEphemeralImages(s.exchange)
 			}
 			s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
-			drawn = drawn || slices.ContainsFunc(calls, func(call ToolCall) bool {
+			r.reportDrawn = r.reportDrawn || slices.ContainsFunc(calls, func(call ToolCall) bool {
 				if call.Name == bunkerPublishArtifactTool {
 					return set.wasPublished(call.ID)
 				}
 				return artifact != nil && call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil && !set.wasRefused(call.ID)
 			})
-			if drawn && req.bunker != nil {
+			if r.reportDrawn && req.bunker != nil {
 				s.pending = researchSummarizeAfterPublish
-			} else if !drawn && drafts == maxReportDrafts {
+			} else if !r.reportDrawn && drafts == maxReportDrafts {
 				// A report the artifact never showed is written as the reply.
 				s.pending = researchWrite
 			}
