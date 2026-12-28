@@ -54,6 +54,8 @@ type harness struct {
 // sets every host this harness reaches.
 const listenAddr = ":8081"
 
+const LocalDevAddr = "127.0.0.1:8091"
+
 // Run starts the chat server and waits for shutdown.
 func Run() {
 	if handled, code := DispatchSubcommand(os.Args); handled {
@@ -102,7 +104,11 @@ func Run() {
 		}()
 	}
 
-	srv := &http.Server{Addr: listenAddr, Handler: front.ExternalHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	addr := listenAddr
+	if auth.LocalDev {
+		addr = LocalDevAddr
+	}
+	srv := &http.Server{Addr: addr, Handler: front.ExternalHandler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	stopped := make(chan struct{})
@@ -121,7 +127,7 @@ func Run() {
 		drain.Wait()
 	}()
 
-	slog.Info("listening", "addr", listenAddr, "models", inference.Served(base.models.Offer.Get()), "safeguards", os.Getenv("SAFEGUARDS_URL") != "", "worker_ids", asksSpawner)
+	slog.Info("listening", "addr", addr, "models", inference.Served(base.models.Offer.Get()), "safeguards", os.Getenv("SAFEGUARDS_URL") != "", "worker_ids", asksSpawner)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		slog.Error("serve", "error", err)
 		os.Exit(1)

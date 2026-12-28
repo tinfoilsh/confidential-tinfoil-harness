@@ -198,7 +198,7 @@ func (a *Authenticator) tradedTokens() *expirable.LRU[string, Credential] {
 }
 
 func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, userID, key string) (*http.Response, error), forInference func(ctx context.Context, userID, token string) (string, error)) (*Authenticator, error) {
-	if !strings.HasPrefix(issuer, "https://") {
+	if !LocalDev && !strings.HasPrefix(issuer, "https://") {
 		return nil, errors.New("CLERK_ISSUER must be an HTTPS issuer URL")
 	}
 	issuer = strings.TrimRight(issuer, "/")

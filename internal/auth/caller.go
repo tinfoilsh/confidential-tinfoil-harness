@@ -105,7 +105,7 @@ func (t *CallerTransport) send(r *http.Request, key string) (*http.Response, err
 	if key != "" {
 		r.Header.Set("Authorization", "Bearer "+key)
 	}
-	if usage, ok := Usage(r.Context()); ok {
+	if usage, ok := Usage(r.Context()); ok && !LocalDev {
 		usage.IssuedAt = time.Now().UTC()
 		if key != "" {
 			usage.APIKeyHash = usagereporting.HashAPIKey(key)
