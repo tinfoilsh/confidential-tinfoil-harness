@@ -37,6 +37,8 @@ type Store struct {
 
 	summariesOnce sync.Once
 	summaries     *expirable.LRU[summaryKey, keptSummary]
+	documentsOnce sync.Once
+	documents     *expirable.LRU[summaryKey, DocumentSummary]
 }
 
 // CallerOf is who the control plane's calls for p's request act for: the
@@ -475,6 +477,7 @@ func (s *Store) ProjectDocuments(ctx context.Context, p *auth.Principal, key aut
 		cursor = page.Next
 	}
 	list := []domain.ProjectDocument{}
+	kid := keyID(key)
 	for _, rowID := range order {
 		listed := latest[rowID]
 		doc, err := domain.ProjectDocument{}, listed.err
@@ -487,6 +490,7 @@ func (s *Store) ProjectDocuments(ctx context.Context, p *auth.Principal, key aut
 			}
 			continue
 		}
+		s.keepDocumentSummary(p, kid, listed.row, doc)
 		list = append(list, doc)
 	}
 	return list, nil
@@ -513,7 +517,9 @@ func (s *Store) ProjectDocument(ctx context.Context, p *auth.Principal, key auth
 // was added.
 func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, doc domain.ProjectDocument, replace bool) (domain.ProjectDocument, error) {
 	id := doc.ProjectID + "/" + doc.ID
+	var written *domain.StoredRow
 	err := s.CommitRow(ctx, p, key, "project_document", id, !replace, func(row *domain.StoredRow, exists bool) error {
+		written = row
 		row.Project, row.ProjectSet = &doc.ProjectID, true
 		doc.CreatedAt = api.Timestamp()
 		var origin *domain.ImportOrigin
@@ -529,6 +535,9 @@ func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key 
 		row.Data, row.Project, row.ProjectSet = api.Raw(domain.StoredDocument{ProjectDocument: doc, File: doc.File, RecordVersion: domain.RecordVersion, ImportedFrom: origin}), &doc.ProjectID, true
 		return nil
 	})
+	if err == nil {
+		s.keepDocumentSummary(p, keyID(key), written, doc)
+	}
 	return doc, err
 }
 
