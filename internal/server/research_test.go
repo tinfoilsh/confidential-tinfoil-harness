@@ -156,6 +156,99 @@ func TestAResearchShowsItsWorkAsThinkingAndAnswersWithACitedReport(t *testing.T)
 	}
 }
 
+func TestRetryWritesOnlyTheMissingResearchReport(t *testing.T) {
+	const route = "/v1/threads/turn"
+	const report = "Maine has 65 lighthouses [source](https://lights.test/maine)."
+	lighthouses(t, "Maine has 65 lighthouses.")
+	model := scripted(
+		toolCallChunk(0, "s", "web_search", `{"query":"maine"}`),
+		contentChunk("Found the count."), contentChunk("Checked."),
+		contentChunk("    "), "", "data: {malformed\n\n", contentChunk(report),
+	)
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	useBunker(h)
+	in := researchInput(key)
+	thread := api.Str(in["threadId"])
+	var replyID string
+	for attempt, code := range []string{"EMPTY_REPLY", "EMPTY_REPLY", "UPSTREAM_REFUSED"} {
+		events := eventsIn(t, postRoute(h, route, in, "alice"))
+		if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != code || last.Action != api.ActionRetry {
+			t.Fatalf("attempt %d ended with %s %s %s", attempt, last.Type, last.Code, last.Action)
+		}
+		reply := storedChat(t, rows, key, thread).Messages[1]
+		if reply.Research != nil || !domain.ValueOr(reply.IsError, false) || reply.Timeline[0].Name != "web_search" {
+			t.Fatalf("empty report left %+v", reply)
+		}
+		if attempt == 0 {
+			replyID = reply.ID
+		}
+		in = continueTurn(key, thread, "")
+		in["kind"], in["widgets"], in["bunker"] = "retry", []string{domain.ArtifactWidget}, true
+		in["options"] = api.Object{"webSearch": true, "research": true, "timers": true, "connectors": true}
+		h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+	}
+	finishedRun(t, h, route, in)
+	sent := model.sent()
+	if len(sent) != 7 || !strings.Contains(lastMessage(sent[3]), "Write the report now") {
+		t.Fatalf("expected one investigation and three report retries, got %d requests", len(sent))
+	}
+	for _, retry := range sent[4:] {
+		if retry["tools"] != nil || !strings.Contains(lastMessage(retry), "Write the report now") ||
+			!strings.Contains(toolMessage(api.Arr(retry["messages"]), "s"), "65 lighthouses") {
+			t.Fatalf("report retry did not reuse the search without tools: %v", retry["messages"])
+		}
+	}
+	chat := storedChat(t, rows, key, thread)
+	reply := chat.Messages[1]
+	if len(chat.Messages) != 2 || reply.ID != replyID || reply.Content != report || reply.Research == nil ||
+		domain.ValueOr(reply.IsError, true) || len(reply.Annotations) != 1 {
+		t.Fatalf("retry left %+v", reply)
+	}
+	if w := postRoute(h, route, researchInput(key), "alice"); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "RESEARCH_LIMIT_REACHED") {
+		t.Fatalf("a new investigation after recovery: HTTP %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAPublishedArtifactCanBeTheWholeResearchReport(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	model := scripted(
+		toolCallChunk(0, "s", "web_search", `{"query":"maine"}`),
+		contentChunk("Found the count."), contentChunk("Checked."),
+		toolCallChunk(0, "report", domain.ArtifactWidget, markdownArtifact("Maine")), "",
+	)
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	events := finishedRun(t, h, "/v1/threads/turn", artifactResearch(h, key))
+	reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+	if reply.Research == nil || reply.Content != "" || toolResult(events, "report")["artifactId"] == nil {
+		t.Fatalf("missing artifact-only report: %+v", reply)
+	}
+}
+
+func TestRetryAfterACallInsteadOfAReportUsesOnlyRecordedResults(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	model := scripted(
+		toolCallChunk(0, "searched", "web_search", `{"query":"maine"}`),
+		contentChunk("Found the count."), contentChunk("Checked."),
+		toolCallChunk(0, "unexecuted", "web_search", `{"query":"ohio"}`),
+		contentChunk("Maine has 65 lighthouses."),
+	)
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", researchInput(key), "alice"))
+	if last := events[len(events)-1]; last.Code != "MAX_TURNS" {
+		t.Fatalf("unexpected end of research: %s %s", last.Type, last.Code)
+	}
+	retry := continueTurn(key, events[0].ThreadID, "")
+	retry["kind"] = "retry"
+	finishedRun(t, h, "/v1/threads/turn", retry)
+	sent := model.sent()
+	last := sent[len(sent)-1]
+	messages := api.Arr(last["messages"])
+	if last["tools"] != nil || !strings.Contains(toolMessage(messages, "searched"), "65 lighthouses") ||
+		strings.Contains(string(api.Raw(messages)), "unexecuted") {
+		t.Fatalf("unexpected evidence on retry: %v", messages)
+	}
+}
+
 // artifactResearch is the first turn of a new chat, researched by a client
 // that draws the artifact widget.
 func artifactResearch(h *harness, key auth.ContentKey) api.Object {

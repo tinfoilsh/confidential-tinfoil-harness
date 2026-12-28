@@ -79,6 +79,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 		}
 	}()
 	continued := r.turn.Kind == "continue"
+	reportMissing := (r.researched || r.turn.reportOnly) && runErr != nil && !cancelled && !r.reportDrawn
 	bunkerTimedOut := !cancelled && errors.Is(runErr, errRunTimeout) && !r.researchRun && usedBunker(messages)
 	bunkerStepLimit := !cancelled && !r.researchRun && usedBunker(messages) && runErr != nil && api.AsError(runErr).Code == "MAX_TURNS"
 	switch {
@@ -99,7 +100,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 		m.Usage = api.Raw(domain.MessageUsage{PromptTokens: spend.Prompt, CompletionTokens: spend.Completion})
 		// A research that ended before its report is read back with its
 		// steps, which hold what it found.
-		if r.researched && m.ID == reply && m.Content != "" {
+		if r.researched && m.ID == reply && !reportMissing && (m.Content != "" || r.reportDrawn) {
 			m.Research = &domain.Research{Version: researchVersion}
 		}
 		// A continued reply keeps the citations it already had.
@@ -166,6 +167,9 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 		}
 		if t.ActiveRun != nil && t.ActiveRun.RunID == r.Log.ID {
 			t.ActiveRun = nil
+			if reportMissing {
+				t.LastRequestKind = missingReport
+			}
 		}
 		// A retry compacts again only after a compaction failed.
 		if r.turn.Kind == "compact" {

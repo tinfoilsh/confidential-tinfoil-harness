@@ -385,7 +385,7 @@ func TestAnExportedFileIsAttachedToTheReplyAndDownloads(t *testing.T) {
 	blob := []byte{0, 1, 2, 0xff}
 	stub.Put("alice", chat, "model.bin", blob, nil)
 	dir, _ := bunker.ChatDir(chat)
-	model.next(exportCall(0, "chart", "out/chart.png") + exportCall(1, "table", dir+"/summary.csv") + exportCall(2, "blob", "model.bin"))
+	model.next(exportCall(0, "chart", "out/chart.png")+exportCall(1, "table", dir+"/summary.csv")+exportCall(2, "blob", "model.bin"), "")
 	events := finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	stub.Set(bunkerstub.Unavailable)
 

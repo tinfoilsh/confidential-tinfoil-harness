@@ -632,6 +632,7 @@ func (b *runBunker) exportFile(ctx context.Context, out *Stream, callID, request
 	}
 	out.mu.Lock()
 	out.exports = append(out.exports, exportedAttachment{callID: callID, attachment: kept})
+	out.hasReply.Store(true)
 	out.mu.Unlock()
 	return exportedFile{AttachmentID: kept.ID, FileName: fileName, Size: len(data)}, api.Object{"attachment": domain.ViewAttachment(&kept)}
 }

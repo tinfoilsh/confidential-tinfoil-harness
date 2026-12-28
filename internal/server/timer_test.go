@@ -48,9 +48,9 @@ func TestTimerToolsAreOfferedOnlyWhenClientOptsIn(t *testing.T) {
 func TestSetAndCancelTimerToolRoundTrip(t *testing.T) {
 	model := scripted(
 		toolCallChunk(0, "call_set", domain.SetTimerTool, `{"delaySeconds":300,"repeat":true,"reason":"Check NVDA stock price"}`),
-		contentChunk("Timer set for every 5 minutes."),
+		"",
 		toolCallChunk(0, "call_cancel", domain.CancelTimerTool, `{}`),
-		contentChunk("Timer cancelled."),
+		"",
 	)
 	h, _, key := testChatHarness(t, model.ServeHTTP)
 

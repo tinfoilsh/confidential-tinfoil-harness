@@ -499,6 +499,7 @@ func callBunkerPublishArtifact(ctx context.Context, out *Stream, set *Toolset, c
 	// render_artifact_preview block so all clients render the inline preview
 	// card and store.SaveThread persists and indexes the artifact version.
 	set.markPublished(call.ID)
+	out.hasReply.Store(true)
 	reply := answerBunkerCall(out, call, result, set.bunker.metadata(nil))
 	out.emit(domain.ToolCallStart{ToolCallID: previewCallID, ToolCallName: domain.ArtifactWidget, ParentMessageID: out.replyID})
 	out.emit(domain.ToolCallArgs{ToolCallID: previewCallID, Delta: widgetArgs})

@@ -329,6 +329,9 @@ func callApp(ctx context.Context, out *Stream, set *Toolset, tool *appTool, call
 		// that the call failed.
 		return refuse(err.Error())
 	}
+	if !tool.readOnly {
+		out.hasReply.Store(true)
+	}
 	out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(domain.NormalizeToolResult(call.Name, call.Args, content)), Display: display("completed", approval)})
 	return answered(call.ID, clip(content, MaxToolOutput))
 }

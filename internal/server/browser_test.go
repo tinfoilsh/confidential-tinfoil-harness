@@ -403,6 +403,7 @@ func TestABrowserTaskEndsItsReplyOnceItAsksTheUser(t *testing.T) {
 	}{
 		"an action called after the questions":  {[]string{ask(0) + act(1, "after"), act(0, "next")}, true, 1, []string{"ask"}},
 		"an action called before the questions": {[]string{act(0, "before") + ask(1), act(0, "next")}, true, 1, []string{"before", "ask"}},
+		"a completed action without text":       {[]string{act(0, "clicked"), ""}, true, 2, []string{"clicked"}},
 		"questions the widget refuses":          {[]string{refused, act(0, "next"), contentChunk("done")}, true, 3, []string{"refused", "next"}},
 		"an action called after such questions": {[]string{refused + act(1, "after"), ask(0), act(0, "next")}, true, 2, []string{"refused", "ask"}},
 		"a chat without a browser":              {[]string{ask(0), contentChunk("done")}, false, 2, []string{"ask"}},

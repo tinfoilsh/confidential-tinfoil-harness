@@ -123,6 +123,10 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	if err := applyTurn(t, turn, r.messageID, attachments); err != nil {
 		return nil, err
 	}
+	if turn.reportOnly {
+		// Keep the evidence, but don't prefix the new report with a failed draft.
+		domain.ReplaceReplyText(&t.Messages[len(t.Messages)-1], "")
+	}
 	markResearch(t, turn)
 	options := r.input.Options
 	t.Model = domain.ChatModelName(cmp.Or(options.Model, t.Model, domain.AutoModelName))
@@ -151,7 +155,10 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	reached := eng.bunkerFor(r, p, t, turn)
+	var reached *runBunker
+	if !turn.reportOnly {
+		reached = eng.bunkerFor(r, p, t, turn)
+	}
 	images := t
 	if latest := lastQuestion(t.Messages); reached != nil && latest >= 0 {
 		images = &domain.Thread{Model: t.Model, Messages: t.Messages[latest:]}
@@ -161,6 +168,10 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	}
 	// Offloaded documents are read back for the prompt alone.
 	working := t.Clone()
+	if turn.reportOnly {
+		// The report writer budgets the saved results as its research exchange.
+		working.Messages = working.Messages[:len(working.Messages)-1]
+	}
 	if !s.keyless {
 		if err := eng.Attachments.HydrateDocuments(ctx, p, &working, reached != nil); err != nil {
 			return nil, err
@@ -248,7 +259,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, api.Err(503, "TOOL_UNAVAILABLE", "This widget is not enabled for the client").WithAction(api.ActionStop)
 		}
 	}
-	if eng.offersApps(r, request, turn.Kind) {
+	if !turn.reportOnly && eng.offersApps(r, request, turn.Kind) {
 		request.apps = eng.apps(ctx, r, p)
 	}
 	// Keep the last prompt's count until the run knows which app tools fit.
@@ -370,7 +381,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		}
 	}
 	row, request, model, titleText := plan.row, plan.request, plan.model, plan.titleText
-	r.screening, r.retryTarget, r.turn, r.researchRun = eng.screening(request), plan.retryTarget, plan.turn, request.research
+	r.screening, r.retryTarget, r.turn, r.researchRun = eng.screening(request), plan.retryTarget, plan.turn, request.research || plan.turn.reportOnly
 	request.cacheScope = cacheScope(p, s.ID, r.input.Options.CacheSecret)
 	request.browser = r.browser
 	request.searchBilled = r.credential.APIKey || r.credential.Credits
@@ -464,7 +475,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			runErr = eng.retryWidget(runCtx, r, request, model)
 		} else if r.turn.Kind == "compact" {
 			runErr = eng.compactChat(runCtx, r, request)
-		} else if request.research {
+		} else if r.researchRun {
 			runErr = eng.research(runCtx, r, request, model)
 		} else {
 			runErr = eng.loop(runCtx, r, request, model)

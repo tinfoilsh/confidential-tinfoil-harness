@@ -41,6 +41,8 @@ const (
 	// researchVersion is the version of the instructions a research runs
 	// under, which its reply records.
 	researchVersion = 3
+	// A retry of this turn writes from saved results without starting another investigation.
+	missingReport = "missingReport"
 	// Plan-scaled turn caps for 15m (Chat), 30m (Pro), and 60m (Ultra)
 	// research sessions.
 	chatResearchTurns  = 60
@@ -134,7 +136,7 @@ type researching struct {
 // reminder's turn while the exchange is empty, so no two of its messages
 // follow each other.
 func (s *researching) conversation() []json.RawMessage {
-	prompt := promptOf(s.req, true)
+	prompt := promptOf(s.req, s.req.webSearch)
 	added := ""
 	if s.notes != "" {
 		noteHeader := notesNote
@@ -379,7 +381,17 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	deadline := startedAt.Add(exploration)
 	softWrapAt := startedAt.Add(exploration * softWrapUpPercent / 100)
 
-	urged, wrapReminded, writing, drawn := false, false, false, false
+	urged, wrapReminded, writing := false, false, false
+	if r.turn.reportOnly {
+		reply := r.row.Messages[len(r.row.Messages)-1]
+		// A rejected draft or an unexecuted call must not read back as "executed".
+		reply.Timeline = slices.DeleteFunc(slices.Clone(reply.Timeline), func(b domain.Block) bool {
+			return b.Type == "tool_call" && (b.Name == domain.ArtifactWidget || len(b.Result) == 0 || string(b.Result) == "null")
+		})
+		s.exchange = RenderMessage(&reply, false, req.policy, req.loc, nil)
+		s.pending = researchWrite
+		writing, r.researched = true, true
+	}
 	drafts, reviewWaves, idleSinceTools, forcedDeepenings := 0, 0, 0, 0
 	toolWaves, criticRounds, lastCritiquedWave := 0, 0, -1
 	var searchesRun, fetchesRun atomic.Int64
@@ -402,7 +414,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		}
 		tools := search
 		switch {
-		case writing && artifact != nil && !drawn && drafts < maxReportDrafts:
+		case writing && artifact != nil && !r.reportDrawn && drafts < maxReportDrafts:
 			set.Widgets[artifact.Name] = *artifact
 			set.artifactTools = req.bunker != nil && req.artifacts != nil
 			tools = drawing
@@ -443,6 +455,9 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			switch {
 			case len(calls) == 0:
 				req.bunker.flushVault(c.ctx)
+				if !r.reportDrawn && strings.TrimSpace(answer) == "" {
+					return errEmptyReply
+				}
 				return nil
 			case tools == nil:
 				return api.Err(502, "MAX_TURNS", "The model called tools instead of writing its report")
@@ -451,15 +466,15 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 				s.exchange = clearEphemeralImages(s.exchange)
 			}
 			s.answered(append([]json.RawMessage{replied(out, req, answer, calls)}, execute(c.ctx, out, set, calls)...)...)
-			drawn = drawn || slices.ContainsFunc(calls, func(call ToolCall) bool {
+			r.reportDrawn = r.reportDrawn || slices.ContainsFunc(calls, func(call ToolCall) bool {
 				if call.Name == bunkerPublishArtifactTool {
 					return set.wasPublished(call.ID)
 				}
 				return artifact != nil && call.Name == artifact.Name && domain.WidgetFailure(*artifact, call.Args) == nil && !set.wasRefused(call.ID)
 			})
-			if drawn && req.bunker != nil {
+			if r.reportDrawn && req.bunker != nil {
 				s.pending = researchSummarizeAfterPublish
-			} else if !drawn && drafts == maxReportDrafts {
+			} else if !r.reportDrawn && drafts == maxReportDrafts {
 				// A report the artifact never showed is written as the reply.
 				s.pending = researchWrite
 			}
@@ -603,9 +618,9 @@ func (eng *Engine) makeRoom(c *runCaller, s *researching, tools json.RawMessage)
 			return nil
 		}
 	}
-	prompt := promptOf(s.req, true)
+	prompt := promptOf(s.req, s.req.webSearch)
 	conversation := s.conversation()
-	reserved := fixedCost(s.req, true, tools) + s.req.tokensOf(conversation[len(prompt):]) + s.req.messageTokens(conversation[len(prompt)-1]) - s.req.messageTokens(prompt[len(prompt)-1])
+	reserved := fixedCost(s.req, s.req.webSearch, tools) + s.req.tokensOf(conversation[len(prompt):]) + s.req.messageTokens(conversation[len(prompt)-1]) - s.req.messageTokens(prompt[len(prompt)-1])
 	if err := compactHistory(c.ctx, s.req, reserved); err != nil {
 		return err
 	}
