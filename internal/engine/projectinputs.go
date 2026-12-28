@@ -55,7 +55,7 @@ func (b *runBunker) prepareProject(ctx context.Context, id string) ([]domain.Pro
 	if err := b.indexProject(ctx, snapshot); err != nil {
 		return nil, err
 	}
-	return b.noteBunkerProjectFiles(ctx)
+	return b.noteBunkerProjectFiles(), nil
 }
 
 func (b *runBunker) indexProject(ctx context.Context, snapshot *store.ProjectSnapshot) error {

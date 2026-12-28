@@ -651,6 +651,11 @@ func TestProjectDocumentsMountReadOnlyInBunkerAndTrackChanges(t *testing.T) {
 			t.Fatalf("system prompt missing %q:\n%s", want, sysPrompt)
 		}
 	}
+	for _, unwanted := range []string{"version one", "second note", "legacy text", "# Report"} {
+		if strings.Contains(sysPrompt, unwanted) {
+			t.Fatalf("bunker system prompt unexpectedly inlined project document text %q:\n%s", unwanted, sysPrompt)
+		}
+	}
 
 	runCalls := stub.CallsOf("RunCommand")
 	if len(runCalls) != 1 {
@@ -762,18 +767,20 @@ func TestProjectInlineContextCapAndNonBunkerUnchanged(t *testing.T) {
 	seedDoc("03", "doc3.txt", "MARKER_THREE_", 18000)
 	seedDoc("04", "doc4.txt", "MARKER_FOUR_", 25000)
 
-	// Bunker turn: only first two small docs (36 KB) are inlined; 3rd (combined overflow) and 4th (per-doc overflow) are listed by path only.
+	// Bunker turn: project documents are listed by path only and never inlined into <project_context>.
 	model.next(projectBashCall("cap", "ls /workspace/project", "Listing big project", "doc1.txt", "doc2.txt", "doc3.txt", "doc4.txt"))
 	inBunker := bunkerTurn(key)
 	inBunker["projectId"] = projectID
 	finishedRun(t, h, "/v1/threads/turn", inBunker)
 
 	bunkerSys := api.Str(api.Obj(api.Arr(model.sent()[0]["messages"])[0])["content"])
-	if !strings.Contains(bunkerSys, "MARKER_ONE_") || !strings.Contains(bunkerSys, "MARKER_TWO_") {
-		t.Fatalf("expected doc1 and doc2 inline within 40 KB combined cap")
+	if !strings.Contains(bunkerSys, "Keep instructions always.") {
+		t.Fatalf("bunker prompt missing project instructions")
 	}
-	if strings.Contains(bunkerSys, "MARKER_THREE_") || strings.Contains(bunkerSys, "MARKER_FOUR_") {
-		t.Fatalf("expected doc3 (combined cap) and doc4 (per-doc cap) omitted from inline prompt")
+	for _, marker := range []string{"MARKER_ONE_", "MARKER_TWO_", "MARKER_THREE_", "MARKER_FOUR_"} {
+		if strings.Contains(bunkerSys, marker) {
+			t.Fatalf("expected %s omitted from inline prompt on Bunker turn", marker)
+		}
 	}
 	for _, name := range []string{"/workspace/project/doc1.txt", "/workspace/project/doc2.txt", "/workspace/project/doc3.txt", "/workspace/project/doc4.txt"} {
 		if !strings.Contains(bunkerSys, name) {
