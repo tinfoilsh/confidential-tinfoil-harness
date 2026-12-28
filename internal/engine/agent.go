@@ -70,6 +70,17 @@ const (
 
 func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *inference.Model, steerer *researchSteerer) error {
 	defer steerer.close()
+	runBudget := eng.RunTimeoutDuration()
+	deadline := req.startedAt.Add(runBudget)
+	if req.startedAt.IsZero() {
+		if ctxDeadline, ok := ctx.Deadline(); ok && eng.Now == nil {
+			deadline = ctxDeadline
+		} else {
+			deadline = eng.now().Add(runBudget)
+		}
+	}
+	softWrapAt := deadline.Add(-runBudget * (100 - bunkerTimeWrapPercent) / 100)
+	hardWrapAt := deadline.Add(-runBudget * (100 - bunkerTimeExportOnlyPercent) / 100)
 	c := newRunCaller(ctx, req)
 	ctx = c.ctx
 
@@ -122,11 +133,6 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	if req.bunker != nil {
 		turnLimit = MaxBunkerTurns
 	}
-	startedAt := eng.now()
-	runBudget := eng.RunTimeoutDuration()
-	softWrapAt := startedAt.Add(runBudget * bunkerTimeWrapPercent / 100)
-	hardWrapAt := startedAt.Add(runBudget * bunkerTimeExportOnlyPercent / 100)
-	deadline := startedAt.Add(runBudget)
 	turnWrapReminded := false
 	timeWrapReminded := false
 	bunkerUsed := false

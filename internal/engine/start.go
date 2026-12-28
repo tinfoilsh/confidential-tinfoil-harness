@@ -400,6 +400,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
 	runCtx, cancel := eng.runContextFor(stopped, request.research, request.researchDuration)
+	request.startedAt = eng.now()
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
