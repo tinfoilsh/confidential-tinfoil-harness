@@ -713,6 +713,11 @@ func (x *session) ProjectFiles(ctx context.Context, projectKey string, versions 
 	if err := bunker.CheckCacheKey(projectKey); err != nil {
 		return nil, err
 	}
+	for _, version := range versions {
+		if err := bunker.CheckCacheKey(version); err != nil {
+			return nil, err
+		}
+	}
 	out := map[string]map[string]int64{}
 	for ver, files := range b.projects[projectKey] {
 		if len(versions) != 0 && !slices.Contains(versions, ver) {
