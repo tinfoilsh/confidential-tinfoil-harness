@@ -1181,24 +1181,29 @@ func TestConcurrentSubtaskCancellationPreservesSiblingSubtasks(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
-	siblingGate := filepath.Join(tmp, "sibling.fifo")
-	cancelledGate := filepath.Join(tmp, "cancelled.fifo")
-	if err := syscall.Mkfifo(siblingGate, 0o600); err != nil {
-		t.Fatal(err)
+	for len(r.fake.started) > 0 {
+		<-r.fake.started
 	}
-	if err := syscall.Mkfifo(cancelledGate, 0o600); err != nil {
-		t.Fatal(err)
+	for len(r.fake.ended) > 0 {
+		<-r.fake.ended
 	}
-	siblingPipe, err := os.OpenFile(siblingGate, os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatal(err)
+
+	openFIFO := func(name string) (string, *os.File) {
+		p := filepath.Join(tmp, name)
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(p, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return p, f
 	}
-	defer siblingPipe.Close()
-	cancelledPipe, err := os.OpenFile(cancelledGate, os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cancelledPipe.Close()
+	siblingReady, siblingReadyPipe := openFIFO("sibling-ready.fifo")
+	cancelledReady, cancelledReadyPipe := openFIFO("cancelled-ready.fifo")
+	siblingGate, siblingPipe := openFIFO("sibling.fifo")
+	cancelledGate, _ := openFIFO("cancelled.fifo")
 
 	subCtx, cancelSub := context.WithCancel(ctx)
 	defer cancelSub()
@@ -1211,16 +1216,21 @@ func TestConcurrentSubtaskCancellationPreservesSiblingSubtasks(t *testing.T) {
 	cancelledDone := make(chan error, 1)
 
 	go func() {
-		res, err := s.RunSubtaskCommand(ctx, chat1, "sibling", "IFS= read -r line < "+shellQuote(siblingGate)+" && printf '%s' \"$line\"")
+		res, err := s.RunSubtaskCommand(ctx, chat1, "sibling", "printf '1' > "+shellQuote(siblingReady)+" && IFS= read -r line < "+shellQuote(siblingGate)+" && printf '%s' \"$line\"")
 		siblingDone <- outcome{res, err}
 	}()
 	go func() {
-		_, err := s.RunSubtaskCommand(subCtx, chat1, "cancelled", "IFS= read -r _ < "+shellQuote(cancelledGate))
+		_, err := s.RunSubtaskCommand(subCtx, chat1, "cancelled", "printf '1' > "+shellQuote(cancelledReady)+" && IFS= read -r _ < "+shellQuote(cancelledGate))
 		cancelledDone <- err
 	}()
 
-	<-r.fake.started
-	<-r.fake.started
+	var one [1]byte
+	if _, err := io.ReadFull(siblingReadyPipe, one[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(cancelledReadyPipe, one[:]); err != nil {
+		t.Fatal(err)
+	}
 	cancelSub()
 
 	if err := <-cancelledDone; !errors.Is(err, context.Canceled) {
