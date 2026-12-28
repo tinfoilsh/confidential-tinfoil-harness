@@ -18,6 +18,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/buckets"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"golang.org/x/sync/errgroup"
 )
@@ -26,7 +27,8 @@ import (
 // caller's content key: read, written and deleted here, in the enclave,
 // with the key the request carried.
 type Rows struct {
-	Controlplane *controlplane.Client
+	Controlplane    *controlplane.Client
+	DocumentMetrics *observability.Metrics
 	// Buckets holds attachments; a legacy row's attachments move into it
 	// as the row is resealed, and a deleted chat's leave it.
 	Buckets *buckets.Client
@@ -262,7 +264,8 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 		project, _, ok := strings.Cut(row.ID, "/")
 		if ok {
 			if doc, err := domain.ReadProjectDocument(row, project); err == nil {
-				indexDocumentCards(ctx, r.Controlplane, p, key, project, []documentCard{cardFor(doc, resp.ETag)})
+				outcome := indexDocumentCards(ctx, r.Controlplane, p, key, project, []documentCard{cardFor(doc, resp.ETag)})
+				r.DocumentMetrics.ObserveDocumentWrite(observability.DocumentSave, outcome)
 			}
 		}
 	}

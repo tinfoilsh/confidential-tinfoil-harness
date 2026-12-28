@@ -18,6 +18,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 )
 
 type Store struct {
@@ -33,7 +34,8 @@ type Store struct {
 	Search SearchResetter
 	// LegacyProbes counts the checks of keys registered over rows from
 	// before the registry.
-	LegacyProbes LegacyProbeObserver
+	LegacyProbes    LegacyProbeObserver
+	DocumentMetrics *observability.Metrics
 
 	summariesOnce sync.Once
 	summaries     *expirable.LRU[summaryKey, keptSummary]

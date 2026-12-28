@@ -72,6 +72,8 @@ type Metrics struct {
 	runs     *prometheus.HistogramVec
 	probes   *prometheus.HistogramVec
 	sessions *prometheus.CounterVec
+	catalogs *prometheus.CounterVec
+	writes   *prometheus.CounterVec
 
 	connections  *prometheus.HistogramVec
 	firstCommand prometheus.Histogram
@@ -94,15 +96,16 @@ type Metrics struct {
 // Event is an anonymous metric observation reported by a worker process. It
 // carries no caller, thread, run or chat text identifiers.
 type Event struct {
-	Kind        string  `json:"kind"`
-	Seconds     float64 `json:"seconds,omitempty"`
-	WasCanceled bool    `json:"wasCanceled,omitempty"`
-	WasFailed   bool    `json:"wasFailed,omitempty"`
-	Taken       bool    `json:"taken,omitempty"`
-	Sent        bool    `json:"sent,omitempty"`
-	Outcome     string  `json:"outcome,omitempty"`
-	Scope       string  `json:"scope,omitempty"`
-	Rows        int     `json:"rows,omitempty"`
+	Kind        string           `json:"kind"`
+	Seconds     float64          `json:"seconds,omitempty"`
+	WasCanceled bool             `json:"wasCanceled,omitempty"`
+	WasFailed   bool             `json:"wasFailed,omitempty"`
+	Taken       bool             `json:"taken,omitempty"`
+	Sent        bool             `json:"sent,omitempty"`
+	Outcome     string           `json:"outcome,omitempty"`
+	Scope       string           `json:"scope,omitempty"`
+	Rows        int              `json:"rows,omitempty"`
+	Catalog     *DocumentCatalog `json:"catalog,omitempty"`
 }
 
 // Apply records an anonymous worker metric event in this registry.
@@ -111,6 +114,14 @@ func (m *Metrics) Apply(e Event) {
 		return
 	}
 	switch e.Kind {
+	case documentCatalog:
+		if e.Catalog != nil {
+			m.recordCatalog(*e.Catalog)
+		}
+	case documentWrite:
+		if validDocumentWrite(e.Scope, e.Outcome) {
+			m.writes.WithLabelValues(e.Scope, e.Outcome).Inc()
+		}
 	case bunkerConnect:
 		if slices.Contains(bunkerOutcomes, e.Outcome) {
 			m.connections.WithLabelValues(e.Outcome).Observe(e.Seconds)
@@ -196,6 +207,7 @@ func New(snapshot func() (active, queued, held int), voiceSessions func() int) *
 	}
 	m.registry.MustRegister(m.ended, m.spoken)
 	m.registry.MustRegister(m.connections, m.firstCommand)
+	m.registerDocumentMetrics()
 	for _, outcome := range bunkerOutcomes {
 		m.connections.WithLabelValues(outcome)
 	}
@@ -274,14 +286,14 @@ func (m *Metrics) keep(app, version string) {
 }
 
 func (m *Metrics) BunkerConnection(start time.Time, outcome string) {
-	m.observeBunker(Event{Kind: bunkerConnect, Seconds: time.Since(start).Seconds(), Outcome: outcome})
+	m.observe(Event{Kind: bunkerConnect, Seconds: time.Since(start).Seconds(), Outcome: outcome})
 }
 
 func (m *Metrics) BunkerFirstCommand(admittedAt time.Time) {
-	m.observeBunker(Event{Kind: bunkerCommand, Seconds: time.Since(admittedAt).Seconds()})
+	m.observe(Event{Kind: bunkerCommand, Seconds: time.Since(admittedAt).Seconds()})
 }
 
-func (m *Metrics) observeBunker(e Event) {
+func (m *Metrics) observe(e Event) {
 	if m == nil {
 		return
 	}

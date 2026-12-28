@@ -11,6 +11,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 )
 
 // The filename and extracted text share one sealed row. Keep only the
@@ -101,23 +102,30 @@ func (s *Store) ProjectDocumentSummaries(ctx context.Context, p *auth.Principal,
 	kid, cache := keyID(key), s.documentCache()
 	found := make(map[string]DocumentSummary, snap.Len())
 	var missing []string
+	var catalog observability.DocumentCatalog
 	for id, rev := range snap.revisions {
 		cacheKey := summaryKey{p.Scope(), kid, id}
 		if entry, ok := cache.Get(cacheKey); ok && entry.etag == rev.ETag {
+			catalog.CacheHit = true
 			entry.sealed = rev.DocumentCard
 			found[id] = entry
 			continue
 		}
 		if len(rev.DocumentCard) != 0 {
 			if card, err := openDocumentCard(key, p.Account(), snap.project, rev); err == nil {
+				catalog.IndexHit = true
 				cache.Add(cacheKey, card.DocumentSummary)
 				card.sealed = rev.DocumentCard
 				found[id] = card.DocumentSummary
 				continue
 			}
+			catalog.Invalid = true
+		} else {
+			catalog.Missing = true
 		}
 		missing = append(missing, id)
 	}
+	s.DocumentMetrics.ObserveDocumentCatalog(catalog)
 	var backfill []documentCard
 	for batch := range slices.Chunk(missing, pullConcurrency) {
 		rows, failed, err := s.Rows.Pull(ctx, p, key, "project_document", batch)
@@ -147,7 +155,10 @@ func (s *Store) ProjectDocumentSummaries(ctx context.Context, p *auth.Principal,
 			backfill = append(backfill, documentCard{DocumentSummary: entry, File: doc.File})
 		}
 	}
-	indexDocumentCards(ctx, s.Controlplane, p, key, snap.project, backfill)
+	if len(backfill) > 0 {
+		outcome := indexDocumentCards(ctx, s.Controlplane, p, key, snap.project, backfill)
+		s.DocumentMetrics.ObserveDocumentWrite(observability.DocumentBackfill, outcome)
+	}
 	entries := make([]DocumentSummary, 0, snap.Len())
 	for _, id := range snap.order {
 		entries = append(entries, found[id])

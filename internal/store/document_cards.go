@@ -2,13 +2,13 @@ package store
 
 import (
 	"context"
-	"log/slog"
 	"slices"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 )
 
@@ -31,30 +31,39 @@ const documentIndexTimeout = 5 * time.Second
 
 // Indexing is recoverable. A missing or unreadable card is rebuilt from
 // the authoritative row, even if a write ended before indexing.
-func indexDocumentCards(ctx context.Context, cp *controlplane.Client, p *auth.Principal, key auth.ContentKey, project string, docs []documentCard) {
+func indexDocumentCards(ctx context.Context, cp *controlplane.Client, p *auth.Principal, key auth.ContentKey, project string, docs []documentCard) string {
 	defer clear(key[:])
-	if len(docs) == 0 {
-		return
-	}
 	ctx, cancel := context.WithTimeout(ctx, documentIndexTimeout)
 	defer cancel()
+	var submitted, indexed int
 	for batch := range slices.Chunk(docs, controlplane.MaxDocumentCards) {
 		req := controlplane.DocumentCardsRequest{ProjectID: project}
 		for _, doc := range batch {
 			id := project + "/" + doc.ID + "/" + doc.etag
 			encrypted, err := sealRecordPart(key, p.Account(), seal.ScopeDocumentCard, id, doc)
 			if err != nil || len(encrypted) > controlplane.MaxDocumentCardBytes {
-				slog.Warn("project document metadata could not be sealed within the size limit")
 				continue
 			}
 			req.Cards = append(req.Cards, controlplane.DocumentCard{ID: doc.ID, ETag: doc.etag, Card: encrypted})
 		}
 		if len(req.Cards) != 0 {
-			if err := cp.PutDocumentCards(ctx, CallerOf(p), keyID(key), req); err != nil {
-				slog.Warn("project document metadata could not be indexed", "count", len(req.Cards))
-				return
+			written, err := cp.PutDocumentCards(ctx, CallerOf(p), keyID(key), req)
+			if err != nil {
+				return observability.IndexFailed
 			}
+			submitted += len(req.Cards)
+			indexed += written
 		}
+	}
+	switch {
+	case submitted == 0:
+		return observability.IndexUnsealable
+	case indexed == 0:
+		return observability.IndexRejected
+	case indexed < len(docs):
+		return observability.IndexPartial
+	default:
+		return observability.IndexComplete
 	}
 }
 
