@@ -52,7 +52,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		file, header, err := r.FormFile("files")
 		data, _ := io.ReadAll(file)
-		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.RawQuery != "mode=text" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
+		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.Query().Get("mode") != "text" || r.URL.Query().Get("page_labels") != "true" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
 			t.Errorf("router got %s %s?%s auth %q", r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"))
 		}
 		io.WriteString(w, reply.Load().(string))
@@ -63,7 +63,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 		text        any
 		pages       int
 	}{
-		{"text without pages", `{"document":{"md_content":"# Report","pages":null},"status":"success"}`, "# Report", 0},
+		{"text without pages", `{"document":{"md_content":"[PDF page 1 of 2]\n\n# Report\n\n---\n\n[PDF page 2 of 2]\n\nOCR","pages":null},"status":"success"}`, "[PDF page 1 of 2]\n\n# Report\n\n---\n\n[PDF page 2 of 2]\n\nOCR", 0},
 		{"pages without text", `{"document":{"pages":[{"page":1,"image":"aW1hZ2U=","is_scanned":true}]},"status":"success"}`, nil, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
