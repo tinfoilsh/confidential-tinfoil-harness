@@ -897,3 +897,11 @@ func requestContextUsage(req *Request) *domain.ContextUsage {
 	limit := req.limit()
 	return &domain.ContextUsage{UsedTokens: used, LimitTokens: limit, Percentage: float64(used) * 100 / float64(max(1, limit))}
 }
+
+func (eng *Engine) showContextUsage(r *Run, usage *domain.ContextUsage) {
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	summary := domain.Summarize(&r.row.Thread)
+	summary.ContextUsage = usage
+	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queueItems(r.Thread), RateLimit: r.credential.Limit}})
+}

@@ -248,7 +248,13 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, api.Err(503, "TOOL_UNAVAILABLE", "This widget is not enabled for the client").WithAction(api.ActionStop)
 		}
 	}
-	t.ContextUsage = request.usage
+	if eng.offersApps(r, request, turn.Kind) {
+		request.apps = eng.apps(ctx, r, p)
+	}
+	// Keep the last prompt's count until the run knows which app tools fit.
+	if request.apps == nil {
+		t.ContextUsage = request.usage
+	}
 	t.ActiveRun, t.LastRequestID = activeRun(r.Log.ID, eng.runBudget(request.research)), r.nonce
 	// A compaction is what a retry repeats only once it fails.
 	if turn.Kind != "compact" {
@@ -366,9 +372,6 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	request.cacheScope = cacheScope(p, s.ID, r.input.Options.CacheSecret)
 	request.browser = r.browser
 	request.searchBilled = r.credential.APIKey || r.credential.Credits
-	if eng.offersApps(r, request) {
-		request.apps = eng.apps(ctx, r, p)
-	}
 	if !request.freeChat {
 		request.compact = func(ctx context.Context, reserved int) error { return eng.compact(ctx, r, request, reserved) }
 	}
@@ -462,7 +465,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		} else if request.research {
 			runErr = eng.research(runCtx, r, request, model)
 		} else {
-			runErr = eng.loop(runCtx, r.out, request, model, r.steerer)
+			runErr = eng.loop(runCtx, r, request, model)
 		}
 		runErr = endedWith(runCtx, runErr)
 		if cause, ok := context.Cause(stopped).(*api.Error); ok {

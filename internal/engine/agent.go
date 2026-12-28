@@ -68,7 +68,8 @@ const (
 	lengthFinish = "length"
 )
 
-func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *inference.Model, steerer *researchSteerer) error {
+func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.Model) error {
+	out, steerer := r.out, r.steerer
 	defer steerer.close()
 	runBudget := eng.RunTimeoutDuration()
 	deadline := req.startedAt.Add(runBudget)
@@ -126,6 +127,13 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		out.mu.Lock()
 		out.appUsage = req.usage
 		out.mu.Unlock()
+		if r.compacted == nil {
+			eng.showContextUsage(r, req.usage)
+		} else if r.compacted.usage != req.usage {
+			// The apps still did not fit after compaction.
+			r.compacted.usage = req.usage
+			eng.showContextUsage(r, req.usage)
+		}
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)

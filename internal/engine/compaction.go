@@ -193,11 +193,7 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 	r.compacted = &compaction{marker: marker, beforeID: before, afterID: messages[kept-1].ID, usage: req.usage}
 	view := domain.ViewMessage(&marker)
 	r.out.emit(domain.CompactionEnd{MessageID: marker.ID, BeforeMessageID: before, Outcome: domain.CompactionCompleted, Marker: &view})
-	eng.Live.mu.Lock()
-	defer eng.Live.mu.Unlock()
-	summary := domain.Summarize(&r.row.Thread)
-	summary.ContextUsage = r.compacted.usage
-	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queueItems(r.Thread), RateLimit: r.credential.Limit}})
+	eng.showContextUsage(r, req.usage)
 	return nil
 }
 
