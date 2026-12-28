@@ -1030,3 +1030,48 @@ func TestNonBunkerRunTimeoutKeepsRetryAction(t *testing.T) {
 		t.Fatalf("expected standard retry RUN_TIMEOUT, got %+v", last)
 	}
 }
+
+func TestBunkerTimeHardWrapCappedToolCallReportsTimeoutNotStepLimit(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	var calls int
+	model := func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		turn := calls
+		if turn == 1 {
+			// Advance past the 90% wall-clock export-only threshold after turn 1's Bunker call.
+			now = now.Add(28 * time.Minute)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch turn {
+		case 1:
+			fmt.Fprint(w, remoteBashCall(0, "c1", "echo work", "Working")+"data: [DONE]\n\n")
+		case 2:
+			// Export-only turn calls bunker_export.
+			fmt.Fprint(w, toolCallChunk(0, "c2", "bunker_export", `{"path":"out.txt","summary":"Exporting"}`)+"data: [DONE]\n\n")
+		default:
+			// Final capped turn ignores tools=nil and still attempts a tool call.
+			fmt.Fprint(w, remoteBashCall(0, "c3", "echo stubborn", "Still calling tools")+"data: [DONE]\n\n")
+		}
+	}
+	h, _, key := testChatHarness(t, model)
+	useBunker(h)
+	h.engine.RunTimeout = 30 * time.Minute
+	h.engine.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	last := lastRunError(t, postRoute(h, "/v1/threads/turn", bunkerTurn(key), "alice"))
+	if last.Code != "RUN_TIMEOUT" || last.Kind != api.BunkerTimeoutKind || last.Action != api.ActionStop {
+		t.Fatalf("expected bunker RUN_TIMEOUT after time-capped refusal, got %+v", last)
+	}
+	if last.Display == nil || !strings.Contains(last.Display.Title, "30-minute limit") {
+		t.Fatalf("expected time-limit display, got %+v", last.Display)
+	}
+	if last.Metadata == nil || len(last.Metadata.Messages) != 1 || last.Metadata.Messages[0].IsInterrupted == nil || !*last.Metadata.Messages[0].IsInterrupted {
+		t.Fatalf("expected interrupted reply in metadata, got %+v", last.Metadata)
+	}
+}

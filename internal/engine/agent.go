@@ -132,6 +132,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 	turnWrapReminded := false
 	timeWrapReminded := false
 	bunkerUsed := false
+	timeHardWrapped := false
 	exportOnlyTurn := 0
 	exportDefs, err := offerBunkerExports(set)
 	if err != nil {
@@ -154,7 +155,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 				conversation = append(conversation, instructed(applySteeringNotes(out, notes, false)))
 			}
 		}
-		if req.browser == nil && req.bunker != nil && !exportOnly && !capped {
+		if req.browser == nil && bunkerUsed && !exportOnly && !capped {
 			var wrapNotes []string
 			if !turnWrapReminded && turn >= turnLimit-BunkerWrapUpTurns+1 {
 				turnWrapReminded = true
@@ -171,6 +172,9 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 		}
 		if exportOnly {
 			exportOnlyTurn = turn
+			if timeHardWrap {
+				timeHardWrapped = true
+			}
 			tools = exportDefs
 			if late := steerer.closeAndDrain(); len(late) > 0 {
 				conversation = append(conversation, instructed(applySteeringNotes(out, late, false)))
@@ -229,6 +233,9 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 			return nil
 		}
 		if capped {
+			if timeHardWrapped && turn <= turnLimit {
+				return errRunTimeout
+			}
 			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
 		}
 		if !bunkerUsed && slices.ContainsFunc(calls, set.usesBunker) {
