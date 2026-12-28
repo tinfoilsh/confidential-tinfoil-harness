@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/tinfoilsh/bunker-verifier"
@@ -258,6 +259,23 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 	return &sshSession{conn: conn, attestation: verified}, nil
 }
 
+// Populate only the verifier's cache of signed templates and verified images
+// while the guest boots. attest always checks the final running configuration.
+func (r *Remote) prepareRelease(ctx context.Context, starting *controlplane.ChatBunker) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer func() { api.Rescued("Bunker release preparation", recover()) }()
+		if _, err := r.releases.resolveWorkload(ctx, starting); err != nil && ctx.Err() == nil {
+			slog.Debug("could not prepare Bunker release during boot")
+		}
+	})
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
 // waitRunning ensures the Bunker and waits for it to run with its SSH port
 // published, until StartWait passes or ctx is about to end, then answers
 // ErrStarting. A running Bunker reported without a port or a config is one
@@ -272,6 +290,7 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 	if err != nil {
 		return nil, controlplaneError(err)
 	}
+	var preparing bool
 	for {
 		status, err := knownStatus(b.Status)
 		if err != nil {
@@ -287,6 +306,11 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 		}
 		if !r.now().Add(r.cfg.Poll).Before(deadline) {
 			return nil, ErrStarting
+		}
+		if !preparing && b.Status == string(StatusStarting) && b.Config != "" {
+			preparing = true
+			finish := r.prepareRelease(ctx, b)
+			defer finish()
 		}
 		select {
 		case <-time.After(r.cfg.Poll):
