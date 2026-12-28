@@ -342,7 +342,7 @@ func noteBunkerFiles(t *domain.Thread, files []bunkerFile) {
 				a.BunkerName, a.BunkerTextName = f.name, f.textName
 				// A document the turn did not read back is read from its
 				// file too, rather than shown as a placeholder.
-				a.NoteOnly = !a.IsImage() && (attach.Unread(a) || len(attach.DocumentText(attach.Content(a))) > attach.BunkerInlineLimit)
+				a.NoteOnly = !a.IsImage() && (attach.IsDataFile(a.FileName) || attach.Unread(a) || len(attach.DocumentText(attach.Content(a))) > attach.BunkerInlineLimit)
 			}
 		}
 	}
@@ -541,7 +541,7 @@ func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session
 // convertedText reports whether an attachment's copy has its text beside
 // it: a document whose uploaded file was converted to text.
 func convertedText(a *domain.Attachment) bool {
-	return a.Original != nil && !a.IsImage() && !uploadedAsText(a.FileName)
+	return a.Original != nil && !a.IsImage() && !uploadedAsText(a.FileName) && !attach.IsDataFile(a.FileName)
 }
 
 // attachmentFiles are what an attachment is copied in as: its uploaded

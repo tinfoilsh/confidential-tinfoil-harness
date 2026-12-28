@@ -54,6 +54,9 @@ func (h *harness) offerBunker(client bunker.Client) {
 	if h.engine != nil {
 		h.engine.Bunker = client
 	}
+	if h.attachments != nil {
+		h.attachments.Bunker = true
+	}
 }
 
 // bunkerRefusal is how a route answers a Bunker call that failed: as the

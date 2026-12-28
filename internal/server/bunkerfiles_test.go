@@ -865,3 +865,138 @@ func TestAnExportOutlivesTheRunStoppingOrFailing(t *testing.T) {
 		}
 	})
 }
+
+func TestBunkerTurnOmitsStoredPDFPageImages(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	seedBunker(t, h, key, stub)
+	chat := "pdf-images-chat"
+	blobID, blobKey, err := h.store.PutAttachment(context.Background(), &auth.Principal{ID: "alice"}, key, chat, "att_pdf",
+		api.Raw(api.Object{"pages": []api.Object{{"page": 1, "text": "Quarterly revenue", "image": "cGFnZQ=="}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origID, origKey, err := h.store.PutAttachment(context.Background(), &auth.Principal{ID: "alice"}, key, chat, "original/att_pdf", []byte("%PDF-1.7 report"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedThread(rows, "alice", chat, api.Object{
+		"id": blobID, "kind": "document", "fileName": "report.pdf", "mimeType": "application/pdf",
+		"encryptionKey": blobKey, "storageThreadId": chat,
+		"original": api.Object{"id": origID, "encryptionKey": origKey, "storageThreadId": chat},
+	})
+
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	bunkerReq := string(api.Raw(model.sent()[0]))
+	if strings.Contains(bunkerReq, "image_url") {
+		t.Fatalf("Bunker turn sent PDF page images in context: %s", bunkerReq)
+	}
+	if !strings.Contains(bunkerReq, "Quarterly revenue") || !strings.Contains(bunkerReq, "In the working directory as: report.pdf") {
+		t.Fatalf("Bunker turn missed PDF text or file note: %s", bunkerReq)
+	}
+
+	nonBunker := bunkerTurnOf(key, chat)
+	delete(nonBunker, "bunker")
+	finishedRun(t, h, "/v1/threads/turn", nonBunker)
+	plainReq := string(api.Raw(model.sent()[1]))
+	if !strings.Contains(plainReq, "image_url") {
+		t.Fatalf("non-Bunker turn dropped legacy stored PDF page image: %s", plainReq)
+	}
+}
+
+func TestBunkerDataFileUploads(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	seedBunker(t, h, key, stub)
+
+	// Session composer exposes binary data extensions only when Bunkers are offered.
+	hasExt := func(groups []api.Object, ext string) bool {
+		for _, g := range groups {
+			for _, v := range api.Arr(g["accept"]) {
+				if api.Str(v) == ext {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var sessionWith struct {
+		Composer struct {
+			Attachments      []api.Object `json:"attachments"`
+			ProjectDocuments []api.Object `json:"projectDocuments"`
+		} `json:"composer"`
+	}
+	w := postRoute(h, "/v1/session", api.Object{}, "alice")
+	if err := json.Unmarshal(w.Body.Bytes(), &sessionWith); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".parquet", ".zip", ".sqlite"} {
+		if !hasExt(sessionWith.Composer.Attachments, ext) || !hasExt(sessionWith.Composer.ProjectDocuments, ext) {
+			t.Fatalf("session with Bunkers omitted %s from composer", ext)
+		}
+	}
+	var anonSession struct {
+		Composer struct {
+			Attachments []api.Object `json:"attachments"`
+		} `json:"composer"`
+	}
+	w = postRoute(h, "/v1/session", api.Object{}, "")
+	if err := json.Unmarshal(w.Body.Bytes(), &anonSession); err != nil {
+		t.Fatal(err)
+	}
+	if hasExt(anonSession.Composer.Attachments, ".parquet") {
+		t.Fatal("anonymous session exposed binary data uploads")
+	}
+
+	parquet := []byte("PAR1sample-parquet-bodyPAR1")
+	zipData := []byte("PK\x03\x04sample-zip-body")
+	sqlite := []byte("SQLite format 3\x00sample-db")
+
+	// Reject mismatched signatures and keyless/anonymous uploads.
+	keyFields := map[string]string{"key": keyBase64(key)}
+	if bad := uploadRoute(h, "/v1/attachments/upload", "bad.parquet", []byte("not parquet"), keyFields, "alice"); bad.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("mismatched parquet got %d: %s", bad.Code, bad.Body.String())
+	}
+	if local := uploadRoute(h, "/v1/attachments/upload", "sales.parquet", parquet, nil, "alice"); local.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("keyless parquet upload got %d: %s", local.Code, local.Body.String())
+	}
+
+	// Upload binary data files to a stored chat and to a project, then verify the Bunker mounts raw bytes with no .md companion.
+	projectID := "proj-data"
+	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "project", projectID)] = domain.StoredRow{
+		ID: projectID, ETag: "1", Data: api.Raw(api.Object{"name": "Analytics"}),
+	}
+	projUpload := uploadRoute(h, "/v1/projects/documents/upload", "warehouse.parquet", parquet, map[string]string{"key": keyBase64(key), "projectId": projectID}, "alice")
+	if projUpload.Code != http.StatusOK {
+		t.Fatalf("project parquet upload got %d: %s", projUpload.Code, projUpload.Body.String())
+	}
+
+	model.next(remoteBashCall(0, "ls", "ls", "Listing files"))
+	in := bunkerTurn(key)
+	in["projectId"] = projectID
+	in["attachments"] = []api.Object{
+		uploaded(t, h, key, "sales.parquet", parquet, nil),
+		uploaded(t, h, key, "bundle.zip", zipData, nil),
+		uploaded(t, h, key, "app.sqlite", sqlite, nil),
+	}
+	chat := api.Str(in["threadId"])
+	finishedRun(t, h, "/v1/threads/turn", in)
+
+	files := stub.Files("alice", chat)
+	if !bytes.Equal(files["sales.parquet"], parquet) || !bytes.Equal(files["bundle.zip"], zipData) || !bytes.Equal(files["app.sqlite"], sqlite) || len(files) != 3 {
+		t.Fatalf("Bunker chat files mismatch: %v", slices.Collect(maps.Keys(files)))
+	}
+	runCalls := stub.CallsOf("RunCommand")
+	if len(runCalls) != 1 {
+		t.Fatalf("expected 1 RunCommand call, got %d", len(runCalls))
+	}
+	mounted := stub.MountedFiles("alice", runCalls[0].Mounts)
+	if !bytes.Equal(mounted["warehouse.parquet"], parquet) || len(mounted) != 1 {
+		t.Fatalf("Bunker project files mismatch: %v", slices.Collect(maps.Keys(mounted)))
+	}
+	prompt := string(api.Raw(model.sent()[0]))
+	if strings.Contains(prompt, "Document content:") || strings.Contains(prompt, "Download the original file") {
+		t.Fatalf("Bunker prompt inlined binary placeholder text: %s", prompt)
+	}
+	if !strings.Contains(prompt, "In the working directory as: sales.parquet") || !strings.Contains(prompt, "Read-only in the Bunker at: /workspace/project/warehouse.parquet") {
+		t.Fatalf("Bunker prompt missed mounted binary file notes: %s", prompt)
+	}
+}
