@@ -337,7 +337,7 @@ func TestADeviceChatRunReturnsItsUpdatedThread(t *testing.T) {
 // text inline, and its bookkeeping.
 func oldDeviceChat(id string) api.Object {
 	return api.Object{
-		"id": id, "title": "Cats", "titleState": "generated", "model": "auto-smart", "webSearchEnabled": false,
+		"id": id, "title": "Cats", "titleState": "generated", "model": "kimi-k3", "webSearchEnabled": false,
 		"createdAt": "2026-03-01T10:00:00.000Z", "updatedAt": "2026-03-01T10:05:00.000Z",
 		"isLocalOnly": true, "lastAccessedAt": 1772359500000, "syncedAt": 0, "locallyModified": true, "pendingRecoveries": []any{},
 		"messages": []any{
@@ -379,7 +379,7 @@ func TestOldDeviceChatsUpgradeIntoThreads(t *testing.T) {
 	}
 	m := func(index int) string { return id + "-message-" + strconv.Itoa(index) }
 	want := api.Object{
-		"id": id, "title": "Cats", "titleState": "generated", "model": "auto", "webSearchEnabled": false, "pinned": false,
+		"id": id, "title": "Cats", "titleState": "generated", "model": "kimi-k3", "webSearchEnabled": false, "pinned": false,
 		"createdAt": "2026-03-01T10:00:00Z", "updatedAt": "2026-03-01T10:05:00Z", "projectId": nil, "presetId": nil, "activeRun": nil, "recordVersion": domain.RecordVersion,
 		"messages": []any{
 			api.Object{"id": m(0), "role": "user", "content": "What is in this picture?", "createdAt": "2026-03-01T10:00:01Z", "attachments": []any{

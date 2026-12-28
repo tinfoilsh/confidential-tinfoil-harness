@@ -158,7 +158,7 @@ func TestStoredRowsNameTheirFormat(t *testing.T) {
 }
 
 // laterRecordVersion is a format newer than any this harness reads.
-const laterRecordVersion = 3
+const laterRecordVersion = domain.ForkRecordVersion + 1
 
 // A record is read by the format it names: the current one as written, and
 // one older clients wrote, naming none, through the legacy reader. One naming
@@ -180,7 +180,11 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	formats := map[string]func(api.Object){
 		"legacy":  func(api.Object) {},
 		"current": current,
-		"later":   func(data api.Object) { data["recordVersion"] = laterRecordVersion },
+		"previous": func(data api.Object) {
+			current(data)
+			data["recordVersion"] = domain.RecordVersion - 1
+		},
+		"later": func(data api.Object) { data["recordVersion"] = laterRecordVersion },
 		"extra": func(data api.Object) {
 			current(data)
 			data["mood"] = "sunny"
@@ -204,7 +208,7 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	}
 	// A member another client of the same rows added does not make a record
 	// unreadable; a missing or nulled one the format requires does.
-	readable := map[string]bool{"legacy": true, "current": true, "extra": true}
+	readable := map[string]bool{"legacy": true, "current": true, "previous": true, "extra": true}
 	refused := func(w *httptest.ResponseRecorder) bool {
 		e := api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])
 		return w.Code == http.StatusConflict && e["code"] == "RECORD_UNSUPPORTED" && e["action"] == "stop"
@@ -243,7 +247,7 @@ func TestRecordsAreReadByTheFormatTheyName(t *testing.T) {
 	for _, thread := range list.Threads {
 		listed = append(listed, thread.ID)
 	}
-	if slices.Sort(listed); !slices.Equal(listed, []string{"current", "extra", "legacy"}) {
+	if slices.Sort(listed); !slices.Equal(listed, []string{"current", "extra", "legacy", "previous"}) {
 		t.Errorf("the list holds %v", listed)
 	}
 	rows.rows[rowMapKey(p, "project", "later")] = domain.StoredRow{ID: "later", ETag: "1", Data: api.Raw(api.Object{"name": "Trip", "recordVersion": laterRecordVersion})}
@@ -411,6 +415,21 @@ func TestProjectDocumentsKeepTheFileTheyWereReadFrom(t *testing.T) {
 	}
 	if w := postRoute(h, "/v1/projects/get", api.Object{"key": keyBase64(key), "id": trip}, "alice"); json.Unmarshal(w.Body.Bytes(), &project) != nil || len(project.Documents) != 1 || project.Documents[0].Content != "Bring boots" {
 		t.Fatalf("project: HTTP %d %s", w.Code, w.Body)
+	}
+	metadata := postRoute(h, "/v1/projects/get", api.Object{"key": keyBase64(key), "id": trip, "metadataOnly": true}, "alice")
+	var catalog struct {
+		Documents []api.Object `json:"documents"`
+	}
+	if metadata.Code != http.StatusOK || json.Unmarshal(metadata.Body.Bytes(), &catalog) != nil || len(catalog.Documents) != 1 {
+		t.Fatalf("catalog: HTTP %d %s", metadata.Code, metadata.Body)
+	}
+	info := catalog.Documents[0]
+	if info["id"] != added.ID || info["filename"] != "packing.md" || info["hasFile"] != true || info["hasText"] != true || info["content"] != nil || info["file"] != nil {
+		t.Fatalf("unexpected document metadata: %v", info)
+	}
+	single := postRoute(h, "/v1/projects/documents/get", api.Object{"key": keyBase64(key), "projectId": trip, "documentId": added.ID}, "alice")
+	if doc := api.Obj(api.Parsed(single.Body.Bytes())); single.Code != http.StatusOK || doc["content"] != "Bring boots" || doc["file"] != nil {
+		t.Fatalf("individual document: HTTP %d %s", single.Code, single.Body)
 	}
 	if w := download(added.ID); w.Code != 200 || w.Body.String() != "Bring boots" {
 		t.Fatalf("download of the new version: HTTP %d %q", w.Code, w.Body.Bytes())

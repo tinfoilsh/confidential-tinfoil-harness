@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
@@ -35,7 +36,10 @@ type toolEnclave struct {
 	client *http.Client // nil unless the enclave verified at startup
 }
 
-type tool struct{ remote, as string }
+type tool struct {
+	remote, as string
+	optional   bool
+}
 
 // WebSearchReady reports whether a verified web search enclave serves runs.
 func WebSearchReady() bool { return webSearch.client != nil }
@@ -50,7 +54,7 @@ func UseWebSearch(enclave string, client *http.Client) (restore func()) {
 
 var webSearch = &toolEnclave{
 	repo:  "tinfoilsh/confidential-websearch",
-	tools: []tool{{"search", "web_search"}, {"fetch", "web_fetch"}},
+	tools: []tool{{"search", "web_search", false}, {"fetch", "web_fetch", false}, {"download", domain.WebDownloadTool, true}},
 }
 
 const (
@@ -61,13 +65,14 @@ const (
 )
 
 type Toolset struct {
-	browser *browserSession
-	vision  bool
-	images  []json.RawMessage
-	failure error
-	Widgets map[string]domain.Widget
-	Local   func(context.Context, ToolCall) (any, error)
-	search  *session // nil unless the run searches the web
+	browser      *browserSession
+	vision       bool
+	images       []json.RawMessage
+	viewedImages int
+	failure      error
+	Widgets      map[string]domain.Widget
+	Local        func(context.Context, ToolCall) (any, error)
+	search       *session // nil unless the run searches the web
 	// apps are the connectors' tools the run offers, by the name the model
 	// calls them by, and appDefs their declarations.
 	apps      map[string]*appTool
@@ -79,10 +84,21 @@ type Toolset struct {
 	// searchBilled has the run's caller pay for its web search, as an API
 	// request's caller does: once, since the search service bills a run's
 	// calls as one session.
-	searchBilled bool
+	searchBilled     bool
+	injectionCheck   bool
+	webFetchMaxChars int
+	// fetchReadTokens is how many tokens of a page fetch the model may read
+	// past the default clip, half the room the prompt has, when pages may run
+	// past the default length.
+	fetchReadTokens int
 
 	mu       sync.Mutex
 	rejected map[string]int // widget calls whose arguments failed validation, by name
+
+	// voice is the voice a spoken turn's reply is read with as the run's
+	// calls of the voice tool have left it, which run one after another;
+	// nil unless the turn offers the tool.
+	voice *domain.Voice
 
 	// artifacts are the caller's artifacts the run's drawings make or
 	// revise, nil unless it is a run of a stored chat; artifactTools has
@@ -90,10 +106,35 @@ type Toolset struct {
 	artifacts     *store.RunArtifacts
 	artifactTools bool
 	refused       map[string]bool // artifact drawings refused, by call id
+	published     map[string]bool // bunker_publish_artifact calls that published an artifact, by call id
+
+	// bunker is the caller's Bunker, which remote_bash runs commands in;
+	// nil unless the run's request reaches one.
+	bunker            *runBunker
+	exportOnly        bool
+	vault             *researchVault
+	verifyCitations   func(kind, content string) error
+	researchSubtopics func(context.Context, *Stream, ToolCall) json.RawMessage
+
+	// loc is the turn's timezone for resolving wall-clock timer schedules.
+	loc *time.Location
 }
 
 // retry counts a widget call whose arguments failed validation, reporting
 // whether the model is still told so: past the cap it is told the call ran.
+// revoice carries out a call of the voice tool: it returns what the caller
+// is sent as the call's result, and what the model reads of it. A call that
+// changes the voice results in the voice the reply is read with from then
+// on, which the reply's answer tells the voice harness.
+func (t *Toolset) revoice(args string) (result any, read string) {
+	voice, read := domain.BuiltInVoices().Revoice(*t.voice, args)
+	if voice == *t.voice {
+		return read, read
+	}
+	*t.voice = voice
+	return voice, read
+}
+
 func (t *Toolset) retry(name string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -105,6 +146,12 @@ func (t *Toolset) retry(name string) bool {
 	}
 	t.rejected[name]++
 	return true
+}
+
+// usesBunker reports whether a call is to one of the Bunker tools of a run
+// that offers them.
+func (t *Toolset) usesBunker(call ToolCall) bool {
+	return t.bunker != nil && (call.Name == remoteBashTool || call.Name == bunkerExportTool || (t.vision && call.Name == bunkerViewImageTool) || (t.artifactTools && call.Name == bunkerPublishArtifactTool))
 }
 
 // asks reports whether a call shows the user questions: the questions
@@ -131,15 +178,38 @@ func (t *Toolset) wasRefused(id string) bool {
 	return t.refused[id]
 }
 
+func (t *Toolset) markPublished(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.published == nil {
+		t.published = map[string]bool{}
+	}
+	t.published[id] = true
+}
+
+func (t *Toolset) wasPublished(id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.published[id]
+}
+
 type session struct {
-	mcp     *mcp.ClientSession
-	remote  map[string]string
-	schemas map[string]*jsonschema.Schema // what each tool's arguments are coerced to
-	defs    []json.RawMessage
+	mcp        *mcp.ClientSession
+	remote     map[string]string
+	schemas    map[string]*jsonschema.Schema // what each tool's arguments are coerced to
+	defs       []json.RawMessage
+	defsByName map[string]json.RawMessage
 }
 
 func openTools(ctx context.Context, req *Request, model string, progress func(string, string, float64)) (*Toolset, error) {
-	set := &Toolset{searchBilled: req.searchBilled}
+	set := &Toolset{
+		searchBilled:     req.searchBilled,
+		injectionCheck:   req.injectionCheck,
+		webFetchMaxChars: req.webFetchMaxChars,
+	}
+	if req.webFetchMaxChars == domain.NoWebFetchCharLimit || req.webFetchMaxChars > domain.DefaultWebFetchMaxChars {
+		set.fetchReadTokens = req.limit() / 2
+	}
 	if req.apps != nil {
 		openApps(ctx, set, req, progress)
 	}
@@ -148,6 +218,10 @@ func openTools(ctx context.Context, req *Request, model string, progress func(st
 	}
 	header := http.Header{"X-Tinfoil-Tool-Model": {model}, "X-Tinfoil-Tool-Route": {"/v1/threads/turn"}, "X-Tinfoil-Tool-Streaming": {"true"}}
 	header.Set("X-Tinfoil-Tool-PII-Check", strconv.FormatBool(req.piiCheck))
+	header.Set("X-Tinfoil-Tool-Injection-Check", strconv.FormatBool(req.injectionCheck))
+	if req.research && req.bunker != nil {
+		header.Set("X-Tinfoil-Tool-Download", "true")
+	}
 	opened, err := webSearch.dial(ctx, header, progress)
 	if err != nil {
 		set.close()
@@ -186,10 +260,13 @@ func (f *toolEnclave) dial(ctx context.Context, header http.Header, progress fun
 		published[t.Name] = t
 	}
 	schemas := domain.SchemaLookup(found.Tools)
-	s := &session{mcp: opened, remote: map[string]string{}, schemas: map[string]*jsonschema.Schema{}}
+	s := &session{mcp: opened, remote: map[string]string{}, schemas: map[string]*jsonschema.Schema{}, defsByName: map[string]json.RawMessage{}}
 	for _, t := range f.tools {
 		serves, ok := published[t.remote]
 		if !ok {
+			if t.optional {
+				continue
+			}
 			opened.Close()
 			return nil, fmt.Errorf("enclave does not serve %q", t.remote)
 		}
@@ -201,8 +278,12 @@ func (f *toolEnclave) dial(ctx context.Context, header http.Header, progress fun
 		// json.RawMessage, since a []byte in a map would marshal as base64.
 		def, _ := json.Marshal(map[string]any{"type": "function", "function": map[string]any{
 			"name": t.as, "description": serves.Description, "parameters": json.RawMessage(schema)}})
-		s.remote[t.as], s.schemas[t.as] = t.remote, schemas[t.remote]
-		s.defs = append(s.defs, def)
+		if !t.optional || header.Get("X-Tinfoil-Tool-Download") == "true" {
+			s.remote[t.as], s.schemas[t.as], s.defsByName[t.as] = t.remote, schemas[t.remote], def
+		}
+		if !t.optional {
+			s.defs = append(s.defs, def)
+		}
 	}
 	return s, nil
 }
@@ -227,6 +308,41 @@ func (t *Toolset) searches(name string) bool {
 	return t.search != nil && t.search.remote[name] != ""
 }
 
+type toolCallFailure struct {
+	message string
+	code    string
+}
+
+func (e *toolCallFailure) Error() string { return e.message }
+
+func structuredFieldMap(raw any) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	if m, ok := raw.(map[string]any); ok {
+		return m
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(encoded, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func injectionCheckVerified(structured any) bool {
+	content := structuredFieldMap(structured)
+	summary, _ := content["prompt_injection"].(map[string]any)
+	if summary == nil {
+		return false
+	}
+	status, _ := summary["status"].(string)
+	return status == "passed" || status == "blocked"
+}
+
 func (t *Toolset) call(ctx context.Context, name, progress string, args json.RawMessage) (string, json.RawMessage, error) {
 	if !t.searches(name) {
 		return "", nil, fmt.Errorf("no such tool %q", name)
@@ -245,6 +361,16 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 	}
 	domain.SanitizeToolCallArguments(arguments)
 	domain.CoerceArgumentsToSchema(name, arguments, s.schemas)
+	if s.remote[name] == "fetch" {
+		switch {
+		case t.webFetchMaxChars != 0 && t.webFetchMaxChars != domain.DefaultWebFetchMaxChars:
+			arguments["max_content_chars"] = t.webFetchMaxChars
+		case t.vault != nil:
+			arguments["max_content_chars"] = researchVaultFetchMaxChars
+		default:
+			delete(arguments, "max_content_chars")
+		}
+	}
 	params := &mcp.CallToolParams{Name: s.remote[name], Arguments: arguments}
 	params.SetProgressToken(progress)
 	result, err := s.mcp.CallTool(ctx, params)
@@ -253,7 +379,18 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 	}
 	out := output(result)
 	if result.IsError {
-		return "", nil, errors.New(domain.HumanizeToolArgError(name, errors.New(cmp.Or(out, "tool call failed")), arguments))
+		code, _ := structuredFieldMap(result.StructuredContent)["error_code"].(string)
+		msg := domain.HumanizeToolArgError(name, errors.New(cmp.Or(out, "tool call failed")), arguments)
+		if code != "" {
+			return "", nil, &toolCallFailure{message: msg, code: code}
+		}
+		return "", nil, errors.New(msg)
+	}
+	if t.injectionCheck && !injectionCheckVerified(result.StructuredContent) {
+		return "", nil, &toolCallFailure{
+			message: "prompt injection check unavailable",
+			code:    domain.InjectionCheckUnavailableCode,
+		}
 	}
 	var meta json.RawMessage
 	if len(result.Meta) > 0 {
@@ -263,6 +400,7 @@ func (t *Toolset) call(ctx context.Context, name, progress string, args json.Raw
 }
 
 func (t *Toolset) close() {
+	t.bunker.close()
 	if t.search != nil {
 		t.search.mcp.Close()
 	}
@@ -290,7 +428,12 @@ func output(result *mcp.CallToolResult) string {
 // Web search is opt-in per run, so an enclave that is not configured or does
 // not verify is skipped, not fatal.
 func AttestWebSearch(ctx context.Context, usageSecret string) {
-	webSearch.enclave = os.Getenv("TINFOIL_TOOLS_ENCLAVE")
+	AttestWebSearchAt(ctx, os.Getenv("TINFOIL_TOOLS_ENCLAVE"), usageSecret)
+}
+
+// AttestWebSearchAt verifies the web search enclave at host.
+func AttestWebSearchAt(ctx context.Context, host, usageSecret string) {
+	webSearch.enclave = host
 	if webSearch.enclave == "" {
 		slog.Warn("no web search enclave is configured")
 		return

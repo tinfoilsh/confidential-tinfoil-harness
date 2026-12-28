@@ -18,7 +18,12 @@ type Pages interface {
 }
 
 type Images interface {
-	Fetch(context.Context, string) (*remoteimage.Image, error)
+	Fetch(ctx context.Context, url string, animated bool) (*remoteimage.Image, error)
+}
+
+type imageRequest struct {
+	PageRequest
+	Animated bool `json:"animated"`
 }
 
 // A remote image takes one of imageResponses from when its request is read
@@ -46,8 +51,9 @@ var (
 // HandleImage fetches an image from the web for a caller with chat access,
 // as a PNG made of it, so its client never reveals itself to the image's
 // host.
+// A client can also ask to keep GIF animation.
 func (at *Service) HandleImage(w http.ResponseWriter, r *http.Request) {
-	p, url, err := at.imageRequest(w, r)
+	p, in, err := at.imageRequest(w, r)
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
@@ -58,19 +64,19 @@ func (at *Service) HandleImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	image, err := at.Images.Fetch(r.Context(), url)
+	image, err := at.Images.Fetch(r.Context(), in.URL, in.Animated)
 	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(ImageResponseWrite))
 	api.Respond(w, image, err)
 }
 
 // imageRequest is the caller asking for an image, and the image's URL.
-func (at *Service) imageRequest(w http.ResponseWriter, r *http.Request) (*auth.Principal, string, error) {
+func (at *Service) imageRequest(w http.ResponseWriter, r *http.Request) (*auth.Principal, *imageRequest, error) {
 	p, err := at.Auth.Caller(r, true)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	if credential, err := at.Auth.Inference(r.Context(), p); err != nil {
-		return nil, "", auth.WithQuota(p, credential.Limit, err)
+		return nil, nil, auth.WithQuota(p, credential.Limit, err)
 	}
 	// The server lifts the deadline once the body ends, to watch for its
 	// client leaving.
@@ -78,13 +84,13 @@ func (at *Service) imageRequest(w http.ResponseWriter, r *http.Request) (*auth.P
 	body, err := api.ReadBody(w, r, maxImageRequest)
 	defer clear(body)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	var in PageRequest
+	var in imageRequest
 	if err := api.DecodeBody(body, &in); err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
-	return p, in.URL, in.Validate()
+	return p, &in, in.Validate()
 }
 
 // Favicon reads a site's favicon for a caller with chat access.

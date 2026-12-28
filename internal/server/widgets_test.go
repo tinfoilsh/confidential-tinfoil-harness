@@ -267,6 +267,46 @@ func TestWeatherArgumentsTheDeclarationRefusesAreSentBackToTheModel(t *testing.T
 	}
 }
 
+func TestTheStockCardIsOfferedOnlyWhenTheClientDrawsIt(t *testing.T) {
+	model := scripted(contentChunk("NVDA is at $140."))
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().EnabledWidgets = domain.BuiltInPrompt().GenUI.EnabledWidgets
+	drawn := sendInput(key)
+	drawn["widgets"] = []any{"render_stock"}
+	finishedRun(t, h, "/v1/threads/turn", drawn)
+	finishedRun(t, h, "/v1/threads/turn", sendInput(key))
+	sent := model.sent()
+	if len(sent) != 2 || !reflect.DeepEqual(offered(sent[0]), []string{"render_stock"}) || len(offered(sent[1])) != 0 {
+		t.Fatalf("the turns were offered %v", sent)
+	}
+	hint := catalogWidgets("render_stock")["render_stock"].Hint
+	if system := api.Str(api.Obj(api.Arr(sent[0]["messages"])[0])["content"]); hint == "" || !strings.Contains(system, "\n- render_stock: "+hint) {
+		t.Fatalf("the system prompt gives no stock card hint: %s", system)
+	}
+}
+
+func TestStockArgumentsTheDeclarationRefusesAreSentBackToTheModel(t *testing.T) {
+	valid := `{"symbol":"NVDA","name":"NVIDIA Corporation","exchange":"NASDAQ","currency":"USD","price":140.25,"change":3.15,"changePercent":2.3,"marketState":"open","range":"1D","updatedAt":"Dec 27, 2:15 PM EST","previousClose":137.1,"open":137.8,"dayHigh":141.0,"dayLow":137.4,"fiftyTwoWeekHigh":152.89,"fiftyTwoWeekLow":75.61,"volume":"42.8M","marketCap":"$3.42T","peRatio":54.2,"points":[{"label":"9:30 AM","price":137.8},{"label":"12:00 PM","price":139.5},{"label":"2:15 PM","price":140.25}]}`
+	draw := func(args string) string {
+		set := &engine.Toolset{Widgets: catalogWidgets("render_stock"), Local: func(context.Context, engine.ToolCall) (any, error) { return "[rendered for the user]", nil }}
+		model, _ := invokeWidget(t, set, engine.ToolCall{ID: "w", Name: "render_stock", Args: args})
+		return model
+	}
+	if model := draw(valid); model != "[rendered for the user]" {
+		t.Fatalf("a valid stock card read as %s", model)
+	}
+	for _, tc := range []struct{ problem, args, field string }{
+		{"invalid marketState", strings.Replace(valid, `"marketState":"open"`, `"marketState":"halted"`, 1), "marketState"},
+		{"missing price", strings.Replace(valid, `"price":140.25,`, "", 1), "price"},
+		{"single point series", strings.Replace(valid, `[{"label":"9:30 AM","price":137.8},{"label":"12:00 PM","price":139.5},{"label":"2:15 PM","price":140.25}]`, `[{"label":"9:30 AM","price":137.8}]`, 1), "points"},
+	} {
+		message := api.Str(api.Obj(api.Parsed([]byte(draw(tc.args))))["error"])
+		if !strings.HasPrefix(message, "The arguments for render_stock did not match") || !strings.Contains(message, tc.field) {
+			t.Errorf("a stock card with %s read as %q", tc.problem, message)
+		}
+	}
+}
+
 // A retried link preview reads the page its new arguments name, as a first
 // call does, and keeps what it read in place of the refusal.
 func TestARetriedLinkPreviewReadsItsPage(t *testing.T) {

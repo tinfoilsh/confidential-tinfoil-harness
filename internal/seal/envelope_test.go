@@ -156,6 +156,18 @@ func TestCanonicalPayloadAADRequiresExplicitProfileID(t *testing.T) {
 	}
 }
 
+// The Bunker keys are one per account, so their AAD names only BunkerKeysID.
+func TestBunkerKeysAADNamesOnlyTheKeys(t *testing.T) {
+	for id, ok := range map[string]bool{BunkerKeysID: true, "": false, "other": false} {
+		a := AAD{KeyIDHex: strings.Repeat("c", 32), Scope: ScopeBunker, ID: id, ClerkUserID: "u"}
+		_, payloadErr := CanonicalPayloadAAD(a)
+		_, wrapErr := CanonicalDEKWrapAAD(a)
+		if (payloadErr == nil) != ok || (wrapErr == nil) != ok {
+			t.Errorf("id %q: payload %v, wrap %v", id, payloadErr, wrapErr)
+		}
+	}
+}
+
 func TestCanonicalBundleAAD(t *testing.T) {
 	out, err := CanonicalBundleAAD(BundleAAD{
 		ClerkUserID:  "user_1",

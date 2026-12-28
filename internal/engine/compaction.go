@@ -110,7 +110,7 @@ func (eng *Engine) compactChat(ctx context.Context, r *Run, req *Request) error 
 	if r.turn.CompactLatest {
 		return eng.compactBefore(ctx, r, req, lastOf(req.messages, "assistant")+1)
 	}
-	return eng.compact(ctx, r, req, fixedCost(req, req.webSearch, api.Raw(req.rendered)))
+	return eng.compact(ctx, r, req, fixedCost(req, req.webSearch, req.definitions))
 }
 
 // compact summarizes the messages of req before its latest exchanges into a
@@ -126,7 +126,7 @@ func (eng *Engine) compact(ctx context.Context, r *Run, req *Request, reserved i
 	}
 	room := req.limit() - reserved - summaryReserve
 	for i := question; i < len(messages); i++ {
-		room -= messageCost(req, &messages[i])
+		room -= messageCost(req, i)
 	}
 	shown := slices.IndexFunc(messages, func(m domain.Message) bool { return m.ID == r.firstShown })
 	if shown < 0 {
@@ -193,11 +193,9 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 	r.compacted = &compaction{marker: marker, beforeID: before, afterID: messages[kept-1].ID, usage: req.usage}
 	view := domain.ViewMessage(&marker)
 	r.out.emit(domain.CompactionEnd{MessageID: marker.ID, BeforeMessageID: before, Outcome: domain.CompactionCompleted, Marker: &view})
-	eng.Live.mu.Lock()
-	defer eng.Live.mu.Unlock()
-	summary := domain.Summarize(&r.row.Thread)
-	summary.ContextUsage = r.compacted.usage
-	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queueItems(r.Thread), RateLimit: r.credential.Limit}})
+	if !req.toolsPending {
+		eng.showContextUsage(r, req.usage)
+	}
 	return nil
 }
 
@@ -210,7 +208,7 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 func keptFrom(req *Request, latest, question, shown, budget int) int {
 	kept, cost := question, 0
 	for i := question - 1; i >= max(latest+2, shown); i-- {
-		if cost += messageCost(req, &req.messages[i]); cost > budget {
+		if cost += messageCost(req, i); cost > budget {
 			break
 		}
 		if req.messages[i].Role == "user" {
@@ -221,9 +219,9 @@ func keptFrom(req *Request, latest, question, shown, budget int) int {
 }
 
 // messageCost is what a message of req fills of a prompt.
-func messageCost(req *Request, m *domain.Message) int {
+func messageCost(req *Request, index int) int {
 	cost := 0
-	for _, message := range RenderMessage(m, req.vision, req.policy, req.loc, req.drawn) {
+	for _, message := range renderMessage(&req.messages[index], index, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, req.media) {
 		cost += req.messageTokens(message)
 	}
 	return cost

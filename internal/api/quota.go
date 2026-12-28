@@ -26,6 +26,9 @@ func ExhaustedLimit(kind string) RateLimit {
 func QuotaExhausted(limit RateLimit) error {
 	e := Err(429, "QUOTA_EXHAUSTED", "The daily quota is exhausted")
 	e.Kind, _ = limit.Kind.(string)
+	if e.Kind == "free_daily" {
+		e.Message = "You've used today's free messages. Upgrade to Premium to keep chatting."
+	}
 	e.ResetsAt, e.RateLimit = limit.ResetsAt, &limit
 	return e
 }

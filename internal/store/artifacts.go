@@ -139,7 +139,7 @@ func indexArtifacts(key auth.ContentKey, owner, chatID, title string, drawn []do
 		return nil, err
 	}
 	defer seal.Zero(macKey)
-	card, err := sealArtifactPart(key, owner, seal.ScopeChatCard, chatID, chatCard{clipTitle(title)})
+	card, err := sealRecordPart(key, owner, seal.ScopeChatCard, chatID, chatCard{clipTitle(title)})
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +176,12 @@ func artifactMAC(key []byte, label string, parts ...string) string {
 	return hex.EncodeToString(mac.Sum(nil))[:artifactMACLength]
 }
 
+// DrawnArtifactID is the artifact a reply of a chat drew in a call: the one
+// its arguments revise, or the one it made, named after its version.
+func DrawnArtifactID(key auth.ContentKey, chatID, messageID, toolCallID, arguments string) (string, error) {
+	return drawnArtifactID(key, chatID, messageID, toolCallID, arguments)
+}
+
 // drawnArtifactID is the artifact a reply of a chat drew in a call: the one
 // its arguments revise, or the one it made, named after its version.
 func drawnArtifactID(key auth.ContentKey, chatID, messageID, toolCallID, arguments string) (string, error) {
@@ -201,14 +207,14 @@ func clipTitle(title string) string {
 // versionAADID is the id a version's card and body are sealed under.
 func versionAADID(chatID, versionID string) string { return chatID + "/" + versionID }
 
-func sealArtifactPart(key auth.ContentKey, owner string, scope seal.Scope, id string, part any) ([]byte, error) {
+func sealRecordPart(key auth.ContentKey, owner string, scope seal.Scope, id string, part any) ([]byte, error) {
 	defer clear(key[:])
 	plaintext := api.Raw(part)
 	defer seal.Zero(plaintext)
 	return seal.Encrypt(key[:], plaintext, seal.AAD{KeyIDHex: keyID(key), Scope: scope, ID: id, ClerkUserID: owner})
 }
 
-func openArtifactPart(key auth.ContentKey, owner string, scope seal.Scope, id string, sealed []byte, part any) error {
+func openRecordPart(key auth.ContentKey, owner string, scope seal.Scope, id string, sealed []byte, part any) error {
 	defer clear(key[:])
 	opened, err := seal.DecryptV2(sealed, []seal.Key{{Bytes: key[:], KeyIDHex: keyID(key)}}, seal.AAD{Scope: scope, ID: id, ClerkUserID: owner})
 	if err != nil {
@@ -232,11 +238,11 @@ func writeArtifacts(ctx context.Context, cp *controlplane.Client, p *auth.Princi
 			continue
 		}
 		group.Go(func() error {
-			card, err := sealArtifactPart(key, owner, seal.ScopeArtifactCard, versionAADID(chatID, id), version.card)
+			card, err := sealRecordPart(key, owner, seal.ScopeArtifactCard, versionAADID(chatID, id), version.card)
 			if err != nil {
 				return err
 			}
-			body, err := sealArtifactPart(key, owner, seal.ScopeArtifact, versionAADID(chatID, id), version.body)
+			body, err := sealRecordPart(key, owner, seal.ScopeArtifact, versionAADID(chatID, id), version.body)
 			if err != nil {
 				return err
 			}
@@ -277,7 +283,7 @@ func newArtifactOpener(key auth.ContentKey, owner string, chats []controlplane.A
 func (o *artifactOpener) chat(chat controlplane.ArtifactChat) listedChat {
 	var card chatCard
 	if len(chat.Card) > 0 {
-		_ = openArtifactPart(o.key, o.owner, seal.ScopeChatCard, chat.ID, chat.Card, &card)
+		_ = openRecordPart(o.key, o.owner, seal.ScopeChatCard, chat.ID, chat.Card, &card)
 	}
 	return listedChat{card.Title, chat.ProjectID}
 }
@@ -286,7 +292,7 @@ func (o *artifactOpener) chat(chat controlplane.ArtifactChat) listedChat {
 // opens it.
 func (o *artifactOpener) version(listed controlplane.ArtifactVersion) (domain.Artifact, bool) {
 	var card artifactCard
-	if openArtifactPart(o.key, o.owner, seal.ScopeArtifactCard, versionAADID(listed.ChatID, listed.ID), listed.Card, &card) != nil {
+	if openRecordPart(o.key, o.owner, seal.ScopeArtifactCard, versionAADID(listed.ChatID, listed.ID), listed.Card, &card) != nil {
 		return domain.Artifact{}, false
 	}
 	chat := o.chats[listed.ChatID]
@@ -493,7 +499,7 @@ func (s *Store) Artifact(ctx context.Context, p *auth.Principal, key auth.Conten
 	defer opener.close()
 	artifact, ok := opener.version(stored.ArtifactVersion)
 	var body artifactBody
-	if !ok || openArtifactPart(key, p.Account(), seal.ScopeArtifact, versionAADID(stored.ChatID, stored.ID), stored.Body, &body) != nil {
+	if !ok || openRecordPart(key, p.Account(), seal.ScopeArtifact, versionAADID(stored.ChatID, stored.ID), stored.Body, &body) != nil {
 		return domain.Artifact{}, "", api.Err(409, "KEY_MISMATCH", "The artifact uses another content key")
 	}
 	return artifact, body.Arguments, nil
@@ -568,7 +574,7 @@ func (s *Store) ChatArtifacts(ctx context.Context, p *auth.Principal, key auth.C
 	out := []ChatArtifact{}
 	for _, version := range held.Versions {
 		var card artifactCard
-		if len(version.Card) == 0 || openArtifactPart(key, p.Account(), seal.ScopeArtifactCard, versionAADID(chatID, version.ID), version.Card, &card) != nil {
+		if len(version.Card) == 0 || openRecordPart(key, p.Account(), seal.ScopeArtifactCard, versionAADID(chatID, version.ID), version.Card, &card) != nil {
 			continue
 		}
 		drawn := ChatArtifact{MessageID: card.MessageID, ToolCallID: card.ToolCallID, ArtifactID: version.ArtifactID}

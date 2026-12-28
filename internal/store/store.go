@@ -18,6 +18,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 )
 
 type Store struct {
@@ -31,15 +32,26 @@ type Store struct {
 	Reseals *jobs.Runner[ResealReport]
 	// Search forgets a caller's search index when a new key fences it off.
 	Search SearchResetter
+	// LegacyProbes counts the checks of keys registered over rows from
+	// before the registry.
+	LegacyProbes    LegacyProbeObserver
+	DocumentMetrics *observability.Metrics
 
 	summariesOnce sync.Once
 	summaries     *expirable.LRU[summaryKey, keptSummary]
+	documentsOnce sync.Once
+	documents     *expirable.LRU[summaryKey, DocumentSummary]
 }
 
 // CallerOf is who the control plane's calls for p's request act for: the
 // person, in the workspace their request names.
 func CallerOf(p *auth.Principal) controlplane.Caller {
 	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID, OrgID: p.Org}
+}
+
+// Busy reports whether the store holds an active or retained reseal job.
+func (s *Store) Busy() bool {
+	return s != nil && s.Reseals.Busy()
 }
 
 // SearchResetter drops what is held for a caller's search index once the
@@ -199,6 +211,9 @@ type Repairer interface {
 // Its summary is kept at the new revision, so a listing need not open it.
 func (s *Store) SaveThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, row *domain.ThreadRow) error {
 	row.RecordVersion = domain.RecordVersion
+	if row.ForkExports != nil {
+		row.RecordVersion = domain.ForkRecordVersion
+	}
 	row.UpdatedAt = api.Timestamp()
 	for repaired := false; ; repaired = true {
 		stored := domain.StoredRow{ID: row.ID, ETag: row.ETag, Data: api.Raw(row.Thread), Project: row.ProjectID, ProjectSet: true}
@@ -464,6 +479,7 @@ func (s *Store) ProjectDocuments(ctx context.Context, p *auth.Principal, key aut
 		cursor = page.Next
 	}
 	list := []domain.ProjectDocument{}
+	kid := keyID(key)
 	for _, rowID := range order {
 		listed := latest[rowID]
 		doc, err := domain.ProjectDocument{}, listed.err
@@ -476,6 +492,7 @@ func (s *Store) ProjectDocuments(ctx context.Context, p *auth.Principal, key aut
 			}
 			continue
 		}
+		s.keepDocumentSummary(p, kid, listed.row, doc)
 		list = append(list, doc)
 	}
 	return list, nil
@@ -502,7 +519,9 @@ func (s *Store) ProjectDocument(ctx context.Context, p *auth.Principal, key auth
 // was added.
 func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, doc domain.ProjectDocument, replace bool) (domain.ProjectDocument, error) {
 	id := doc.ProjectID + "/" + doc.ID
+	var written *domain.StoredRow
 	err := s.CommitRow(ctx, p, key, "project_document", id, !replace, func(row *domain.StoredRow, exists bool) error {
+		written = row
 		row.Project, row.ProjectSet = &doc.ProjectID, true
 		doc.CreatedAt = api.Timestamp()
 		var origin *domain.ImportOrigin
@@ -518,6 +537,9 @@ func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key 
 		row.Data, row.Project, row.ProjectSet = api.Raw(domain.StoredDocument{ProjectDocument: doc, File: doc.File, RecordVersion: domain.RecordVersion, ImportedFrom: origin}), &doc.ProjectID, true
 		return nil
 	})
+	if err == nil {
+		s.keepDocumentSummary(p, keyID(key), written, doc)
+	}
 	return doc, err
 }
 

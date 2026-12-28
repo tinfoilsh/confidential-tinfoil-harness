@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -20,13 +22,13 @@ import (
 func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 	definitions := []api.Object{
 		{"modelName": "deepseek-v4-1-flash", "repo": "tinfoilsh/confidential-deepseek-v4-1-flash", "type": "chat", "chat": true, "multimodal": true, "chatConfig": api.Object{"contextWindowTokens": 524288}},
+		{"modelName": "deepseek-v4-flash", "repo": "tinfoilsh/confidential-deepseek-v4-flash", "type": "chat", "chat": true, "multimodal": true, "deprecated": true, "chatConfig": api.Object{"contextWindowTokens": 131072}},
 		{"modelName": "glm-5-3", "repo": "tinfoilsh/confidential-glm5-3-nvfp4", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 524288}},
 		{"modelName": "glm-5-3-flash", "repo": "tinfoilsh/confidential-glm5-3-flash", "type": "chat", "chat": true},
 		{"modelName": "gemma4-31b", "repo": "tinfoilsh/confidential-gemma4-31b", "type": "chat", "chat": true, "multimodal": true, "chatConfig": api.Object{"contextWindowTokens": 262144}},
 		{"modelName": "llama3-3-70b", "repo": "tinfoilsh/confidential-llama3-3-70b", "type": "chat", "chat": false, "contextWindowTokens": 131072},
 		{"modelName": "new-model", "repo": "tinfoilsh/confidential-new-model", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 65536}},
 		{"modelName": "qwen-embed-text", "type": "embedding", "contextWindowTokens": 4096},
-		{"modelName": "deepseek-v4-flash", "repo": "tinfoilsh/confidential-deepseek-v4-flash", "type": "chat", "chat": true, "deprecated": true},
 	}
 	var mode atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,11 +79,15 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 			t.Errorf("%s is not served through the router as configured: %+v", name, got)
 		}
 	}
-	if len(offered) != len(want) {
+	if len(offered) != len(want)+1 {
 		t.Fatalf("offered models outside the catalog: %+v", offered)
 	}
-	if len(catalog.Deprecated) != 1 {
-		t.Fatal("lost the deprecated model metadata")
+	// A deprecated model still runs the chats that choose it, served after
+	// every other, so the harness's own tasks, such as describing images,
+	// never take it while another can.
+	served := h.models.Offer.Get()
+	if len(catalog.Deprecated) != 1 || api.Int(catalog.Definition("deepseek-v4-flash")["budgetWindow"]) != 131072 || served[len(served)-1].Name != "deepseek-v4-flash" {
+		t.Fatalf("the deprecated model is described as %v and served in the order %v", catalog.Deprecated, inference.Served(served))
 	}
 	// A model kept off the chat list, whose configuration has no chat
 	// window, still writes the harness's summaries.
@@ -103,7 +109,7 @@ func TestCatalogRefreshAcceptsControlplaneArray(t *testing.T) {
 			if err := h.models.RefreshCatalog(context.Background()); err == nil {
 				t.Fatal("invalid catalog accepted")
 			}
-			if h.models.Catalog.Get() != catalog || len(h.models.Offer.Get()) != len(want) {
+			if h.models.Catalog.Get() != catalog || len(h.models.Offer.Get()) != len(want)+1 {
 				t.Fatal("failed refresh replaced the last valid catalog")
 			}
 		})
@@ -137,7 +143,7 @@ func TestHarnessStartsBeforeTheControlplaneListsAModel(t *testing.T) {
 		DefaultModel string       `json:"defaultModel"`
 		Models       []api.Object `json:"models"`
 	}
-	response := postRoute(h, "/v1/session", api.Object{}, "")
+	response := postRoute(h, "/v1/session", api.Object{}, "alice")
 	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || response.Code != 200 || session.DefaultModel != "auto" || len(session.Models) != 1 || session.Models[0]["auto"] != true {
 		t.Fatalf("session without offered models: HTTP %d %s", response.Code, response.Body.String())
 	}
@@ -147,14 +153,50 @@ func TestHarnessStartsBeforeTheControlplaneListsAModel(t *testing.T) {
 	}
 }
 
-// The session lists Auto first and every model in the fields a client shows,
-// and nothing else of the control plane's configuration.
+// A chat that chooses a deprecated model the session lists runs on it.
+func TestAChatRunsOnADeprecatedModelItChooses(t *testing.T) {
+	var mu sync.Mutex
+	asked := []string{}
+	h, _, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var payload api.Object
+		json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		asked = append(asked, api.Str(payload["model"]))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]api.Object{
+			{"modelName": "kimi-k3", "name": "Kimi K3", "type": "chat", "chat": true, "chatConfig": api.Object{"contextWindowTokens": 8192}},
+			{"modelName": "old-model", "name": "Old", "type": "chat", "chat": true, "deprecated": true, "chatConfig": api.Object{"contextWindowTokens": 8192}},
+		})
+	}))
+	defer cp.Close()
+	upstream := h.models.Offer.Get()[0]
+	h.models.Controlplane = cp.URL
+	h.models.Services["router"] = &inference.Service{URL: strings.TrimSuffix(upstream.Endpoint, "/v1/chat/completions"), Client: upstream.Client}
+	if err := h.models.RefreshCatalog(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	in := sendInput(key)
+	in["options"] = api.Object{"model": "old-model", "webSearch": false}
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+	mu.Lock()
+	defer mu.Unlock()
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || !slices.Equal(asked, []string{"old-model"}) {
+		t.Fatalf("the chat ended with %s %s after asking %v", last.Type, last.Message, asked)
+	}
+}
+
+// A subscriber's session lists Auto first and every model in the fields a
+// client shows, and nothing else of the control plane's configuration.
 func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	c := h.models.Catalog.Get()
 	c.Models = []api.Object{
 		{"modelName": "kimi-k3", "name": "Kimi K3", "image": "moonshot.png", "description": "A long description", "multimodal": true, "paid": true, "experimental": true,
-			"chatConfig": api.Object{"descriptionShort": "Thinks deeply", "attributes": []any{"reasoning"}, "reasoningConfig": api.Object{"supportsToggle": true}}},
+			"chatConfig": api.Object{"compactName": "K3", "descriptionShort": "Thinks deeply", "attributes": []any{"reasoning"}, "reasoningConfig": api.Object{"supportsToggle": true}}},
 		{"modelName": "gpt-oss-120b", "name": "Free", "paid": false},
 	}
 	c.Deprecated = []api.Object{{"modelName": "old", "name": "Old", "nameShort": "O", "deprecated": true, "deprecationDate": "2026-12-01"}}
@@ -162,10 +204,10 @@ func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 		Models json.RawMessage `json:"models"`
 		Auto   json.RawMessage `json:"auto"`
 	}
-	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
-	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"multimodal":true,"auto":true},` +
-		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false,"multimodal":true},` +
-		`{"id":"old","label":"Old","shortLabel":"O","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true,"multimodal":false}]`
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session)
+	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","compactLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"multimodal":true,"auto":true},` +
+		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","compactLabel":"K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false,"multimodal":true},` +
+		`{"id":"old","label":"Old","shortLabel":"O","compactLabel":"","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true,"multimodal":false}]`
 	if string(session.Models) != want {
 		t.Fatalf("the session offers\n%s\nwant\n%s", session.Models, want)
 	}

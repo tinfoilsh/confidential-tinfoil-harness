@@ -52,7 +52,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		file, header, err := r.FormFile("files")
 		data, _ := io.ReadAll(file)
-		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.RawQuery != "mode=images" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
+		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.Query().Get("mode") != "text" || r.URL.Query().Get("page_labels") != "true" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
 			t.Errorf("router got %s %s?%s auth %q", r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"))
 		}
 		io.WriteString(w, reply.Load().(string))
@@ -63,7 +63,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 		text        any
 		pages       int
 	}{
-		{"text without pages", `{"document":{"md_content":"# Report","pages":null},"status":"success"}`, "# Report", 0},
+		{"text without pages", `{"document":{"md_content":"[PDF page 1 of 2]\n\n# Report\n\n---\n\n[PDF page 2 of 2]\n\nOCR","pages":null},"status":"success"}`, "[PDF page 1 of 2]\n\n# Report\n\n---\n\n[PDF page 2 of 2]\n\nOCR", 0},
 		{"pages without text", `{"document":{"pages":[{"page":1,"image":"aW1hZ2U=","is_scanned":true}]},"status":"success"}`, nil, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,6 +137,56 @@ func TestMoreDocumentTypesConvertWhenTheirContentsMatch(t *testing.T) {
 		}
 		if w.Code != status || got.Error.Code != code || got.Error.Message != tc.refusal || converted != (tc.refusal == "") || got.Attachment.TextContent+got.Content != tc.text || tc.fields == nil && tc.refusal == "" && got.Attachment.Kind != "document" {
 			t.Errorf("%s: converted=%v HTTP %d %s", tc.name, converted, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestFreeUploadsLimitBothFileAndConvertedSize(t *testing.T) {
+	var calls atomic.Int32
+	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"document":{"md_content":"`+strings.Repeat(" word", 4097)+`"},"status":"success"}`)
+	})
+	const path = "/v1/attachments/upload"
+	for _, user := range []string{"", "alice"} {
+		var session sessionView
+		if err := json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, user).Body.Bytes(), &session); err != nil {
+			t.Fatal(err)
+		}
+		groups := session.Composer.Attachments
+		if len(groups) != len(attach.AttachmentGroups) || len(groups) == 0 {
+			t.Fatalf("missing upload groups: %v", groups)
+		}
+		for i, group := range groups {
+			want := attach.AttachmentGroups[i].MaxBytes
+			if user == "" {
+				want = 1 << 20
+			}
+			if group.MaxBytes != want {
+				t.Fatalf("client limit %d, want %d", group.MaxBytes, want)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		file      []byte
+		wantCalls int32
+	}{
+		{append([]byte("%PDF-1.7"), make([]byte, 1<<20)...), 0},
+		{[]byte("%PDF-1.7 compressed"), 1},
+	} {
+		w := uploadRoute(h, path, "report.pdf", tc.file, nil, "")
+		if e := refusalOf(w); w.Code != 413 || e.Code != "ATTACHMENT_TOO_LARGE" || e.Kind != "free_chat" || e.Action != "revise" || calls.Load() != tc.wantCalls {
+			t.Fatalf("HTTP %d %+v after %d conversions", w.Code, e, calls.Load())
+		}
+	}
+	for _, tc := range []struct {
+		user  string
+		words int
+	}{{"", 4096}, {"alice", 4097}} {
+		text := strings.Repeat(" word", tc.words)
+		w := uploadRoute(h, path, "notes.txt", []byte(text), nil, tc.user)
+		if w.Code != 200 || api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["attachment"])["textContent"] != text {
+			t.Fatalf("lost allowed upload of %d words: HTTP %d", tc.words, w.Code)
 		}
 	}
 }
@@ -1153,5 +1203,42 @@ func TestStalledUploadsFreeTheirSlots(t *testing.T) {
 	}
 	if r, body := rawResponse(t, slow); r.StatusCode != 200 || !strings.Contains(body, "remember the blue door") {
 		t.Fatalf("an upload whose body kept arriving: HTTP %d %s", r.StatusCode, body)
+	}
+}
+
+// Stalled requests without valid credentials are refused before taking an
+// upload slot, so they cannot starve authenticated uploads.
+func TestUnauthenticatedUploadsTakeNoSlot(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	server := httptest.NewServer(h.routes())
+	t.Cleanup(server.Close)
+
+	conns := make([]net.Conn, cap(uploadSlots)+2)
+	for i := range conns {
+		conn, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		fmt.Fprintf(conn, "POST /v1/attachments/upload HTTP/1.1\r\nHost: harness\r\nAuthorization: Bearer invalid-session\r\nContent-Type: multipart/form-data; boundary=stall\r\nContent-Length: 65536\r\n\r\n--stall\r\n")
+		conns[i] = conn
+	}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	file, _ := writer.CreateFormFile("file", "notes.txt")
+	file.Write([]byte("still available"))
+	writer.Close()
+	valid := postRaw(t, server, "/v1/attachments/upload", writer.FormDataContentType(), form.Len())
+	valid.Write(form.Bytes())
+	if r, body := rawResponse(t, valid); r.StatusCode != http.StatusOK || !strings.Contains(body, "still available") {
+		t.Fatalf("authenticated upload while unauthenticated ones stalled: HTTP %d %s", r.StatusCode, body)
+	}
+	for _, conn := range conns {
+		if r, _ := rawResponse(t, conn); r.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated upload: HTTP %d", r.StatusCode)
+		}
+	}
+	if len(uploadSlots) != 0 {
+		t.Fatalf("unauthenticated uploads left %d slots held", len(uploadSlots))
 	}
 }

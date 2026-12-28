@@ -1,13 +1,16 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 )
 
 const (
@@ -18,13 +21,18 @@ const (
 	runLogBudget = 32 << 20
 	// mergedFrameBytes bounds a frame a checkpoint merges deltas into.
 	mergedFrameBytes = 1 << 20
-	// RunTimeout bounds a reply, and researchTimeout one that researches.
+	// RunTimeout bounds a reply, and researchRunBudget one that researches.
 	// What a run holds for as long as it lasts is sized from them: its
 	// deadline and the marker that tells other clients a reply is
-	// streaming from its own, and its storage grant from the longer.
-	RunTimeout      = 30 * time.Minute
-	researchTimeout = researchTime + researchReportTime
-	longestRun      = max(RunTimeout, researchTimeout)
+	// streaming from its own, and its storage grant from the longest plan.
+	RunTimeout          = 30 * time.Minute
+	DefaultResearchTime = 15 * time.Minute
+	ProResearchTime     = 30 * time.Minute
+	MaxResearchTime     = time.Hour
+	researchReportTime  = 15 * time.Minute
+	researchTimeout     = DefaultResearchTime + researchReportTime
+	maxResearchTimeout  = MaxResearchTime + researchReportTime
+	longestRun          = max(RunTimeout, maxResearchTimeout)
 	// runNeeds is how long the grant of a turn about to start must last:
 	// through its start, the longest run, and its last writes.
 	runNeeds = CommitTimeout + longestRun + CommitTimeout
@@ -34,6 +42,28 @@ const (
 	runGrant = 2 * runNeeds
 )
 
+// researchRunBudget is how long a research run with exploration budget d may
+// last, including its report phase.
+func researchRunBudget(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = DefaultResearchTime
+	}
+	if d > MaxResearchTime {
+		d = MaxResearchTime
+	}
+	return d + researchReportTime
+}
+
+// RunTimeoutDuration is the configured non-research run time limit.
+func (eng *Engine) RunTimeoutDuration() time.Duration {
+	return cmp.Or(eng.RunTimeout, RunTimeout)
+}
+
+// CommandTimeoutDuration is the configured per-command Bunker time limit.
+func (eng *Engine) CommandTimeoutDuration() time.Duration {
+	return cmp.Or(eng.RemoteBashTimeout, bunker.CommandTimeout)
+}
+
 // runBudget is how long a run may last.
 func runBudget(research bool) time.Duration {
 	if research {
@@ -42,14 +72,80 @@ func runBudget(research bool) time.Duration {
 	return RunTimeout
 }
 
+func (eng *Engine) runBudget(research bool) time.Duration {
+	if research {
+		return researchTimeout
+	}
+	return eng.RunTimeoutDuration()
+}
+
+func (eng *Engine) runNeeds() time.Duration {
+	return CommitTimeout + max(eng.RunTimeoutDuration(), maxResearchTimeout) + CommitTimeout
+}
+
+func (eng *Engine) runGrant() time.Duration {
+	return 2 * eng.runNeeds()
+}
+
 // errRunTimeout ends a run whose time ran out before its turn was done. Its
 // client carries a longer task on with a new turn.
 var errRunTimeout = api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", "The reply ran out of time")
 
+func durationLimitLabel(d time.Duration) string {
+	switch {
+	case d >= time.Hour && d%time.Hour == 0:
+		return fmt.Sprintf("%d-hour", d/time.Hour)
+	case d >= time.Minute && d%time.Minute == 0:
+		return fmt.Sprintf("%d-minute", d/time.Minute)
+	case d >= time.Second && d%time.Second == 0:
+		return fmt.Sprintf("%d-second", d/time.Second)
+	default:
+		return d.String()
+	}
+}
+
+func bunkerTimeoutError(d time.Duration) *api.Error {
+	title := fmt.Sprintf("This job reached the %s limit", durationLimitLabel(d))
+	e := api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", title).WithAction(api.ActionStop)
+	e.Kind = api.BunkerTimeoutKind
+	e.Display = &api.ErrorDisplay{
+		Title:      title,
+		Suggestion: "Files made so far are still in this chat, so you can ask Chat to continue.",
+	}
+	return e
+}
+
+func bunkerStepLimitError() *api.Error {
+	title := "This job reached the step limit"
+	e := api.Err(http.StatusBadGateway, "MAX_TURNS", title).WithAction(api.ActionStop)
+	e.Kind = api.BunkerTimeoutKind
+	e.Display = &api.ErrorDisplay{
+		Title:      title,
+		Suggestion: "Files made so far are still in this chat, so you can ask Chat to continue.",
+	}
+	return e
+}
+
 // runContext is what a run carries out its turn under: done once the run is
 // stopped, or once its time runs out.
 func runContext(stopped context.Context, research bool) (context.Context, context.CancelFunc) {
-	return context.WithTimeoutCause(stopped, runBudget(research), errRunTimeout)
+	return runContextFor(stopped, research, 0)
+}
+
+func runContextFor(stopped context.Context, research bool, exploration time.Duration) (context.Context, context.CancelFunc) {
+	budget := RunTimeout
+	if research {
+		budget = researchRunBudget(exploration)
+	}
+	return context.WithTimeoutCause(stopped, budget, errRunTimeout)
+}
+
+func (eng *Engine) runContextFor(stopped context.Context, research bool, exploration time.Duration) (context.Context, context.CancelFunc) {
+	budget := eng.RunTimeoutDuration()
+	if research {
+		budget = researchRunBudget(exploration)
+	}
+	return context.WithTimeoutCause(stopped, budget, errRunTimeout)
 }
 
 // endedWith is what a run ends with: errRunTimeout for one its time ran out
@@ -75,6 +171,8 @@ const (
 	// frameActivity reports a tool's activity, which a checkpoint sends as
 	// it stands in the place of the activity's first frame.
 	frameActivity
+	// Voice controls are ordered with speech but have no chat cursor.
+	frameVoice
 )
 
 type entry struct {
@@ -95,6 +193,8 @@ type FrameLog struct {
 	budget     int // the size of frames past which they are folded
 	closed     error
 	wake       chan struct{}
+	// Absolute positions of voice controls, including those in a checkpoint.
+	voiceFrames []int
 	// ended marks the run as ended and no longer registered, so nothing
 	// more attaches; a log that is ended and that its last reader has left
 	// is wiped.
@@ -135,6 +235,9 @@ func (l *FrameLog) grow(frame []byte, kind frameKind, key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed == nil {
+		if kind == frameVoice {
+			l.voiceFrames = append(l.voiceFrames, l.base+len(l.frames))
+		}
 		l.frames, l.bytes = append(l.frames, entry{frame, kind, key}), l.bytes+len(frame)
 		l.signal()
 	}
@@ -185,7 +288,7 @@ func (l *FrameLog) fold(merge func(deltas [][]byte) []byte, activity func(key st
 		case frameDelta:
 			run, size = []entry{e}, len(e.data)
 			continue
-		case frameKept:
+		case frameKept, frameVoice:
 			checkpoint = append(checkpoint, e)
 			continue
 		case frameActivity:
@@ -259,6 +362,7 @@ func (l *FrameLog) wipe() {
 		}
 	}
 	l.checkpoint, l.frames, l.retired = nil, nil, nil
+	l.voiceFrames = nil
 }
 
 // size is how many bytes the log's frames and their checkpoint hold.
@@ -308,16 +412,37 @@ func (l *FrameLog) close(err error) {
 // holds is sent their checkpoint first. The frames stay intact until the
 // follower calls done, as it does once it has sent them.
 func (l *FrameLog) Read(from int) (checkpoint, frames [][]byte, first int, wake <-chan struct{}, closed error, done func()) {
+	return l.read(from, false)
+}
+
+func (l *FrameLog) read(from int, voice bool) (checkpoint, frames [][]byte, first int, wake <-chan struct{}, closed error, done func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if from < l.base {
-		for _, e := range l.checkpoint {
-			checkpoint = append(checkpoint, e.data)
+	// A chat client counts only visible frames. Translate its cursor back
+	// to a log position, even when it resumes in the middle of a tool call.
+	base, position := l.base, from
+	if !voice {
+		for _, hidden := range l.voiceFrames {
+			if hidden < l.base {
+				base--
+			}
+			if hidden <= position {
+				position++
+			}
 		}
-		from = l.base
 	}
-	for _, e := range l.frames[min(from-l.base, len(l.frames)):] {
-		frames = append(frames, e.data)
+	if from < base {
+		for _, e := range l.checkpoint {
+			if voice || e.kind != frameVoice {
+				checkpoint = append(checkpoint, e.data)
+			}
+		}
+		from, position = base, l.base
+	}
+	for _, e := range l.frames[min(position-l.base, len(l.frames)):] {
+		if voice || e.kind != frameVoice {
+			frames = append(frames, e.data)
+		}
 	}
 	folds := l.folds
 	l.lent[folds]++
@@ -336,7 +461,7 @@ func (l *FrameLog) Read(from int) (checkpoint, frames [][]byte, first int, wake 
 func (l *FrameLog) sent() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.base + len(l.frames)
+	return l.base + len(l.frames) - len(l.voiceFrames)
 }
 
 type Log struct {

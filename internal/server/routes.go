@@ -9,6 +9,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 )
 
 type jsonEndpoint func(context.Context, *auth.Principal, auth.ContentKey, json.RawMessage) (any, error)
@@ -44,9 +45,26 @@ type routeSpec struct {
 
 const metricsPattern = "GET /metrics"
 
+const (
+	sessionPath = "/v1/session"
+	// appHeader names the app a request comes from and its version, as
+	// name/version: ios/2.14.7.
+	appHeader = "X-Tinfoil-App"
+)
+
+// voiceCredentialPath and voiceReplyPath are where the voice harness trades a
+// session's ticket and asks for a reply, on a network of the enclave: they
+// are outside the paths the shim forwards in tinfoil-config.yml, so no
+// request from outside reaches them.
+const (
+	voiceCredentialPath = "/internal/voice/credential"
+	voiceReplyPath      = "/internal/voice/chat/completions"
+)
+
 func (h *harness) routes() http.Handler {
 	mux := http.NewServeMux()
 	for pattern, handler := range h.handlers() {
+		handler = rescuedHandler(pattern, handler)
 		if h.metrics != nil && pattern != metricsPattern {
 			handler = h.metrics.Instrument(pattern, handler)
 		}
@@ -72,9 +90,9 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 		"POST /v1/threads/follow":              h.engine.HandleFollow,
 		"POST /v1/threads/upgrade":             h.handleUpgrade,
 		"POST /v1/speech":                      h.attachments.HandleSpeech,
-		"POST /v1/attachments/upload":          boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
-		"POST /v1/projects/documents/upload":   boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
-		"POST /v1/transcriptions":              boundedHandler(uploadSlots, uploadSlotWait, h.attachments.HandleUpload),
+		"POST /v1/attachments/upload":          h.uploadHandler,
+		"POST /v1/projects/documents/upload":   h.uploadHandler,
+		"POST /v1/transcriptions":              h.uploadHandler,
 		"POST /v1/import":                      h.archives.HandleImport,
 		"POST /v1/export":                      h.archives.HandleExport,
 		"POST /v1/attachments/get":             h.attachments.HandleAttachmentGet,
@@ -90,8 +108,17 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 	if h.metrics != nil {
 		add(metricsPattern, h.metrics.ServeHTTP)
 	}
+	add("POST /v1/voice/session", h.engine.HandleVoiceSession)
+	add("POST /v1/voice/runs", h.engine.HandleVoiceRuns)
+	add("GET "+engine.VoiceRealtimePath, h.engine.HandleVoiceRealtime)
+	add("POST "+voiceCredentialPath, h.engine.HandleVoiceCredential)
+	add("POST "+voiceReplyPath, h.engine.HandleVoiceReply)
 	for _, spec := range h.apiRoutes() {
-		add("POST "+spec.path, h.jsonRoute(spec))
+		handler := h.jsonRoute(spec)
+		if spec.path == sessionPath {
+			handler = h.countingSessions(handler)
+		}
+		add("POST "+spec.path, handler)
 	}
 	for path, handler := range h.threadOperations() {
 		add("POST "+path, h.threadOperation(handler))
@@ -101,6 +128,31 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 	}
 	return handlers
 }
+
+// countingSessions counts each session next opens, by the app that asked
+// for it.
+func (h *harness) countingSessions(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		answer := &answered{ResponseWriter: w, status: http.StatusOK}
+		next(answer, r)
+		if answer.status == http.StatusOK {
+			h.metrics.OpenSession(r.Header.Get(appHeader))
+		}
+	}
+}
+
+// answered keeps the status a handler answered with.
+type answered struct {
+	http.ResponseWriter
+	status int
+}
+
+func (a *answered) WriteHeader(status int) {
+	a.status = status
+	a.ResponseWriter.WriteHeader(status)
+}
+
+func (a *answered) Unwrap() http.ResponseWriter { return a.ResponseWriter }
 
 // jsonRoute serves a route whose request is one JSON object, after it knows
 // the caller.
@@ -216,28 +268,83 @@ var uploadSlots = make(chan struct{}, maxUploads)
 // clients give an upload, before it is refused.
 const uploadSlotWait = 10 * time.Second
 
-// boundedHandler runs handler in one of slots, waiting up to wait for one to
-// free. A request that finds none in time is told when to retry; one whose
-// client leaves first is not answered.
-func boundedHandler(slots chan struct{}, wait time.Duration, handler http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func (h *harness) uploadHandler(w http.ResponseWriter, r *http.Request) {
+	h.attachments.HandleUploadWithSlot(w, r, takeSlot(uploadSlots, uploadSlotWait))
+}
+
+func takeSlot(slots chan struct{}, wait time.Duration) func(http.ResponseWriter, *http.Request) (func(), bool) {
+	return func(w http.ResponseWriter, r *http.Request) (func(), bool) {
 		select {
 		case slots <- struct{}{}:
 		case <-r.Context().Done():
-			return
+			return nil, false
 		default:
 			timer := time.NewTimer(wait)
 			defer timer.Stop()
 			select {
 			case slots <- struct{}{}:
 			case <-r.Context().Done():
-				return
+				return nil, false
 			case <-timer.C:
 				api.Respond(w, nil, api.AtCapacity())
-				return
+				return nil, false
 			}
 		}
-		defer func() { <-slots }()
+		return func() { <-slots }, true
+	}
+}
+
+// boundedHandler runs handler in one of slots, waiting up to wait for one to
+// free. A request that finds none in time is told when to retry; one whose
+// client leaves first is not answered.
+func boundedHandler(slots chan struct{}, wait time.Duration, handler http.HandlerFunc) http.HandlerFunc {
+	acquire := takeSlot(slots, wait)
+	return func(w http.ResponseWriter, r *http.Request) {
+		release, ok := acquire(w, r)
+		if !ok {
+			return
+		}
+		defer release()
 		handler(w, r)
+	}
+}
+
+type writtenResponse struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *writtenResponse) WriteHeader(status int) {
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *writtenResponse) Write(b []byte) (int, error) {
+	w.wrote = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *writtenResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// rescuedHandler turns an unexpected panic in an HTTP route into a structured
+// refusal without logging the panic value, which may hold caller plaintext.
+func rescuedHandler(pattern string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tracked := &writtenResponse{ResponseWriter: w}
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			if recovered == http.ErrAbortHandler {
+				panic(http.ErrAbortHandler)
+			}
+			err := api.Rescued(pattern, recovered)
+			if tracked.wrote {
+				panic(http.ErrAbortHandler)
+			}
+			api.Respond(w, nil, err)
+		}()
+		next(tracked, r)
 	}
 }

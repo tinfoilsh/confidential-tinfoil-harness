@@ -204,11 +204,13 @@ func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth
 	r.Log, r.usageID = NewLog(api.Token()), api.Token()
 	r.Log.stop = stop
 	// The user message a turn adds is named by the client's request.
-	r.stopped, r.input, r.received, r.Principal, r.key, r.messageID, r.credential, r.assembler = stopped, &clean, api.Timestamp(), p, key, r.nonce, credential, domain.NewMessageAssembler()
+	r.stopped, r.input, r.received, r.Principal, r.messageID, r.credential, r.assembler = stopped, &clean, api.Timestamp(), p, r.nonce, credential, domain.NewMessageAssembler()
 	r.access = eng.Store.ChatAccess(eng.Auth, p, credential)
 	r.browser = newBrowserSession(in.Browser)
-	if keyless {
-		clear(r.key[:])
+	if !keyless {
+		// The run holds its own copy, which it zeroes as it ends; the
+		// request's is zeroed as it returns.
+		r.key = key
 	}
 	r.out = &Stream{Run: r.Log}
 
@@ -220,6 +222,9 @@ func (eng *Engine) admit(ctx context.Context, p *auth.Principal, credential auth
 	s := eng.Live.threads[liveKey(p, id)]
 	// An ask's run holds its row, as a device chat's does.
 	held := local || source != nil
+	if !held && eng.Live.decommissioning[p.Scope()] {
+		return api.Err(409, "RUN_IN_FLIGHT", "Wait for the reply to finish and try again").WithAction(api.ActionRetry)
+	}
 	if s != nil && (s.deleted || s.local != held || !s.keyless && s.keyHash != key.Fingerprint()) {
 		return api.Err(404, "THREAD_NOT_FOUND", "The thread is unavailable")
 	}

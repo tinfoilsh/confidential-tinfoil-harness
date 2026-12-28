@@ -16,10 +16,10 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
-// oldProfile is settings an old client stored: a custom default prompt, an
-// earlier Auto tier, and a saved prompt naming a model since retired.
+// oldProfile is settings an old client stored: a custom default prompt, and
+// a selected model and a saved prompt naming models since retired.
 func oldProfile() api.Object {
-	return api.Object{"isUsingCustomPrompt": true, "customSystemPrompt": "<system>\nAnswer in French.\n</system>", "selectedModel": "auto-smart", "nickname": "Sam",
+	return api.Object{"isUsingCustomPrompt": true, "customSystemPrompt": "<system>\nAnswer in French.\n</system>", "selectedModel": "retired-model", "nickname": "Sam",
 		"customPromptPresets": []any{api.Object{"id": "user:old", "name": "Old", "model": "retired-model"}, api.Object{"id": "user:kept", "name": "Kept", "model": "kimi-k3", "webSearchEnabled": false}}}
 }
 
@@ -216,11 +216,11 @@ func TestAPromptUpdateChangesOnlyWhatItNames(t *testing.T) {
 	var session struct {
 		Features map[string]bool `json:"features"`
 	}
-	if json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); !session.Features["promptPresetUpdates"] {
-		t.Fatalf("the session does not offer prompt updates: %v", session.Features)
+	if json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); !session.Features["promptPresetUpdates"] || !session.Features["promptPresetReasoning"] {
+		t.Fatalf("the session does not offer prompt updates or reasoning overrides: %v", session.Features)
 	}
 	p := &auth.Principal{ID: "alice"}
-	stored := api.Object{"customPromptPresets": []any{api.Object{"id": "user:a", "name": "A", "systemPrompt": "first", "model": "glm-5-3", "webSearchEnabled": false, "createdAt": 1, "updatedAt": 1}}}
+	stored := api.Object{"customPromptPresets": []any{api.Object{"id": "user:a", "name": "A", "systemPrompt": "first", "model": "glm-5-3", "webSearchEnabled": false, "thinkingEnabled": true, "reasoningEffort": "high", "createdAt": 1, "updatedAt": 1}}}
 	rows.rows[rowMapKey(p, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(stored)}
 	update := func(fields api.Object) api.Object {
 		profileOf(t, postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "updatePromptPresets": []any{fields}}, "alice"))
@@ -228,36 +228,30 @@ func TestAPromptUpdateChangesOnlyWhatItNames(t *testing.T) {
 		return presetsByID(rowJSON(row))["user:a"]
 	}
 	if renamed := update(api.Object{"id": "user:a", "name": "A2", "updatedAt": 5}); renamed["name"] != "A2" || renamed["systemPrompt"] != "first" ||
-		renamed["model"] != "glm-5-3" || renamed["webSearchEnabled"] != false || renamed["updatedAt"] != float64(5) {
+		renamed["model"] != "glm-5-3" || renamed["webSearchEnabled"] != false || renamed["thinkingEnabled"] != true || renamed["reasoningEffort"] != "high" || renamed["updatedAt"] != float64(5) {
 		t.Fatalf("renaming the prompt stored %v", renamed)
 	}
-	if cleared := update(api.Object{"id": "user:a", "model": nil, "webSearchEnabled": true}); cleared["model"] != nil || cleared["webSearchEnabled"] != true || cleared["name"] != "A2" {
-		t.Fatalf("clearing the model and turning web search on stored %v", cleared)
+	if cleared := update(api.Object{"id": "user:a", "model": nil, "webSearchEnabled": true, "thinkingEnabled": false, "reasoningEffort": nil}); cleared["model"] != nil || cleared["webSearchEnabled"] != true || cleared["thinkingEnabled"] != false || cleared["reasoningEffort"] != nil || cleared["name"] != "A2" {
+		t.Fatalf("clearing the model/effort and updating web search/thinking stored %v", cleared)
+	}
+	if restored := update(api.Object{"id": "user:a", "thinkingEnabled": nil, "reasoningEffort": "low"}); restored["thinkingEnabled"] != nil || restored["reasoningEffort"] != "low" {
+		t.Fatalf("clearing thinking and setting effort stored %v", restored)
 	}
 	// A prompt another device deleted stays deleted.
 	if profile := profileOf(t, postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "updatePromptPresets": []any{api.Object{"id": "user:gone", "name": "Back"}}}, "alice")); presetsByID(profile)["user:gone"] != nil {
 		t.Fatalf("an update brought back a deleted prompt: %v", profile["customPromptPresets"])
 	}
-	for _, refused := range []api.Object{{"id": "user:a", "name": ""}, {"id": "user:a", "model": 3}} {
+	for _, refused := range []api.Object{{"id": "user:a", "name": ""}, {"id": "user:a", "model": 3}, {"id": "user:a", "reasoningEffort": "extreme"}, {"id": "user:a", "thinkingEnabled": "yes"}} {
 		if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "updatePromptPresets": []any{refused}}, "alice"); w.Code != 400 {
 			t.Fatalf("the update %v: HTTP %d", refused, w.Code)
 		}
 		row, _ := rows.Load(context.Background(), p, key, "profile", "profile")
-		if kept := presetsByID(rowJSON(row))["user:a"]; kept["name"] != "A2" || kept["webSearchEnabled"] != true {
+		if kept := presetsByID(rowJSON(row))["user:a"]; kept["name"] != "A2" || kept["webSearchEnabled"] != true || kept["reasoningEffort"] != "low" {
 			t.Fatalf("the refused update %v stored %v", refused, kept)
 		}
 	}
-}
-
-// A saved prompt naming an earlier design's Auto tier, as an older client may
-// still write one, reads as Auto rather than as a retired model.
-func TestASavedPromptOnAnEarlierAutoTierReadsAsAuto(t *testing.T) {
-	h, rows, key := testChatHarness(t, nil)
-	p := &auth.Principal{ID: "alice"}
-	stored := api.Object{"recordVersion": domain.RecordVersion, "customPromptPresets": []any{api.Object{"id": "user:a", "name": "A", "model": "auto-smart", "createdAt": 1, "updatedAt": 1}}}
-	rows.rows[rowMapKey(p, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(stored)}
-	if preset := presetsByID(profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice")))["user:a"]; preset["model"] != domain.AutoModelName {
-		t.Fatalf("the prompt read as %v", preset)
+	if w := postRoute(h, "/v1/profile/update", api.Object{"key": keyBase64(key), "savePromptPresets": []any{api.Object{"id": "user:bad", "name": "Bad", "reasoningEffort": "max"}}}, "alice"); w.Code != 400 {
+		t.Fatalf("saving a prompt with an unknown effort: HTTP %d", w.Code)
 	}
 }
 
@@ -265,13 +259,19 @@ func TestASavedPromptOnAnEarlierAutoTierReadsAsAuto(t *testing.T) {
 // fields are dropped rather than refusing the request.
 func TestADeviceProfileUpgradesAsAStoredOneReads(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
-	var session struct {
+	var session, free struct {
 		ProfileDefaults api.Object `json:"profileDefaults"`
+		DefaultModel    string     `json:"defaultModel"`
 	}
-	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &session)
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session)
 	// Thinking left unset follows each model's default, so it has none here.
 	if _, thinking := session.ProfileDefaults["thinkingEnabled"]; thinking || session.ProfileDefaults["piiCheckEnabled"] != true || session.ProfileDefaults["selectedModel"] != "auto" {
 		t.Fatalf("the session defaults are %v", session.ProfileDefaults)
+	}
+	// A free session offers no Auto, so its pick defaults to a model it offers.
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &free)
+	if free.DefaultModel == "" || free.ProfileDefaults["selectedModel"] != free.DefaultModel {
+		t.Fatalf("a free session defaults to %q and picks %v", free.DefaultModel, free.ProfileDefaults["selectedModel"])
 	}
 	if empty := profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice")); !reflect.DeepEqual(empty, session.ProfileDefaults) {
 		t.Fatalf("an empty profile reads as\n%v\nnot the session's defaults\n%v", empty, session.ProfileDefaults)
@@ -293,6 +293,39 @@ func TestADeviceProfileUpgradesAsAStoredOneReads(t *testing.T) {
 	}
 	if w := postRoute(h, "/v1/profile/upgrade", api.Object{"profile": "none"}, ""); w.Code != 400 {
 		t.Fatalf("a profile that is not an object: HTTP %d", w.Code)
+	}
+}
+
+func TestCustomPromptsKeepPersonalization(t *testing.T) {
+	systems := make(chan string, 1)
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		systems <- api.Str(api.Obj(lastRequest(r)[0])["content"])
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	turn := func(prompt string, enabled bool) string {
+		t.Helper()
+		in := localInput("", nil)
+		in["presetId"] = "user:helper"
+		in["profile"] = api.Object{
+			"customPromptPresets":    []any{api.Object{"id": "user:helper", "name": "Helper", "systemPrompt": prompt}},
+			"isUsingPersonalization": enabled, "nickname": "Sam", "profession": "Student",
+			"traits": []string{"Concise"}, "additionalContext": "I study art & design in {TIMEZONE}.",
+		}
+		finishedRun(t, h, "/v1/threads/turn", in)
+		return <-systems
+	}
+	const prompt = "Be helpful."
+	system := turn(prompt, true)
+	if !strings.HasPrefix(system, prompt) || strings.Count(system, "<user_preferences>") != 1 ||
+		!strings.Contains(system, "<nickname>Sam</nickname>") || !strings.Contains(system, "<profession>Student</profession>") ||
+		!strings.Contains(system, "<trait>Concise</trait>") || !strings.Contains(system, "I study art &amp; design in {TIMEZONE}.") {
+		t.Fatalf("custom prompt with preferences: %q", system)
+	}
+	if placed := turn("{USER_PREFERENCES}\n"+prompt, true); !strings.HasSuffix(placed, "</user_preferences>\n"+prompt) || strings.Count(placed, "<user_preferences>") != 1 {
+		t.Fatalf("explicit preference placement: %q", placed)
+	}
+	if disabled := turn(prompt, false); disabled != prompt {
+		t.Fatalf("personalization turned off: %q", disabled)
 	}
 }
 

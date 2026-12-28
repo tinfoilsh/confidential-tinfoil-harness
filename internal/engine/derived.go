@@ -68,6 +68,10 @@ func (eng *Engine) generateTitle(ctx context.Context, r *Run, p *auth.Principal,
 	if err != nil {
 		return
 	}
+	// Later context snapshots must carry the title already sent to the client.
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	r.row.Title, r.row.TitleState = updated.Title, updated.TitleState
 	r.out.emit(domain.StateDelta{Delta: titleDelta(&updated.Thread)})
 }
 

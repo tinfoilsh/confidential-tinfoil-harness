@@ -7,9 +7,10 @@ import (
 )
 
 type Error struct {
-	HTTP    int    `json:"-"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	HTTP    int           `json:"-"`
+	Code    string        `json:"code"`
+	Message string        `json:"message"`
+	Display *ErrorDisplay `json:"display,omitempty"`
 	// Action is what a client does about the error when it has no handling
 	// of its own for the code.
 	Action     string `json:"action"`
@@ -23,6 +24,12 @@ type Error struct {
 	RateLimit *RateLimit `json:"rateLimit,omitempty"`
 
 	Missing []string `json:"-"` // attachment ids the control plane did not find under the pushed chat
+}
+
+// ErrorDisplay is plain text written by the harness, never an upstream diagnostic.
+type ErrorDisplay struct {
+	Title      string `json:"title"`
+	Suggestion string `json:"suggestion"`
 }
 
 // The actions protocol/openapi.yaml describes as ErrorAction.
@@ -46,6 +53,12 @@ var Actions = map[string]string{
 	"ATTACHMENTS_UNAVAILABLE":  ActionRetry,
 	"BAD_REQUEST":              ActionStop,
 	"BROWSER_TIMEOUT":          ActionStop,
+	"BUNDLE_EXISTS":            ActionStop,
+	"BUNDLE_NOT_FOUND":         ActionStop,
+	"BUNDLE_PROOF_FAILED":      ActionStop,
+	"BUNKER_KEY_MISMATCH":      ActionReload,
+	"BUNKER_STARTING":          ActionRetry,
+	"BUNKER_UNAVAILABLE":       ActionRetry,
 	"CHAT_FLAGGED":             ActionStop,
 	"COMPACTION_FAILED":        ActionRetry,
 	"CONNECTOR_LIMIT":          ActionStop,
@@ -90,11 +103,24 @@ var Actions = map[string]string{
 	"TOOL_UNAVAILABLE":         ActionRetry,
 	"UNAUTHENTICATED":          ActionReauthenticate,
 	"UPSTREAM_REFUSED":         ActionRetry,
+	"VOICE_SESSION_ENDED":      ActionStop,
+	"VOICE_UNAVAILABLE":        ActionStop,
 }
 
 func (e *Error) Error() string { return e.Message }
 func Err(status int, code, message string) *Error {
 	return &Error{HTTP: status, Code: code, Message: message, Action: Actions[code]}
+}
+
+const (
+	FreeChatKind      = "free_chat"
+	BunkerTimeoutKind = "bunker"
+)
+
+func FreeChatError(status int, code, message string) *Error {
+	e := Err(status, code, message)
+	e.Kind = FreeChatKind
+	return e
 }
 
 // withAction has a client take another action about a new error than its

@@ -1122,5 +1122,138 @@
     "description": "Show multiple-choice questions the user answers in place: a quiz, a questionnaire, a poll, a checklist to tick off, or what you need to know before you go on. Put every question you are asking in one call. A question with `freeText` also takes an answer the user writes themselves. The user's selections and what they wrote are saved as they answer and reach you with their next message, so do not reveal the correct answers or assume the user's choices in the same reply. When the answers arrive, respond to them, for example by grading a quiz.",
     "promptHint": "multiple-choice questions or a checklist the user answers in place, such as a quiz; use it whenever you ask the user to pick among options instead of listing the choices in markdown, with freeText on a question whose options may not cover their answer so that they can write their own, and their answers reach you with their next message",
     "surface": "inline"
+  },
+  {
+    "schema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "Ticker symbol, e.g. \"NVDA\", \"AAPL\", \"BTC-USD\", or \"^GSPC\""
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Company, fund, index, or asset name, e.g. \"NVIDIA Corporation\""
+        },
+        "exchange": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Exchange label, e.g. \"NASDAQ\", \"NYSE\", or \"CRYPTO\""
+        },
+        "currency": {
+          "type": "string",
+          "maxLength": 10,
+          "description": "Currency code, e.g. \"USD\" or \"EUR\" (defaults to \"USD\")"
+        },
+        "price": {
+          "type": "number",
+          "description": "Current or latest traded price"
+        },
+        "change": {
+          "type": "number",
+          "description": "Absolute price change over the period, e.g. 4.12 or -2.35"
+        },
+        "changePercent": {
+          "type": "number",
+          "description": "Percentage change over the period, e.g. 2.84 for +2.84%"
+        },
+        "marketState": {
+          "type": "string",
+          "enum": [
+            "open",
+            "closed",
+            "pre",
+            "post"
+          ],
+          "description": "Market session status"
+        },
+        "range": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Timeframe label for the price change and graph, e.g. \"1D\", \"5D\", \"1M\", \"6M\", \"YTD\", \"1Y\", \"5Y\""
+        },
+        "updatedAt": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Human-readable quote timestamp or date, e.g. \"Dec 27, 4:00 PM EST\""
+        },
+        "previousClose": {
+          "type": "number",
+          "description": "Previous closing price"
+        },
+        "open": {
+          "type": "number",
+          "description": "Opening price for the session"
+        },
+        "dayHigh": {
+          "type": "number",
+          "description": "Intraday high price"
+        },
+        "dayLow": {
+          "type": "number",
+          "description": "Intraday low price"
+        },
+        "fiftyTwoWeekHigh": {
+          "type": "number",
+          "description": "52-week high price"
+        },
+        "fiftyTwoWeekLow": {
+          "type": "number",
+          "description": "52-week low price"
+        },
+        "volume": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Formatted trading volume, e.g. \"42.8M\""
+        },
+        "marketCap": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Formatted market capitalization, e.g. \"$3.42T\""
+        },
+        "peRatio": {
+          "type": "number",
+          "description": "Price-to-earnings ratio"
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40,
+                "description": "Time or date label for this point, e.g. \"10:00 AM\" or \"Dec 20\""
+              },
+              "price": {
+                "type": "number",
+                "description": "Price at this point"
+              }
+            },
+            "required": [
+              "label",
+              "price"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 2,
+          "maxItems": 200,
+          "description": "Ordered price points plotted on the interactive price graph, oldest to newest"
+        }
+      },
+      "required": [
+        "symbol",
+        "price"
+      ],
+      "additionalProperties": false
+    },
+    "name": "render_stock",
+    "description": "Display a stock, ETF, index, or crypto ticker card with an optional interactive price graph. Use after looking up current market data (via web search or browser) when the user asks about an asset's price or performance. Fill it only with values your retrieved results state, never estimated or invented ones, and leave out any optional field they do not give. Include `points` whenever historical or intraday price points are available so the price graph renders.",
+    "promptHint": "a stock, ETF, index, or crypto ticker card with an interactive price graph; use it whenever you answer a question about a stock or asset price after looking it up, with only the values you found",
+    "surface": "inline"
   }
 ]

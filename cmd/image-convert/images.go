@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
-	_ "image/gif"
 	"image/jpeg"
 	"image/png"
 	"slices"

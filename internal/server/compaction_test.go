@@ -179,6 +179,40 @@ func TestTheModelIsToldHowMuchOfItsContextTheChatFills(t *testing.T) {
 	}
 }
 
+func TestContextUsageIncludesTheToolsOfferedToTheModel(t *testing.T) {
+	serveWebsearch(t, nil)
+	type prompt struct {
+		Messages []struct{ Content string }
+		Tools    json.RawMessage
+	}
+	sent := make(chan prompt, 1)
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var p prompt
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Error(err)
+		}
+		sent <- p
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	useBunker(h)
+	in := searchInput(key)
+	in["bunker"] = true
+	events := finishedRun(t, h, "/v1/threads/turn", in)
+	p := <-sent
+	const searchTool = "web_search"
+	if !strings.Contains(string(p.Tools), domain.RemoteBashTool) || !strings.Contains(string(p.Tools), searchTool) {
+		t.Fatalf("expected both Bunker and search tools, got %s", p.Tools)
+	}
+	usage := storedChat(t, rows, key, events[0].ThreadID).ContextUsage
+	fixed := inference.Tokens(p.Messages[0].Content) + inference.Tokens(string(p.Tools))
+	if usage == nil || usage.UsedTokens < fixed {
+		t.Fatalf("the chat reported %+v but its system prompt and tools alone fill %d tokens", usage, fixed)
+	}
+	if reminder := p.Messages[len(p.Messages)-1].Content; !strings.Contains(reminder, fmt.Sprintf("Context used: %.0f%%", usage.Percentage)) {
+		t.Fatalf("the model was told %q for usage %+v", reminder, usage)
+	}
+}
+
 // The safeguards classify a compacted chat whole, as they did before its
 // older messages were summarized, and never take the summary for one of them.
 func TestTheSafeguardsClassifyACompactedChatWhole(t *testing.T) {
@@ -359,7 +393,7 @@ func TestALongChatIsCompactedBeforeItsQuestion(t *testing.T) {
 	chat := mustRead(domain.ReadThreadRow(row))
 	marker := chat.Messages[5]
 	if len(chat.Messages) != 8 || marker.Role != domain.CompactionRole || chat.Messages[6].Content != "test message" || marker.Compaction == nil ||
-		marker.Compaction.Messages != 4 || marker.Compaction.Model != longSummaryModel || chat.ContextUsage == nil || chat.ContextUsage.Percentage >= 100 || rowJSON(row)["recordVersion"] != 2.0 {
+		marker.Compaction.Messages != 4 || marker.Compaction.Model != longSummaryModel || chat.ContextUsage == nil || chat.ContextUsage.Percentage >= 100 || rowJSON(row)["recordVersion"] != float64(domain.RecordVersion) {
 		t.Fatalf("the turn stored %s", row.Data)
 	}
 	types := []string{}

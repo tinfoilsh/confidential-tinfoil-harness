@@ -2,7 +2,7 @@
 // harness's own, that decodes the images users send and the internet serves
 // in a process of its own, so that a decoder's crash, or a limit an image
 // drives it past, ends that process alone. The harness reads only the headers
-// of the JPEGs and PNGs the converter writes.
+// of the JPEGs, PNGs and GIFs the converter writes.
 package convert
 
 import (
@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -23,7 +24,7 @@ import (
 // Limits on the images uploads and turns send, which the converter holds an
 // image to before decoding it.
 const (
-	MaxImageBytes  = 33 << 20
+	MaxImageBytes  = 50 << 20
 	MaxImagePixels = 40_000_000
 	// Resizing an image takes buffers that grow with its longest side as well as
 	// its pixels: megabytes at MaxImageDimension, the most a JPEG can have, and
@@ -87,12 +88,14 @@ const (
 
 // The converter's modes, the one argument it is run with: an image's size,
 // read from its header; the copies an upload keeps of an image; the images
-// models read of one; and a fetched image as an upright PNG.
+// models read of one; a fetched image as an upright PNG; and a fetched GIF
+// as a GIF that keeps its animation, or else as a PNG of its first frame.
 const (
-	ModeSize   = "size"
-	ModeCopies = "copies"
-	ModeTiles  = "tiles"
-	ModeRemote = "remote"
+	ModeSize      = "size"
+	ModeCopies    = "copies"
+	ModeTiles     = "tiles"
+	ModeRemote    = "remote"
+	ModeRemoteGIF = "remote-gif"
 )
 
 // Program is the converter's file name, beside the harness's executable.
@@ -127,6 +130,10 @@ var ErrBusy = errors.New("every converter for fetched images is busy")
 // image the converter refuses or cannot decode, a converter that crashed, hit
 // a limit or ran past its deadline, and output that is not what was asked for.
 var ErrUnconvertible = errors.New("the image could not be converted")
+
+// Runner, when set by a confined worker process, delegates converter process
+// creation to the front process while streaming image bytes over pipes.
+var Runner func(ctx context.Context, mode string, input []byte, maxOutput int, remote bool) ([]byte, error)
 
 func beside(name string) string {
 	self, err := os.Executable()
@@ -236,19 +243,53 @@ func Tiles(ctx context.Context, img []byte) ([][]byte, error) {
 	return tiles, nil
 }
 
-// Remote converts a fetched image to an upright PNG.
-func Remote(ctx context.Context, img []byte) ([]byte, error) {
-	wait, stop := context.WithTimeout(ctx, remoteWait)
-	defer stop()
-	out, err := runIn(ctx, wait, ModeRemote, img, MaxRemoteBytes, remoteConverters, converters)
+// Remote converts a fetched image to an upright PNG, returned with its
+// content type.
+func Remote(ctx context.Context, img []byte) ([]byte, string, error) {
+	return remote(ctx, img, ModeRemote, pngImage)
+}
+
+// RemoteGIF converts a fetched GIF to a GIF that keeps its animation,
+// returned with its content type. An animation past the converter's frame
+// limits, or one it cannot decode or re-encode whole, comes back as the PNG
+// Remote makes of its first frame.
+func RemoteGIF(ctx context.Context, img []byte) ([]byte, string, error) {
+	return remote(ctx, img, ModeRemoteGIF, pngImage, gifImage)
+}
+
+// remoteFormat is a format the converter may write a fetched image in, whose
+// header reader accepts only that format's signature.
+type remoteFormat struct {
+	contentType string
+	config      func(io.Reader) (image.Config, error)
+}
+
+var (
+	pngImage = remoteFormat{"image/png", png.DecodeConfig}
+	gifImage = remoteFormat{"image/gif", gif.DecodeConfig}
+)
+
+func remote(ctx context.Context, img []byte, mode string, formats ...remoteFormat) ([]byte, string, error) {
+	var (
+		out []byte
+		err error
+	)
+	if Runner != nil {
+		out, err = Runner(ctx, mode, img, MaxRemoteBytes, true)
+	} else {
+		wait, stop := context.WithTimeout(ctx, remoteWait)
+		defer stop()
+		out, err = runIn(ctx, wait, mode, img, MaxRemoteBytes, remoteConverters, converters)
+	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	cfg, err := png.DecodeConfig(bytes.NewReader(out))
-	if err != nil || !within(cfg, MaxRemoteSide, MaxRemotePixels) {
-		return nil, ErrUnconvertible
+	for _, format := range formats {
+		if cfg, err := format.config(bytes.NewReader(out)); err == nil && within(cfg, MaxRemoteSide, MaxRemotePixels) {
+			return out, format.contentType, nil
+		}
 	}
-	return out, nil
+	return nil, "", ErrUnconvertible
 }
 
 // AppendPart appends a part of Copies, as the converter writes it.
@@ -291,7 +332,75 @@ func within(cfg image.Config, side, pixels int) bool {
 // most maxOutput bytes. A converter past its deadline, or writing more, is
 // killed. A caller that leaves is told why, rather than ErrUnconvertible.
 func run(ctx context.Context, mode string, input []byte, maxOutput int) ([]byte, error) {
+	if Runner != nil {
+		return Runner(ctx, mode, input, maxOutput, false)
+	}
 	return runIn(ctx, ctx, mode, input, maxOutput, converters)
+}
+
+// ServePipes acquires the enclave's converter slots (including the remote pool
+// when remote is true) and runs a converter started by start within Deadline.
+func ServePipes(ctx context.Context, remote bool, start func() (stop func(), wait func() error, err error)) error {
+	waitCtx := ctx
+	var stopWait context.CancelFunc
+	pools := []chan struct{}{converters}
+	if remote {
+		waitCtx, stopWait = context.WithTimeout(ctx, remoteWait)
+		defer stopWait()
+		pools = []chan struct{}{remoteConverters, converters}
+	}
+	for _, pool := range pools {
+		select {
+		case pool <- struct{}{}:
+			defer func() { <-pool }()
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return ErrBusy
+		}
+	}
+	runCtx, cancel := context.WithTimeout(ctx, Deadline)
+	defer cancel()
+	type started struct {
+		stop func()
+		wait func() error
+		err  error
+	}
+	startedCh := make(chan started, 1)
+	go func() {
+		stop, wait, err := start()
+		startedCh <- started{stop: stop, wait: wait, err: err}
+	}()
+	var s started
+	select {
+	case s = <-startedCh:
+	case <-runCtx.Done():
+		go func() {
+			if late := <-startedCh; late.err == nil && late.stop != nil {
+				late.stop()
+				if late.wait != nil {
+					_ = late.wait()
+				}
+			}
+		}()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrUnconvertible
+	}
+	if s.err != nil {
+		return ErrUnconvertible
+	}
+	kill := context.AfterFunc(runCtx, s.stop)
+	defer kill()
+	if err := s.wait(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrUnconvertible
+	}
+	return nil
 }
 
 // runIn is run for a conversion that takes a place in each of pools, in

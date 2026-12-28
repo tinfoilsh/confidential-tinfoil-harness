@@ -1,0 +1,86 @@
+# An Ubuntu workspace with measured CVM-wide administrator access. Connect with
+# native SSH through Perimeter after attested disk unlock.
+# Requires a CVM release with 10.254.0.0/24 alias support and host capability 5.
+cvm-version: 0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4
+# cpus: 32
+# memory: 524288
+# gpus: 8
+cpus: 4
+memory: 8192
+
+networks:
+  dev:
+    # The host permits only the assigned Perimeter after measured boot.
+    egress: open
+
+attested-keys:
+  - id: host-ssh
+    key: ecdsa-p256
+  # Owner sessions are Noise handshakes to this per-boot key.
+  - id: owner-session
+    key: x25519
+
+volumes:
+  - name: workspace
+    size: 30GiB
+    # Persistent encrypted disk, opened by the volume key sent over an owner session.
+    exec: true
+    # The pack is read-only, so a writable store is the volume layered over it.
+    overlays:
+      - model: nix
+        source: nix/store
+        target: store
+  # Unbound unless an older volume is attached to copy data from.
+  - name: legacy
+
+models:
+  - name: nix
+    # The pack holds programs, not weights.
+    exec: true
+    repo: "nix/sandbox-toolchain@vc0bn5x39xjalz9q0dyrk1s8w1wzqvgv"
+    mwp: "ddedddc1aaab545b04586ba48108e6d262e22d6d2006c931a87e9769ca539a7b_96441036800_2ad78ae0-6a47-52ba-a657-4bad159b1ff2"
+
+containers:
+  - name: "workspace"
+    image: "ghcr.io/tinfoilsh/confidential-agent-sandbox@sha256:e023c7961fea9ee1d1118008b152dba5b6687ec0a16dc7e6f41ba189bdcef767" # v0.1.61
+    # runtime: nvidia
+    # gpus: all
+    restart: on-failure
+    cvm_admin: true
+    attestation: true
+    stop_signal: SIGRTMIN+3
+    stop_timeout: 120
+    networks: [dev]
+    keys: [host-ssh, owner-session]
+    models: [nix]
+    persistent_volumes: [workspace:/mnt/disk, workspace:/nix, legacy:/mnt/legacy]
+
+    # Native SSH is also published through the Perimeter reverse connection.
+    # sshd accepts only the measured owner public key.
+    ports:
+      - '22:22'
+
+    env:
+      # The dashboard supplies public owner and resource bindings.
+      - SANDBOX_OWNER_PUBLIC_KEY: ""
+      - SANDBOX_INSTANCE_ID: ""
+      - NO_MONITOR: ""
+
+    tmpfs:
+      /run: "rw,nosuid,nodev,mode=755"
+
+    healthcheck:
+      test: ["CMD", "/healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
+
+shim:
+  # Owner access uses attested SSH through Perimeter, so no public CA is needed.
+  tls-mode: self-signed
+  upstream-port: 8080
+  authenticated: false
+  paths:
+    - /healthz
+    - /owner/ws

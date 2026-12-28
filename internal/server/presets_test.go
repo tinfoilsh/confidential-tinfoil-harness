@@ -17,13 +17,12 @@ import (
 )
 
 // savedPresets are prompts a user saved: one choosing an offered model with
-// web search off, one naming a model no longer offered, one naming a model
-// that serves only Auto, and one naming an earlier design's Auto tier.
+// web search off, one naming a model no longer offered, and one naming a
+// model that serves only Auto.
 var savedPresets = []any{
 	api.Object{"id": "user:fast", "name": "Fast", "systemPrompt": "Be brief.", "model": "gemma4-31b", "webSearchEnabled": false},
 	api.Object{"id": "user:gone", "name": "Gone", "model": "retired-model", "webSearchEnabled": false},
 	api.Object{"id": "user:free", "name": "Free", "model": "gpt-oss-120b", "webSearchEnabled": false},
-	api.Object{"id": "user:auto", "name": "Auto", "model": "auto-smart", "webSearchEnabled": false},
 }
 
 // presetHarness offers kimi-k3 and gemma4-31b, and serves gpt-oss-120b
@@ -75,7 +74,6 @@ func TestANewChatTakesItsPresetsSettingsUnlessItsTurnSetsThem(t *testing.T) {
 		{"turn's model", nil, api.Object{"model": "kimi-k3"}, "kimi-k3", false},
 		{"unoffered model", "user:gone", api.Object{}, "kimi-k3", false},
 		{"model behind Auto", "user:free", api.Object{}, "kimi-k3", false},
-		{"earlier Auto tier", "user:auto", api.Object{}, domain.AutoModelName, false},
 	} {
 		in := sendInput(key)
 		in["options"] = tc.options
@@ -199,5 +197,132 @@ func TestChoosingAPresetTakesTheSettingsTheRequestLeavesOut(t *testing.T) {
 	// A model that serves only Auto is never a chat's own.
 	if w := postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": id, "model": "gpt-oss-120b"}, "alice"); w.Code != 404 || !strings.Contains(w.Body.String(), "MODEL_UNAVAILABLE") {
 		t.Fatalf("choosing a model behind Auto: HTTP %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPresetThinkingAndEffortOverridesApplyPerChat(t *testing.T) {
+	asked := make(chan api.Object, 16)
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		asked <- body
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	endpoint, client := h.models.Offer.Get()[0].Endpoint, h.models.Offer.Get()[0].Client
+	h.models.Offer.Set(append(h.models.Offer.Get(), &inference.Model{Name: "gemma4-31b", Endpoint: endpoint, Client: client}))
+	c := h.models.Catalog.Get()
+	c.Models = []api.Object{
+		{
+			"modelName":    "kimi-k3",
+			"name":         "Kimi",
+			"budgetWindow": 8192,
+			"chatConfig": api.Object{
+				"reasoningConfig": api.Object{
+					"supportsToggle": true,
+					"supportsEffort": true,
+					"defaultEnabled": true,
+					"params": api.Object{
+						"/v1/chat/completions": api.Object{
+							"enable":  api.Object{"reasoning_effort": "$EFFORT", "chat_template_kwargs": api.Object{"enable_thinking": true}},
+							"disable": api.Object{"chat_template_kwargs": api.Object{"enable_thinking": false}},
+						},
+					},
+				},
+			},
+		},
+		{
+			"modelName":    "gemma4-31b",
+			"name":         "Gemma",
+			"budgetWindow": 8192,
+			"chatConfig": api.Object{
+				"reasoningConfig": api.Object{
+					"supportsToggle": true,
+					"supportsEffort": false,
+					"defaultEnabled": true,
+					"params": api.Object{
+						"/v1/chat/completions": api.Object{
+							"enable":  api.Object{"chat_template_kwargs": api.Object{"enable_thinking": true}},
+							"disable": api.Object{"chat_template_kwargs": api.Object{"enable_thinking": false}},
+						},
+					},
+				},
+			},
+		},
+	}
+	profile := api.Object{
+		"recordVersion":    domain.RecordVersion,
+		"selectedModel":    "kimi-k3",
+		"webSearchEnabled": false,
+		"thinkingEnabled":  false,
+		"reasoningEffort":  "low",
+		"customPromptPresets": []any{
+			api.Object{"id": "user:quiet", "name": "Quiet", "systemPrompt": "Be quick.", "thinkingEnabled": false},
+			api.Object{"id": "user:deep", "name": "Deep", "systemPrompt": "Think deeply.", "reasoningEffort": "high"},
+			api.Object{"id": "user:gemma-deep", "name": "Gemma Deep", "systemPrompt": "Think deeply.", "model": "gemma4-31b", "reasoningEffort": "high"},
+		},
+	}
+	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(profile)}
+
+	// A preset with reasoningEffort activates thinking at that effort on a
+	// toggle+effort model even when the user's profile has thinking off.
+	deepIn := sendInput(key)
+	deepIn["presetId"] = "user:deep"
+	deepIn["options"] = api.Object{}
+	deepID := finishedRun(t, h, "/v1/threads/turn", deepIn)[0].ThreadID
+	deepReq := <-asked
+	if deepReq["reasoning_effort"] != "high" || api.Obj(deepReq["chat_template_kwargs"])["enable_thinking"] != true {
+		t.Fatalf("deep preset request params: %v", deepReq)
+	}
+	deepChat := storedChat(t, rows, key, deepID)
+	if domain.ValueOr(deepChat.ReasoningEffort, "") != "high" || deepChat.ThinkingEnabled != nil {
+		t.Fatalf("deep chat stored effort=%v thinking=%v", deepChat.ReasoningEffort, deepChat.ThinkingEnabled)
+	}
+
+	// On a toggle-only model, a preset that only sets reasoningEffort does not
+	// override the profile's thinkingEnabled=false.
+	gemmaIn := sendInput(key)
+	gemmaIn["presetId"] = "user:gemma-deep"
+	gemmaIn["options"] = api.Object{}
+	finishedRun(t, h, "/v1/threads/turn", gemmaIn)
+	gemmaReq := <-asked
+	if api.Obj(gemmaReq["chat_template_kwargs"])["enable_thinking"] != false {
+		t.Fatalf("toggle-only model request params: %v", gemmaReq)
+	}
+
+	// Switching presets via /v1/threads/update applies thinkingEnabled and
+	// reasoningEffort, while explicit request fields override or clear them.
+	update := func(patch api.Object) api.Object {
+		t.Helper()
+		patch["key"], patch["id"] = keyBase64(key), deepID
+		w := postRoute(h, "/v1/threads/update", patch, "alice")
+		if w.Code != 200 {
+			t.Fatalf("update %v: HTTP %d %s", patch, w.Code, w.Body.String())
+		}
+		var out api.Object
+		json.Unmarshal(w.Body.Bytes(), &out)
+		return out
+	}
+	if summary := update(api.Object{"presetId": "user:quiet"}); summary["thinkingEnabled"] != false || summary["reasoningEffort"] != "high" {
+		t.Fatalf("switching to quiet preset returned %v", summary)
+	}
+	if summary := update(api.Object{"reasoningEffort": nil, "thinkingEnabled": true}); summary["reasoningEffort"] != nil || summary["thinkingEnabled"] != true {
+		t.Fatalf("clearing effort and turning thinking on returned %v", summary)
+	}
+	if w := postRoute(h, "/v1/threads/update", api.Object{"key": keyBase64(key), "id": deepID, "reasoningEffort": "ultra"}, "alice"); w.Code != 400 {
+		t.Fatalf("invalid effort update: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	// A follow-up turn with options.thinking=false overrides the chat's stored
+	// thinkingEnabled and updates it on the thread.
+	followUp := sendInput(key)
+	followUp["threadId"] = deepID
+	followUp["options"] = api.Object{"thinking": false}
+	finishedRun(t, h, "/v1/threads/turn", followUp)
+	followReq := <-asked
+	if api.Obj(followReq["chat_template_kwargs"])["enable_thinking"] != false {
+		t.Fatalf("follow-up request params: %v", followReq)
+	}
+	if updated := storedChat(t, rows, key, deepID); updated.ThinkingEnabled == nil || *updated.ThinkingEnabled != false {
+		t.Fatalf("follow-up did not persist thinkingEnabled=false: %v", updated.ThinkingEnabled)
 	}
 }

@@ -43,13 +43,17 @@ var errRecordTooLarge = api.Err(409, "RECORD_UNSUPPORTED", "The record holds mor
 // as opposed to one written before formats were named. A record too large
 // to read is refused before anything is read of it.
 func currentFormat(data []byte) (bool, error) {
+	return knownFormat(data, readVersions)
+}
+
+func knownFormat(data []byte, versions []int) (bool, error) {
 	if api.Values(data) > MaxRecordValues {
 		return false, errRecordTooLarge
 	}
 	var marker struct {
 		RecordVersion int `json:"recordVersion"`
 	}
-	if json.Unmarshal(data, &marker) != nil || marker.RecordVersion != 0 && !slices.Contains(readVersions, marker.RecordVersion) {
+	if json.Unmarshal(data, &marker) != nil || marker.RecordVersion != 0 && !slices.Contains(versions, marker.RecordVersion) {
 		return false, errRecordUnsupported
 	}
 	return marker.RecordVersion != 0, nil
@@ -303,7 +307,7 @@ type legacyImage struct {
 
 // ReadThread reads a chat row into the thread format.
 func ReadThread(id string, data []byte) (Thread, error) {
-	switch current, err := currentFormat(data); {
+	switch current, err := knownFormat(data, readThreadVersions); {
 	case err != nil:
 		return Thread{}, err
 	case !current:
@@ -346,7 +350,7 @@ func readThreadWith(id string, data []byte, created string, images BackupImages)
 			t.TitleState = "placeholder"
 		}
 	}
-	t.Model = normalizeModel(t.Model)
+	t.Model = cmp.Or(t.Model, AutoModelName)
 	t.WebSearchEnabled = ValueOr(stored.WebSearchEnabled, true)
 	t.Messages = make([]Message, len(stored.Messages))
 	for i, item := range stored.Messages {
@@ -391,6 +395,7 @@ func ReadDeviceThread(id string, data []byte) (Thread, error) {
 		t.ID = id
 	}
 	t.ActiveRun, t.HiddenCount, t.ProjectID, t.ContextUsage, t.ImportedFrom = nil, 0, nil, nil, nil
+	t.ForkExports = nil
 	return t, nil
 }
 
@@ -646,20 +651,11 @@ const MigratedPromptPresetID = "user:migrated-custom-prompt"
 // systemTags are the tags old clients wrapped a custom prompt in.
 var systemTags = regexp.MustCompile(`^<system>\s*\n?|\n?</system>\s*$`)
 
-// upgradeProfile reads settings old clients wrote as current ones: Auto's
-// earlier tiers are Auto, and an enabled custom default prompt becomes a
-// saved prompt that new chats start with, unless another default was
-// chosen. The old setting is turned off either way.
+// upgradeProfile reads settings old clients wrote as current ones: an
+// enabled custom default prompt becomes a saved prompt that new chats start
+// with, unless another default was chosen. The old setting is turned off
+// either way.
 func upgradeProfile(p *Profile, now time.Time) {
-	if p.SelectedModel != nil {
-		p.SelectedModel = new(normalizeModel(*p.SelectedModel))
-	}
-	p.CustomPromptPresets = slices.Clone(p.CustomPromptPresets)
-	for i := range p.CustomPromptPresets {
-		if model := p.CustomPromptPresets[i].Model; model != nil {
-			p.CustomPromptPresets[i].Model = new(normalizeModel(*model))
-		}
-	}
 	if !ValueOr(p.IsUsingCustomPrompt, false) {
 		return
 	}

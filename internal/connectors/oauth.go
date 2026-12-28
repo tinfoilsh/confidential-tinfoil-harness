@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +25,8 @@ const (
 	// pendingLifetime is how long a user has to finish signing in.
 	pendingLifetime = 15 * time.Minute
 	// clientURI is the page a server shows users for the harness's client.
-	clientURI = "https://tinfoil.sh"
+	clientURI     = "https://tinfoil.sh"
+	clientLogoURI = "https://chat.tinfoil.sh/oauth/tinfoil-icon-padded.png"
 	// The ways a client registered dynamically authenticates to the token
 	// endpoint.
 	authNone       = "none"
@@ -41,11 +43,32 @@ type Client struct {
 	http        clients
 	clientID    string
 	redirectURL string
+	github      oauth2.Config
 }
 
 // New is a client that reaches servers over the public internet.
 func New(clientID, redirectURL string) *Client {
 	return NewWithTransport(clientID, redirectURL, transport())
+}
+
+// proxyScheme is how the harness speaks to a proxy beside it.
+const (
+	proxyScheme   = "http"
+	proxyPortBits = 16
+)
+
+// NewThroughProxy is a client that reaches servers through the HTTP proxy at
+// address, a host and port in the harness's own enclave, and in no other
+// way. The proxy keeps the requests to public addresses.
+func NewThroughProxy(clientID, redirectURL, address string) (*Client, error) {
+	proxy, err := url.Parse(address)
+	if err != nil || proxy.Scheme != proxyScheme || proxy.Hostname() == "" || address != proxyScheme+"://"+proxy.Host {
+		return nil, errors.New("the connector proxy is written http://host:port")
+	}
+	if port, err := strconv.ParseUint(proxy.Port(), 10, proxyPortBits); err != nil || port == 0 {
+		return nil, errors.New("the connector proxy needs a valid TCP port")
+	}
+	return NewWithTransport(clientID, redirectURL, through(proxy)), nil
 }
 
 // NewWithTransport is a client whose requests go through rt, which must keep
@@ -63,6 +86,9 @@ func errSignIn(reason string) error {
 // previous already registered one there.
 func (c *Client) Register(ctx context.Context, ins *Inspection, previous *domain.ConnectorAuth) error {
 	a := ins.Auth
+	if a.ClientID != "" {
+		return nil
+	}
 	if ins.metadataDocument {
 		a.ClientID, a.TokenAuthMethod = c.clientID, authNone
 		return nil
@@ -82,6 +108,7 @@ func (c *Client) registerDynamically(ctx context.Context, a *domain.ConnectorAut
 	body, _ := json.Marshal(map[string]any{
 		"client_name":                clientName,
 		"client_uri":                 clientURI,
+		"logo_uri":                   clientLogoURI,
 		"redirect_uris":              []string{c.redirectURL},
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
@@ -131,7 +158,8 @@ func (c *Client) Begin(a *domain.ConnectorAuth) (*domain.ConnectorPending, strin
 // Complete trades the code the user came back with for tokens, once it has
 // checked the sign-in is the one pending and the authorization server the
 // one it went through, and returns the sign-in with them.
-func (c *Client) Complete(ctx context.Context, pending *domain.ConnectorPending, code, state, issuer string) (*domain.ConnectorAuth, error) {
+func (c *Client) Complete(ctx context.Context, conn *domain.Connector, code, state, issuer string) (*domain.ConnectorAuth, error) {
+	pending := conn.Pending
 	if pending == nil || pending.Auth == nil {
 		return nil, errSignIn("No sign-in is pending")
 	}
@@ -143,6 +171,9 @@ func (c *Client) Complete(ctx context.Context, pending *domain.ConnectorPending,
 		return nil, errSignIn("The sign-in does not match the one started")
 	}
 	a := *pending.Auth
+	if !c.validRegistration(conn.URL, &a) {
+		return nil, errSignIn("The connector registration changed; start sign-in again")
+	}
 	if issuer != "" && strings.TrimSuffix(issuer, "/") != strings.TrimSuffix(a.Issuer, "/") || issuer == "" && a.IssuerInResponse {
 		return nil, errSignIn("The sign-in came back from another authorization server")
 	}
@@ -159,6 +190,9 @@ func (c *Client) Complete(ctx context.Context, pending *domain.ConnectorPending,
 
 // config is a's authorization server as x/oauth2 reaches it.
 func (c *Client) config(a *domain.ConnectorAuth) *oauth2.Config {
+	if c.githubRegistration(a) {
+		return &c.github
+	}
 	style := oauth2.AuthStyleInHeader
 	if a.ClientSecret == "" || a.TokenAuthMethod == authSecretPost || a.TokenAuthMethod == authNone {
 		style = oauth2.AuthStyleInParams
@@ -311,7 +345,8 @@ func (k *keptSource) refresh() (*oauth2.Token, error) {
 	defer cancel()
 	token, err := k.config(&k.auth).TokenSource(ctx, &oauth2.Token{RefreshToken: used}).Token()
 	var refusal *oauth2.RetrieveError
-	if errors.As(err, &refusal) && refusal.ErrorCode == "invalid_grant" {
+	if errors.As(err, &refusal) && (refusal.ErrorCode == "invalid_grant" ||
+		k.auth.Issuer == githubIssuer && refusal.ErrorCode == "bad_refresh_token") {
 		Forget(&k.auth)
 		k.keep(used, Forget)
 		return nil, ErrSignedOut
@@ -421,6 +456,10 @@ func (w withResource) RoundTrip(r *http.Request) (*http.Response, error) {
 // (RFC 7009), as the connector is removed. A server that does not answer
 // is left to expire the tokens itself.
 func (c *Client) Revoke(ctx context.Context, a *domain.ConnectorAuth) {
+	if c.githubRegistration(a) {
+		c.revokeGitHub(ctx, a.AccessToken)
+		return
+	}
 	token, hint := a.RefreshToken, "refresh_token"
 	if token == "" {
 		token, hint = a.AccessToken, "access_token"

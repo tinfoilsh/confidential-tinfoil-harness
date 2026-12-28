@@ -33,12 +33,45 @@ type Service struct {
 	Store  *store.Store
 	Pages  Pages
 	Images Images
+	Bunker bool
 }
 
 // Text is read whole into a chat, so a text file may be larger than the
 // files the harness converts. No upload is read past maxTextBytes.
-const MaxUploadBytes = 33 << 20
-const maxTextBytes = 50 << 20
+const MaxUploadBytes = 50 << 20
+const maxTextBytes = MaxUploadBytes
+
+const (
+	freeUploadBytes  = 1 << 20
+	freeUploadTokens = 4096
+)
+
+func freeFileTooLarge() error {
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "Free plan files can be up to 1 MB. Choose a smaller file or paste a short excerpt.")
+}
+
+func freeDocumentTooLong() error {
+	return api.FreeChatError(http.StatusRequestEntityTooLarge, "ATTACHMENT_TOO_LARGE", "This file has too much content for the free plan. Try fewer pages or paste a short excerpt.")
+}
+
+// A small compressed upload can expand into a long document. Check both
+// representations: vision models read pages and text models read Markdown.
+func fitsFreeUpload(a *domain.Attachment) bool {
+	if len(inference.Prefix(a.TextContent, freeUploadTokens)) != len(a.TextContent) {
+		return false
+	}
+	left := freeUploadTokens
+	for _, page := range a.Pages {
+		if page.Image != "" {
+			left -= inference.ImageTokens
+		}
+		if left < 0 || len(inference.Prefix(page.Text, left)) != len(page.Text) {
+			return false
+		}
+		left -= inference.Tokens(page.Text)
+	}
+	return true
+}
 
 // Resizing decodes an image whole, so the images a turn sends larger than
 // the copy models read hold together no more pixels than one image may.
@@ -61,15 +94,21 @@ type UploadGroup struct {
 	MaxBytes         int      `json:"maxBytes"`
 	ImageMaxSide     int      `json:"imageMaxSide,omitempty"`
 	ImageMaxLongSide int      `json:"imageMaxLongSide,omitempty"`
+	Bunker           bool     `json:"bunker,omitempty"`
 	kind             string   // the kind of attachment an upload of the group makes
 }
 
 var (
-	TextUploads     = UploadGroup{Accept: strings.Fields(".txt .md .mdx .markdown .py .js .jsx .ts .tsx .vue .svelte .astro .css .scss .sass .less .json .jsonc .json5 .jsonl .ndjson .ipynb .xml .xsd .xsl .plist .yaml .yml .toml .sh .bash .zsh .fish .rb .java .cpp .c .h .hpp .go .rs .swift .kt .kts .r .sql .lua .pl .php .cs .csx .vb .fs .fsx .scala .dart .ex .exs .erl .hs .ml .mli .clj .cljs .groovy .gradle .m .mm .zig .nim .jl .ps1 .psm1 .bat .cmd .asm .s .proto .graphql .gql .tf .tfvars .hcl .dockerfile .makefile .cmake .bzl .nix .tex .bib .rst .adoc .org .svg .properties .lock .diff .patch .env .ini .cfg .conf .log .srt .vtt .html .htm .xhtml .csv .tsv .geojson .gpx .kml .qfx .qif .ofx .ifs .qbo .qbx .bai .bai2 .mt940 .sta .ics .vcf .eml"), MaxBytes: maxTextBytes, kind: "document"}
+	TextUploads     = UploadGroup{Accept: strings.Fields(".txt .md .mdx .markdown .py .js .jsx .ts .tsx .vue .svelte .astro .css .scss .sass .less .json .jsonc .json5 .jsonl .ndjson .ipynb .xml .xsd .xsl .plist .yaml .yml .toml .sh .bash .zsh .fish .rb .java .cpp .c .h .hpp .go .rs .swift .kt .kts .r .sql .lua .pl .php .cs .csx .vb .fs .fsx .scala .dart .ex .exs .erl .hs .ml .mli .clj .cljs .groovy .gradle .m .mm .zig .nim .jl .ps1 .psm1 .bat .cmd .asm .s .proto .graphql .gql .tf .tfvars .hcl .dockerfile .makefile .cmake .bzl .nix .tex .bib .rst .adoc .org .svg .properties .lock .diff .patch .env .ini .cfg .conf .log .srt .vtt .html .htm .xhtml .csv .tsv .geojson .gpx .kml .qfx .qif .ofx .ifs .qbo .qbx .bai .bai2 .mt940 .sta .ics .vcf .eml"), MaxBytes: maxTextBytes, Bunker: true, kind: "document"}
 	ImageUploads    = UploadGroup{Accept: strings.Fields(".jpg .jpeg .png .gif .webp .bmp .tiff .tif .heic .heif"), MaxBytes: convert.MaxImageBytes, ImageMaxSide: convert.ModelImageSide, ImageMaxLongSide: convert.ModelStripSide, kind: "image"}
-	documentUploads = UploadGroup{Accept: strings.Fields(".pdf .docx .pptx .xlsx .xls .odt .ods .odp .epub .rtf"), MaxBytes: MaxUploadBytes, kind: "document"}
+	documentUploads = UploadGroup{Accept: strings.Fields(".pdf .docx .pptx .xlsx .xls .odt .ods .odp .epub .rtf"), MaxBytes: MaxUploadBytes, Bunker: true, kind: "document"}
+	DataUploads     = UploadGroup{Accept: strings.Fields(".parquet .zip .sqlite .sqlite3 .db .gz .tgz .arrow .feather"), MaxBytes: MaxUploadBytes, Bunker: true, kind: "document"}
 	audioUploads    = UploadGroup{Accept: strings.Fields(".mp3 .wav .ogg .m4a .aac .flac .webm .wma"), MaxBytes: MaxUploadBytes, kind: "audio"}
 )
+
+// IsDataFile reports whether filename is a binary data or archive file that
+// uploads keep verbatim for the chat's Bunker rather than converting to text.
+func IsDataFile(filename string) bool { return DataUploads.accepts(filename) }
 
 // A message attaches files of any group; a project keeps extracted text,
 // image descriptions, and audio transcripts.
@@ -114,6 +153,9 @@ func attachmentGroup(filename string) *UploadGroup {
 			return g
 		}
 	}
+	if DataUploads.accepts(filename) {
+		return &DataUploads
+	}
 	return nil
 }
 
@@ -149,11 +191,22 @@ type ComposerView struct {
 	DictationSegmentSeconds int           `json:"dictationSegmentSeconds"`
 }
 
-func Composer() ComposerView {
+func Composer(freeChat, bunker bool) ComposerView {
 	shown := func(groups []*UploadGroup) []UploadGroup {
 		out := []UploadGroup{}
 		for _, g := range groups {
-			out = append(out, *g)
+			group := *g
+			if freeChat {
+				group.MaxBytes = min(group.MaxBytes, freeUploadBytes)
+			}
+			out = append(out, group)
+		}
+		if bunker {
+			group := DataUploads
+			if freeChat {
+				group.MaxBytes = min(group.MaxBytes, freeUploadBytes)
+			}
+			out = append(out, group)
 		}
 		return out
 	}
@@ -167,21 +220,44 @@ func Composer() ComposerView {
 }
 
 func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
+	at.HandleUploadWithSlot(w, r, nil)
+}
+
+func (at *Service) HandleUploadWithSlot(w http.ResponseWriter, r *http.Request, acquire func(http.ResponseWriter, *http.Request) (func(), bool)) {
+	refuseUnread := func(err error) {
+		w.Header().Set("Connection", "close")
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		api.Respond(w, nil, err)
+	}
 	p, err := at.Auth.Authenticate(r, r.URL.Path == "/v1/transcriptions" || r.URL.Path == "/v1/attachments/upload")
 	if err != nil {
-		api.Respond(w, nil, err)
+		refuseUnread(err)
 		return
 	}
 	cred, err := at.Auth.Inference(r.Context(), p)
 	if err != nil {
-		api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
+		refuseUnread(auth.WithQuota(p, cred.Limit, err))
 		return
 	}
 	// A spent free key's own key reaches no enclave, which would refuse it as
 	// unknown rather than as spent.
 	if cred.Limit.Exhausted() {
-		api.Respond(w, nil, api.QuotaExhausted(cred.Limit))
+		refuseUnread(api.QuotaExhausted(cred.Limit))
 		return
+	}
+	if acquire != nil {
+		release, ok := acquire(w, r)
+		if !ok {
+			w.Header().Set("Connection", "close")
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			return
+		}
+		defer release()
+	}
+	freeFile := cred.FreeKey != "" && r.URL.Path != "/v1/transcriptions"
+	fileLimit, originalLimit := maxTextBytes, ImageUploads.MaxBytes
+	if freeFile {
+		fileLimit, originalLimit = freeUploadBytes, freeUploadBytes
 	}
 	lift := api.IdleBody(w, r, UploadIdle)
 	r.Body = http.MaxBytesReader(w, r.Body, int64(max(maxTextBytes, 2*ImageUploads.MaxBytes))+(1<<20))
@@ -228,7 +304,11 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			filename = filepath.Base(part.FileName())
-			file, err = io.ReadAll(io.LimitReader(part, maxTextBytes+1))
+			file, err = io.ReadAll(io.LimitReader(part, int64(fileLimit)+1))
+			if freeFile && len(file) > fileLimit {
+				api.Respond(w, nil, freeFileTooLarge())
+				return
+			}
 			if err != nil || len(file) > maxTextBytes {
 				api.Respond(w, nil, partError(err, api.Err(413, "ATTACHMENT_TOO_LARGE", "The upload exceeds the size limit")))
 				return
@@ -244,7 +324,11 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 			if kind, _, err := mime.ParseMediaType(part.Header.Get("Content-Type")); err == nil && strings.HasPrefix(kind, "image/") {
 				originalType = kind
 			}
-			original, err = io.ReadAll(io.LimitReader(part, int64(ImageUploads.MaxBytes)+1))
+			original, err = io.ReadAll(io.LimitReader(part, int64(originalLimit)+1))
+			if freeFile && len(original) > originalLimit {
+				api.Respond(w, nil, freeFileTooLarge())
+				return
+			}
 			if err != nil || len(original) > ImageUploads.MaxBytes {
 				api.Respond(w, nil, partError(err, api.Err(413, "ATTACHMENT_TOO_LARGE", "The original image exceeds the size limit")))
 				return
@@ -292,10 +376,18 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		clear(original)
 		original = nil
 	}
+	if DataUploads.accepts(filename) && (!at.Bunker || p.Anonymous || (r.URL.Path == "/v1/attachments/upload" && len(keyField) == 0)) {
+		api.Respond(w, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "This file type requires cloud sync and a Tinfoil Bunker"))
+		return
+	}
 	descriptor, kept, err := at.Preprocess(ctx, filename, file)
 	defer clear(kept)
 	if err != nil {
 		api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
+		return
+	}
+	if freeFile && !fitsFreeUpload(&descriptor) {
+		api.Respond(w, nil, freeDocumentTooLong())
 		return
 	}
 	source, sourceName, sourceType := kept, descriptor.FileName, descriptor.MimeType
@@ -354,14 +446,16 @@ func (at *Service) HandleUpload(w http.ResponseWriter, r *http.Request) {
 		if descriptor.IsImage() {
 			var tiles []string
 			if tiles, err = imageTiles(ctx, kept); err == nil {
-				descriptor.TextContent, err = at.describeImage(ctx, tiles)
+				descriptor.TextContent, err = at.describeImage(ctx, tiles, freeFile)
 			}
 			if err != nil {
 				api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
 				return
 			}
 		}
-		if descriptor.TextContent == "" {
+		if DataUploads.accepts(filename) {
+			descriptor.TextContent = ""
+		} else if descriptor.TextContent == "" {
 			api.Respond(w, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "Project documents require extracted text"))
 			return
 		}
@@ -488,6 +582,25 @@ var documentSignatures = map[string]string{".pdf": "%PDF-", ".rtf": `{\rtf`, ".x
 
 const zipSignature = "PK\x03\x04"
 
+const binaryFileNote = "[%s, a binary file for the chat's Tinfoil Bunker. Download the original file to open it.]"
+
+func matchesDataSignature(ext string, data []byte) bool {
+	switch ext {
+	case ".parquet":
+		return len(data) >= 8 && bytes.HasPrefix(data, []byte("PAR1")) && bytes.HasSuffix(data, []byte("PAR1"))
+	case ".zip":
+		return bytes.HasPrefix(data, []byte(zipSignature)) || bytes.HasPrefix(data, []byte("PK\x05\x06")) || bytes.HasPrefix(data, []byte("PK\x07\x08"))
+	case ".sqlite", ".sqlite3", ".db":
+		return bytes.HasPrefix(data, []byte("SQLite format 3\x00"))
+	case ".gz", ".tgz":
+		return bytes.HasPrefix(data, []byte("\x1f\x8b"))
+	case ".arrow", ".feather":
+		return bytes.HasPrefix(data, []byte("ARROW1")) || bytes.HasPrefix(data, []byte("FEA1"))
+	default:
+		return false
+	}
+}
+
 var errUndecodable = api.Err(415, "ATTACHMENT_UNSUPPORTED", "The image could not be decoded")
 
 // Preprocess converts an upload to the attachment a turn sends, and is the
@@ -560,6 +673,14 @@ func (at *Service) Preprocess(ctx context.Context, filename string, data []byte)
 		if len(document.Pages) > 0 {
 			descriptor.Pages = document.Pages
 		}
+	case &DataUploads:
+		if !matchesDataSignature(ext, data) {
+			return domain.Attachment{}, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "The file contents do not match the file type")
+		}
+		descriptor.TextContent = fmt.Sprintf(binaryFileNote, filename)
+		if m := mime.TypeByExtension(ext); m != "" {
+			descriptor.MimeType = m
+		}
 	case &audioUploads:
 		text, err := at.transcribe(ctx, filename, data)
 		if err != nil {
@@ -600,6 +721,8 @@ const convertedExt = ".jpg"
 // with a delay, which a conversion waits out while it fits the deadline.
 var ConversionDeadline = 10 * time.Minute
 
+const documentConversionPath = "/v1/convert/file?mode=text&page_labels=true"
+
 func (at *Service) Convert(ctx context.Context, filename string, data []byte) ([]byte, error) {
 	router := at.Models.Services["router"]
 	if router == nil {
@@ -609,7 +732,7 @@ func (at *Service) Convert(ctx context.Context, filename string, data []byte) ([
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	for {
-		result, err := multipartCall(ctx, router, "/v1/convert/file?mode=images", "files", filename, data, nil)
+		result, err := multipartCall(ctx, router, documentConversionPath, "files", filename, data, nil)
 		delay := capacityDelay(err)
 		if delay == 0 || !time.Now().Add(delay).Before(deadline) {
 			return result, err
@@ -930,10 +1053,11 @@ func OfTurn(ctx context.Context, attachments []Sent, t *domain.Thread) ([]domain
 }
 
 // A local transcript may omit older images' bytes to stay small. The model
-// then reads such an image through its description, or not at all.
-func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *domain.Thread, keyless bool) error {
+// then reads such an image through its description, or not at all. Only
+// the questions' images are read: a prompt shows no reply's attachments.
+func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *domain.Thread, keyless, freeChat bool) error {
 	vision := at.Models.Catalog.Get().Vision(t.Model)
-	return t.EachAttachment(func(a *domain.Attachment) error {
+	return eachQuestionAttachment(t, func(a *domain.Attachment) error {
 		if !a.IsImage() || !vision && a.Description != "" {
 			return nil
 		}
@@ -957,13 +1081,29 @@ func (at *Service) HydrateContext(ctx context.Context, p *auth.Principal, t *dom
 			a.Tiles, a.InferenceMimeType = tiles, "image/jpeg"
 			return nil
 		}
-		response, err := at.describeImage(ctx, tiles)
+		response, err := at.describeImage(ctx, tiles, freeChat)
 		if err != nil {
 			return err
 		}
 		a.Description = response
 		return nil
 	})
+}
+
+// eachQuestionAttachment visits the attachments of the user's messages,
+// which are all a prompt shows.
+func eachQuestionAttachment(t *domain.Thread, visit func(*domain.Attachment) error) error {
+	for i := range t.Messages {
+		if t.Messages[i].Role != "user" {
+			continue
+		}
+		for j := range t.Messages[i].Attachments {
+			if err := visit(&t.Messages[i].Attachments[j]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // imageTiles are the images models read of an image, base64, which the
@@ -987,7 +1127,7 @@ const imageDescriptionTokens = 2048
 
 // describeImage is a vision model's description of an image, from the images
 // models read of it.
-func (at *Service) describeImage(ctx context.Context, tiles []string) (string, error) {
+func (at *Service) describeImage(ctx context.Context, tiles []string, freeChat bool) (string, error) {
 	prompt := "Describe this image faithfully for a text-only assistant. Include visible text and details relevant to understanding it."
 	if len(tiles) > 1 {
 		prompt += fmt.Sprintf(" The image is sent in %d parts, in order, each overlapping the next.", len(tiles))
@@ -997,7 +1137,7 @@ func (at *Service) describeImage(ctx context.Context, tiles []string) (string, e
 		content = append(content, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/jpeg;base64," + tile}})
 	}
 	for _, m := range at.Models.Offer.Get() {
-		if m.Vision {
+		if m.Vision && !(freeChat && at.Models.Catalog.Get().FreeChatRestricted(m.Name)) {
 			return at.Models.Completion(ctx, m, api.Object{"model": m.Name, "messages": []api.Object{{"role": "user", "content": content}}, "max_tokens": imageDescriptionTokens * len(tiles)})
 		}
 	}

@@ -74,6 +74,7 @@ func (in *ThreadImportRequest) Validate() error {
 // TurnRequest is one user action on a chat, which its run carries out.
 type TurnRequest struct {
 	api.KeyRequest
+	api.BunkerRequest
 	ClientRequestID string               `json:"clientRequestId"`
 	ThreadID        string               `json:"threadId"`
 	Kind            string               `json:"kind"`
@@ -94,24 +95,35 @@ type TurnRequest struct {
 	// exchange too, for a client that shows a marker at the end of a chat.
 	CompactLatest bool        `json:"compactLatest,omitempty"`
 	Options       turnOptions `json:"options"`
+	// spoken marks a turn of a voice session, whose reply is read aloud, and
+	// voice is the voice it is read with, when the voice harness told it:
+	// the turn's model may then change it. No client sets them: a voice
+	// session's turns are made by the harness.
+	spoken bool
+	voice  *domain.Voice
 }
 
 type turnOptions struct {
-	Model            string `json:"model,omitempty"`
-	AutoIntelligence string `json:"autoIntelligence,omitempty"`
-	ReasoningEffort  string `json:"reasoningEffort,omitempty"`
-	Timezone         string `json:"timezone,omitempty"`
-	Locale           string `json:"locale,omitempty"`
-	Thinking         *bool  `json:"thinking,omitempty"`
-	WebSearch        *bool  `json:"webSearch,omitempty"`
-	PIICheck         *bool  `json:"piiCheck,omitempty"`
-	GenUI            *bool  `json:"genUI,omitempty"`
+	Model                string `json:"model,omitempty"`
+	AutoIntelligence     string `json:"autoIntelligence,omitempty"`
+	ReasoningEffort      string `json:"reasoningEffort,omitempty"`
+	Timezone             string `json:"timezone,omitempty"`
+	Locale               string `json:"locale,omitempty"`
+	Thinking             *bool  `json:"thinking,omitempty"`
+	WebSearch            *bool  `json:"webSearch,omitempty"`
+	PIICheck             *bool  `json:"piiCheck,omitempty"`
+	PromptInjectionCheck *bool  `json:"promptInjectionCheck,omitempty"`
+	WebFetchMaxChars     *int   `json:"webFetchMaxChars,omitempty"`
+	GenUI                *bool  `json:"genUI,omitempty"`
 	// Research has the turn research its question on the web at length
 	// before it answers with a report.
 	Research bool `json:"research,omitempty"`
 	// Connectors has the turn offer the tools of the user's connectors, which
 	// only a client that shows their calls and answers their approvals asks.
 	Connectors bool `json:"connectors,omitempty"`
+	// Timers has the turn offer client-side timer tools so the model can
+	// schedule or cancel future wake-up turns on web and extension clients.
+	Timers bool `json:"timers,omitempty"`
 	// CacheSecret scopes the prompt cache to the client that holds it, as
 	// the Tinfoil SDKs scope theirs: 256 random bits, hex encoded.
 	CacheSecret string `json:"cacheSecret,omitempty"`
@@ -143,6 +155,9 @@ func (in *TurnRequest) Validate() error {
 	}
 	if secret := in.Options.CacheSecret; secret != "" && !domain.CacheSecretPattern.MatchString(secret) {
 		return api.Err(400, "BAD_REQUEST", "cacheSecret must be 64 hex characters")
+	}
+	if in.Options.WebFetchMaxChars != nil && *in.Options.WebFetchMaxChars != domain.NoWebFetchCharLimit && *in.Options.WebFetchMaxChars < 1 {
+		return api.Err(400, "BAD_REQUEST", "webFetchMaxChars must be positive or -1 for no limit")
 	}
 	if in.Options.Research && !slices.Contains(researchKinds, in.Kind) {
 		return api.Err(400, "BAD_REQUEST", "Only a question can be researched")

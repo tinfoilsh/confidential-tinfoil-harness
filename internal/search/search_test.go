@@ -246,11 +246,7 @@ func (h *searchHarness) put(t *testing.T, id string, plaintext []byte, etag stri
 	defer c.zero()
 	unlock := h.service.lock(h.p.ID)
 	defer unlock()
-	publication, objectKey, err := h.service.publication(ctx, c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ix, _, err := h.service.load(ctx, h.p.ID, objectKey, c.indexKey)
+	publication, ix, _, err := h.service.loadPublished(ctx, c)
 	if err != nil {
 		t.Fatal(err)
 	}

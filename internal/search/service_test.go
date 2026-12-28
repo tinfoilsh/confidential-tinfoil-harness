@@ -231,7 +231,7 @@ func TestAStaleWriteDoesNotReplaceANewerEntry(t *testing.T) {
 	}
 }
 
-func TestAnIndexUnderAnotherKeyOrModelIsNotServed(t *testing.T) {
+func TestAnIndexUnderAnotherKeyIsNotServed(t *testing.T) {
 	h := newSearchHarness(t)
 	ctx := context.Background()
 	h.push(t, "chat_duck", "Pond", "a duck swam by")
@@ -248,14 +248,18 @@ func TestAnIndexUnderAnotherKeyOrModelIsNotServed(t *testing.T) {
 			t.Fatalf("query under the right key = %v (rebuild %v), want the chat", ids, rebuildNeeded)
 		}
 	}
+}
 
+func TestAModelChangeRepairsVectorsWithoutMixingThem(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "chat_duck", "Pond", "a duck swam by")
 	h.embedder.setModel(qwenEmbeddingModel)
 	before := h.embedder.callCount()
-	if ids, rebuildNeeded := h.query(t, "duck"); !rebuildNeeded || len(ids) != 0 {
-		t.Fatalf("query after a model change = %v (rebuild %v), want nothing and a rebuild", ids, rebuildNeeded)
+	if ids, rebuildNeeded := h.query(t, "animal"); rebuildNeeded || len(ids) != 0 {
+		t.Fatalf("query after a model change = %v (rebuild %v), want no old semantic matches or full rebuild", ids, rebuildNeeded)
 	}
-	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.TotalIndexed != 1 {
-		t.Fatalf("rebuild after a model change = %+v", status)
+	if status := h.rebuildEnded(t); status.State != jobs.Complete || status.Report.Indexed != 1 {
+		t.Fatalf("repair after a model change = %+v", status)
 	}
 	if ix := h.index(t); ix.Model != qwenEmbeddingModel || len(ix.Chats["chat_duck"].Vectors) != 1 {
 		t.Fatal("the rebuilt index must contain a chat vector from the new model")
@@ -266,8 +270,45 @@ func TestAnIndexUnderAnotherKeyOrModelIsNotServed(t *testing.T) {
 	h.embedder.mu.Lock()
 	defer h.embedder.mu.Unlock()
 	batches := h.embedder.batches[before:]
-	if len(batches) != 2 || !slices.Equal(batches[0], []string{"Pond\na duck swam by"}) || !slices.Equal(batches[1], []string{"Instruct: Given a search query, retrieve relevant passages from past conversations.\nQuery: animal"}) {
+	query := []string{"Instruct: Given a search query, retrieve relevant passages from past conversations.\nQuery: animal"}
+	if len(batches) != 3 || !slices.Equal(batches[0], query) || !slices.Equal(batches[1], []string{"Pond\na duck swam by"}) || !slices.Equal(batches[2], query) {
 		t.Fatalf("unexpected document and query inputs for Qwen: %q", batches)
+	}
+}
+
+func TestAWriteAfterAModelChangeKeepsOldKeywordsAvailable(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "old", "Tent", "replace a zipper")
+	h.embedder.setModel(qwenEmbeddingModel)
+	h.push(t, "new", "Pond", "duck")
+	ix := h.index(t)
+	if ix.Model != qwenEmbeddingModel || !ix.Chats["old"].EmbeddingPending || len(ix.Chats["old"].Vectors) != 0 || len(ix.Chats["new"].Vectors) != 1 {
+		t.Fatal("the new publication must contain only new-model vectors and keep old chats pending")
+	}
+	h.service.cache.drop(h.p.ID)
+	h.embedder.setFail(errors.New("embedding backend down"))
+	if ids, rebuild := h.query(t, "tent zipper"); rebuild || !slices.Equal(ids, []string{"old"}) {
+		t.Fatalf("keyword search during migration = %v (rebuild %v), want the old chat", ids, rebuild)
+	}
+}
+
+func TestAFailedEmbeddingRepairDoesNotFailALaterRebuild(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "old", "Camping", "tent")
+	h.embedder.setModel(qwenEmbeddingModel)
+	var failing atomic.Bool
+	h.bucketProxy(t, &failing, http.MethodPut)
+	failing.Store(true)
+	if ids, rebuild := h.query(t, "tent"); rebuild || !slices.Equal(ids, []string{"old"}) {
+		t.Fatalf("keyword search before repair = %v (rebuild %v)", ids, rebuild)
+	}
+	if status := h.rebuildEnded(t); status.State != jobs.Failed || !errors.Is(status.Err, errIndexNotStored) {
+		t.Fatalf("embedding repair = %+v, want a failed publication", status)
+	}
+	failing.Store(false)
+	h.loseIndex(t)
+	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.TotalIndexed != 1 {
+		t.Fatalf("rebuild after losing the index = %+v, want the chat restored", status)
 	}
 }
 
@@ -367,6 +408,30 @@ func TestARebuildResumesFromItsCheckpoint(t *testing.T) {
 	}
 	if ix := h.index(t); ix.Incomplete || ix.Reindex != nil || len(ix.Chats) != chats {
 		t.Fatalf("the index after the resumed rebuild: incomplete=%v checkpoint=%+v chats=%d", ix.Incomplete, ix.Reindex, len(ix.Chats))
+	}
+}
+
+func TestARebuildKeepsExistingMatchesAndFinishesAcrossWrites(t *testing.T) {
+	h := newSearchHarness(t)
+	const chats = rebuildPage + 1
+	for i := range chats {
+		h.push(t, fmt.Sprintf("chat_%02d", i), "Camping", "tent")
+	}
+	c := h.caller(t).detached(h.key)
+	defer c.zero()
+	page, err := h.service.rebuildPage(t.Context(), c, "", time.Now().UTC(), h.sourceRevision(), false, true)
+	if err != nil || page.done {
+		t.Fatalf("first page = %+v (%v), want a checkpoint", page, err)
+	}
+	if ids, rebuild := h.query(t, "tent"); !rebuild || len(ids) != chats {
+		t.Errorf("search between pages found %d chats (rebuild %v), want all %d", len(ids), rebuild, chats)
+	}
+	h.push(t, "new", "Trip", "train tickets")
+	if status := h.rebuild(t); status.State != jobs.Complete || status.Report.Partial || status.Report.TotalIndexed != chats+1 {
+		t.Fatalf("rebuild after a concurrent write = %+v, want complete including the new chat", status)
+	}
+	if ids, rebuild := h.query(t, "tickets"); rebuild || len(ids) == 0 || ids[0] != "new" {
+		t.Fatalf("search after rebuild = %v (rebuild %v), want the new chat first", ids, rebuild)
 	}
 }
 
@@ -485,6 +550,64 @@ func TestARebuildUnderAnotherKeyReplacesTheRunningOne(t *testing.T) {
 	// The other key opens no chat, so its rebuild left the chat out.
 	if status := second.Status(); status.State != jobs.Complete || status.Report.Partial || status.Report.TotalIndexed != 0 {
 		t.Fatalf("the rebuild under the other key = %+v, want it to have left the chat out", status)
+	}
+}
+
+func TestSearchFollowsAnIndexReplacedDuringTheRead(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			h := newSearchHarness(t)
+			h.push(t, "old", "Pond", "duck")
+			old := h.objectKey(t)
+			reading, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			mux := http.NewServeMux()
+			mux.HandleFunc("/"+testSearchBucket+"/{key}", func(w http.ResponseWriter, r *http.Request) {
+				if r.PathValue("key") == old {
+					close(reading)
+					<-resume
+					w.WriteHeader(status)
+					return
+				}
+				h.bk.Handle(w, r)
+			})
+			server := httptest.NewServer(mux)
+			t.Cleanup(server.Close)
+			t.Cleanup(release)
+			reader := New(h.service.Controlplane, buckets.NewClient(server.URL, testSearchBucket, nil), h.embedder, h.rows)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ids, rebuild, err := reader.Query(t.Context(), h.p, h.key, "tent", defaultLimit)
+				if err != nil || rebuild || len(ids) == 0 || ids[0] != "new" {
+					t.Errorf("query across publications = %v (rebuild %v, %v), want the new match first", ids, rebuild, err)
+				}
+			}()
+			select {
+			case <-reading:
+			case <-done:
+				t.Fatal("the reader did not open the original index")
+			}
+			h.push(t, "new", "Camping", "pitch a tent")
+			if h.bk.Has(old) {
+				t.Fatal("the writer did not retire the original index")
+			}
+			release()
+			<-done
+		})
+	}
+}
+
+func TestAnUnavailablePublishedIndexDoesNotStartOver(t *testing.T) {
+	h := newSearchHarness(t)
+	h.push(t, "old", "Pond", "duck")
+	h.service.cache.drop(h.p.ID)
+	var failing atomic.Bool
+	failing.Store(true)
+	h.bucketProxy(t, &failing, http.MethodGet)
+	_, rebuild, err := h.service.Query(t.Context(), h.p, h.key, "duck", defaultLimit)
+	if rebuild || codeOf(err) != "UPSTREAM_REFUSED" {
+		t.Fatalf("query during a storage outage = (rebuild %v, %v), want a retryable error", rebuild, err)
 	}
 }
 

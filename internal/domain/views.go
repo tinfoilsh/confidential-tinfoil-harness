@@ -21,6 +21,8 @@ type ThreadSummary struct {
 	ProjectID        *string       `json:"projectId"`
 	Model            string        `json:"model"`
 	WebSearchEnabled bool          `json:"webSearchEnabled"`
+	ReasoningEffort  *string       `json:"reasoningEffort,omitempty"`
+	ThinkingEnabled  *bool         `json:"thinkingEnabled,omitempty"`
 	Pinned           bool          `json:"pinned"`
 	ContextUsage     *ContextUsage `json:"contextUsage"`
 	ActiveRun        *ActiveRun    `json:"activeRun"`
@@ -48,7 +50,7 @@ func clippedTitle(title string) string {
 
 func Summarize(t *Thread) ThreadSummary {
 	s := ThreadSummary{ID: t.ID, Title: clippedTitle(t.Title), TitleState: t.TitleState, CreatedAt: Present(t.CreatedAt), UpdatedAt: Present(t.UpdatedAt), ProjectID: t.ProjectID, Model: t.Model,
-		WebSearchEnabled: t.WebSearchEnabled, Pinned: t.Pinned, ContextUsage: t.ContextUsage, MessageCount: t.MessageCount(), Flagged: t.Flagged}
+		WebSearchEnabled: t.WebSearchEnabled, ReasoningEffort: t.ReasoningEffort, ThinkingEnabled: t.ThinkingEnabled, Pinned: t.Pinned, ContextUsage: t.ContextUsage, MessageCount: t.MessageCount(), Flagged: t.Flagged}
 	s.ActivityAt = t.activityAt()
 	// One naming no instance was stored by a process from before runs
 	// named theirs, whose runs ended when it did.
@@ -203,11 +205,12 @@ func ViewAttachment(a *Attachment) AttachmentView {
 // fields the harness owns.
 type DeviceTranscript struct {
 	Thread
-	ActiveRun    *ActiveRun    `json:"activeRun,omitempty"`
-	ProjectID    *string       `json:"projectId,omitempty"`
-	ContextUsage *ContextUsage `json:"contextUsage,omitempty"`
-	HiddenCount  int           `json:"harnessHiddenCount,omitempty"`
-	ImportedFrom *ImportOrigin `json:"_restore,omitempty"`
+	ActiveRun    *ActiveRun      `json:"activeRun,omitempty"`
+	ProjectID    *string         `json:"projectId,omitempty"`
+	ContextUsage *ContextUsage   `json:"contextUsage,omitempty"`
+	HiddenCount  int             `json:"harnessHiddenCount,omitempty"`
+	ImportedFrom *ImportOrigin   `json:"_restore,omitempty"`
+	ForkExports  map[string]bool `json:"_forkExports,omitempty"`
 }
 
 // SharePayload is what a share link opens, sealed under its key: each
@@ -304,6 +307,9 @@ type CommittedReply struct {
 	IsInterrupted    *bool           `json:"isInterrupted,omitempty"`
 	Annotations      []Annotation    `json:"annotations,omitempty"`
 	Research         *Research       `json:"research,omitempty"`
+	// Attachments are the files the reply's calls gave the user, as
+	// bunker_export calls do.
+	Attachments []AttachmentView `json:"attachments,omitempty"`
 }
 
 // QueueItem is a turn waiting behind its chat's running reply.

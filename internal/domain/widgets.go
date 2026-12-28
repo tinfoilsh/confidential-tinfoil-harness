@@ -121,6 +121,12 @@ func WidgetFailure(w Widget, args string) json.RawMessage {
 		if err == nil && w.Name == QuestionsWidget {
 			_, err = readQuestions(args)
 		}
+		if err == nil && w.Name == VoiceTool {
+			err = checkVoiceCall(args)
+		}
+		if err == nil && w.Name == SetTimerTool {
+			err = checkSetTimerCall(args)
+		}
 		if err == nil {
 			return nil
 		}
@@ -248,16 +254,38 @@ func NormalizeToolResult(name, arguments, content string) any {
 			if author := strings.TrimSpace(api.Str(row["author"])); author != "" {
 				source["author"] = author
 			}
+			if check := strings.TrimSpace(api.Str(row["injection_check"])); check != "" {
+				source["injectionCheck"] = check
+			}
 			rows = append(rows, source)
 		}
 		shown := api.Object{"query": args["query"], "results": rows}
 		if api.Bool(value["pii_checked"], false) {
 			shown["pii"] = piiReport(value)
 		}
+		if pi := promptInjectionReport(value["prompt_injection"]); pi != nil {
+			shown["promptInjection"] = pi
+		}
 		return shown
 	case "web_fetch":
 		shown := api.Object{"url": api.FirstString(api.Arr(args["urls"])...), "title": "Fetched page", "text": ""}
 		pages, failed := []api.Object{}, []api.Object{}
+		checksByURL := map[string]string{}
+		for _, r := range api.Arr(value["results"]) {
+			result := api.Obj(r)
+			u := strings.TrimSpace(api.Str(result["url"]))
+			check := strings.TrimSpace(api.Str(result["injection_check"]))
+			if u != "" && check != "" {
+				checksByURL[u] = check
+			}
+			if api.Str(result["status"]) != "completed" {
+				entry := api.Object{"url": result["url"], "error": result["error"]}
+				if check != "" {
+					entry["injectionCheck"] = check
+				}
+				failed = append(failed, entry)
+			}
+		}
 		for _, p := range api.Arr(value["pages"]) {
 			page := api.Obj(p)
 			url := strings.TrimSpace(api.Str(page["url"]))
@@ -269,14 +297,62 @@ func NormalizeToolResult(name, arguments, content string) any {
 				// Shown twice, as the result and as its first page, so spent twice.
 				shown["url"], shown["text"] = url, take(text)
 			}
-			pages = append(pages, api.Object{"url": url, "title": "Fetched page", "text": text})
-		}
-		for _, r := range api.Arr(value["results"]) {
-			if result := api.Obj(r); api.Str(result["status"]) != "completed" {
-				failed = append(failed, api.Object{"url": result["url"], "error": result["error"]})
+			entry := api.Object{"url": url, "title": "Fetched page", "text": text}
+			if check := cmp.Or(strings.TrimSpace(api.Str(page["injection_check"])), checksByURL[url]); check != "" {
+				entry["injectionCheck"] = check
 			}
+			pages = append(pages, entry)
 		}
 		shown["pages"], shown["failed"] = pages, failed
+		if pi := promptInjectionReport(value["prompt_injection"]); pi != nil {
+			shown["promptInjection"] = pi
+		}
+		return shown
+	case WebDownloadTool:
+		res := api.Obj(value["result"])
+		rawURL := cmp.Or(strings.TrimSpace(api.Str(res["url"])), strings.TrimSpace(api.Str(args["url"])))
+		finalURL := strings.TrimSpace(api.Str(res["final_url"]))
+		check := strings.TrimSpace(api.Str(res["injection_check"]))
+		shown := api.Object{"url": rawURL, "title": "Downloaded file", "text": ""}
+		pages, failed := []api.Object{}, []api.Object{}
+		if api.Str(res["status"]) == "completed" {
+			preview := take(strings.TrimSpace(api.Str(res["markdown"])))
+			// Shown twice, as the result and in pages, so spent twice.
+			shown["text"] = take(preview)
+			if finalURL != "" {
+				shown["finalUrl"] = finalURL
+			}
+			if ct := strings.TrimSpace(api.Str(res["content_type"])); ct != "" {
+				shown["contentType"] = ct
+			}
+			if size := api.Int(res["size_bytes"]); size > 0 {
+				shown["sizeBytes"] = size
+			}
+			if sum := strings.TrimSpace(api.Str(res["sha256"])); sum != "" {
+				shown["sha256"] = sum
+			}
+			pageURL := cmp.Or(finalURL, rawURL)
+			if pageURL != "" {
+				entry := api.Object{"url": pageURL, "title": "Downloaded file", "text": preview}
+				if check != "" {
+					entry["injectionCheck"] = check
+				}
+				pages = append(pages, entry)
+			}
+		} else if rawURL != "" || api.Str(res["error"]) != "" {
+			entry := api.Object{"url": rawURL, "error": cmp.Or(api.Str(res["error"]), "download failed")}
+			if check != "" {
+				entry["injectionCheck"] = check
+			}
+			failed = append(failed, entry)
+		}
+		if len(failed) > 0 {
+			shown["error"] = failed[0]["error"]
+		}
+		shown["pages"], shown["failed"] = pages, failed
+		if pi := promptInjectionReport(value["prompt_injection"]); pi != nil {
+			shown["promptInjection"] = pi
+		}
 		return shown
 	case "present":
 		if _, ok := value["filename"]; ok {
@@ -320,6 +396,22 @@ func piiReport(result api.Object) api.Object {
 	return api.Object{"masked": api.Bool(result["pii_masked"], false), "redacted_query": api.Str(result["redacted_query"]), "redactions": redactions}
 }
 
+func promptInjectionReport(raw any) api.Object {
+	summary := api.Obj(raw)
+	status := strings.TrimSpace(api.Str(summary["status"]))
+	if status == "" {
+		return nil
+	}
+	report := api.Object{"status": status}
+	if passed := api.Int(summary["passed"]); passed > 0 {
+		report["passed"] = passed
+	}
+	if blocked := api.Int(summary["blocked"]); blocked > 0 {
+		report["blocked"] = blocked
+	}
+	return report
+}
+
 type ReplacedWidget struct {
 	Arguments string          `json:"-"`
 	Result    json.RawMessage `json:"-"`
@@ -354,6 +446,10 @@ const (
 	MaxShownOutput = 1 << 20
 	// ToolError is the result of a tool call that failed.
 	ToolError = `{"error":"tool_error"}`
+	// InjectionCheckUnavailableCode identifies a fail-closed prompt-injection refusal.
+	InjectionCheckUnavailableCode = "injection_check_unavailable"
+	// InjectionUnavailableToolError is the caller-visible result of a fail-closed search or fetch.
+	InjectionUnavailableToolError = `{"error":"injection_check_unavailable","promptInjection":{"status":"unavailable"}}`
 )
 
 // HistoryArgs is what a replayed tool call carries: one call whose arguments

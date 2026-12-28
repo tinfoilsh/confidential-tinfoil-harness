@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"golang.org/x/oauth2"
@@ -56,9 +57,15 @@ func (t *refusals) RoundTrip(r *http.Request) (*http.Response, error) {
 // is asked again with a new one; a connector whose token it cannot renew is
 // signed out. The session lasts until it is closed or ctx ends.
 func (c *Client) Open(ctx context.Context, conn *domain.Connector, creds Credentials, progress Progress) (*Session, error) {
+	if !c.validRegistration(conn.URL, conn.Auth) {
+		return nil, ErrSignedOut
+	}
 	s := &Session{}
 	client := c.http.direct
 	seen := &refusals{inner: c.http.direct.Transport}
+	if conn.URL == domain.GitHubServer {
+		seen.inner = githubTransport{inner: seen.inner}
+	}
 	if conn.Auth != nil {
 		s.source = &keptSource{ctx: ctx, client: c.http.direct, config: c.config, auth: *conn.Auth, creds: creds}
 		if _, err := s.source.Token(); err != nil {
@@ -90,6 +97,9 @@ func (c *Client) Open(ctx context.Context, conn *domain.Connector, creds Credent
 			if err != nil {
 				opened.Close()
 				return err
+			}
+			if conn.URL == domain.GitHubServer && !githubTool(tool) {
+				continue
 			}
 			if len(s.Tools) == MaxTools {
 				break
@@ -163,6 +173,9 @@ func Title(t *mcp.Tool) string {
 	return title
 }
 
+// ErrUnconfirmed means the server may have acted before the reply was lost.
+var ErrUnconfirmed = errors.New("the app did not confirm the result; the action may have completed. Do not repeat it automatically")
+
 // Call calls a tool, reporting progress under the progress token, and
 // returns its output as text. A call the tool reports failed returns its
 // output as the error.
@@ -173,7 +186,19 @@ func (s *Session) Call(ctx context.Context, name string, arguments map[string]an
 	}
 	result, err := s.mcp.CallTool(ctx, params)
 	if err != nil {
-		return "", err
+		if errors.Is(err, ErrSignedOut) {
+			return "", err
+		}
+		// The SDK also wraps transport failures as JSON-RPC errors. Only
+		// explicit request rejections tell us the tool did not run.
+		var rejected *jsonrpc.Error
+		if errors.As(err, &rejected) {
+			switch rejected.Code {
+			case jsonrpc.CodeParseError, jsonrpc.CodeInvalidRequest, jsonrpc.CodeMethodNotFound, jsonrpc.CodeInvalidParams:
+				return "", err
+			}
+		}
+		return "", ErrUnconfirmed
 	}
 	out := output(result)
 	if result.IsError {

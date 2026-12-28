@@ -23,6 +23,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
 
 // renewal is a chat token the control plane was asked to renew, and for whom.
@@ -98,6 +100,268 @@ func TestAFreeKeyIsTradedForTheKeyTheEnclavesAccept(t *testing.T) {
 	w := postRoute(h, "/v1/threads/turn", localInput("", api.Object{}), "")
 	if refused := refusalOf(w); w.Code != http.StatusUnauthorized || refused.Code != "UNAUTHENTICATED" || len(presented) != 1 {
 		t.Fatalf("a key with no trade was answered HTTP %d %s after %d model calls", w.Code, refused.Code, len(presented))
+	}
+}
+
+func TestFreeChatChecksTheSavedModelAndWholePromptBeforeSpendingATurn(t *testing.T) {
+	var calls, charged atomic.Int32
+	var mu sync.Mutex
+	var replyLimits []any
+	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		replyLimits = append(replyLimits, api.Obj(api.Parsed(body))["max_completion_tokens"])
+		mu.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	rows.cp.FreeChatTurn = func(_, _, _ string, release bool) (int, *controlplane.Error) {
+		if release {
+			charged.Add(-1)
+		} else {
+			charged.Add(1)
+		}
+		return 2, nil
+	}
+	c := h.models.Catalog.Get()
+	c.Models[0]["budgetWindow"] = 1 << 20
+	c.Models[0]["freeChatRestricted"] = true
+	// A signed-in caller without a subscription holds a free key, as a
+	// signed-out one does.
+	session := func(user, key string) ([]any, string) {
+		r := httptest.NewRequest(http.MethodPost, "/v1/session", bytes.NewReader(api.Raw(api.Object{})))
+		signIn(r, user)
+		if key != "" {
+			r.Header.Set(auth.InferenceKeyHeader, key)
+		}
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		view := api.Obj(api.Parsed(w.Body.Bytes()))
+		return api.Arr(view["models"]), api.Str(view["defaultModel"])
+	}
+	for _, caller := range [][2]string{{"", ""}, {"alice", "free_anonymous-key"}} {
+		if models, def := session(caller[0], caller[1]); len(models) != 0 || def != "" {
+			t.Fatalf("free models for %q: %v, default %q", caller[0], models, def)
+		}
+	}
+	if models, def := session("alice", ""); len(models) != 2 || api.Obj(models[1])["id"] != "kimi-k3" || def != domain.AutoModelName {
+		t.Fatalf("subscriber models: %v, default %q", models, def)
+	}
+	thread := priorThread()
+	thread["model"] = "kimi-k3"
+	in := localInput("", thread)
+	delete(api.Obj(in["options"]), "model")
+	assertRefused := func(w *httptest.ResponseRecorder, status int, code string) {
+		t.Helper()
+		e := refusalOf(w)
+		if w.Code != status || e.Code != code || e.Kind != "free_chat" || e.Action != "revise" || charged.Load() != 0 || calls.Load() != 0 {
+			t.Fatalf("got HTTP %d %+v, %d charges and %d model calls", w.Code, e, charged.Load(), calls.Load())
+		}
+	}
+	assertRefused(turnWith(h, in, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
+	delete(c.Models[0], "freeChatRestricted")
+	if models, def := session("", ""); len(models) != 1 || api.Obj(models[0])["id"] != "kimi-k3" || def != "kimi-k3" {
+		t.Fatalf("free models: %v, default %q", models, def)
+	}
+	auto := localInput("", nil)
+	api.Obj(auto["options"])["model"] = domain.AutoModelName
+	assertRefused(postRoute(h, "/v1/threads/turn", auto, ""), http.StatusForbidden, "MODEL_UNAVAILABLE")
+	assertRefused(turnWith(h, auto, "free_anonymous-key"), http.StatusForbidden, "MODEL_UNAVAILABLE")
+	// A prompt over the cap is refused for the message that alone does not
+	// fit, or for the chat whose earlier messages fill it.
+	assertTooLarge := func(w *httptest.ResponseRecorder, opening string) {
+		t.Helper()
+		assertRefused(w, http.StatusRequestEntityTooLarge, "CONTEXT_TOO_LARGE")
+		if message := refusalOf(w).Message; !strings.HasPrefix(message, opening) {
+			t.Fatalf("refused with %q", message)
+		}
+	}
+	attached := localInput("", nil)
+	attached["attachments"] = []any{api.Object{"id": "att_notes", "kind": "document", "fileName": "notes.txt", "mimeType": "text/plain", "textContent": strings.Repeat(" word", 17_000)}}
+	assertTooLarge(postRoute(h, "/v1/threads/turn", attached, ""), "This message is too long")
+	api.Obj(api.Arr(thread["messages"])[0])["content"] = strings.Repeat(" word", 17_000)
+	assertTooLarge(postRoute(h, "/v1/threads/turn", in, ""), "This chat is too long")
+	long := priorThread()
+	answer := api.Obj(api.Arr(long["messages"])[1])
+	answer["content"] = strings.Repeat(" word", 17_000)
+	api.Obj(api.Arr(answer["timeline"])[0])["content"] = answer["content"]
+	continued := localInput("", long)
+	continued["kind"], continued["messageId"] = "continue", "m2"
+	delete(continued, "content")
+	assertTooLarge(postRoute(h, "/v1/threads/turn", continued, ""), "This chat is too long")
+	for _, tc := range []struct {
+		user string
+		in   api.Object
+	}{{"alice", in}, {"", localInput("", nil)}} {
+		events := eventsIn(t, postRoute(h, "/v1/threads/turn", tc.in, tc.user))
+		if last := events[len(events)-1]; last.Type != "RUN_FINISHED" {
+			t.Fatalf("permitted turn ended with %+v", last)
+		}
+	}
+	if charged.Load() != 1 || calls.Load() != 2 {
+		t.Fatalf("got %d free charges and %d calls", charged.Load(), calls.Load())
+	}
+	// Only the free reply's length is capped.
+	if want := []any{nil, float64(8192)}; !reflect.DeepEqual(replyLimits, want) {
+		t.Fatalf("reply limits %v, want %v", replyLimits, want)
+	}
+}
+
+func TestFreeChatStopsBeforeSendingAnOversizedToolExchange(t *testing.T) {
+	sent := make(chan []any, 1)
+	chunk := toolCallChunk(0, "call", "unknown", `{"text":"`+strings.Repeat(" word", 17_000)+`"}`)
+	h, _, _ := testChatHarness(t, toolTurns(chunk, sent))
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 20
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", nil), ""))
+	last := events[len(events)-1]
+	if last.Type != "RUN_ERROR" || last.Code != "CONTEXT_TOO_LARGE" || last.Kind != "free_chat" || last.Action != "revise" || len(sent) != 0 {
+		t.Fatalf("run ended with %s %s after %d follow-up prompts", last.Type, last.Code, len(sent))
+	}
+}
+
+// Pages a free reply fetched that leave its prompt no room are read in part,
+// and the reply goes on: its turn and search are already spent.
+func TestFreeChatReadsPartOfPagesThatOutgrowThePromptCap(t *testing.T) {
+	// Dense text, about two bytes a token, so two clipped pages pass the free
+	// prompt cap.
+	page := strings.TrimSpace(strings.Repeat("a ", engine.MaxToolOutput))
+	serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
+		return nil, api.Object{
+			"pages":   []api.Object{{"url": "https://a.test", "content": page, "injection_check": "passed"}},
+			"results": []api.Object{{"url": "https://a.test", "status": "completed", "content": page, "injection_check": "passed"}},
+		}
+	})
+	sent := make(chan []any, 1)
+	fetch := func(index int, id string) string {
+		return toolCallChunk(index, id, "web_fetch", `{"urls":["https://`+id+`.test"]}`)
+	}
+	h, _, _ := testChatHarness(t, toolTurns(fetch(0, "f")+fetch(1, "g"), sent))
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 20
+	in := localInput("", nil)
+	in["options"] = api.Object{"model": "kimi-k3", "webSearch": true}
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, ""))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(sent) != 1 {
+		t.Fatalf("free reply ended with %s %s", last.Type, last.Code)
+	}
+	prompt := <-sent
+	read := 0
+	for _, id := range []string{"f", "g"} {
+		result := toolMessage(prompt, id)
+		if !strings.Contains(result, page[:1000]) {
+			t.Fatalf("the model read %q of page %s", result[:min(len(result), 80)], id)
+		}
+		read += inference.Tokens(result)
+	}
+	if read >= 16_384 {
+		t.Fatalf("the model read %d tokens of pages, past the free prompt cap", read)
+	}
+}
+
+// A free reply cut off by its key's daily spend ends as a new turn would be
+// refused, with the free daily quota, not the spend limit's own message.
+func TestAFreeReplyOutOfDailySpendEndsWithTheFreeQuota(t *testing.T) {
+	h, _, _ := testChatHarness(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"Spend limit reached for this API key.","type":"insufficient_quota","code":"insufficient_quota"}}`)
+	})
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", localInput("", nil), ""))
+	last := events[len(events)-1]
+	if last.Type != "RUN_ERROR" || last.Code != "QUOTA_EXHAUSTED" || last.Kind != "free_daily" || last.Action != "wait" || strings.Contains(last.Message, "API key") {
+		t.Fatalf("free reply ended with %s %s kind=%q action=%q: %s", last.Type, last.Code, last.Kind, last.Action, last.Message)
+	}
+}
+
+func TestFreeChatOmitsWidgetsAndFitsSearchWithinThePromptCap(t *testing.T) {
+	serveWebsearch(t, nil)
+	model := scripted(contentChunk("answer"))
+	h, _, _ := testChatHarness(t, model.ServeHTTP)
+	c, prompt := h.models.Catalog.Get(), domain.BuiltInPrompt()
+	c.Prompt, c.Rules = prompt.SystemPrompt, prompt.Rules
+	c.WidgetHeader, c.EnabledWidgets = prompt.GenUI.Header, prompt.GenUI.EnabledWidgets
+	c.Models[0]["budgetWindow"] = 1 << 20
+	freeSession := api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes()))
+	if len(api.Arr(freeSession["widgets"])) != 0 {
+		t.Fatalf("free session offered widgets: %v", freeSession["widgets"])
+	}
+	paidSession := api.Obj(api.Parsed(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes()))
+	if len(api.Arr(paidSession["widgets"])) != len(c.EnabledWidgets) {
+		t.Fatalf("paid session widgets = %v, want %v", paidSession["widgets"], c.EnabledWidgets)
+	}
+	in := localInput("", nil)
+	in["options"] = api.Object{"model": "kimi-k3", "webSearch": true}
+	in["widgets"] = c.EnabledWidgets
+	events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, ""))
+	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || len(model.sent()) != 1 {
+		t.Fatalf("short free turn ended with %s %s", last.Type, last.Code)
+	}
+	tools := offered(model.sent()[0])
+	if !slices.Contains(tools, "web_search") || slices.Contains(tools, "render_weather") {
+		t.Fatalf("free turn offered unexpected tools: %v", tools)
+	}
+}
+
+func TestFreeTurnReservesForTheVerifiedCallerAndRefundsOnlyUnacceptedWork(t *testing.T) {
+	const key = "free_anonymous-key"
+	var calls atomic.Int32
+	h, rows, _ := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	var traded []string
+	var reserved, returned []string
+	var interrupted string
+	rows.cp.Mu.Lock()
+	rows.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path != controlplane.FreeKeyPath && r.URL.Path != controlplane.FreeChatTurnPath {
+			return
+		}
+		if r.Header.Get(controlplane.HeaderServiceSecret) != testStorageSecret || r.Header.Get("Authorization") != "" {
+			t.Error("quota request must use the service identity alone")
+		}
+		if r.URL.Path == controlplane.FreeKeyPath {
+			rows.cp.Mu.Lock()
+			traded = append(traded, r.Header.Get(controlplane.HeaderClerkUserID))
+			rows.cp.Mu.Unlock()
+		}
+	}
+	rows.cp.FreeChatTurn = func(user, held, turn string, release bool) (int, *controlplane.Error) {
+		if user != "alice" || held != key {
+			t.Error("reservation did not carry the account and original client key")
+		}
+		if release {
+			if interrupted == "" {
+				interrupted = turn
+				return 0, &controlplane.Error{StatusCode: http.StatusServiceUnavailable}
+			}
+			returned = append(returned, turn)
+			return 0, nil
+		}
+		if len(reserved) > len(returned) {
+			return 0, &controlplane.Error{StatusCode: http.StatusTooManyRequests}
+		}
+		reserved = append(reserved, turn)
+		return 0, nil
+	}
+	rows.cp.Mu.Unlock()
+
+	postRoute(h, "/v1/session", api.Object{}, "")
+	ask := func() *httptest.ResponseRecorder { return turnWith(h, localInput("", nil), key) }
+	failed := eventsIn(t, ask())
+	done := eventsIn(t, ask())
+	refused := ask()
+	if failed[len(failed)-1].Type != "RUN_ERROR" || done[len(done)-1].Type != "RUN_FINISHED" {
+		t.Fatal("a refused model attempt must leave the last request available")
+	}
+	if e := refusalOf(refused); refused.Code != http.StatusTooManyRequests || e.Code != "QUOTA_EXHAUSTED" || e.Kind != "free_daily" || calls.Load() != 2 {
+		t.Fatalf("the next turn reached %d model calls, HTTP %d: %+v", calls.Load(), refused.Code, e)
+	}
+	rows.cp.Mu.Lock()
+	defer rows.cp.Mu.Unlock()
+	if !slices.Equal(traded, []string{"", "alice", "alice", "alice"}) || len(reserved) != 2 || reserved[0] == reserved[1] || interrupted != reserved[0] || !slices.Equal(returned, reserved[:1]) {
+		t.Fatalf("trades %v, reservations %v, releases %v", traded, reserved, returned)
 	}
 }
 

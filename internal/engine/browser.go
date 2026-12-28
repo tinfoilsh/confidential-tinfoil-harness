@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"image"
 	_ "image/jpeg"
-	"slices"
 	"sync"
 	"time"
 
@@ -160,16 +159,4 @@ func browserImage(image string) json.RawMessage {
 		api.Object{"type": "text", "text": browserScreenshotLabel},
 		api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/jpeg;base64," + image}},
 	}})
-}
-
-func clearBrowserImages(messages []json.RawMessage) []json.RawMessage {
-	return slices.DeleteFunc(messages, func(raw json.RawMessage) bool {
-		var message struct {
-			Role    string `json:"role"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		}
-		return json.Unmarshal(raw, &message) == nil && message.Role == "user" && len(message.Content) > 0 && message.Content[0].Text == browserScreenshotLabel
-	})
 }
