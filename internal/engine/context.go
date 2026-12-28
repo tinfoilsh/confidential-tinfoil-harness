@@ -48,6 +48,8 @@ type Request struct {
 	cacheScope                  string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
 	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
 	rendered                    []json.RawMessage // their declarations
+	definitions                 json.RawMessage   // tools offered in the opening prompt
+	toolsPending                bool              // the opening prompt still needs its run's tool declarations
 	voice                       *domain.Voice     // the voice a spoken reply is read with, which its model may change
 	webSearch, piiCheck         bool
 	injectionCheck              bool
@@ -60,9 +62,6 @@ type Request struct {
 	// appsHint what the system prompt says of those it opened.
 	apps     *runApps
 	appsHint string
-	// appTokens is what the declarations of the apps' tools fill of the
-	// prompt.
-	appTokens int
 	// Groups are the history the model reads: each message after the chat's
 	// latest compaction marker, the first carrying the marker's summary.
 	// history is every message but the markers, as the safeguards classify
@@ -419,6 +418,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		}
 	}
 	req.messages, req.vision, req.loc = thread.Messages, c.Vision(name), loc
+	if len(req.rendered) > 0 && in.Kind != "retryToolCall" {
+		req.definitions = api.Raw(req.rendered)
+	}
 	req.render()
 	req.remind()
 	return req, picked, nil
@@ -751,8 +753,11 @@ func fixedCost(req *Request, searching bool, definitions json.RawMessage) int {
 // fits reports whether a prompt and the tools it offers fill no more of the
 // window than a prompt may.
 func fits(req *Request, messages []json.RawMessage, definitions json.RawMessage) bool {
-	cost := req.textTokens(string(definitions)) + req.tokensOf(messages)
-	return cost <= req.limit()
+	return req.promptTokens(messages, definitions) <= req.limit()
+}
+
+func (req *Request) promptTokens(messages []json.RawMessage, definitions json.RawMessage) int {
+	return req.textTokens(string(definitions)) + req.tokensOf(messages)
 }
 
 // promptOf is a turn's prompt: the system prompt, the history the model
@@ -857,7 +862,7 @@ func preflightBudget(req *Request) error {
 	if req.mediaExceeded {
 		return errTooManyMedia()
 	}
-	definitions := api.Raw(req.rendered)
+	definitions := req.definitions
 	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil || req.freeChat {
 		return err
 	}
@@ -883,19 +888,31 @@ func preflightBudget(req *Request) error {
 // of the share of the window a prompt may fill. It may pass that share, which
 // the turn's compaction then brings it back under.
 func requestContextUsage(req *Request) *domain.ContextUsage {
-	system := req.System + "\n\n" + req.widgetHint
-	if instructions := req.toolInstructions(req.webSearch); instructions != "" {
-		system += "\n\n" + instructions
-	}
-	if req.appsHint != "" {
-		system += "\n\n" + req.appsHint
-	}
-	used := req.textTokens(system) + req.textTokens(string(api.Raw(req.rendered))) + req.appTokens + req.messageTokens(req.reminder) + 8
-	for _, cost := range req.groupCosts() {
-		used += cost
-	}
+	used := req.promptTokens(promptOf(req, req.webSearch), req.definitions)
 	limit := req.limit()
 	return &domain.ContextUsage{UsedTokens: used, LimitTokens: limit, Percentage: float64(used) * 100 / float64(max(1, limit))}
+}
+
+func (eng *Engine) openingPrompt(ctx context.Context, r *Run, req *Request, definitions json.RawMessage) ([]json.RawMessage, error) {
+	// The reminder says how much of the window the prompt fills, which now
+	// counts the apps' tools.
+	if req.toolsPending {
+		req.definitions = definitions
+		req.remind()
+	}
+	messages, err := fitted(ctx, req, req.webSearch, definitions)
+	if err != nil || !req.toolsPending {
+		return messages, err
+	}
+	req.toolsPending = false
+	r.out.mu.Lock()
+	r.out.appUsage = req.usage
+	r.out.mu.Unlock()
+	if r.compacted != nil {
+		r.compacted.usage = req.usage
+	}
+	eng.showContextUsage(r, req.usage)
+	return messages, nil
 }
 
 func (eng *Engine) showContextUsage(r *Run, usage *domain.ContextUsage) {

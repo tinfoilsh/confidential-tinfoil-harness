@@ -252,7 +252,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.apps = eng.apps(ctx, r, p)
 	}
 	// Keep the last prompt's count until the run knows which app tools fit.
-	if request.apps == nil {
+	artifactTools := request.artifacts != nil && slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget })
+	request.toolsPending = turn.Kind != "compact" && plan.retryTarget == nil && (request.apps != nil || request.webSearch || request.bunker != nil || artifactTools)
+	if !request.toolsPending {
 		t.ContextUsage = request.usage
 	}
 	t.ActiveRun, t.LastRequestID = activeRun(r.Log.ID, eng.runBudget(request.research)), r.nonce

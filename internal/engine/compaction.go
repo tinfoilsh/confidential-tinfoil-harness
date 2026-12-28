@@ -110,7 +110,7 @@ func (eng *Engine) compactChat(ctx context.Context, r *Run, req *Request) error 
 	if r.turn.CompactLatest {
 		return eng.compactBefore(ctx, r, req, lastOf(req.messages, "assistant")+1)
 	}
-	return eng.compact(ctx, r, req, fixedCost(req, req.webSearch, api.Raw(req.rendered)))
+	return eng.compact(ctx, r, req, fixedCost(req, req.webSearch, req.definitions))
 }
 
 // compact summarizes the messages of req before its latest exchanges into a
@@ -193,7 +193,9 @@ func (eng *Engine) compactBefore(ctx context.Context, r *Run, req *Request, kept
 	r.compacted = &compaction{marker: marker, beforeID: before, afterID: messages[kept-1].ID, usage: req.usage}
 	view := domain.ViewMessage(&marker)
 	r.out.emit(domain.CompactionEnd{MessageID: marker.ID, BeforeMessageID: before, Outcome: domain.CompactionCompleted, Marker: &view})
-	eng.showContextUsage(r, req.usage)
+	if !req.toolsPending {
+		eng.showContextUsage(r, req.usage)
+	}
 	return nil
 }
 

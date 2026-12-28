@@ -361,7 +361,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	if err != nil {
 		return fmt.Errorf("tools: %w", err)
 	}
-	if _, err := fitted(c.ctx, req, true, opening); err != nil {
+	if _, err := eng.openingPrompt(c.ctx, r, req, opening); err != nil {
 		return err
 	}
 

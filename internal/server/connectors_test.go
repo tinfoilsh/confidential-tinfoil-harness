@@ -746,6 +746,11 @@ func TestContextUsageWaitsForConnectorTools(t *testing.T) {
 		}
 		previous = usage.UsedTokens
 	}
+	events := finishedRun(t, h, "/v1/threads/turn", continueInput(key, id))
+	without := storedChat(t, rows, key, id).ContextUsage
+	if without == nil || without.UsedTokens >= previous-toolTokens || eventOfType(events, "COMPACTION_START") != nil {
+		t.Fatalf("without the connector, the same chat filled %+v after %d tokens", without, previous)
+	}
 }
 
 func TestATurnFromAClientThatDoesNotAskForConnectorsCallsNone(t *testing.T) {
