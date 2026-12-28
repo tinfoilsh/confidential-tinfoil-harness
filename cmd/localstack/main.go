@@ -64,7 +64,7 @@ func run() error {
 		return err
 	}
 	for _, off := range []string{"SAFEGUARDS_URL", "VOICE_URL", "BUNKER_ENABLED", "CONNECTOR_CLIENT_ID", "CONNECTOR_REDIRECT_URL", "CONNECTOR_PROXY_URL"} {
-		delete(env, off)
+		env[off] = ""
 	}
 	self := "http://" + listenAddr
 	maps.Copy(env, map[string]string{
