@@ -397,6 +397,7 @@ func TestACommandForABunkerThatIsNotReadyTellsTheModelWhy(t *testing.T) {
 				model.ServeHTTP(w, r)
 			})
 			h, _, key := testChatHarness(t, ready)
+			enableMetrics(h)
 			stub = useBunker(h)
 			stub.Answer = func(context.Context, bunkerstub.Command) (bunker.Result, error) {
 				return bunker.Result{ExitCode: 0, Stdout: []byte("sales.csv\n"), Stderr: []byte{}}, nil
@@ -413,6 +414,14 @@ func TestACommandForABunkerThatIsNotReadyTellsTheModelWhy(t *testing.T) {
 			if again := readBy(t, model, "again"); again.ExitCode == nil || again.Stdout != "sales.csv\n" {
 				t.Fatalf("a call once the Bunker was ready read %+v", again)
 			}
+			outcome := "failed"
+			if tc.condition == bunkerstub.Starting {
+				outcome = "starting"
+			}
+			expectMetric(t, scrapeMetrics(t, h),
+				`harness_bunker_connect_duration_seconds_count{outcome="`+outcome+`"} 1`,
+				`harness_bunker_connect_duration_seconds_count{outcome="recovered"} 1`,
+				`harness_bunker_first_command_duration_seconds_count 1`)
 		})
 	}
 }
@@ -470,6 +479,7 @@ func TestATurnsCommandsRunInTheOrderTheModelMadeThem(t *testing.T) {
 		contentChunk("done"))
 	h, _, key := testChatHarness(t, model.ServeHTTP)
 	stub := useBunker(h)
+	enableMetrics(h)
 	var mu sync.Mutex
 	var order []string
 	inFlight, overlapped := 0, false
@@ -489,6 +499,7 @@ func TestATurnsCommandsRunInTheOrderTheModelMadeThem(t *testing.T) {
 	if overlapped || !slices.Equal(order, []string{"echo 1 > n.txt", "cat n.txt", "rm n.txt"}) {
 		t.Fatalf("the turn's commands ran as %q, overlapping: %v", order, overlapped)
 	}
+	expectMetric(t, scrapeMetrics(t, h), `harness_bunker_first_command_duration_seconds_count 1`)
 }
 
 // A run renews its Bunker's lease while a call reaches the Bunker, as it

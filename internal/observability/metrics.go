@@ -36,6 +36,20 @@ const (
 	maxAppVersionLength = 32
 )
 
+const (
+	bunkerConnect   = "bunker_connect"
+	bunkerCommand   = "bunker_first_command"
+	BunkerConnected = "connected"
+	BunkerRecovered = "recovered"
+	BunkerStarting  = "starting"
+	BunkerDenied    = "denied"
+	BunkerFailed    = failed
+	BunkerCanceled  = canceled
+)
+
+var bunkerOutcomes = []string{BunkerConnected, BunkerRecovered, BunkerStarting, BunkerDenied, BunkerFailed, BunkerCanceled}
+var bunkerDurationBuckets = []float64{0.1, 0.5, 1, 2, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 75, 90, 120, 300, 600}
+
 // apps are the chat apps whose sessions are counted apart.
 var apps = []string{"web", "extension", "ios", "android"}
 
@@ -58,6 +72,10 @@ type Metrics struct {
 	runs     *prometheus.HistogramVec
 	probes   *prometheus.HistogramVec
 	sessions *prometheus.CounterVec
+
+	connections  *prometheus.HistogramVec
+	firstCommand prometheus.Histogram
+
 	// ended and spoken count voice sessions that are over and spoken
 	// replies, by how each ended.
 	ended  *prometheus.CounterVec
@@ -93,6 +111,12 @@ func (m *Metrics) Apply(e Event) {
 		return
 	}
 	switch e.Kind {
+	case bunkerConnect:
+		if slices.Contains(bunkerOutcomes, e.Outcome) {
+			m.connections.WithLabelValues(e.Outcome).Observe(e.Seconds)
+		}
+	case bunkerCommand:
+		m.firstCommand.Observe(e.Seconds)
 	case "admit_run":
 		m.admitted.Inc()
 	case "finish_run":
@@ -147,6 +171,14 @@ func validLegacyProbeScope(scope string) bool {
 func New(snapshot func() (active, queued, held int), voiceSessions func() int) *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
+		connections: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: namespace, Name: "bunker_connect_duration_seconds", Buckets: bunkerDurationBuckets,
+			Help: "Time to open a Bunker session for a run, including startup, verification and workspace unlock. Recovered means a prior connection attempt failed in this run.",
+		}, []string{"outcome"}),
+		firstCommand: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: namespace, Name: "bunker_first_command_duration_seconds", Buckets: bunkerDurationBuckets,
+			Help: "Time from turn admission to its first Bunker command returning exit code zero, including queueing and inference.",
+		}),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "http_requests_total", Help: "Completed HTTP handlers by registered route, method and response status; streaming errors are counted separately in run outcomes."}, []string{"route", "method", "code"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "http_request_duration_seconds", Help: "Time until an HTTP handler returns, including the lifetime of streaming responses.", Buckets: durationBuckets}, []string{"route", "method"}),
 		inFlight: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "http_requests_in_flight", Help: "HTTP handlers currently serving a registered application route."}, []string{"route"}),
@@ -163,6 +195,10 @@ func New(snapshot func() (active, queued, held int), voiceSessions func() int) *
 		m.runs.WithLabelValues(outcome)
 	}
 	m.registry.MustRegister(m.ended, m.spoken)
+	m.registry.MustRegister(m.connections, m.firstCommand)
+	for _, outcome := range bunkerOutcomes {
+		m.connections.WithLabelValues(outcome)
+	}
 	for _, outcome := range []string{served, unused} {
 		m.ended.WithLabelValues(outcome)
 	}
@@ -235,6 +271,24 @@ func (m *Metrics) keep(app, version string) {
 		kept = slices.Delete(kept, 0, 1)
 	}
 	m.versions[app] = append(kept, version)
+}
+
+func (m *Metrics) BunkerConnection(start time.Time, outcome string) {
+	m.observeBunker(Event{Kind: bunkerConnect, Seconds: time.Since(start).Seconds(), Outcome: outcome})
+}
+
+func (m *Metrics) BunkerFirstCommand(admittedAt time.Time) {
+	m.observeBunker(Event{Kind: bunkerCommand, Seconds: time.Since(admittedAt).Seconds()})
+}
+
+func (m *Metrics) observeBunker(e Event) {
+	if m == nil {
+		return
+	}
+	m.Apply(e)
+	if m.Forward != nil {
+		m.Forward(e)
+	}
 }
 
 func (m *Metrics) AdmitRun() {

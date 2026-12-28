@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -15,7 +16,9 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
@@ -30,11 +33,14 @@ import (
 // one whose lease lapsed while the model was thinking, is opened again,
 // once per call, unless a command may have started on it.
 type runBunker struct {
-	client  bunker.Client
-	caller  bunker.Caller
-	chatID  string
-	timeout time.Duration
-	renewal time.Duration
+	client       bunker.Client
+	caller       bunker.Caller
+	chatID       string
+	timeout      time.Duration
+	renewal      time.Duration
+	metrics      *observability.Metrics
+	admittedAt   time.Time
+	firstCommand sync.Once
 
 	// The run's own chat, whose files the run copies in and bunker_export
 	// adds to, under the run's content key, which the run zeroes as it
@@ -72,6 +78,7 @@ type runBunker struct {
 	// subtask commands to share an initialized session concurrently under RLock.
 	mu            sync.RWMutex
 	session       bunker.Session
+	connectFailed bool
 	verified      bunker.Attestation
 	chatMade      bool
 	copied        bool
@@ -103,6 +110,7 @@ func (eng *Engine) bunkerFor(r *Run, p *auth.Principal, t *domain.Thread, turn *
 		return nil
 	}
 	return &runBunker{client: eng.Bunker, caller: bunker.Caller{Account: store.CallerOf(p), ChatToken: r.access.Key}, chatID: s.ID,
+		metrics: eng.Metrics, admittedAt: r.admittedAt,
 		timeout: cmp.Or(eng.RemoteBashTimeout, bunker.CommandTimeout), renewal: cmp.Or(eng.BunkerRenewal, DefaultBunkerRenewal),
 		store: eng.Store, attachments: eng.Attachments, principal: p, key: &r.key, keepAlive: researches(t, turn.Kind)}
 }
@@ -193,7 +201,26 @@ func (b *runBunker) use(ctx context.Context, do func(bunker.Session) error) erro
 
 // connect opens the run's session, which renews the lease; b.mu is held.
 func (b *runBunker) connect(ctx context.Context) error {
+	start := time.Now()
 	session, err := b.store.ConnectBunker(ctx, b.principal, *b.key, b.client, b.caller, true)
+	var outcome string
+	var refusal *controlplane.Error
+	switch {
+	case err == nil && b.connectFailed:
+		outcome = observability.BunkerRecovered
+	case err == nil:
+		outcome = observability.BunkerConnected
+	case ctx.Err() != nil:
+		outcome = observability.BunkerCanceled
+	case errors.Is(err, bunker.ErrStarting):
+		outcome = observability.BunkerStarting
+	case errors.As(err, &refusal) && (refusal.StatusCode == http.StatusUnauthorized || refusal.StatusCode == http.StatusForbidden):
+		outcome = observability.BunkerDenied
+	default:
+		outcome = observability.BunkerFailed
+	}
+	b.metrics.BunkerConnection(start, outcome)
+	b.connectFailed = err != nil
 	if err != nil {
 		return err
 	}
@@ -276,6 +303,7 @@ func (b *runBunker) runSubtask(ctx context.Context, subtaskID, script string) (b
 	}
 	commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
 	result, err := session.RunSubtaskCommand(commandCtx, b.chatID, subtaskID, script, mounts...)
+	b.observeCommand(result, err)
 	cancel()
 	b.mu.RUnlock()
 
