@@ -254,7 +254,7 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 	if b.DeferredCleanup {
 		if err := r.cleanWorkspace(ctx, conn, caller, token, b.ID); err != nil {
 			conn.Close()
-			return nil, unavailable(err)
+			return nil, ended(ctx, unavailable(err))
 		}
 	}
 	// Ensuring renewed the lease already; a renewal that fails now leaves

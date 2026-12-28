@@ -886,6 +886,9 @@ func TestConnectDrainsDeletionsBeforeReturningTheWorkspace(t *testing.T) {
 	if len(r.bunker().Deletions) != 0 || read(t, next, chat2, "work") != chat2 {
 		t.Fatal("retry did not settle cleanup and preserve the other chat")
 	}
+	if source, err := os.ReadFile(filepath.Join(r.fake.root, ResearchSourcesDir, chat2, "source.md")); err != nil || string(source) != chat2 {
+		t.Fatalf("other chat's research source: %q, %v", source, err)
+	}
 	if err := next.CreateChat(ctx, chat1); err != nil {
 		t.Fatal(err)
 	}
