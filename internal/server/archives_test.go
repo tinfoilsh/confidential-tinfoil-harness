@@ -339,7 +339,7 @@ func TestNativeBackupRoundTrips(t *testing.T) {
 		}
 	}
 	want := archives.BackupCounts{Projects: 1, ProjectDocuments: 1, CloudChats: 1, LocalChats: 1, Relationships: 5, Images: 3, Files: len(files) - 1}
-	if manifest.Format != archives.NativeBackupFormat || manifest.Version != 3 || manifest.Counts != want || len(manifest.Files) != len(files)-1 || manifest.Complete ||
+	if manifest.Format != archives.NativeBackupFormat || manifest.Version != 4 || manifest.Counts != want || len(manifest.Files) != len(files)-1 || manifest.Complete ||
 		len(manifest.Omissions) != 1 || manifest.Omissions[0].ParentSourceID != "chat-1" || len(manifest.Warnings) != 1 || manifest.Warnings[0].Count != 1 {
 		t.Fatalf("manifest: %+v", manifest)
 	}
@@ -359,7 +359,7 @@ func TestNativeBackupRoundTrips(t *testing.T) {
 	if !domain.RowIDPattern.MatchString(thread.ID) || thread.ID == device["id"] || thread.Title != "On my device" || thread.WebSearchEnabled || len(thread.Messages) != 2 || thread.Messages[1].Content != "Seen" {
 		t.Fatalf("device chat: %+v", thread)
 	}
-	if decodedImage(photo.Base64) != "jpeg 1536x768 <nil>" || !bytes.Equal(result.originals[photo.ID], original) || photo.MimeType != "image/png" || !bytes.Equal(base64Bytes(t, scan.Pages[0].Image), page) || scan.TextContent != "Scanned" {
+	if decodedImage(photo.Base64) != "jpeg 4x4 <nil>" || !bytes.Equal(result.originals[photo.ID], original) || photo.MimeType != "image/png" || !bytes.Equal(base64Bytes(t, scan.Pages[0].Image), page) || scan.TextContent != "Scanned" {
 		t.Fatalf("device chat lost its images: %+v %+v", photo, scan)
 	}
 	again := importOf(t, restored, "alice", w.Body.Bytes(), "tinfoil-backup.zip", api.Object{"target": "device"})
@@ -437,8 +437,10 @@ func TestBackupsHoldWhatRestoresTake(t *testing.T) {
 func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", "chat-1")] = domain.StoredRow{ID: "chat-1", ETag: "1", Data: api.Raw(api.Object{"title": "Stored", "messages": []any{api.Object{"id": "m", "role": "user", "content": "hi"}}})}
-	device := api.Object{"id": "local-chat", "title": "On my device", "messages": []any{api.Object{"id": "d", "role": "user", "content": "hello"}}}
-	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native", "key": keyBase64(key)}), threadPart(device))
+	device := api.Object{"id": "local-chat", "title": "On my device", "messages": []any{api.Object{"id": "d", "role": "user", "content": "hello", "attachments": []api.Object{
+		{"id": "notes", "kind": "document", "fileName": "notes.pdf", "mimeType": "application/pdf", "textContent": "notes"},
+	}}}}
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native", "key": keyBase64(key)}), threadPart(device), formPart{name: "file", filename: "notes", data: []byte("original")})
 	if w.Code != 200 {
 		t.Fatalf("export: HTTP %d %s", w.Code, w.Body.String())
 	}
@@ -447,6 +449,7 @@ func TestARestoreReadsDeviceChatsBeforeStoringTheCloud(t *testing.T) {
 		chat   []byte
 	}{
 		"a chat is filed under another id": {http.StatusBadRequest, api.Raw(api.Object{"id": "another-chat", "title": "On my device"})},
+		"missing attachment original":      {http.StatusBadRequest, []byte(`{"id":"local-chat","messages":[{"role":"user","attachments":[{"originalPath":"originals/id-00.bin"}]}]}`)},
 		"IMPORT_TOO_LARGE":                 {http.StatusRequestEntityTooLarge, []byte(`{"id":"local-chat","messages":[` + strings.Repeat("{},", domain.MaxRecordValues) + `{}]}`)},
 	} {
 		archive := withBackupEntries(t, w.Body.Bytes(), map[string][]byte{archives.BackupEntityPath("local_chats", "local-chat"): tc.chat})
@@ -782,6 +785,136 @@ func zipOf(files map[string][]byte) []byte {
 	}
 	zw.Close()
 	return archive.Bytes()
+}
+
+func TestRecoveryFilesSurviveBothArchiveFormats(t *testing.T) {
+	page := pngFixture(t, 4, 5, 76)
+	preview := pngFixture(t, 6, 4, 123)
+	photo := pngFixture(t, 9, 10, 65)
+	pdf, recording := []byte("%PDF-1.7\nsource"), []byte("OggSrecording")
+	files := map[string][]byte{
+		"attachments/001-001-001.txt":  []byte("Scanned"),
+		"attachments/001-001-001.json": api.Raw(attach.DocumentBlob{Pages: []domain.DocumentPage{{Page: 1, Text: "Scanned", Image: base64.StdEncoding.EncodeToString(page), IsScanned: true}}}),
+		"originals/001-001-001.pdf":    pdf,
+		"attachments/001-001-002.txt":  []byte("Spoken"),
+		"originals/001-001-002.ogg":    recording,
+		"attachments/001-001-003.png":  preview,
+		"originals/001-001-003.png":    photo,
+	}
+	conversation := api.Object{"uuid": "restored", "name": "Files", "chat_messages": []api.Object{{"sender": "human", "text": "Read these", "attachments": []api.Object{
+		{"id": "001-001-001", "type": "document", "fileName": "scan.pdf", "textContent": "Scanned", "exportPath": "attachments/001-001-001.txt"},
+		{"id": "001-001-002", "type": "document", "fileName": "voice.ogg", "textContent": "Spoken", "exportPath": "attachments/001-001-002.txt"},
+		{"id": "001-001-003", "type": "image", "fileName": "photo.png", "exportPath": "attachments/001-001-003.png"},
+	}}}}
+	files["conversations.json"] = api.Raw([]api.Object{conversation})
+	check := func(t *testing.T, data []byte) (*harness, auth.ContentKey) {
+		t.Helper()
+		h, rows, key := cloudImportHarness(t)
+		device := importOf(t, h, "alice", data, "chats.zip", api.Object{"target": "device"})
+		if len(device.threads) != 1 || len(device.threads[0].Messages[0].Attachments) != 3 || len(device.done.Warnings) != 0 {
+			t.Fatalf("device import: %+v", device.done)
+		}
+		local := device.threads[0].Messages[0].Attachments
+		if len(local[0].Pages) != 1 || !bytes.Equal(base64Bytes(t, local[0].Pages[0].Image), page) || local[1].Kind != "audio" || local[1].TextContent != "Spoken" {
+			t.Fatal("lost the scanned page or audio transcript")
+		}
+		status := importEnded(t, h, "alice", importOf(t, h, "alice", data, "chats.zip", api.Object{"target": "cloud", "key": keyBase64(key)}).done)
+		if status.Imported != 1 || status.Failed != 0 || len(status.Warnings) != 0 {
+			t.Fatalf("cloud import: %+v", status)
+		}
+		chat := storedChats(rows, "alice")["Files"]
+		if len(chat.Messages) != 1 || len(chat.Messages[0].Attachments) != 3 {
+			t.Fatal("cloud chat lost attachments")
+		}
+		cloud := chat.Messages[0].Attachments
+		for i, want := range [][]byte{pdf, recording, photo} {
+			a := cloud[i]
+			if !bytes.Equal(device.originals[local[i].ID], want) || local[i].Original != nil {
+				t.Fatalf("device original %d missing or contains storage coordinates", i)
+			}
+			if a.Original == nil || a.Original.StorageThreadID != chat.ID || rows.indexedUnder(a.Original.ID) != chat.ID {
+				t.Fatalf("original %d not stored under the imported chat", i)
+			}
+			got := postRoute(h, "/v1/attachments/get", api.Object{"threadId": chat.ID, "id": a.ID, "key": keyBase64(key), "original": true}, "alice")
+			if got.Code != 200 || !bytes.Equal(got.Body.Bytes(), want) {
+				t.Fatalf("original %d: HTTP %d, %d bytes", i, got.Code, got.Body.Len())
+			}
+		}
+		doc, err := attach.DecodeDocument(attachmentBytes(t, rows, cloud[0]))
+		if err != nil || len(doc.Pages) != 1 || !bytes.Equal(base64Bytes(t, doc.Pages[0].Image), page) || !bytes.Equal(attachmentBytes(t, rows, cloud[2]), preview) {
+			t.Fatal("cloud scan or preview changed")
+		}
+		return h, key
+	}
+	h, key := check(t, zipOf(files))
+	for _, format := range []string{"native", "conversations"} {
+		t.Run(format, func(t *testing.T) {
+			w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": format, "key": keyBase64(key)}))
+			entries, _ := unzipped(t, w.Body.Bytes())
+			for name, entry := range entries {
+				if strings.HasSuffix(name, ".json") && (bytes.Contains(entry, []byte(`"encryptionKey"`)) || bytes.Contains(entry, []byte(`"storageThreadId"`))) {
+					t.Fatalf("storage coordinates exported in %s", name)
+				}
+			}
+			check(t, w.Body.Bytes())
+		})
+	}
+}
+
+func TestImportKeepsRepeatedIDsSeparateAndReportsMissingFiles(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	files := map[string][]byte{"originals/one.bin": []byte("first"), "originals/two.bin": []byte("second")}
+	var attachments []api.Object
+	for _, name := range []string{"one", "two", "missing"} {
+		attachments = append(attachments, api.Object{"id": "same", "type": "document", "fileName": "paper.pdf", "textContent": name, "originalPath": "originals/" + name + ".bin"})
+	}
+	files["conversations.json"] = api.Raw([]api.Object{{"uuid": "doc", "name": "Documents", "chat_messages": []api.Object{{"sender": "human", "attachments": attachments}}}})
+	device := importOf(t, h, "alice", zipOf(files), "chats.zip", api.Object{"target": "device"})
+	if len(device.threads) != 1 || len(device.threads[0].Messages) != 1 || len(device.done.Warnings) != 1 {
+		t.Fatalf("import: %+v", device.done)
+	}
+	got := device.threads[0].Messages[0].Attachments
+	if len(got) != 3 || len(device.originals) != 2 || string(device.originals[got[0].ID]) != "first" || string(device.originals[got[1].ID]) != "second" || device.originals[got[2].ID] != nil || got[2].TextContent != "missing" {
+		t.Fatal("originals were mixed up or missing text was discarded")
+	}
+}
+
+func TestNativeBackupKeepsProjectAndLocalOriginals(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	p := &auth.Principal{ID: "alice"}
+	rows.rows[rowMapKey(p, "project", "trip")] = domain.StoredRow{ID: "trip", ETag: "1", Data: api.Raw(api.Object{"name": "Trip"})}
+	source := []byte("Notes \xff")
+	uploaded := uploadRoute(h, "/v1/projects/documents/upload", "notes.txt", source, map[string]string{"key": keyBase64(key), "projectId": "trip"}, "alice")
+	if uploaded.Code != 200 {
+		t.Fatal(uploaded.Body.String())
+	}
+	device := api.Object{"id": "device", "title": "Local", "messages": []api.Object{{"id": "m", "role": "user", "content": "read", "attachments": []api.Object{{"id": "local-file", "kind": "document", "fileName": "notes.pdf", "mimeType": "application/pdf", "textContent": "Local notes"}}}}}
+	local := []byte("%PDF-1.7\nlocal")
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "native", "key": keyBase64(key)}), threadPart(device), formPart{name: "file", filename: "local-file", data: local})
+	files, _ := unzipped(t, w.Body.Bytes())
+	metadata := files[archives.BackupEntityPath("local_chats", "device")]
+	if !bytes.Contains(metadata, []byte(`"originalFileName":"notes.pdf"`)) || !bytes.Contains(metadata, []byte(`"originalMimeType":"application/pdf"`)) {
+		t.Fatalf("missing original file metadata: %s", metadata)
+	}
+	restored, rr, rk := cloudImportHarness(t)
+	result := importOf(t, restored, "alice", w.Body.Bytes(), "backup.zip", api.Object{"target": "cloud", "key": keyBase64(rk)})
+	status := importEnded(t, restored, "alice", result.done)
+	if status.Imported != 2 || !bytes.Equal(result.originals["local-file"], local) || len(result.done.Warnings) != 0 {
+		t.Fatalf("backup restore: %+v, %+v", result.done, status)
+	}
+	projects, err := rr.List(context.Background(), p, rk, "project", "", "", 0)
+	if err != nil || len(projects.Rows) != 1 {
+		t.Fatalf("restore project: %v", err)
+	}
+	project := projects.Rows[0].ID
+	docs, err := restored.store.ProjectDocuments(context.Background(), p, rk, project, store.RefuseUnreadable)
+	if err != nil || len(docs) != 1 || docs[0].File == nil {
+		t.Fatalf("restored document: %v", err)
+	}
+	file := postRoute(restored, "/v1/projects/documents/download", api.Object{"projectId": project, "documentId": docs[0].ID, "key": keyBase64(rk)}, "alice")
+	if file.Code != 200 || !bytes.Equal(file.Body.Bytes(), source) {
+		t.Fatalf("project download: HTTP %d %q", file.Code, file.Body.Bytes())
+	}
 }
 
 // largestImage is the largest image an archive holds, a bitmap of nothing
@@ -1203,6 +1336,236 @@ func decodedOr(encoded string, fallback []byte) []byte {
 	}
 	b, _ := base64.StdEncoding.DecodeString(encoded)
 	return b
+}
+
+func TestProjectExportProducesOpenArchive(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	alice := &auth.Principal{ID: "alice"}
+
+	var signedIn, anon struct {
+		Features map[string]bool `json:"features"`
+	}
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &signedIn)
+	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "").Body.Bytes(), &anon)
+	if !signedIn.Features["projectExport"] || anon.Features["projectExport"] {
+		t.Fatalf("projectExport feature flags: signedIn=%v anon=%v", signedIn.Features["projectExport"], anon.Features["projectExport"])
+	}
+
+	// Missing key, missing projectId, and unknown projectId fail before streaming.
+	if w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "projectId": "proj-1"})); w.Code != 401 {
+		t.Fatalf("missing key: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "key": keyBase64(key)})); w.Code != 400 {
+		t.Fatalf("missing projectId: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "projectId": "missing", "key": keyBase64(key)})); w.Code != 404 {
+		t.Fatalf("missing project: HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	projectID := "proj-1"
+	rows.rows[rowMapKey(alice, "project", projectID)] = domain.StoredRow{
+		ID:   projectID,
+		ETag: "1",
+		Data: api.Raw(api.Object{
+			"id":                 projectID,
+			"name":               "Atmos Research",
+			"description":        "Notes on TrueHD decoders.",
+			"systemInstructions": "Cite sources clearly.",
+			"color":              "teal",
+			"createdAt":          "2026-10-01T10:00:00Z",
+			"updatedAt":          "2026-10-05T12:00:00Z",
+		}),
+	}
+
+	// One document with original bytes in buckets and one legacy document with extracted text only.
+	docBytes := []byte("%PDF-1.4 sample spec bytes")
+	docFile, err := h.store.PutDocumentFile(context.Background(), alice, projectID, "doc-pdf", docBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows.rows[rowMapKey(alice, "project_document", projectID+"/doc-pdf")] = domain.StoredRow{
+		ID:         projectID + "/doc-pdf",
+		ETag:       "1",
+		Project:    &projectID,
+		ProjectSet: true,
+		Data: api.Raw(domain.StoredDocument{
+			ProjectDocument: domain.ProjectDocument{
+				ID:          "doc-pdf",
+				ProjectID:   projectID,
+				Filename:    "spec.pdf",
+				ContentType: "application/pdf",
+				SizeBytes:   len(docBytes),
+				Content:     "Extracted PDF text",
+				CreatedAt:   "2026-10-01T10:05:00Z",
+				UpdatedAt:   "2026-10-01T10:05:00Z",
+			},
+			File:          docFile,
+			RecordVersion: domain.RecordVersion,
+		}),
+	}
+	rows.rows[rowMapKey(alice, "project_document", projectID+"/doc-legacy")] = domain.StoredRow{
+		ID:         projectID + "/doc-legacy",
+		ETag:       "1",
+		Project:    &projectID,
+		ProjectSet: true,
+		Data: api.Raw(api.Object{
+			"id":          "doc-legacy",
+			"projectId":   projectID,
+			"filename":    "notes.docx",
+			"contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+			"sizeBytes":   18,
+			"content":     "# Legacy notes\n",
+			"createdAt":   "2026-10-02T10:00:00Z",
+			"updatedAt":   "2026-10-02T10:00:00Z",
+		}),
+	}
+
+	// Project chat with an image attachment, thinking, two versions of an HTML artifact, and a Python artifact.
+	photoBytes := pngFixture(t, 2, 2, 1)
+	imgKey := randomKey()
+	rows.storeAttachment("alice", "chat-proj", "img-1", imgKey[:], photoBytes)
+
+	v1Args := string(api.Raw(api.Object{
+		"title":       "Decoder Dashboard",
+		"description": "First draft",
+		"source":      api.Object{"type": "html", "html": "<h1>v1</h1>"},
+	}))
+	artID, err := store.DrawnArtifactID(key, "chat-proj", "m-2", "tc-v1", v1Args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2Args := string(api.Raw(api.Object{
+		"artifactId":  artID,
+		"title":       "Decoder Dashboard",
+		"description": "Final draft",
+		"source":      api.Object{"type": "html", "html": "<h1>v2</h1>"},
+	}))
+	pyArgs := string(api.Raw(api.Object{
+		"title":  "Parser Script",
+		"source": api.Object{"type": "code", "language": "python", "code": "print('ok')\n"},
+	}))
+
+	projChat := domain.Thread{
+		ID:               "chat-proj",
+		Title:            "Decoder Findings",
+		TitleState:       "manual",
+		CreatedAt:        "2026-10-03T09:00:00Z",
+		UpdatedAt:        "2026-10-03T09:10:00Z",
+		Model:            "kimi-k3",
+		ProjectID:        &projectID,
+		WebSearchEnabled: true,
+		RecordVersion:    domain.RecordVersion,
+		Messages: []domain.Message{
+			{
+				ID:        "m-1",
+				Role:      "user",
+				CreatedAt: "2026-10-03T09:00:00Z",
+				Content:   "Summarize this diagram.",
+				Attachments: []domain.Attachment{
+					{ID: "img-1", Kind: "image", FileName: "diagram.png", MimeType: "image/png", Size: new(int64(len(photoBytes))), EncryptionKey: keyBase64(imgKey)},
+				},
+			},
+			{
+				ID:               "m-2",
+				Role:             "assistant",
+				CreatedAt:        "2026-10-03T09:01:00Z",
+				Model:            "kimi-k3",
+				ModelDisplayName: "Kimi K3",
+				Content:          "Here is the first draft.",
+				Timeline: []domain.Block{
+					{ID: "b-think", Type: "thinking", Content: "Checking layout details."},
+					{ID: "b-text", Type: "content", Content: "Here is the first draft."},
+					{ID: "b-art1", Type: "tool_call", ToolCallID: "tc-v1", Name: domain.ArtifactWidget, Arguments: v1Args, Complete: true},
+				},
+			},
+			{
+				ID:               "m-3",
+				Role:             "assistant",
+				CreatedAt:        "2026-10-03T09:05:00Z",
+				Model:            "kimi-k3",
+				ModelDisplayName: "Kimi K3",
+				Content:          "Updated the dashboard and added a parser.",
+				Timeline: []domain.Block{
+					{ID: "b-text2", Type: "content", Content: "Updated the dashboard and added a parser."},
+					{ID: "b-art2", Type: "tool_call", ToolCallID: "tc-v2", Name: domain.ArtifactWidget, Arguments: v2Args, Complete: true},
+					{ID: "b-art3", Type: "tool_call", ToolCallID: "tc-py", Name: domain.ArtifactWidget, Arguments: pyArgs, Complete: true},
+				},
+			},
+		},
+	}
+	rows.rows[rowMapKey(alice, "chat", projChat.ID)] = domain.StoredRow{ID: projChat.ID, ETag: "1", Data: api.Raw(projChat), Project: &projectID, ProjectSet: true}
+
+	// An unrelated chat outside the project must not be included.
+	otherProject := "proj-other"
+	otherChat := domain.Thread{
+		ID:            "chat-other",
+		Title:         "Private Other Chat",
+		TitleState:    "manual",
+		CreatedAt:     "2026-10-04T09:00:00Z",
+		UpdatedAt:     "2026-10-04T09:00:00Z",
+		Model:         "kimi-k3",
+		ProjectID:     &otherProject,
+		RecordVersion: domain.RecordVersion,
+		Messages:      []domain.Message{{ID: "om-1", Role: "user", CreatedAt: "2026-10-04T09:00:00Z", Content: "Secret"}},
+	}
+	rows.rows[rowMapKey(alice, "chat", otherChat.ID)] = domain.StoredRow{ID: otherChat.ID, ETag: "1", Data: api.Raw(otherChat), Project: &otherProject, ProjectSet: true}
+
+	w := archiveRoute(h, "/v1/export", "alice", optionsPart(api.Object{"format": "project", "projectId": projectID, "key": keyBase64(key)}))
+	if w.Code != 200 {
+		t.Fatalf("project export: HTTP %d %s", w.Code, w.Body.String())
+	}
+	if cd := w.Header().Get("Content-Disposition"); cd != "attachment; filename=tinfoil-project-export.zip" {
+		t.Fatalf("unexpected Content-Disposition (must be fixed generic name without project title): %q", cd)
+	}
+
+	entries, _ := unzipped(t, w.Body.Bytes())
+	var manifest archives.ProjectExportManifest
+	if err := json.Unmarshal(entries[archives.ManifestPath], &manifest); err != nil {
+		t.Fatalf("manifest json: %v", err)
+	}
+	if manifest.Format != archives.ProjectExportFormat || !manifest.Complete || manifest.ProjectID != projectID ||
+		manifest.Counts.Documents != 2 || manifest.Counts.Chats != 1 || manifest.Counts.Attachments != 1 ||
+		manifest.Counts.Artifacts != 2 || manifest.Counts.ArtifactVersions != 3 {
+		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	for _, f := range manifest.Files {
+		data, ok := entries[f.Path]
+		if !ok {
+			t.Fatalf("manifest names missing entry %s", f.Path)
+		}
+		if api.HashHex(data) != f.SHA256 {
+			t.Fatalf("checksum mismatch for %s", f.Path)
+		}
+	}
+	if !bytes.Equal(entries["documents/spec.pdf"], docBytes) {
+		t.Fatalf("original PDF bytes mismatch: %q", entries["documents/spec.pdf"])
+	}
+	if string(entries["documents/notes.docx.md"]) != "# Legacy notes\n" {
+		t.Fatalf("legacy doc fallback mismatch: %q", entries["documents/notes.docx.md"])
+	}
+	if !bytes.Equal(entries["chats/attachments/2026-10-03-decoder-findings/diagram.png"], photoBytes) {
+		t.Fatalf("chat attachment bytes mismatch")
+	}
+	if string(entries["artifacts/decoder-dashboard.html"]) != "<h1>v2</h1>" {
+		t.Fatalf("latest html artifact mismatch: %q", entries["artifacts/decoder-dashboard.html"])
+	}
+	if string(entries["artifacts/history/decoder-dashboard-v1.html"]) != "<h1>v1</h1>" {
+		t.Fatalf("historical html artifact mismatch: %q", entries["artifacts/history/decoder-dashboard-v1.html"])
+	}
+	if string(entries["artifacts/parser-script.py"]) != "print('ok')\n" {
+		t.Fatalf("python artifact mismatch: %q", entries["artifacts/parser-script.py"])
+	}
+	readme := string(entries["README.md"])
+	if !strings.Contains(readme, "# Atmos Research") || !strings.Contains(readme, "Cite sources clearly.") || strings.Contains(readme, "Private Other Chat") {
+		t.Fatalf("unexpected README.md:\n%s", readme)
+	}
+	chatMD := string(entries["chats/2026-10-03-decoder-findings.md"])
+	if !strings.Contains(chatMD, "Checking layout details.") || !strings.Contains(chatMD, "diagram.png") || !strings.Contains(chatMD, "Decoder Dashboard") {
+		t.Fatalf("unexpected chat markdown:\n%s", chatMD)
+	}
+	if strings.Contains(string(entries["project.json"]), "chat-other") {
+		t.Fatalf("other project's chat leaked into project.json")
+	}
 }
 
 // An export without the content key holds the chats its client sends, and

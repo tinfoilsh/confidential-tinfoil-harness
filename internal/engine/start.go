@@ -131,6 +131,22 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	options := r.input.Options
 	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
+	if t.ReasoningEffort != nil && options.ReasoningEffort != "" {
+		if !slices.Contains(domain.ReasoningEfforts, options.ReasoningEffort) {
+			return nil, api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
+		}
+		t.ReasoningEffort = new(options.ReasoningEffort)
+	}
+	if t.ThinkingEnabled != nil && options.Thinking != nil {
+		t.ThinkingEnabled = new(*options.Thinking)
+	}
+	freeChat := r.credential.FreeKey != ""
+	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {
+		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model needs Premium. Choose another model to keep going for free.")
+	}
+	if freeChat && turn.Kind == "compact" {
+		return nil, api.FreeChatError(403, "SUBSCRIPTION_REQUIRED", "Compacting chats needs Premium. Start a new chat to keep going for free.").WithAction(api.ActionRevise)
+	}
 	// A chat is stored only if every attachment it names is stored under the
 	// chat. An ask's stored source has attachments in buckets; a keyless thread
 	// carries its own. Image descriptions are stored, image bytes are not.
@@ -139,7 +155,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless); err != nil {
+	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless, freeChat); err != nil {
 		return nil, err
 	}
 	// Offloaded documents are read back for the prompt alone.
@@ -149,15 +165,45 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID)
+	// A run that reaches the caller's Bunker copies the chat's files into
+	// it, lists them in notes under the names they are copied in by, and
+	// shows only small documents' text, which the model reads from the
+	// files otherwise.
+	reached := eng.bunkerFor(r, p, t, turn)
+	if reached != nil {
+		reached.files = bunkerFiles(t)
+		noteBunkerFiles(&working, reached.files)
+		if project != nil {
+			reached.projectKey, reached.projectFiles = bunkerProjectFiles(project.ID, docs)
+			noteBunkerProjectFiles(docs, reached.projectFiles)
+		}
+	}
+	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID, freeChat)
 	if err != nil {
 		return nil, err
 	}
+	request.bunker = reached
 	// The artifacts a stored chat draws live apart from it, under its
 	// caller's key.
 	if !s.keyless && !s.local && turn.Kind != "ask" {
 		request.artifacts = eng.Store.RunArtifacts(p, r.key, s.ID)
 		request.noteArtifacts(ctx, &working)
+	}
+	if reached != nil {
+		request.System += "\n\n" + bunkerInstructions
+		if request.vision {
+			request.System += " " + bunkerVisionInstructions
+		}
+		if slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
+			request.System += "\n\n" + bunkerArtifactInstruction
+			if request.artifacts != nil {
+				request.System += " " + bunkerArtifactInstructions
+			}
+		}
+		if t.ForkExports != nil {
+			request.instruction += "\n\n" + forkFileNote(reached.files)
+		}
+		request.remind()
 	}
 	if turn.Kind == "compact" {
 		if !compactable(request.messages, turn.CompactLatest) {
@@ -228,6 +274,34 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	if err := eng.refuseFlagged(ctx, r, p); err != nil {
 		return err
 	}
+	handedOff := false
+	stopped := r.stopped
+	var lease *replyLease
+	if r.credential.FirstParty {
+		var err error
+		lease, err = eng.reserveReply(ctx, r, p)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if !handedOff {
+				lease.release()
+			}
+		}()
+		stopped = lease.keep(stopped)
+	}
+	if r.credential.FreeKey != "" {
+		if err := eng.reserveFreeTurn(ctx, r, p); err != nil {
+			return err
+		}
+		// A failure while preparing or saving the chat never reaches
+		// finishRun, which owns the reservation after launch.
+		defer func() {
+			if !handedOff {
+				eng.releaseFreeTurn(r, p.ID)
+			}
+		}()
+	}
 	var plan *turnPlan
 	// A chat another writer changed since it was read takes the turn again.
 	// One that writer removed was deleted, so only a first attempt creates it.
@@ -269,7 +343,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	if eng.offersApps(r, request) {
 		request.apps = eng.apps(ctx, r, p)
 	}
-	request.compact = func(ctx context.Context, reserved int) error { return eng.compact(ctx, r, request, reserved) }
+	if !request.freeChat {
+		request.compact = func(ctx context.Context, reserved int) error { return eng.compact(ctx, r, request, reserved) }
+	}
 	// A continuation streams into the reply it extends, which RUN_STARTED names.
 	if r.turn.Kind == "continue" {
 		reply := row.Messages[len(row.Messages)-1]
@@ -303,8 +379,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	r.out.mu.Unlock()
 	titlePrincipal := *r.Principal
 	eng.Live.working.Add(1)
+	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := runContext(r.stopped, request.research)
+	runCtx, cancel := runContext(stopped, request.research)
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
@@ -323,14 +400,25 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			eng.generateTitle(titleCtx, r, &titlePrincipal, titleState, titleText)
 		}
 	}()
+	if request.bunker != nil && request.bunker.projectKey != "" {
+		account, projectKey := request.bunker.caller.AccountID(), request.bunker.projectKey
+		request.bunker.releasePins = eng.pinProjectVersions(account, projectKey, request.bunker.projectVersions())
+		request.bunker.pinnedVersions = func() map[string]bool {
+			return eng.pinnedProjectVersions(account, projectKey)
+		}
+		request.bunker.lockProjectCache = func(ctx context.Context) (func(), error) {
+			return eng.lockProjectCache(ctx, account, projectKey)
+		}
+	}
 	go func() {
 		defer cancel()
+		defer request.bunker.close()
 		var runErr error
 		defer func() {
 			if err := api.Rescued("chat run", recover()); err != nil {
 				runErr = err
 			}
-			eng.finishRun(r, runErr)
+			eng.finishRun(r, runErr, lease)
 		}()
 		if r.retryTarget != nil {
 			runErr = eng.retryWidget(runCtx, r, request, model)
@@ -342,7 +430,11 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			runErr = eng.loop(runCtx, r.out, request, model)
 		}
 		runErr = endedWith(runCtx, runErr)
+		if cause, ok := context.Cause(stopped).(*api.Error); ok {
+			runErr = cause
+		}
 	}()
+	handedOff = true
 	return nil
 }
 

@@ -3,17 +3,23 @@ package domain
 import (
 	"cmp"
 	"encoding/json"
+	"maps"
 	"slices"
 )
 
 // RecordVersion is the format of the rows and device records this harness
 // writes. A change to what they hold changes it.
-const RecordVersion = 2
+const RecordVersion = 3
+
+// ForkRecordVersion adds the exported file IDs used to seed a stored fork.
+const ForkRecordVersion = 4
 
 // readVersions are the formats a record is read in as written: version 1,
-// and version 2, which adds compaction markers to chats and is otherwise the
-// same.
-var readVersions = []int{1, 2}
+// version 2, which adds compaction markers to chats and is otherwise the
+// same, and version 3, which names the optional members added to version 2
+// rows.
+var readVersions = []int{1, 2, 3}
+var readThreadVersions = append(slices.Clone(readVersions), ForkRecordVersion)
 
 // Thread is a chat in the thread format: what the harness stores in the cloud,
 // what a device keeps, and what a device chat's run returns.
@@ -28,6 +34,8 @@ type Thread struct {
 	PresetID         *string       `json:"presetId"`
 	Pinned           bool          `json:"pinned"`
 	WebSearchEnabled bool          `json:"webSearchEnabled"`
+	ReasoningEffort  *string       `json:"reasoningEffort,omitempty"`
+	ThinkingEnabled  *bool         `json:"thinkingEnabled,omitempty"`
 	Messages         []Message     `json:"messages"`
 	LastRequestID    string        `json:"lastRequestId,omitempty"`
 	LastRequestKind  string        `json:"lastRequestKind,omitempty"` // what that request's turn did, which a retry repeats
@@ -41,6 +49,9 @@ type Thread struct {
 	// ImportedFrom is set on a stored chat an import made, so the same
 	// import run again finds it. No client is sent it.
 	ImportedFrom *ImportOrigin `json:"_restore,omitempty"`
+	// A non-nil set marks a fresh working directory inherited from a fork.
+	// Only these exported attachments, never later drafts, seed the directory.
+	ForkExports map[string]bool `json:"_forkExports,omitzero"`
 }
 
 // Message is one turn of a chat. Its pointer fields are absent unless set.
@@ -154,21 +165,51 @@ type Block struct {
 	InvalidArguments bool `json:"invalidArguments,omitempty"`
 }
 
+const (
+	RemoteBashTool            = "remote_bash"
+	BunkerExportTool          = "bunker_export"
+	BunkerViewImageTool       = "bunker_view_image"
+	BunkerPublishArtifactTool = "bunker_publish_artifact"
+)
+
+// IsBunkerTool reports whether name is one of the chat Bunker tools.
+func IsBunkerTool(name string) bool {
+	return name == RemoteBashTool || name == BunkerExportTool || name == BunkerViewImageTool || name == BunkerPublishArtifactTool
+}
+
+// PromptInjectionDisplay summarizes prompt-injection screening for a web
+// search or page fetch.
+type PromptInjectionDisplay struct {
+	Status  string `json:"status"`
+	Passed  int    `json:"passed,omitempty"`
+	Blocked int    `json:"blocked,omitempty"`
+}
+
+// FailedDisplayURL names a fetched URL that did not succeed, with its
+// prompt-injection check outcome when screening rejected or could not run on it.
+type FailedDisplayURL struct {
+	URL            string `json:"url"`
+	InjectionCheck string `json:"injectionCheck,omitempty"`
+}
+
 // ToolDisplay is what a web search or page fetch shows its client, kept
 // current while the call runs.
 type ToolDisplay struct {
-	Query   string          `json:"query,omitempty"`
-	URL     string          `json:"url,omitempty"`
-	Status  string          `json:"status"`
-	Sources []DisplaySource `json:"sources"`
+	Query           string                  `json:"query,omitempty"`
+	URL             string                  `json:"url,omitempty"`
+	Status          string                  `json:"status"`
+	Sources         []DisplaySource         `json:"sources"`
+	Failed          []FailedDisplayURL      `json:"failed,omitempty"`
+	PromptInjection *PromptInjectionDisplay `json:"promptInjection,omitempty"`
 	// Connector is the connected server a call reached.
 	Connector *ConnectorCall `json:"connector,omitempty"`
 }
 
 type DisplaySource struct {
-	URL     string `json:"url"`
-	Title   string `json:"title"`
-	Snippet string `json:"snippet,omitempty"`
+	URL            string `json:"url"`
+	Title          string `json:"title"`
+	Snippet        string `json:"snippet,omitempty"`
+	InjectionCheck string `json:"injectionCheck,omitempty"`
 }
 
 // SearchDisplay is what a web search or page fetch shows, read from its
@@ -185,11 +226,13 @@ func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
 	}
 	readLenient([]byte(HistoryArgs(args)), &arguments)
 	var shown struct {
-		Query   string          `json:"query"`
-		URL     string          `json:"url"`
-		Error   json.RawMessage `json:"error"`
-		Results []DisplaySource `json:"results"`
-		Pages   []DisplaySource `json:"pages"`
+		Query           string                  `json:"query"`
+		URL             string                  `json:"url"`
+		Error           json.RawMessage         `json:"error"`
+		Results         []DisplaySource         `json:"results"`
+		Pages           []DisplaySource         `json:"pages"`
+		Failed          []FailedDisplayURL      `json:"failed"`
+		PromptInjection *PromptInjectionDisplay `json:"promptInjection"`
 	}
 	readLenient(result, &shown)
 	display := &ToolDisplay{Status: "completed", Sources: []DisplaySource{}}
@@ -198,6 +241,9 @@ func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
 		display.Status = "running"
 	case shown.Error != nil:
 		display.Status = "failed"
+	}
+	if shown.PromptInjection != nil && shown.PromptInjection.Status != "" {
+		display.PromptInjection = shown.PromptInjection
 	}
 	if name == "web_search" {
 		display.Query = cmp.Or(shown.Query, arguments.Query)
@@ -209,7 +255,12 @@ func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
 		display.URL = arguments.URLs[0]
 	}
 	for _, page := range shown.Pages {
-		display.Sources = append(display.Sources, DisplaySource{URL: page.URL, Title: page.Title})
+		display.Sources = append(display.Sources, DisplaySource{URL: page.URL, Title: page.Title, InjectionCheck: page.InjectionCheck})
+	}
+	for _, failed := range shown.Failed {
+		if failed.URL != "" {
+			display.Failed = append(display.Failed, FailedDisplayURL{URL: failed.URL, InjectionCheck: failed.InjectionCheck})
+		}
 	}
 	return display
 }
@@ -246,12 +297,23 @@ type Attachment struct {
 	// Tiles are the images a model reads of an image, base64, set while a
 	// turn's prompt is built: its copy, or the parts of a strip's.
 	Tiles []string `json:"-"`
+	// These are set only on the prompt of a turn that reaches the caller's
+	// Bunker. BunkerName is the file's name in the chat's Bunker
+	// directory, which its message's note block lists it under;
+	// BunkerTextName is the name of its converted text there, when it was
+	// converted; NoteOnly leaves its text out of the prompt.
+	BunkerName     string `json:"-"`
+	BunkerTextName string `json:"-"`
+	NoteOnly       bool   `json:"-"`
 }
 
 // OriginalFile is an attachment's uploaded file as buckets keeps it under a
 // chat: its id, the key that opens it, base64, and the chat it is stored
 // under.
 type OriginalFile struct {
+	// Present only while importing a file from an archive, before storage
+	// assigns its own id and key. Never accepted from a client or persisted.
+	ArchiveBytes    []byte `json:"-"`
 	ID              string `json:"id"`
 	EncryptionKey   string `json:"encryptionKey"`
 	StorageThreadID string `json:"storageThreadId"`
@@ -313,6 +375,7 @@ type ThreadRow struct {
 // Raw tool output is never changed in place, so copies share it.
 func (t *Thread) Clone() Thread {
 	copy := *t
+	copy.ForkExports = maps.Clone(t.ForkExports)
 	copy.Messages = make([]Message, len(t.Messages))
 	for i := range t.Messages {
 		copy.Messages[i] = t.Messages[i].clone()
@@ -324,6 +387,14 @@ func (t *Thread) Clone() Thread {
 	if t.ContextUsage != nil {
 		usage := *t.ContextUsage
 		copy.ContextUsage = &usage
+	}
+	if t.ReasoningEffort != nil {
+		effort := *t.ReasoningEffort
+		copy.ReasoningEffort = &effort
+	}
+	if t.ThinkingEnabled != nil {
+		thinking := *t.ThinkingEnabled
+		copy.ThinkingEnabled = &thinking
 	}
 	return copy
 }

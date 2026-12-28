@@ -19,8 +19,14 @@ var widgetJSON []byte
 //go:embed presets.json
 var presetJSON []byte
 
+//go:embed voices.json
+var voiceJSON []byte
+
 //go:embed prompt.json
 var promptJSON []byte
+
+//go:embed connector_catalog.json
+var connectorCatalogJSON []byte
 
 // chatPrompt is the system prompt every chat is built from. It is part of the
 // measured image; the only text the control plane adds to it is the model's
@@ -59,6 +65,81 @@ func BuiltInPresets() []Preset {
 	return presets
 }
 
+type VoiceCatalog struct {
+	Model        string        `json:"model"`
+	DefaultVoice string        `json:"defaultVoice"`
+	DefaultSpeed float64       `json:"defaultSpeed"`
+	MinSpeed     float64       `json:"minSpeed"`
+	MaxSpeed     float64       `json:"maxSpeed"`
+	SpeedStep    float64       `json:"speedStep"`
+	Voices       []VoicePreset `json:"voices"`
+}
+
+type VoicePreset struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Language string `json:"language"`
+	Style    string `json:"style,omitempty"`
+	Gender   string `json:"gender,omitempty"`
+}
+
+var BuiltInVoices = sync.OnceValue(func() *VoiceCatalog {
+	var c VoiceCatalog
+	if err := json.Unmarshal(voiceJSON, &c); err != nil {
+		panic("invalid compiled voice catalog: " + err.Error())
+	}
+	if c.Model == "" || c.MinSpeed <= 0 || c.SpeedStep <= 0 || c.DefaultSpeed < c.MinSpeed || c.DefaultSpeed > c.MaxSpeed {
+		panic("invalid compiled voice model or speed range")
+	}
+	ids := make(map[string]bool, len(c.Voices))
+	for _, voice := range c.Voices {
+		if voice.ID == "" || voice.Name == "" || voice.Language == "" || ids[voice.ID] {
+			panic("invalid compiled voice preset: " + voice.ID)
+		}
+		ids[voice.ID] = true
+	}
+	if !ids[c.DefaultVoice] {
+		panic("unknown default voice: " + c.DefaultVoice)
+	}
+	return &c
+})
+
+// ConnectorCatalogEntry is a remote MCP server the harness lists for clients to
+// connect.
+type ConnectorCatalogEntry struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	URL         string   `json:"url"`
+	Vendor      string   `json:"vendor"`
+	Website     string   `json:"website"`
+	Description string   `json:"description"`
+	Categories  []string `json:"categories"`
+}
+
+// BuiltInConnectorCatalog is the compiled connector catalog, validated once.
+var BuiltInConnectorCatalog = sync.OnceValue(func() []ConnectorCatalogEntry {
+	var entries []ConnectorCatalogEntry
+	if err := json.Unmarshal(connectorCatalogJSON, &entries); err != nil {
+		panic("invalid compiled connector catalog: " + err.Error())
+	}
+	ids := make(map[string]bool, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		if entry.ID == "" || entry.Name == "" || entry.URL == "" || ids[entry.ID] {
+			panic("invalid compiled connector catalog entry: " + entry.ID)
+		}
+		if entry.Categories == nil {
+			entry.Categories = []string{}
+		}
+		ids[entry.ID] = true
+	}
+	return entries
+})
+
+func init() {
+	_ = BuiltInConnectorCatalog()
+}
+
 type Widget struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
@@ -90,7 +171,7 @@ func (w Widget) Declaration() json.RawMessage {
 
 type Catalog struct {
 	Models                      []api.Object
-	Deprecated                  []api.Object
+	Deprecated                  []api.Object // the chat models offered until they go offline, which Auto and the default model leave out
 	Listed                      []string     // every chat model the control plane lists, offered or not
 	Unlisted                    []api.Object // the chat models kept off the chat list, which the harness's own tasks still run on
 	Prompt, Rules, WidgetHeader string
@@ -98,8 +179,23 @@ type Catalog struct {
 	Presets                     []Preset
 }
 
+// Definition is how the catalog describes a chat model it offers, deprecated
+// or not.
 func (c *Catalog) Definition(name string) api.Object {
-	return named(c.Models, name)
+	if definition := named(c.Models, name); definition != nil {
+		return definition
+	}
+	return named(c.Deprecated, name)
+}
+
+func (c *Catalog) FreeChatRestricted(name string) bool {
+	return api.Bool(c.Definition(name)["freeChatRestricted"], false)
+}
+
+// OffersFreeChat reports whether a chat without a subscription may run on a
+// model: Auto routes some turns to the models reserved for subscribers.
+func (c *Catalog) OffersFreeChat(name string) bool {
+	return name != AutoModelName && !c.FreeChatRestricted(name)
 }
 
 // TaskDefinition is how the catalog describes a model the harness's own
@@ -158,10 +254,16 @@ func (c *Catalog) ApplyPreset(t *Thread, profile *Profile, id *string) {
 	if saved == nil {
 		return
 	}
-	if model := presetModel(ValueOr(saved.Model, "")); model != "" && c.Offers(model) {
+	if model := ValueOr(saved.Model, ""); model != "" && c.Offers(model) {
 		t.Model = model
 	}
 	t.WebSearchEnabled = ValueOr(saved.WebSearchEnabled, t.WebSearchEnabled)
+	if saved.ThinkingEnabled != nil {
+		t.ThinkingEnabled = new(*saved.ThinkingEnabled)
+	}
+	if saved.ReasoningEffort != nil && slices.Contains(ReasoningEfforts, *saved.ReasoningEffort) {
+		t.ReasoningEffort = new(*saved.ReasoningEffort)
+	}
 }
 
 // retired reports whether the control plane no longer lists a chat model.
@@ -171,26 +273,6 @@ func (c *Catalog) retired(name string) bool {
 
 // AutoModelName is the model that has the router choose one per turn.
 const AutoModelName = "auto"
-
-// legacyAutoModels are the Auto tiers of an earlier design, which old chats
-// and settings name.
-var legacyAutoModels = []string{"auto-smart", "auto-fast"}
-
-// presetModel is the model a saved prompt names: an earlier design's Auto
-// tier, as an older client may still write one, is Auto.
-func presetModel(name string) string {
-	if slices.Contains(legacyAutoModels, name) {
-		return AutoModelName
-	}
-	return name
-}
-
-func normalizeModel(name string) string {
-	if name == "" || slices.Contains(legacyAutoModels, name) {
-		return AutoModelName
-	}
-	return name
-}
 
 var ReasoningEfforts = []string{"low", "medium", "high"}
 
@@ -247,6 +329,7 @@ type modelConfig struct {
 	Deprecated      bool    `json:"deprecated"`
 	DeprecationDate *string `json:"deprecationDate"`
 	ChatConfig      struct {
+		CompactName      string `json:"compactName"`
 		DescriptionShort string `json:"descriptionShort"`
 		ReasoningConfig  *struct {
 			SupportsToggle bool  `json:"supportsToggle"`
@@ -259,16 +342,17 @@ type modelConfig struct {
 // SessionModel is a chat model as a client offers it, every field ready to
 // show. Auto is the entry that has the router choose a model for each turn.
 type SessionModel struct {
-	ID          string           `json:"id"`
-	Label       string           `json:"label"`
-	ShortLabel  string           `json:"shortLabel"`
-	Icon        string           `json:"icon"`
-	Description string           `json:"description"`
-	Badges      []lifecycleBadge `json:"badges"`
-	Reasoning   *reasoningView   `json:"reasoning"`
-	Deprecated  bool             `json:"deprecated"`
-	Multimodal  bool             `json:"multimodal"`
-	Auto        bool             `json:"auto,omitempty"`
+	ID           string           `json:"id"`
+	Label        string           `json:"label"`
+	ShortLabel   string           `json:"shortLabel"`
+	CompactLabel string           `json:"compactLabel"`
+	Icon         string           `json:"icon"`
+	Description  string           `json:"description"`
+	Badges       []lifecycleBadge `json:"badges"`
+	Reasoning    *reasoningView   `json:"reasoning"`
+	Deprecated   bool             `json:"deprecated"`
+	Multimodal   bool             `json:"multimodal"`
+	Auto         bool             `json:"auto,omitempty"`
 }
 
 type reasoningView struct {
@@ -290,16 +374,20 @@ const (
 	deprecatedDateTooltip = "This model will be taken offline on %s."
 )
 
-// DisplayModels are the models a client offers, Auto first.
-func (c *Catalog) DisplayModels() []SessionModel {
-	models := []SessionModel{{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true}}
+// DisplayModels are the models a client offers, Auto first. Free chat is
+// offered only the models OffersFreeChat allows.
+func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
+	models := []SessionModel{}
+	if !freeChat {
+		models = append(models, SessionModel{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, CompactLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true})
+	}
 	for _, m := range append(slices.Clone(c.Models), c.Deprecated...) {
-		if autoOnly(m) {
+		if autoOnly(m) || freeChat && api.Bool(m["freeChatRestricted"], false) {
 			continue
 		}
 		var config modelConfig
 		readLenient(api.Raw(m), &config)
-		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
+		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), CompactLabel: config.ChatConfig.CompactName, Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
 			Deprecated: config.Deprecated, Multimodal: config.Multimodal, Badges: []lifecycleBadge{}}
 		if reason := config.ChatConfig.ReasoningConfig; reason != nil {
 			display.Reasoning = &reasoningView{Toggle: reason.SupportsToggle, Effort: reason.SupportsEffort, DefaultEnabled: ValueOr(reason.DefaultEnabled, true)}
@@ -317,6 +405,17 @@ func (c *Catalog) DisplayModels() []SessionModel {
 		models = append(models, display)
 	}
 	return models
+}
+
+// DefaultModel is the model a new chat runs on: the first of models that is
+// not deprecated, which is Auto where it is offered.
+func DefaultModel(models []SessionModel) string {
+	for _, m := range models {
+		if !m.Deprecated {
+			return m.ID
+		}
+	}
+	return ""
 }
 func (c *Catalog) SelectedWidgets(requested []string, enabled bool) []Widget {
 	result := []Widget{}

@@ -204,10 +204,14 @@ func Unread(a *domain.Attachment) bool {
 // thread, the latest messages' first, and each blob once however many
 // attachments name it. A document whose blob is gone is described as
 // unavailable, and one that comes past maxHydratedBytes as left out, rather
-// than failing every later turn in its chat.
+// than failing every later turn in its chat. Only the questions' documents
+// are read: a prompt shows no reply's attachments.
 func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread) error {
 	read, total := map[[2]string]DocumentBlob{}, 0
 	for i := len(t.Messages) - 1; i >= 0; i-- {
+		if t.Messages[i].Role != "user" {
+			continue
+		}
 		for j := range t.Messages[i].Attachments {
 			a := &t.Messages[i].Attachments[j]
 			if a.IsImage() || a.HasContent() {

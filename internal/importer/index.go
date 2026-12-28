@@ -10,8 +10,9 @@ import (
 // an entry the archive holds. Its caller builds it from entry names it has
 // already found safe.
 type Index struct {
-	byName map[string]struct{}
-	byBase map[string]string
+	byName    map[string]struct{}
+	originals map[string]idMatch
+	byBase    map[string]string
 	// byStem finds the entries whose basename less its extension is a file
 	// id.
 	byStem map[string]idMatch
@@ -53,6 +54,7 @@ const idSeparators = ".-_"
 // which is deterministic for a given archive.
 func NewIndex(names []string) *Index {
 	idx := &Index{byName: make(map[string]struct{}, len(names)), byBase: make(map[string]string, len(names)), byStem: map[string]idMatch{}}
+	idx.originals = make(map[string]idMatch)
 	for _, n := range names {
 		clean := normalizeEntry(n)
 		if clean == "" {
@@ -63,6 +65,9 @@ func NewIndex(names []string) *Index {
 		}
 		idx.byName[clean] = struct{}{}
 		base := path.Base(clean)
+		if clean == n && path.Dir(clean) == "originals" {
+			addID(idx.originals, strings.TrimSuffix(base, path.Ext(base)), clean)
+		}
 		if idx.byBase[base] == "" {
 			idx.byBase[base] = clean
 		}

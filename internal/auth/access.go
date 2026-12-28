@@ -93,18 +93,27 @@ func (a *Access) Key(ctx context.Context) (Secret, error) {
 // ask requests the token after held, for every caller waiting on asking.
 // It outlives the request that happened to need it first.
 func (a *Access) ask(ctx context.Context, held Credential, asking chan struct{}) {
+	var (
+		fresh Credential
+		err   error
+	)
+	defer func() {
+		if rescued := api.Rescued("token renewal", recover()); rescued != nil {
+			err = rescued
+		}
+		a.mu.Lock()
+		a.asking, a.refusal, a.askAgain = nil, err, api.Now().Add(renewPause)
+		if err == nil {
+			// The quota the run was admitted with stays its own.
+			fresh.Limit = held.Limit
+			a.credential = fresh
+		}
+		a.mu.Unlock()
+		close(asking)
+	}()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), renewTimeout)
 	defer cancel()
-	fresh, err := a.renew(ctx, held.Key)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.asking, a.refusal, a.askAgain = nil, err, api.Now().Add(renewPause)
-	if err == nil {
-		// The quota the run was admitted with stays its own.
-		fresh.Limit = held.Limit
-		a.credential = fresh
-	}
-	close(asking)
+	fresh, err = a.renew(ctx, held.Key)
 }
 
 // Refused is the key to send again after a model or tool refused key: the

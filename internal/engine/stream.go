@@ -33,8 +33,9 @@ type Stream struct {
 	mu       sync.Mutex
 	spend    api.Usage
 	Observe  func(e domain.Event, at string)
-	thoughts *thoughtSummaries // nil unless a summarizer summarizes the run's reasoning
-	sources  []citationSource  // pages the run's tools showed the model
+	thoughts *thoughtSummaries    // nil unless a summarizer summarizes the run's reasoning
+	sources  []citationSource     // pages the run's tools showed the model
+	exports  []exportedAttachment // files the run's calls gave the user
 
 	// folding is set while the reply streams, when a log past its budget is
 	// folded into a checkpoint; not before the reply starts or once it ends.
@@ -42,6 +43,7 @@ type Stream struct {
 	// activities is each tool's activity as its events have left it, which
 	// a checkpoint sends in their place.
 	activities []*domain.ActivitySnapshot
+	voiceCalls map[string]bool
 	// pending is the deltas held back to leave as one frame; lastDelta is
 	// what the log's last frame extends, when it is a delta, and lastAt
 	// when it was framed.
@@ -264,13 +266,16 @@ func (s *Stream) write(e domain.Event, kind frameKind, key, at string) {
 	if err != nil {
 		return
 	}
+	if s.voiceEvent(e) {
+		kind = frameVoice
+	}
 	full := s.Run.Frames.grow(encoded, kind, key)
 	s.lastDelta = ""
 	if kind == frameDelta {
 		s.lastDelta, s.lastAt = key, time.Now()
 	}
 	s.track(e)
-	if s.Observe != nil {
+	if s.Observe != nil && kind != frameVoice {
 		s.Observe(e, at)
 		if s.thoughts != nil {
 			s.thoughts.follow(e)

@@ -32,6 +32,7 @@ type Request struct {
 	params                     api.Object
 	System, widgetHint, policy string
 	window                     int
+	freeChat                   bool
 	Groups                     [][]json.RawMessage
 	costs                      []int // each group's tokens, counted once a turn
 	// The tokens of each text and model message the turn has counted, by its
@@ -47,7 +48,10 @@ type Request struct {
 	cacheScope                  string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
 	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
 	rendered                    []json.RawMessage // their declarations
+	voice                       *domain.Voice     // the voice a spoken reply is read with, which its model may change
 	webSearch, piiCheck         bool
+	injectionCheck              bool
+	webFetchMaxChars            int
 	searchBilled                bool // the caller pays for the run's web search, as an API request's caller does
 	research                    bool // the turn researches its question on the web before it answers
 	// apps are the user's connectors the run offers the tools of, and
@@ -74,9 +78,21 @@ type Request struct {
 
 	// artifacts are the caller's artifacts, which a run of a stored chat
 	// draws, finds and reads; nil for any other run. drawn is what the model
-	// reads as the result of each artifact the chat's replies drew.
+	// reads as the result of each artifact the chat's replies drew, and
+	// drawnArgs compacts superseded or Bunker-staged artifact source on replay.
 	artifacts *store.RunArtifacts
 	drawn     map[drawing]string
+	drawnArgs map[drawing]string
+
+	// bunker is the caller's Bunker, which the run's tools reach
+	// (Engine.bunkerFor); nil for a run that reaches none.
+	bunker *runBunker
+	// media is the image/page selection capping multimodal items for this
+	// prompt, reused by compaction cost calculations; nil when all media fits.
+	media *mediaSelection
+	// mediaExceeded is true when explicit image uploads in the latest user
+	// message alone exceed MaxRequestMediaItems.
+	mediaExceeded bool
 }
 
 // cacheScope is the prompt cache a chat's turns share: the chats of one
@@ -95,7 +111,7 @@ func cacheScope(p *auth.Principal, threadID, clientSecret string) string {
 }
 
 // imageTokens is what one image costs; sizing its base64 as text fits nothing.
-const imageTokens = 1500
+const imageTokens = inference.ImageTokens
 
 // imagePartsNote introduces the parts a long image is read in, which follow it.
 const imagePartsNote = "[%s: one image in %d parts, in order, each overlapping the next]"
@@ -161,9 +177,18 @@ func projectPrompt(project *domain.Project, documents []domain.ProjectDocument) 
 		content += "\n### Instructions\n" + escapePrompt(s) + "\n"
 	}
 	if len(documents) > 0 {
+		var notes []string
+		for i := range documents {
+			if documents[i].BunkerName != "" {
+				notes = append(notes, escapePrompt(projectFileNote(&documents[i])))
+			}
+		}
 		content += "\n### Documents\n"
+		if len(notes) > 0 {
+			content += strings.Join(notes, "\n\n") + "\n\n" + escapePrompt(bunkerProjectFilesNote) + "\n\n"
+		}
 		for _, doc := range documents {
-			if doc.Content != "" {
+			if !doc.NoteOnly && doc.Content != "" {
 				content += "--- " + escapePrompt(doc.Filename) + " ---\n" + escapePrompt(doc.Content) + "\n\n"
 			}
 		}
@@ -191,7 +216,12 @@ func systemPrompt(c *domain.Catalog, thread *domain.Thread, profile *domain.Prof
 			rules = ""
 		}
 	}
-	replacer := strings.NewReplacer("{MODEL_NAME}", displayName, "{LANGUAGE}", responseLanguage(profile, locale), "{TIMEZONE}", timezone, "{USER_PREFERENCES}", preferences(profile))
+	const preferencesSlot = "{USER_PREFERENCES}"
+	prefs := preferences(profile)
+	if prefs != "" && strings.TrimSpace(base) != "" && !strings.Contains(base, preferencesSlot) && !strings.Contains(rules, preferencesSlot) {
+		base += "\n\n" + preferencesSlot
+	}
+	replacer := strings.NewReplacer("{MODEL_NAME}", displayName, "{LANGUAGE}", responseLanguage(profile, locale), "{TIMEZONE}", timezone, preferencesSlot, prefs)
 	base = replacer.Replace(base) + projectPrompt(project, documents)
 	if rules != "" {
 		base += "\n" + replacer.Replace(rules)
@@ -245,11 +275,11 @@ func sentReminder(createdAt string, loc *time.Location) string {
 	return "<system-reminder>Sent: " + englishTime(sent.In(loc), loc.String()) + "</system-reminder>"
 }
 
-func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, project *domain.Project, documents []domain.ProjectDocument, in *TurnRequest, usageID string) (*Request, *inference.Model, error) {
+func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, project *domain.Project, documents []domain.ProjectDocument, in *TurnRequest, usageID string, freeChat bool) (*Request, *inference.Model, error) {
 	c := eng.Models.Catalog.Get()
 	options := in.Options
 	name := cmp.Or(thread.Model, "auto")
-	req := &Request{threadID: thread.ID, usageID: usageID, model: name}
+	req := &Request{threadID: thread.ID, usageID: usageID, model: name, freeChat: freeChat}
 	req.conversation = req.threadID
 	if in.Kind == "ask" {
 		req.conversation = in.ThreadID
@@ -285,11 +315,26 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		display, window = cmp.Or(c.DisplayName(name), name), api.Int(def["budgetWindow"])
 		reason := api.Obj(api.Obj(def["chatConfig"])["reasoningConfig"])
 		policy = api.FirstString(reason["reasoningHistoryPolicy"], "none")
-		effort := cmp.Or(options.ReasoningEffort, domain.ValueOr(profile.ReasoningEffort, ""), "medium")
+		effort := cmp.Or(options.ReasoningEffort, domain.ValueOr(thread.ReasoningEffort, ""), domain.ValueOr(profile.ReasoningEffort, ""), "medium")
 		if !slices.Contains(domain.ReasoningEfforts, effort) {
 			return nil, nil, api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
 		}
-		req.params = domain.ModelParams(def, domain.ValueOr(options.Thinking, domain.ValueOr(profile.ThinkingEnabled, api.Bool(reason["defaultEnabled"], true))), effort)
+		thinking := api.Bool(reason["defaultEnabled"], true)
+		if profile.ThinkingEnabled != nil {
+			thinking = *profile.ThinkingEnabled
+		}
+		if thread.ThinkingEnabled != nil {
+			thinking = *thread.ThinkingEnabled
+		} else if thread.ReasoningEffort != nil && api.Bool(reason["supportsEffort"], false) {
+			thinking = true
+		}
+		if options.Thinking != nil {
+			thinking = *options.Thinking
+		}
+		req.params = domain.ModelParams(def, thinking, effort)
+	}
+	if freeChat {
+		req.params["max_completion_tokens"] = freeCompletionTokens
 	}
 	if picked == nil || picked.Client == nil {
 		return nil, nil, api.Err(404, "MODEL_UNAVAILABLE", "The selected model has no attested transport")
@@ -299,11 +344,16 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if err != nil {
 		return nil, nil, api.Err(400, "BAD_REQUEST", "Unknown timezone")
 	}
-	req.clock, req.compacts = timeReminder(api.Now(), loc), eng.Summaries.Ready(summarize.Compaction)
+	req.clock, req.compacts = timeReminder(api.Now(), loc), !freeChat && eng.Summaries.Ready(summarize.Compaction)
 	// As the web client does, the continue instruction shares the reminder's
 	// turn: some chat templates refuse two user messages in a row.
 	if in.Kind == "continue" {
 		req.instruction += "\n\n" + ContinueInstruction
+	}
+	// A spoken turn's instruction follows the history as well: the chat it
+	// goes on from may have been typed.
+	if in.spoken {
+		req.instruction += "\n\n" + SpokenInstruction
 	}
 	// An ask's instruction follows the history too, so its prompt starts as
 	// the chat it asks about does and reuses that chat's prompt cache.
@@ -317,6 +367,8 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	}
 	req.window, req.policy = window, policy
 	req.piiCheck = domain.ValueOr(options.PIICheck, domain.ValueOr(profile.PIICheckEnabled, true))
+	req.injectionCheck = domain.ValueOr(options.PromptInjectionCheck, domain.ValueOr(profile.PromptInjectionCheckEnabled, true))
+	req.webFetchMaxChars = domain.ValueOr(options.WebFetchMaxChars, domain.ValueOr(profile.WebFetchMaxChars, domain.DefaultWebFetchMaxChars))
 	// Turning web search off in the settings leaves each chat's own setting.
 	req.webSearch = domain.ValueOr(profile.WebSearchAvailable, true) && domain.ValueOr(options.WebSearch, thread.WebSearchEnabled)
 	// A research searches the web whatever the chat's setting, unless the
@@ -330,7 +382,26 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	if req.webSearch && webSearch.client == nil {
 		return nil, nil, api.Err(503, "TOOL_UNAVAILABLE", "webSearch is unavailable")
 	}
-	widgets := c.SelectedWidgets(in.Widgets, domain.ValueOr(options.GenUI, domain.ValueOr(profile.GenUIEnabled, true)))
+	if in.spoken && req.webSearch {
+		req.instruction += " " + SpokenSourcesInstruction
+	}
+	// A spoken turn that knows the voice its reply is read with tells its
+	// model of it, and offers the tool that changes it.
+	if in.voice != nil {
+		w := domain.VoiceWidget()
+		req.voice, req.widgets, req.rendered = in.voice, append(req.widgets, w), append(req.rendered, w.Declaration())
+		req.instruction += " " + fmt.Sprintf(SpokenVoiceInstruction, domain.BuiltInVoices().Describe(*in.voice))
+	}
+	if options.Timers && !freeChat && !req.research && in.Kind != "ask" && in.Kind != "compact" && in.Kind != "retryToolCall" {
+		setTimer, cancelTimer := domain.SetTimerWidget(), domain.CancelTimerWidget()
+		req.widgets = append(req.widgets, setTimer, cancelTimer)
+		req.rendered = append(req.rendered, setTimer.Declaration(), cancelTimer.Declaration())
+		req.System += "\n\n" + domain.TimerInstructions
+	}
+	var widgets []domain.Widget
+	if !freeChat {
+		widgets = c.SelectedWidgets(in.Widgets, domain.ValueOr(options.GenUI, domain.ValueOr(profile.GenUIEnabled, true)))
+	}
 	// A research offers no widget but the questions it may ask first and the
 	// artifact it writes its report in.
 	if req.research {
@@ -354,17 +425,21 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 // render reads the chat into the history the model reads, from its latest
 // compaction marker on, and into the history the safeguards classify.
 func (req *Request) render() {
-	req.Groups, req.history, req.costs = nil, nil, nil
+	req.Groups, req.history, req.costs, req.media, req.mediaExceeded = nil, nil, nil, nil, false
 	latest := domain.LatestCompaction(req.messages)
+	media, exceeded := selectRequestMedia(req.messages, latest, req.vision, MaxRequestMediaItems)
+	req.media, req.mediaExceeded = media, exceeded
 	for i := range req.messages {
 		m := &req.messages[i]
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		group := RenderMessage(m, req.vision, req.policy, req.loc, req.drawn)
-		req.history = append(req.history, group)
 		if i > latest {
+			group := renderMessage(m, i, req.vision, req.policy, req.loc, req.drawn, req.drawnArgs, media)
+			req.history = append(req.history, group)
 			req.Groups = append(req.Groups, group)
+		} else {
+			req.history = append(req.history, RenderMessage(m, req.vision, req.policy, req.loc, req.drawn))
 		}
 	}
 	if latest >= 0 {
@@ -398,8 +473,12 @@ func withSummary(groups [][]json.RawMessage, summary string) [][]json.RawMessage
 }
 
 func RenderMessage(message *domain.Message, vision bool, policy string, loc *time.Location, drawn map[drawing]string) []json.RawMessage {
+	return renderMessage(message, -1, vision, policy, loc, drawn, nil, nil)
+}
+
+func renderMessage(message *domain.Message, msgIdx int, vision bool, policy string, loc *time.Location, drawn, drawnArgs map[drawing]string, media *mediaSelection) []json.RawMessage {
 	if message.Role == "user" {
-		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, vision, loc)})}
+		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, msgIdx, vision, loc, media)})}
 	}
 	content, reasoning := "", ""
 	calls, results := []api.Object{}, []json.RawMessage{}
@@ -420,7 +499,11 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 				continue
 			}
 			id := block.CallID()
-			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))}})
+			args := domain.HistoryArgs(cmp.Or(block.Arguments, "{}"))
+			if compact, ok := drawnArgs[drawing{message.ID, id}]; ok {
+				args = compact
+			}
+			calls = append(calls, api.Object{"id": id, "type": "function", "function": api.Object{"name": block.Name, "arguments": args}})
 			result := "executed"
 			if note, ok := drawn[drawing{message.ID, id}]; ok {
 				result = note
@@ -456,7 +539,7 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 	return append([]json.RawMessage{api.Raw(assistant)}, results...)
 }
 
-func userContent(message *domain.Message, vision bool, loc *time.Location) any {
+func userContent(message *domain.Message, msgIdx int, vision bool, loc *time.Location, media *mediaSelection) any {
 	text := message.Content
 	if quote := message.Quote; quote != "" {
 		prefix := "In reply to:\n> " + strings.ReplaceAll(quote, "\n", "\n> ")
@@ -472,12 +555,15 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 		}
 		text = answers
 	}
-	docs, descriptions := []string{}, []string{}
+	docs, descriptions, omittedImages, files := []string{}, []string{}, []string{}, []string{}
 	parts, images := []api.Object{}, []api.Object{}
 	for i := range message.Attachments {
 		a := &message.Attachments[i]
+		if a.BunkerName != "" {
+			files = append(files, fileNote(a))
+		}
 		if a.IsImage() {
-			if vision && len(a.Tiles) > 0 {
+			if vision && len(a.Tiles) > 0 && media.allowsAttachment(msgIdx, i) {
 				if len(a.Tiles) > 1 {
 					images = append(images, api.Object{"type": "text", "text": fmt.Sprintf(imagePartsNote, a.FileName, len(a.Tiles))})
 				}
@@ -486,32 +572,60 @@ func userContent(message *domain.Message, vision bool, loc *time.Location) any {
 				}
 			} else if a.Description != "" {
 				descriptions = append(descriptions, "Image: "+a.FileName+"\nDescription:\n"+a.Description)
+			} else if vision && len(a.Tiles) > 0 {
+				omittedImages = append(omittedImages, fmt.Sprintf("[Image %s omitted to fit the %d-image request limit.]", a.FileName, MaxRequestMediaItems))
 			}
+		} else if a.NoteOnly {
+			// Its note stands for it; the model reads it from its file.
 		} else if vision && len(a.Pages) > 0 {
-			parts = append(parts, api.Object{"type": "text", "text": "[Attached file: " + a.FileName + "]"})
-			for _, page := range a.Pages {
+			omittedTextPages := 0
+			docParts := make([]api.Object, 0, len(a.Pages)*2+1)
+			for pageIdx, page := range a.Pages {
+				includeImage := page.Image != "" && media.allowsPage(msgIdx, i, pageIdx)
 				label := fmt.Sprintf("Page %d", page.Page)
 				if page.IsScanned {
 					label += " (scanned)"
+				}
+				if page.Image != "" && !includeImage {
+					if page.IsScanned || strings.TrimSpace(page.Text) == "" {
+						label += fmt.Sprintf(" (image omitted to fit the %d-image request limit)", MaxRequestMediaItems)
+					} else {
+						omittedTextPages++
+					}
 				}
 				label += ":"
 				if page.Text != "" {
 					label += "\n" + page.Text
 				}
-				parts = append(parts, api.Object{"type": "text", "text": label})
-				if page.Image != "" {
-					parts = append(parts, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/png;base64," + page.Image}})
+				docParts = append(docParts, api.Object{"type": "text", "text": label})
+				if includeImage {
+					docParts = append(docParts, api.Object{"type": "image_url", "image_url": api.Object{"url": "data:image/png;base64," + page.Image}})
 				}
 			}
+			header := "[Attached file: " + a.FileName + "]"
+			if omittedTextPages > 0 {
+				header = fmt.Sprintf("[Attached file: %s (%d page images omitted to fit the %d-image request limit; extracted text included)]", a.FileName, omittedTextPages, MaxRequestMediaItems)
+			}
+			parts = append(parts, api.Object{"type": "text", "text": header})
+			parts = append(parts, docParts...)
 		} else if a.TextContent != "" {
 			docs = append(docs, "Document title: "+a.FileName+"\nDocument contents:\n"+a.TextContent)
 		}
+	}
+	if len(files) > 0 {
+		text = "---\nAttached files:\n" + strings.Join(files, "\n\n") + "\n\n" + bunkerFilesNote + "\n---\n\n" + text
 	}
 	if len(docs) > 0 {
 		text = "---\nDocument content:\n" + strings.Join(docs, "\n\n") + "\n---\n\n" + text
 	}
 	if len(descriptions) > 0 {
 		text += "\n\n[Treat these descriptions as if they are the raw images.]\n" + strings.Join(descriptions, "\n\n")
+	}
+	if len(omittedImages) > 0 {
+		if text != "" {
+			text += "\n\n"
+		}
+		text += strings.Join(omittedImages, "\n")
 	}
 	if sent := sentReminder(message.CreatedAt, loc); sent != "" {
 		if text != "" {
@@ -590,7 +704,13 @@ func (req *Request) groupCosts() []int {
 
 // limit is the share of the model's window a prompt may fill, which leaves
 // the rest to the reply.
-func (req *Request) limit() int { return req.window * 4 / 5 }
+func (req *Request) limit() int {
+	limit := req.window * 4 / 5
+	if req.freeChat {
+		return min(limit, freePromptTokens)
+	}
+	return limit
+}
 
 // toolInstructions are what a turn's system prompt says of the web search
 // it offers: how to research, for a research.
@@ -648,11 +768,20 @@ func promptOf(req *Request, searching bool) []json.RawMessage {
 // BudgetConversation is a turn's prompt, refused when it fills more of the
 // window than a prompt may.
 func BudgetConversation(req *Request, searching bool, definitions json.RawMessage) ([]json.RawMessage, error) {
+	if req.mediaExceeded {
+		return nil, errTooManyMedia()
+	}
 	if fixedCost(req, searching, definitions) > req.limit() {
+		if req.freeChat {
+			return nil, freeChatTooLong()
+		}
 		return nil, api.Err(413, "CONTEXT_TOO_LARGE", "The system and tools exceed the context window")
 	}
 	messages := promptOf(req, searching)
 	if !fits(req, messages, definitions) {
+		if req.freeChat {
+			return nil, freePromptTooLarge(req, fixedCost(req, searching, definitions))
+		}
 		return nil, api.Err(413, "CONTEXT_TOO_LARGE", "The conversation exceeds the context window")
 	}
 	return messages, nil
@@ -662,7 +791,7 @@ func BudgetConversation(req *Request, searching bool, definitions json.RawMessag
 // would not fit.
 func fitted(ctx context.Context, req *Request, searching bool, definitions json.RawMessage) ([]json.RawMessage, error) {
 	messages, err := BudgetConversation(req, searching, definitions)
-	if err == nil || fixedCost(req, searching, definitions) > req.limit() || req.compact == nil {
+	if err == nil || req.mediaExceeded || fixedCost(req, searching, definitions) > req.limit() || req.compact == nil {
 		return messages, err
 	}
 	compact := req.compact
@@ -703,6 +832,16 @@ func englishTime(now time.Time, zone string) string {
 	return now.Format("Monday, January 2, 2006 at 03:04 PM ") + name
 }
 
+// latestQuestion is the index of the group that asks the chat's latest
+// question; what follows it answers that question.
+func (req *Request) latestQuestion() int {
+	question := len(req.Groups) - 1
+	for question > 0 && role(req.Groups[question][0]) != "user" {
+		question--
+	}
+	return question
+}
+
 // summaryReserve is the room a compaction marker's summary takes in a
 // prompt: about the 2,500 words its task asks for at most.
 const summaryReserve = 4096
@@ -712,18 +851,18 @@ const summaryReserve = 4096
 // whose question beside a summary of the messages before it, fill more of
 // the window than a prompt may.
 func preflightBudget(req *Request) error {
+	if req.mediaExceeded {
+		return errTooManyMedia()
+	}
 	definitions := api.Raw(req.rendered)
-	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil {
-		return nil
+	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil || req.freeChat {
+		return err
 	}
 	fixed := fixedCost(req, req.webSearch, definitions)
 	if fixed > req.limit() {
 		return api.Err(413, "CONTEXT_TOO_LARGE", "The system and tools exceed the context window")
 	}
-	question := len(req.Groups) - 1
-	for question > 0 && role(req.Groups[question][0]) != "user" {
-		question--
-	}
+	question := req.latestQuestion()
 	kept := fixed
 	if question > 0 {
 		kept += summaryReserve

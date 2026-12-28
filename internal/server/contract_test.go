@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -205,7 +207,7 @@ func (c *contract) validator(path ...string) (*jsonschema.Resolved, error) {
 	}
 	root := c.closed(maps.Clone(target), true).(map[string]any)
 	root["$schema"] = "https://json-schema.org/draft/2020-12/schema"
-	root["$defs"] = c.closed(map[string]any{"$defs": c.defs}, false).(map[string]any)["$defs"]
+	root["$defs"] = c.closed(map[string]any{"$defs": c.reached(target)}, false).(map[string]any)["$defs"]
 	encoded, err := json.Marshal(root)
 	if err != nil {
 		return nil, err
@@ -220,6 +222,40 @@ func (c *contract) validator(path ...string) (*jsonschema.Resolved, error) {
 	}
 	c.resolved[key] = resolved
 	return resolved, nil
+}
+
+// reached is the definitions schema refers to, directly or through others,
+// which are all a validator of it needs. A route's first check builds its
+// validators while the route's answer waits to be written, so building them
+// from every definition of the protocol would slow that answer past the
+// deadlines some routes set on it.
+func (c *contract) reached(schema any) map[string]any {
+	reached := map[string]any{}
+	var walk func(any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case map[string]any:
+			if ref, ok := n["$ref"].(string); ok {
+				if name, ok := strings.CutPrefix(ref, "#/$defs/"); ok {
+					name, _, _ = strings.Cut(name, "/")
+					def, exists := c.defs[name]
+					if _, seen := reached[name]; exists && !seen {
+						reached[name] = def
+						walk(def)
+					}
+				}
+			}
+			for _, child := range n {
+				walk(child)
+			}
+		case []any:
+			for _, child := range n {
+				walk(child)
+			}
+		}
+	}
+	walk(schema)
+	return reached
 }
 
 func (c *contract) validate(data []byte, path ...string) error {
@@ -447,6 +483,10 @@ func (c *contract) problems(r *http.Request, sent []byte, answer *teeResponse) [
 		note("status %d is not in the protocol", status)
 		return problems
 	}
+	// What follows a switch of protocols is not this protocol's to describe.
+	if status == http.StatusSwitchingProtocols {
+		return problems
+	}
 	content := append(response, "content", responseType)
 	if c.at(content...) == nil {
 		note("a %d answer is %s, which the protocol does not declare", status, cmpString(responseType, "empty"))
@@ -579,6 +619,16 @@ func (t *teeResponse) Write(b []byte) (int, error) {
 
 func (t *teeResponse) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
+// Hijack hands the connection to a route that switches protocols, which is
+// its answer from then on.
+func (t *teeResponse) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffered, err := http.NewResponseController(t.ResponseWriter).Hijack()
+	if err == nil && t.status == 0 {
+		t.status = http.StatusSwitchingProtocols
+	}
+	return conn, buffered, err
+}
+
 // The running test a protocol failure fails, and the failures no running
 // test was there to claim.
 var contractScope struct {
@@ -613,6 +663,9 @@ func contractFailure(problem string) {
 }
 
 func TestMain(m *testing.M) {
+	if handled, code := DispatchSubcommand(os.Args); handled {
+		os.Exit(code)
+	}
 	c, err := loadContract()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -698,6 +751,7 @@ func TestTheHarnessSendsOnlyTheValuesAnOpenListNames(t *testing.T) {
 func TestTheProtocolNamesEveryRoute(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	enableMetrics(h)
+	useBunker(h)
 	c, err := loadContract()
 	if err != nil {
 		t.Fatal(err)

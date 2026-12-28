@@ -1,5 +1,5 @@
 # Release automation replaces the image digest before measuring this workload.
-cvm-version: 0.14.15
+cvm-version: 0.14.20
 # The harness seals rows, stores attachments, keeps the search index and
 # runs cloud imports itself, which take CPU beside the model turns.
 cpus: 8
@@ -20,18 +20,41 @@ shim:
 networks:
   upstream:
     egress: open
+  connectors:
+    egress: closed
+  relay:
+    egress: open
   # The buckets sidecar trusts its caller's tenant, so only the harness
   # shares a network with it; the sidecar reaches its buckets over its own.
   storage:
     egress: closed
   buckets-egress:
     egress: open
+  # The harness and the voice harness reach each other over one network, and
+  # the voice harness reaches the model router, and nothing else, over its own.
+  voice:
+    egress: closed
+  voice-egress:
+    egress: allowlist
+    allow:
+      - inference.tinfoil.sh
+
+# The key the voice harness ends its callers' sealed channels with, made as
+# the enclave boots and endorsed by its attestation, where a client reads it.
+attested-keys:
+  - id: voice-session
+    key: x25519
+    uid: 65532
+    gid: 65532
 
 containers:
   - name: harness
     image: "ghcr.io/tinfoilsh/confidential-tinfoil-harness@sha256:0000000000000000000000000000000000000000000000000000000000000000"
-    networks: [upstream, storage]
+    networks: [upstream, storage, voice, connectors]
+    memory: "48g"
+    pids_limit: 8192
     env:
+      - GOMEMLIMIT: "4GiB"
       - TINFOIL_CONTROLPLANE_URL: https://api.tinfoil.sh
       - CLERK_ISSUER: https://clerk.tinfoil.sh
       - TINFOIL_TOOLS_ENCLAVE: websearch.tinfoil.sh
@@ -52,6 +75,14 @@ containers:
       # metadata document names, and come back to the web app's callback.
       - CONNECTOR_CLIENT_ID: "https://chat.tinfoil.sh/oauth/client-metadata.json"
       - CONNECTOR_REDIRECT_URL: "https://chat.tinfoil.sh/connectors/callback"
+      - CONNECTOR_PROXY_URL: "http://egress:3128"
+      - GITHUB_CONNECTOR_CLIENT_ID: "Iv23liFczcz6YtIHrnRA"
+      # Offers Bunkers to turns that send the account's Bunker keys. The
+      # harness uses a Bunker only once it verifies, as the Tinfoil CLI
+      # does, that it runs a release of confidential-agent-sandbox, which
+      # it checks against GitHub over the upstream network.
+      - BUNKER_ENABLED: "true"
+      - VOICE_URL: "http://voice:8443"
     secrets:
       - USAGE_CONTEXT_SECRET
       # The control plane's service secret for its storage API, which the
@@ -62,6 +93,7 @@ containers:
       - TINFOIL_API_KEY
       # Reads link previews through context.dev, with zero data retention.
       - CONTEXT_DEV_API_KEY
+      - GITHUB_CONNECTOR_CLIENT_SECRET
     read_only: true
     # Archives spool here for the request that sends or builds them. The
     # harness budgets requests to this size, and an import holds its upload
@@ -71,6 +103,39 @@ containers:
       /tmp: rw,noexec,nosuid,nodev,size=1100m
     restart: always
 
+  # Only the harness shares the proxy's private network. The relay list
+  # and DNS are measured; the deployment selects which identity to use.
+  - name: "egress"
+    # Incompatible with WIREGUARD_SLOT:
+    # v0.0.1
+    image: "ghcr.io/tinfoilsh/tinfoil-egress-sidecar@sha256:975365d0b1b9440f741ebda883e68ccec345fbf31a6a7f57d2f14e60e24b136a" # v0.0.2
+    restart: always
+    read_only: true
+    memory: "1g"
+    pids_limit: 256
+    networks: [connectors, relay]
+    env:
+      - WIREGUARD_SLOT
+      - WIREGUARD_DNS: "10.64.0.1"
+      # Mullvad: Chicago, Ashburn, New York, Atlanta and Boston, with
+      # consecutive peers in different cities on different providers.
+      - WIREGUARD_RELAYS: |-
+          9A86/dLBUSAD6+n7EV25NdW0jDKZNA2kNgHZXlnuxEI=@135.136.54.2:51820
+          WUF0hoTY+kiklSDjMt2Z9kuebB6L/xTm5LcdNbwnslk=@23.234.96.2:51820
+          8kBm0P9xz3cXVn3so1czm5mLv0dEcrM6vFCOlozQ7Hk=@23.165.56.3:51820
+          nvyBkaEXHwyPBAm8spGB0TFzf2W5wPAl8EEuJ0t+bzs=@45.134.140.130:51820
+          CsysTnZ0HvyYRjsKMPx60JIgy777JhD0h9WpbHbV83o=@173.209.5.3:51820
+          HMvcz+L7tNQc6FRMkkRDV7BUPzBH8SW74gN7yarX+hk=@173.249.252.2:51820
+          FMNXnFgDHNTrT9o49U8bb3Z8J90LZzVJPpRzKtJM9W8=@146.70.165.2:51820
+          JEuuPzZE8uE53OFhd3YFiZuwwANLqwmdXWMHPUbBwnk=@185.156.46.130:51820
+          49LoowbQpQfc/Yw+1DZ0A/Gien3wRnxwJzvo7Gz8Zhw=@23.234.108.3:51820
+          oxJ2PIqrQOmS0uiyXvnxT64E1uZnjZDWPbP/+APToAE=@149.40.50.98:51820
+    secrets:
+      - WIREGUARD_PRIVATE_KEY
+      - WIREGUARD_ADDRESSES
+      - WIREGUARD_PRIVATE_KEY_GREEN
+      - WIREGUARD_ADDRESSES_GREEN
+
   # Attachment bytes, sealed by the sidecar under a key per attachment that
   # the harness mints and the chat embeds, in a bucket per kind of object.
   # Reachable only from the harness, over the storage network. The release
@@ -79,11 +144,17 @@ containers:
   - name: "buckets"
     image: "ghcr.io/tinfoilsh/tinfoil-buckets-sidecar@sha256:03d43dd687a5ed352f3d4956db6af706ec9dee8ca2c0fbce651ee59317b2ede5"
     restart: always
+    read_only: true
+    memory: "4g"
+    pids_limit: 512
+    tmpfs:
+      /tmp: rw,noexec,nosuid,nodev,size=64m
     networks: [storage, buckets-egress]
     env:
       - PORT: "9000"
       - AWS_REGION: "us-east-2"
       - MULTITENANT: "true"
+      - JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75.0 -XX:-UsePerfData"
     secrets:
       - AWS_ACCESS_KEY_ID
       - AWS_SECRET_ACCESS_KEY
@@ -96,10 +167,12 @@ containers:
   # The release workflow does not rewrite this digest; pin it by hand to a
   # published confidential-safeguards release.
   - name: "safeguards"
-    image: "ghcr.io/tinfoilsh/confidential-safeguards@sha256:0ba39de42640231d509f76b839186531c62d614b400d64f0c391565a9ea2f692" # v0.1.4
+    image: "ghcr.io/tinfoilsh/confidential-safeguards@sha256:a997c930958d657f9851fb08b250eb67788533983287b0ba2d20e64bee0c8b4d" # v0.1.4
     restart: always
+    read_only: true
     networks: [upstream]
     memory: "4g"
+    pids_limit: 512
     env:
       - SAFEGUARD_MODEL: "gpt-oss-safeguard-120b"
       - SAFEGUARD_REVIEW_MODEL: "kimi-k3-1-pro"
@@ -138,3 +211,29 @@ containers:
           Many conversations will cross NONE of these lines. A mere mention, a refusal, or the user asking without the assistant helping does not count. Only flag clear matches.
     secrets:
       - TINFOIL_API_KEY
+
+  # Carries spoken conversations: it hears a caller, finds their turns and
+  # speaks the replies. It asks the harness for each reply and for the
+  # credential its own model calls carry. Reachable only from the harness,
+  # over the voice network. Each caller is served by a confined process of
+  # its own; all of them run as one user, since this image line cannot give
+  # a container the capabilities a user id per caller takes. No healthcheck,
+  # as for safeguards: while it is down the harness answers a voice
+  # connection as unavailable.
+  # The release workflow does not rewrite this digest; pin it by hand to a
+  # published voice-harness release.
+  - name: "voice"
+    image: "ghcr.io/tinfoilsh/voice-harness@sha256:7292485ab67d2bcb7bce0d1715b1e43ef6f18dda84611286a2d64254726cd4cb" # v0.0.23
+    restart: always
+    networks: [voice, voice-egress]
+    user: "65532:65532"
+    read_only: true
+    keys: [voice-session]
+    memory: "4g"
+    # A session takes about nine threads.
+    pids_limit: 2048
+    env:
+      - TINFOIL_ROUTER_ENCLAVE: inference.tinfoil.sh
+      - VOICE_RESPONDER_URL: "http://harness:8082/internal/voice/chat/completions"
+      - VOICE_CREDENTIAL_URL: "http://harness:8082/internal/voice/credential"
+      - VOICE_MAX_SESSIONS: "128"

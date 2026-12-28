@@ -73,6 +73,15 @@ type authServer struct {
 // in its metadata asks for a sign-in before its tools run, so the user signs
 // in to it too.
 func (c *Client) Inspect(ctx context.Context, server string) (*Inspection, error) {
+	if server == domain.GitHubServer {
+		if !c.GitHubReady() {
+			return nil, errUnsupported("GitHub is not configured")
+		}
+		return &Inspection{Auth: &domain.ConnectorAuth{
+			Resource: server, Issuer: githubIssuer, IssuerInResponse: true,
+			ClientID: c.github.ClientID, AuthorizationEndpoint: c.github.Endpoint.AuthURL, TokenEndpoint: c.github.Endpoint.TokenURL,
+		}}, nil
+	}
 	status, challenge, err := c.probe(ctx, server)
 	if err != nil {
 		return nil, errUnreachable()

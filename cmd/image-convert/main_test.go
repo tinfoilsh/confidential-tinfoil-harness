@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
+	"image/png"
+	"math"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -113,6 +117,63 @@ func TestAMemoryBombEndsAtTheLimit(t *testing.T) {
 	_, took, state := converted(t, convert.ModeCopies, converttest.ExtentsBomb(4096))
 	if held := state.SysUsage().(*syscall.Rusage).Maxrss << 10; state.Success() || held >= 2*hardMemoryBytes {
 		t.Fatalf("a memory bomb: %v after %v, holding %d MiB", state, took, held>>20)
+	}
+}
+
+// animationOf is a GIF of frame count times, after blocks. Encoded without a
+// global palette, the frame follows the screen descriptor and precedes the
+// trailer.
+func animationOf(t *testing.T, frame *image.Paletted, count int, blocks ...byte) []byte {
+	t.Helper()
+	var still bytes.Buffer
+	if err := gif.EncodeAll(&still, &gif.GIF{Image: []*image.Paletted{frame}, Delay: []int{0}}); err != nil {
+		t.Fatal(err)
+	}
+	encoded, end := still.Bytes(), still.Len()-1
+	return slices.Concat(encoded[:gifScreenBytes], blocks, bytes.Repeat(encoded[gifScreenBytes:end], count), encoded[end:])
+}
+
+// An animation past the frame limits converts to the PNG of its first frame
+// without the rest decoded: all the frames of the second would take twice the
+// converter's memory limit, which only Linux enforces.
+func TestAnAnimationPastTheFrameLimitsBecomesItsFirstFrame(t *testing.T) {
+	side := int(math.Sqrt(convert.MaxRemotePixels))
+	for _, tc := range []struct{ side, count int }{
+		{1, maxGIFFrames + 1},
+		{side, 2*hardMemoryBytes/(side*side) + 1},
+	} {
+		frame := image.NewPaletted(image.Rect(0, 0, tc.side, tc.side), color.Palette{color.Black, color.White})
+		out, took, state := converted(t, convert.ModeRemoteGIF, animationOf(t, frame, tc.count))
+		cfg, err := png.DecodeConfig(bytes.NewReader(out))
+		if !state.Success() || err != nil || cfg.Width != tc.side || cfg.Height != tc.side {
+			t.Fatalf("%d frames of %dx%d: %v after %v, a PNG of %+v: %v", tc.count, tc.side, tc.side, state, took, cfg, err)
+		}
+	}
+}
+
+// The frame walker refuses an animation of more frames than the limit before
+// DecodeAll decodes any, including frames behind an application extension
+// with no identifier or a plain text extension whose header is not 12 bytes:
+// DecodeAll reads past each further than its first length byte says.
+func TestTheFrameWalkerCountsEveryFrameDecodeAllReads(t *testing.T) {
+	const limit = 2
+	pixel := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White})
+	// A walker that trusted each extension's length byte, 0, would read the
+	// next byte as the trailer, 0x3b, where DecodeAll reads it as a
+	// sub-block's length, or as the first of the plain text header's 12.
+	for name, input := range map[string][]byte{
+		"at the limit":                    animationOf(t, pixel, limit),
+		"past the limit":                  animationOf(t, pixel, limit+1),
+		"behind an application extension": animationOf(t, pixel, limit+1, slices.Concat([]byte{0x21, 0xff, 0, 0x3b}, make([]byte, 0x3b), []byte{0})...),
+		"behind a plain text extension":   animationOf(t, pixel, limit+1, slices.Concat([]byte{0x21, 0x01, 0, 0x3b}, make([]byte, 11), []byte{0})...),
+	} {
+		animation, err := gif.DecodeAll(bytes.NewReader(input))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if fits := gifFramesFit(input, limit); fits != (len(animation.Image) <= limit) {
+			t.Errorf("%s: DecodeAll read %d frames, and the walker found them within %d: %v", name, len(animation.Image), limit, fits)
+		}
 	}
 }
 

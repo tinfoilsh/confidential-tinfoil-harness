@@ -5,19 +5,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/engine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 )
 
 func enableMetrics(h *harness) {
-	h.metrics = observability.New(h.engine.Live.Stats)
+	h.metrics = observability.New(h.engine.Live.Stats, h.engine.VoiceSessions)
 	h.engine.Metrics = h.metrics
+	h.store.LegacyProbes = h.metrics
 }
 
 func scrapeMetrics(t *testing.T, h *harness) string {
@@ -66,6 +69,28 @@ func TestMetricsPreserveStreamingAndCountInStreamFailures(t *testing.T) {
 	for _, private := range []string{api.Str(input["content"]), api.Str(input["threadId"]), api.Str(input["clientRequestId"]), keyBase64(key), "clerk-alice", "private upstream error sentinel", frames[0].RunID} {
 		if private != "" && strings.Contains(text, private) {
 			t.Fatalf("metrics contain private request or error data")
+		}
+	}
+}
+
+// A check of a key against the rows from before the registry is counted
+// by how it ended and the scope it ended in, with the rows it tried, and
+// names neither the key nor the caller.
+func TestMetricsCountKeyChecksByOutcome(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	enableMetrics(h)
+	rows.cp.SetBlob("chat", "c1", cpstub.Blob{ETag: 1, Body: sealedByAnOlderClient(t, randomKey(), `{"id":"c1"}`)})
+	if w := postRoute(h, "/v1/keys/register", api.Object{"key": keyBase64(key), "if_match": "*", "created_via": "recovery", "idempotency_key": "reg-1"}, "alice"); w.Code != http.StatusConflict {
+		t.Fatalf("a key that opens no row: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	text := scrapeMetrics(t, h)
+	expectMetric(t, text,
+		`harness_legacy_key_probe_rows_count{outcome="opens_none",scope="connector"} 1`,
+		`harness_legacy_key_probe_rows_sum{outcome="opens_none",scope="connector"} 1`,
+	)
+	for _, private := range []string{keyIDOf(key), keyBase64(key), "alice"} {
+		if strings.Contains(text, private) {
+			t.Fatalf("metrics contain %q", private)
 		}
 	}
 }
@@ -130,4 +155,67 @@ func TestMetricsTrackCanceledAndRetainedDeviceRuns(t *testing.T) {
 	expectMetric(t, scrapeMetrics(t, h), "harness_runs_active 0", "harness_runs_retained 1", `harness_run_duration_seconds_count{outcome="canceled"} 1`)
 	h.engine.StopDeviceThread(p, run.Thread.ID)
 	expectMetric(t, scrapeMetrics(t, h), "harness_runs_retained 0")
+}
+
+func TestSessionsAreCountedByTheAppAndVersionThatOpenThem(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	enableMetrics(h)
+	// open asks for a session as the app that names itself so does, signed
+	// in or not, and returns the answer's status.
+	open := func(named string, signedIn bool) int {
+		r := httptest.NewRequest("POST", "/v1/session", strings.NewReader("{}"))
+		r.RemoteAddr = "192.0.2.1:1234"
+		if signedIn {
+			signIn(r, "alice")
+		}
+		r.Header.Set("Content-Type", "application/json")
+		if named != "" {
+			r.Header.Set("X-Tinfoil-App", named)
+		}
+		w := httptest.NewRecorder()
+		h.routes().ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, named := range []string{
+		"ios/2.14.7", "ios/2.14.7", "ios/2.15.0-beta.1", "web/1.3.6", "extension/0.1.10.2",
+		// A client that names nothing, an app that is none of the chat apps,
+		// and versions that are not versions.
+		"", "desktop-sentinel/1.0.0", "ios/latest-sentinel", "ios", "ios/2.14.7/sentinel",
+	} {
+		if status := open(named, true); status != http.StatusOK {
+			t.Fatalf("a session of %q was answered %d", named, status)
+		}
+	}
+	// A session that was refused is not counted.
+	if status := open("web/9.9.9", false); status == http.StatusOK {
+		t.Fatal("a caller that named nobody was given a session")
+	}
+	// One app has only so many versions counted apart: the ones seen last.
+	// The first of these is seen again before one too many comes, so the
+	// second is the one that gives way.
+	for number := range observability.MaxAppVersions {
+		open("android/1.0."+strconv.Itoa(number), true)
+	}
+	open("android/1.0.0", true)
+	open("android/1.0."+strconv.Itoa(observability.MaxAppVersions), true)
+	text := scrapeMetrics(t, h)
+	expectMetric(t, text,
+		`harness_sessions_total{app="ios",version="2.14.7"} 2`,
+		`harness_sessions_total{app="ios",version="2.15.0-beta.1"} 1`,
+		`harness_sessions_total{app="web",version="1.3.6"} 1`,
+		`harness_sessions_total{app="extension",version="0.1.10.2"} 1`,
+		`harness_sessions_total{app="none",version="none"} 1`,
+		`harness_sessions_total{app="other",version="other"} 1`,
+		`harness_sessions_total{app="ios",version="other"} 3`,
+		`harness_sessions_total{app="android",version="1.0.0"} 2`,
+		`harness_sessions_total{app="android",version="1.0.`+strconv.Itoa(observability.MaxAppVersions)+`"} 1`,
+	)
+	for _, unbounded := range []string{"sentinel", "9.9.9", `version="1.0.1"`, `app="android",version="other"`} {
+		if strings.Contains(text, unbounded) {
+			t.Errorf("the metrics hold %q, which a caller sent or which gave way", unbounded)
+		}
+	}
+	if counted := strings.Count(text, `harness_sessions_total{app="android"`); counted != observability.MaxAppVersions {
+		t.Errorf("%d versions of one app are counted apart", counted)
+	}
 }

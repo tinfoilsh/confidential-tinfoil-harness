@@ -3,6 +3,10 @@ package observability
 
 import (
 	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -15,9 +19,35 @@ const (
 	completed = "completed"
 	canceled  = "canceled"
 	failed    = "failed"
+	// A voice session ends served when the voice harness took it up and
+	// unused when it never did, and a spoken reply the voice harness left
+	// before its end is stopped.
+	served  = "served"
+	unused  = "unused"
+	stopped = "stopped"
+	// A client that names no app counts as unnamed, and an app or a version
+	// the harness does not count apart as other.
+	unnamed = "none"
+	other   = "other"
+	// MaxAppVersions bounds the versions counted apart for one app, the ones
+	// seen last, and maxAppVersionLength the length of one: what a caller
+	// sends becomes a label only from a bounded set.
+	MaxAppVersions      = 64
+	maxAppVersionLength = 32
 )
 
+// apps are the chat apps whose sessions are counted apart.
+var apps = []string{"web", "extension", "ios", "android"}
+
+// appVersion is a version as the chat apps number theirs: up to four numbers
+// between dots, and what a prerelease or a build adds.
+var appVersion = regexp.MustCompile(`^[0-9]+(\.[0-9]+){0,3}([-+][0-9A-Za-z.-]+)?$`)
+
 var durationBuckets = []float64{0.005, 0.025, 0.1, 0.5, 1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600}
+
+// legacyKeyProbeRowBuckets reach the most rows a check of a key against an
+// account's rows from before the key registry tries.
+var legacyKeyProbeRowBuckets = []float64{1, 10, 100, 250, 500, 1000}
 
 type Metrics struct {
 	registry *prometheus.Registry
@@ -26,10 +56,95 @@ type Metrics struct {
 	inFlight *prometheus.GaugeVec
 	admitted prometheus.Counter
 	runs     *prometheus.HistogramVec
+	probes   *prometheus.HistogramVec
+	sessions *prometheus.CounterVec
+	// ended and spoken count voice sessions that are over and spoken
+	// replies, by how each ended.
+	ended  *prometheus.CounterVec
+	spoken *prometheus.CounterVec
+
+	// Forward, when set in an isolated worker process, reports anonymous metric
+	// events to the front process's registry.
+	Forward func(Event)
+
+	mu sync.Mutex
+	// versions holds the versions counted apart for each app, the one seen
+	// last at the end.
+	versions map[string][]string
 }
 
-// New owns an independent registry. snapshot reads only aggregate run counts.
-func New(snapshot func() (active, queued, held int)) *Metrics {
+// Event is an anonymous metric observation reported by a worker process. It
+// carries no caller, thread, run or chat text identifiers.
+type Event struct {
+	Kind        string  `json:"kind"`
+	Seconds     float64 `json:"seconds,omitempty"`
+	WasCanceled bool    `json:"wasCanceled,omitempty"`
+	WasFailed   bool    `json:"wasFailed,omitempty"`
+	Taken       bool    `json:"taken,omitempty"`
+	Sent        bool    `json:"sent,omitempty"`
+	Outcome     string  `json:"outcome,omitempty"`
+	Scope       string  `json:"scope,omitempty"`
+	Rows        int     `json:"rows,omitempty"`
+}
+
+// Apply records an anonymous worker metric event in this registry.
+func (m *Metrics) Apply(e Event) {
+	if m == nil {
+		return
+	}
+	switch e.Kind {
+	case "admit_run":
+		m.admitted.Inc()
+	case "finish_run":
+		outcome := completed
+		if e.WasCanceled {
+			outcome = canceled
+		} else if e.WasFailed {
+			outcome = failed
+		}
+		m.runs.WithLabelValues(outcome).Observe(e.Seconds)
+	case "end_voice_session":
+		outcome := unused
+		if e.Taken {
+			outcome = served
+		}
+		m.ended.WithLabelValues(outcome).Inc()
+	case "finish_voice_reply":
+		outcome := completed
+		if !e.Sent {
+			outcome = stopped
+		} else if e.WasFailed {
+			outcome = failed
+		}
+		m.spoken.WithLabelValues(outcome).Inc()
+	case "legacy_key_probe":
+		if validLegacyProbeOutcome(e.Outcome) && validLegacyProbeScope(e.Scope) {
+			m.probes.WithLabelValues(e.Outcome, e.Scope).Observe(float64(e.Rows))
+		}
+	}
+}
+
+func validLegacyProbeOutcome(outcome string) bool {
+	switch outcome {
+	case "opened", "opens_none", "time_limit", "incomplete":
+		return true
+	default:
+		return false
+	}
+}
+
+func validLegacyProbeScope(scope string) bool {
+	switch scope {
+	case "profile", "chat", "project", "project_document", "connector":
+		return true
+	default:
+		return false
+	}
+}
+
+// New owns an independent registry. snapshot reads only aggregate run counts,
+// and voiceSessions how many voice sessions are open.
+func New(snapshot func() (active, queued, held int), voiceSessions func() int) *Metrics {
 	m := &Metrics{
 		registry: prometheus.NewRegistry(),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "http_requests_total", Help: "Completed HTTP handlers by registered route, method and response status; streaming errors are counted separately in run outcomes."}, []string{"route", "method", "code"}),
@@ -37,15 +152,28 @@ func New(snapshot func() (active, queued, held int)) *Metrics {
 		inFlight: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: namespace, Name: "http_requests_in_flight", Help: "HTTP handlers currently serving a registered application route."}, []string{"route"}),
 		admitted: prometheus.NewCounter(prometheus.CounterOpts{Namespace: namespace, Name: "runs_admitted_total", Help: "Unique admitted turns, including turns waiting in a chat's queue."}),
 		runs:     prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "run_duration_seconds", Help: "Admitted turns ending by outcome, timed from admission through queueing, generation and persistence.", Buckets: durationBuckets}, []string{"outcome"}),
+		probes:   prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: namespace, Name: "legacy_key_probe_rows", Help: "Checks that a key registered over rows from before the key registry opens one, by how each ended and the scope it ended in, observed as the rows tried.", Buckets: legacyKeyProbeRowBuckets}, []string{"outcome", "scope"}),
+		sessions: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "sessions_total", Help: "Sessions opened, by the chat app that opened them and its version as the app names them, for the versions of an app seen last; none for a client that names no app, other for an app that is none of the chat apps or a version that does not read as one."}, []string{"app", "version"}),
+		ended:    prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "voice_sessions_ended_total", Help: "Voice sessions that are over: served when the voice harness took them up, unused when it never did."}, []string{"outcome"}),
+		spoken:   prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: namespace, Name: "voice_replies_total", Help: "Spoken replies the harness started, by how they ended: completed, stopped when the voice harness left them, or failed."}, []string{"outcome"}),
+		versions: map[string][]string{},
 	}
-	m.registry.MustRegister(m.requests, m.duration, m.inFlight, m.admitted, m.runs, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	m.registry.MustRegister(m.requests, m.duration, m.inFlight, m.admitted, m.runs, m.probes, m.sessions, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	for _, outcome := range []string{completed, canceled, failed} {
 		m.runs.WithLabelValues(outcome)
+	}
+	m.registry.MustRegister(m.ended, m.spoken)
+	for _, outcome := range []string{served, unused} {
+		m.ended.WithLabelValues(outcome)
+	}
+	for _, outcome := range []string{completed, stopped, failed} {
+		m.spoken.WithLabelValues(outcome)
 	}
 	m.registry.MustRegister(
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "runs_active", Help: "Turns occupying a chat's running slot, including startup and persistence."}, func() float64 { active, _, _ := snapshot(); return float64(active) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "runs_queued", Help: "Turns waiting behind an active turn."}, func() float64 { _, queued, _ := snapshot(); return float64(queued) }),
 		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "runs_retained", Help: "Finished device-chat replies retained for clients to collect."}, func() float64 { _, _, held := snapshot(); return float64(held) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: "voice_sessions", Help: "Voice sessions that are open: opened and not yet over."}, func() float64 { return float64(voiceSessions()) }),
 	)
 	return m
 }
@@ -64,9 +192,57 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{}).ServeHTTP(w, r)
 }
 
+// OpenSession counts a session by the app that opened it, which named
+// itself as name/version.
+func (m *Metrics) OpenSession(named string) {
+	if m == nil {
+		return
+	}
+	app, version := appLabels(named)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if version != unnamed && version != other {
+		m.keep(app, version)
+	}
+	m.sessions.WithLabelValues(app, version).Inc()
+}
+
+// appLabels are the labels a session of the app named counts under.
+func appLabels(named string) (app, version string) {
+	if named == "" {
+		return unnamed, unnamed
+	}
+	app, version, _ = strings.Cut(named, "/")
+	if !slices.Contains(apps, app) {
+		return other, other
+	}
+	if len(version) > maxAppVersionLength || !appVersion.MatchString(version) {
+		return app, other
+	}
+	return app, version
+}
+
+// keep notes version as the one of app seen last. An app that already has
+// as many versions counted apart as it may loses the one seen longest ago,
+// with its count: versions nobody runs any more, or that nobody ever ran,
+// give way to the ones in use. m.mu is held.
+func (m *Metrics) keep(app, version string) {
+	kept := m.versions[app]
+	if at := slices.Index(kept, version); at >= 0 {
+		kept = slices.Delete(kept, at, at+1)
+	} else if len(kept) == MaxAppVersions {
+		m.sessions.DeleteLabelValues(app, kept[0])
+		kept = slices.Delete(kept, 0, 1)
+	}
+	m.versions[app] = append(kept, version)
+}
+
 func (m *Metrics) AdmitRun() {
 	if m != nil {
 		m.admitted.Inc()
+		if m.Forward != nil {
+			m.Forward(Event{Kind: "admit_run"})
+		}
 	}
 }
 
@@ -74,11 +250,62 @@ func (m *Metrics) FinishRun(admittedAt time.Time, wasCanceled, wasFailed bool) {
 	if m == nil {
 		return
 	}
+	seconds := time.Since(admittedAt).Seconds()
 	outcome := completed
 	if wasCanceled {
 		outcome = canceled
 	} else if wasFailed {
 		outcome = failed
 	}
-	m.runs.WithLabelValues(outcome).Observe(time.Since(admittedAt).Seconds())
+	m.runs.WithLabelValues(outcome).Observe(seconds)
+	if m.Forward != nil {
+		m.Forward(Event{Kind: "finish_run", Seconds: seconds, WasCanceled: wasCanceled, WasFailed: wasFailed})
+	}
+}
+
+// EndVoiceSession counts a voice session that is over, by whether the voice
+// harness ever took it up.
+func (m *Metrics) EndVoiceSession(taken bool) {
+	if m == nil {
+		return
+	}
+	outcome := unused
+	if taken {
+		outcome = served
+	}
+	m.ended.WithLabelValues(outcome).Inc()
+	if m.Forward != nil {
+		m.Forward(Event{Kind: "end_voice_session", Taken: taken})
+	}
+}
+
+// FinishVoiceReply counts a spoken reply the harness started: sent says
+// whether the voice harness took it to its end, and wasFailed whether that
+// end was a failure.
+func (m *Metrics) FinishVoiceReply(sent, wasFailed bool) {
+	if m == nil {
+		return
+	}
+	outcome := completed
+	if !sent {
+		outcome = stopped
+	} else if wasFailed {
+		outcome = failed
+	}
+	m.spoken.WithLabelValues(outcome).Inc()
+	if m.Forward != nil {
+		m.Forward(Event{Kind: "finish_voice_reply", Sent: sent, WasFailed: wasFailed})
+	}
+}
+
+// ObserveLegacyKeyProbe counts a check of a key against an account's rows
+// from before the key registry: how it ended, the scope it ended in, and
+// the rows it tried.
+func (m *Metrics) ObserveLegacyKeyProbe(outcome, scope string, rows int) {
+	if m != nil {
+		m.probes.WithLabelValues(outcome, scope).Observe(float64(rows))
+		if m.Forward != nil {
+			m.Forward(Event{Kind: "legacy_key_probe", Outcome: outcome, Scope: scope, Rows: rows})
+		}
+	}
 }

@@ -47,6 +47,10 @@ const (
 // errNotPublic refuses an address that is not a public HTTPS one.
 var errNotPublic = errors.New("connectors need a public HTTPS address")
 
+// errNotProxy refuses a connection, of a client that reaches servers
+// through a proxy, to anything but the proxy.
+var errNotProxy = errors.New("connectors are reached through their proxy alone")
+
 // ServerURL is a server's address as connectors keep it: HTTPS on its
 // standard port, at a host name rather than an address, without credentials
 // or a fragment.
@@ -71,8 +75,28 @@ func ServerURL(raw string) (string, error) {
 func transport() http.RoundTripper {
 	guard := ssrf.New(ssrf.WithPorts(httpsPort))
 	dialer := &net.Dialer{Timeout: dialTimeout, Control: guard.Safe}
+	return dialing(dialer.DialContext)
+}
+
+// through reaches servers by the tunnels an HTTP proxy opens to them. The
+// proxy looks up each server's name and keeps its tunnels to public
+// addresses; the harness dials the proxy and nothing else, so no request
+// leaves another way when the proxy cannot be reached.
+func through(proxy *url.URL) http.RoundTripper {
+	dialer := &net.Dialer{Timeout: dialTimeout}
+	rt := dialing(func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != proxy.Host {
+			return nil, errNotProxy
+		}
+		return dialer.DialContext(ctx, network, address)
+	})
+	rt.Proxy = http.ProxyURL(proxy)
+	return rt
+}
+
+func dialing(dial func(ctx context.Context, network, address string) (net.Conn, error)) *http.Transport {
 	return &http.Transport{
-		DialContext:            dialer.DialContext,
+		DialContext:            dial,
 		ForceAttemptHTTP2:      true,
 		TLSHandshakeTimeout:    dialTimeout,
 		ResponseHeaderTimeout:  headerTimeout,

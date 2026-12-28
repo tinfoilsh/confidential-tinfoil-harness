@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/confine"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert"
 )
 
@@ -42,16 +43,17 @@ var modes = map[string]struct {
 	maxInput int
 	convert  func([]byte) ([]byte, error)
 }{
-	convert.ModeSize:   {convert.MaxImageBytes, size},
-	convert.ModeCopies: {convert.MaxImageBytes, copies},
-	convert.ModeTiles:  {convert.MaxImageBytes, tiles},
-	convert.ModeRemote: {convert.MaxRemoteBytes, remote},
+	convert.ModeSize:      {convert.MaxImageBytes, size},
+	convert.ModeCopies:    {convert.MaxImageBytes, copies},
+	convert.ModeTiles:     {convert.MaxImageBytes, tiles},
+	convert.ModeRemote:    {convert.MaxRemoteBytes, remote},
+	convert.ModeRemoteGIF: {convert.MaxRemoteBytes, remoteGIF},
 }
 
 func main() {
 	runtime.GOMAXPROCS(processors)
 	debug.SetMemoryLimit(softMemoryBytes)
-	if err := confine(); err != nil {
+	if err := confine.Converter(hardMemoryBytes, cpuSeconds); err != nil {
 		os.Exit(1)
 	}
 	if len(os.Args) != 2 {

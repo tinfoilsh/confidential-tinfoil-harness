@@ -16,6 +16,15 @@ import (
 func Respond(w http.ResponseWriter, result any, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if secret, ok := result.(SecretResult); ok {
+		defer secret.Clear()
+		if err == nil {
+			body := secret.AppendJSON(make([]byte, 0, 256))
+			defer clear(body)
+			w.Write(body)
+			return
+		}
+	}
 	if err != nil {
 		e := AsError(err)
 		if e.RetryAfter > 0 {
@@ -28,6 +37,15 @@ func Respond(w http.ResponseWriter, result any, err error) {
 		result = Object{}
 	}
 	json.NewEncoder(w).Encode(result)
+}
+
+// SecretResult is a result that carries key material, such as the Bunker
+// keys. Respond writes the JSON it appends, in place of encoding it, so
+// that no buffer but its own, which it clears, holds the keys, and then
+// clears the result.
+type SecretResult interface {
+	AppendJSON([]byte) []byte
+	Clear()
 }
 
 const MaxRequestBody = 8 << 20
@@ -137,10 +155,7 @@ func (key *keyBytes) UnmarshalJSON(data []byte) error {
 	if bytes.Equal(data, []byte("null")) {
 		return nil
 	}
-	if len(data) == 0 || data[0] != '"' {
-		return Err(400, "BAD_REQUEST", "key must be a base64 string")
-	}
-	if err := json.Unmarshal(data, (*[]byte)(key)); err != nil {
+	if len(data) == 0 || data[0] != '"' || json.Unmarshal(data, (*[]byte)(key)) != nil {
 		return Err(400, "BAD_REQUEST", "key must be a base64 string")
 	}
 	return nil
@@ -149,6 +164,18 @@ func (key *keyBytes) UnmarshalJSON(data []byte) error {
 func (in *KeyRequest) ClearKey() {
 	clear(in.Key)
 	in.Key = nil
+}
+
+type BunkerRequest struct {
+	Bunker     bool               `json:"bunker,omitempty"`
+	BunkerKeys rejectedBunkerKeys `json:"bunkerKeys,omitzero"`
+}
+
+// Reject the field during decoding so even a delete cannot silently skip cleanup.
+type rejectedBunkerKeys struct{}
+
+func (*rejectedBunkerKeys) UnmarshalJSON([]byte) error {
+	return Err(http.StatusBadRequest, "BAD_REQUEST", "The harness generates Bunker keys; omit bunkerKeys and send bunker: true")
 }
 
 func RequestError(err error) error {

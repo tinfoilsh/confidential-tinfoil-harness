@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -82,6 +83,9 @@ type appTool struct {
 	// tool changes nothing.
 	readOnly bool
 	schemas  map[string]*jsonschema.Schema
+	// Calls in a model turn run concurrently. Once one loses its reply,
+	// further calls to the tool in this run need a fresh user decision.
+	unconfirmed atomic.Bool
 }
 
 // offersApps is whether a run offers the tools of the user's connectors: a
@@ -300,7 +304,7 @@ func callApp(ctx context.Context, out *Stream, set *Toolset, tool *appTool, call
 	if permission == domain.ToolOff {
 		return refuse(reason)
 	}
-	if permission == domain.ToolAsk {
+	if permission == domain.ToolAsk || tool.unconfirmed.Load() {
 		id, deadline := uuid.NewString(), api.Now().Add(approvalTimeout)
 		// The approval takes its answer from the moment a client can see it.
 		answer := set.approvals.open(id)
@@ -358,6 +362,10 @@ func callTool(ctx context.Context, tool *appTool, call ToolCall) (string, error)
 	domain.SanitizeToolCallArguments(arguments)
 	domain.CoerceArgumentsToSchema(tool.remote, arguments, tool.schemas)
 	content, err := tool.session.Call(ctx, tool.remote, arguments, call.ID)
+	if errors.Is(err, connectors.ErrUnconfirmed) {
+		tool.unconfirmed.Store(true)
+		return "", err
+	}
 	if errors.Is(err, connectors.ErrSignedOut) {
 		return "", errors.New("the app's sign-in expired; ask the user to sign in to it again in the settings")
 	}

@@ -31,6 +31,9 @@ type Store struct {
 	Reseals *jobs.Runner[ResealReport]
 	// Search forgets a caller's search index when a new key fences it off.
 	Search SearchResetter
+	// LegacyProbes counts the checks of keys registered over rows from
+	// before the registry.
+	LegacyProbes LegacyProbeObserver
 
 	summariesOnce sync.Once
 	summaries     *expirable.LRU[summaryKey, keptSummary]
@@ -40,6 +43,11 @@ type Store struct {
 // person, in the workspace their request names.
 func CallerOf(p *auth.Principal) controlplane.Caller {
 	return controlplane.Caller{JWT: string(p.JWT), UserID: p.ID, OrgID: p.Org}
+}
+
+// Busy reports whether the store holds an active or retained reseal job.
+func (s *Store) Busy() bool {
+	return s != nil && s.Reseals.Busy()
 }
 
 // SearchResetter drops what is held for a caller's search index once the
@@ -199,6 +207,9 @@ type Repairer interface {
 // Its summary is kept at the new revision, so a listing need not open it.
 func (s *Store) SaveThread(ctx context.Context, p *auth.Principal, key auth.ContentKey, row *domain.ThreadRow) error {
 	row.RecordVersion = domain.RecordVersion
+	if row.ForkExports != nil {
+		row.RecordVersion = domain.ForkRecordVersion
+	}
 	row.UpdatedAt = api.Timestamp()
 	for repaired := false; ; repaired = true {
 		stored := domain.StoredRow{ID: row.ID, ETag: row.ETag, Data: api.Raw(row.Thread), Project: row.ProjectID, ProjectSet: true}

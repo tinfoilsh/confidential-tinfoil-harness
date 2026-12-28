@@ -15,7 +15,8 @@ import (
 // chat to the next queued turn. Its slower work, the notification its caller
 // asked for and the safeguards submission, follows the terminal frame and
 // holds no lock.
-func (eng *Engine) finishRun(r *Run, runErr error) {
+func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
+	defer eng.Live.activeWork.Add(-1)
 	defer eng.Live.working.Done()
 	defer close(r.Finished)
 	if r.titleDone != nil {
@@ -26,6 +27,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	r.ending = true
 	p, cancelled, deleted, held := r.Principal, r.cancelled, s.deleted, r.credential.Limit
 	eng.Live.mu.Unlock()
+	lease.release()
 	ctx, cancel := context.WithTimeout(context.Background(), CommitTimeout)
 	defer cancel()
 	ctx = auth.WithCaller(ctx, r.access)
@@ -34,6 +36,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	r.out.mu.Lock()
 	r.out.framePending()
 	messages := r.assembler.Messages()
+	attachExports(messages, r.out.exports)
 	spend, sources, reply, truncated := r.out.spend, r.out.sources, r.out.replyID, r.out.truncated
 	appUsage := r.out.appUsage
 	r.out.Observe, r.out.folding, r.out.activities, r.out.sources = nil, false, nil, nil
@@ -42,6 +45,9 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		r.out.thoughts = nil
 	}
 	r.out.mu.Unlock()
+	if r.credential.FreeKey != "" && !r.out.modelAccepted {
+		eng.releaseFreeTurn(r, p.ID)
+	}
 	// A chat that makes committing the run panic fails the run, which ends
 	// as one that could not start, so the chat goes on.
 	committing := true
@@ -56,6 +62,7 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		}
 	}()
 	continued := r.turn.Kind == "continue"
+	sources = append(sources, threadSources(r.row.Messages)...)
 	committed := []domain.CommittedReply{}
 	for i := range messages {
 		m := &messages[i]
@@ -80,7 +87,23 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 		// client that stores the thread itself stores the same messages. A
 		// widget retry commits only its call, so its reply keeps its own.
 		if r.retryTarget == nil {
-			committed = append(committed, domain.CommittedReply{ID: m.ID, Model: m.Model, ModelDisplayName: m.ModelDisplayName, Usage: m.Usage, IsError: m.IsError, IsInterrupted: m.IsInterrupted, Annotations: m.Annotations, Research: m.Research})
+			reply := domain.CommittedReply{ID: m.ID, Model: m.Model, ModelDisplayName: m.ModelDisplayName, Usage: m.Usage, IsError: m.IsError, IsInterrupted: m.IsInterrupted, Annotations: m.Annotations, Research: m.Research}
+			for j := range m.Attachments {
+				reply.Attachments = append(reply.Attachments, domain.ViewAttachment(&m.Attachments[j]))
+			}
+			committed = append(committed, reply)
+		}
+	}
+	if r.input.spoken {
+		for i := range messages {
+			if messages[i].Role == "assistant" {
+				r.written += messages[i].Content
+			}
+			// A call that changed the voice was for the voice harness, and
+			// is nothing the chat keeps: no client has a view for it.
+			messages[i].Timeline = slices.DeleteFunc(messages[i].Timeline, func(b domain.Block) bool {
+				return b.Type == "tool_call" && b.Name == domain.VoiceTool
+			})
 		}
 	}
 	compacted := r.compacted
@@ -152,12 +175,21 @@ func (eng *Engine) finishRun(r *Run, runErr error) {
 	}
 	if runErr != nil && api.AsError(runErr).Code == "QUOTA_EXHAUSTED" {
 		limit = auth.Exhausted(p, held)
+		// A free reply cut off by its key's daily spend ends as a new turn
+		// would be refused, with the quota's reset.
+		if r.credential.FreeKey != "" {
+			runErr = api.QuotaExhausted(limit)
+		}
 	}
 	summary := domain.Summarize(&r.row.Thread)
 	metadata := domain.RunMetadata{Messages: committed}
 	// A device chat's client stores the thread the run leaves as it is.
 	if s.local && r.input.Kind != "ask" {
 		metadata.Thread = new(domain.DeviceThread(&r.row.Thread))
+		// A voice session's next reply goes on from it.
+		if r.input.spoken {
+			r.left = metadata.Thread
+		}
 	}
 	committing = false
 	eng.Live.mu.Lock()

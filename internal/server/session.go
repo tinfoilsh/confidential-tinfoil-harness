@@ -30,6 +30,7 @@ type sessionView struct {
 	ProfileDefaults domain.Profile        `json:"profileDefaults"`
 	Composer        attach.ComposerView   `json:"composer"`
 	Presets         []domain.Preset       `json:"presets"`
+	VoiceCatalog    *domain.VoiceCatalog  `json:"voiceCatalog,omitempty"`
 	Features        map[string]bool       `json:"features"`
 }
 

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"math/bits"
 	"os"
 	"strconv"
 	"strings"
@@ -23,6 +24,9 @@ const (
 	// sending again.
 	busyRetryAfterSeconds = 15
 	kibibyte              = 1024
+
+	cgroupMemoryMaxPath     = "/sys/fs/cgroup/memory.max"
+	cgroupMemoryCurrentPath = "/sys/fs/cgroup/memory.current"
 )
 
 var errBusy = &api.Error{HTTP: 503, Code: "SERVICE_BUSY", Message: "The chat service is busy; retry shortly", Action: api.ActionRetry, RetryAfter: busyRetryAfterSeconds}
@@ -39,7 +43,41 @@ func SystemMemory() (available, total uint64, err error) {
 		return 0, 0, err
 	}
 	defer f.Close()
-	return readMeminfo(f)
+	available, total, err = readMeminfo(f)
+	if err != nil {
+		return 0, 0, err
+	}
+	maxRaw, maxErr := os.ReadFile(cgroupMemoryMaxPath)
+	curRaw, curErr := os.ReadFile(cgroupMemoryCurrentPath)
+	if maxErr == nil && curErr == nil {
+		available, total = tightenWithCgroup(available, total, string(maxRaw), string(curRaw))
+	}
+	return available, total, nil
+}
+
+func tightenWithCgroup(available, total uint64, maxText, currentText string) (uint64, uint64) {
+	maxVal := strings.TrimSpace(maxText)
+	if maxVal == "" || maxVal == "max" {
+		return available, total
+	}
+	cgroupMax, err := strconv.ParseUint(maxVal, 10, 64)
+	if err != nil || cgroupMax == 0 {
+		return available, total
+	}
+	cgroupCurrent, err := strconv.ParseUint(strings.TrimSpace(currentText), 10, 64)
+	if err != nil {
+		return available, total
+	}
+	var cgroupAvail uint64
+	if cgroupCurrent < cgroupMax {
+		cgroupAvail = cgroupMax - cgroupCurrent
+	}
+	hiHost, loHost := bits.Mul64(available, cgroupMax)
+	hiCg, loCg := bits.Mul64(cgroupAvail, total)
+	if hiHost > hiCg || (hiHost == hiCg && loHost > loCg) {
+		return cgroupAvail, cgroupMax
+	}
+	return available, total
 }
 
 // readMeminfo reads MemAvailable and MemTotal, which /proc/meminfo gives in

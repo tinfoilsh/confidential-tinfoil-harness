@@ -393,6 +393,44 @@ func TestACloudImportBlocksWhatDependsOnAProjectItCouldNotStore(t *testing.T) {
 	}
 }
 
+func TestOriginalUploadFailureKeepsTheChatAndItsOtherFiles(t *testing.T) {
+	h := newImportHarness(t)
+	photo := pngBytes(t)
+	var attempts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/"+testBucket+"/{key}", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && attempts.Add(1) > 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		h.bk.Handle(w, r)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	h.bkURL = server.URL
+	h.useControlplane(h.cpURL)
+	archive := h.archive(t, func(c *cloudArchive) error {
+		chat := chatOf("Trip", "Read both",
+			domain.Attachment{ID: "photo", Kind: "image", Base64: base64.StdEncoding.EncodeToString(photo)},
+			domain.Attachment{ID: "doc", Kind: "document", TextContent: "Notes", Original: &domain.OriginalFile{ArchiveBytes: []byte("original")}})
+		return c.chat("trip", "", &chat)
+	})
+	status, _ := h.imported(t, archive)
+	if attempts.Load() < 2 || status.Report.Imported != 1 || status.Report.Failed != 0 || !slices.Contains(status.Report.Warnings, "attachment original could not be restored") {
+		t.Fatalf("failed original: %+v", status.Report)
+	}
+	row := h.opened(t, "chat", importedID(h.p.ID, testSource, "chat", "trip", 0))
+	chat, err := domain.ReadThreadRow(row)
+	if err != nil || len(chat.Messages) != 1 || len(chat.Messages[0].Attachments) != 2 {
+		t.Fatalf("lost the chat or a readable attachment: %v", err)
+	}
+	files := chat.Messages[0].Attachments
+	item, ok := h.bk.Item(files[0].ID)
+	if !ok || !bytes.Equal(item.Value, photo) || files[1].TextContent != "Notes" || files[1].Original != nil {
+		t.Fatal("lost the photo or text, or kept a reference to a failed upload")
+	}
+}
+
 func TestACloudImportRetiresTheImagesOfAChatItCouldNotStore(t *testing.T) {
 	chatID := func(h *importHarness) string { return importedID(h.p.ID, testSource, "chat", "c1", 0) }
 	h := newImportHarness(t)

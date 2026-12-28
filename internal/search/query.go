@@ -45,19 +45,15 @@ func (s *Service) Query(ctx context.Context, p *auth.Principal, key auth.Content
 	owner := c.owner()
 
 	s.settled(ctx, c)
-	publication, objectKey, err := s.publication(ctx, c)
-	if err != nil {
-		return nil, false, err
-	}
 	runlock := s.rlock(owner)
-	ix, state, err := s.load(ctx, owner, objectKey, c.indexKey)
+	publication, ix, state, err := s.loadPublished(ctx, c)
 	if err != nil {
 		runlock()
 		return nil, false, err
 	}
 	if len(ix.Chats) == 0 {
-		runlock()
-		return []string{}, s.rebuildNeeded(publication, objectKey, ix, state), nil
+		defer runlock()
+		return []string{}, s.rebuildNeeded(publication, ix, state), nil
 	}
 	runlock()
 
@@ -76,17 +72,13 @@ func (s *Service) Query(ctx context.Context, p *auth.Principal, key auth.Content
 	// across the embedding: the earlier pointer could see a change in
 	// place whose store failed, while a fresh load is a cache hit that
 	// reflects only what is stored.
-	publication, objectKey, err = s.publication(ctx, c)
-	if err != nil {
-		return nil, false, err
-	}
 	runlock = s.rlock(owner)
-	ix, state, err = s.load(ctx, owner, objectKey, c.indexKey)
+	publication, ix, state, err = s.loadPublished(ctx, c)
 	if err != nil {
 		runlock()
 		return nil, false, err
 	}
-	rebuildNeeded = s.rebuildNeeded(publication, objectKey, ix, state)
+	rebuildNeeded = s.rebuildNeeded(publication, ix, state)
 	repairEmbeddings := len(queryVector) > 0 && !rebuildNeeded && ix.NeedsEmbeddingRepairFor(c.kid)
 	results := ix.Search(queryVector, searchindex.Tokenize(query), limit)
 	runlock()
@@ -106,8 +98,8 @@ func (s *Service) Query(ctx context.Context, p *auth.Principal, key auth.Content
 // chat: the publication says so, the object is under another key or
 // model, the index says so, the object cannot be read, or chats exist
 // and no index was ever published.
-func (s *Service) rebuildNeeded(publication *controlplane.SearchIndexState, objectKey string, ix *searchindex.Index, state loadState) bool {
-	return publication.Incomplete || publication.ObjectKey != "" && objectKey == "" || ix.Incomplete ||
+func (s *Service) rebuildNeeded(publication *controlplane.SearchIndexState, ix *searchindex.Index, state loadState) bool {
+	return publication.Incomplete || ix.Incomplete ||
 		publication.ObjectKey != "" && state != loadOK ||
 		publication.ObjectKey == "" && publication.SourceRevision > 0
 }
@@ -117,20 +109,10 @@ func (s *Service) rebuildNeeded(publication *controlplane.SearchIndexState, obje
 // past the cache since another replica may have published since.
 func (s *Service) needsRepair(ctx context.Context, c caller, embeddingOnly bool) (bool, error) {
 	owner := c.owner()
-	state, objectKey, err := s.publication(ctx, c)
-	if err != nil {
-		return false, err
-	}
-	if state.ObjectKey == "" {
-		return state.Incomplete || state.SourceRevision > 0, nil
-	}
-	if objectKey == "" {
-		return true, nil
-	}
 	runlock := s.rlock(owner)
 	defer runlock()
 	s.cache.drop(owner)
-	ix, loadState, err := s.load(ctx, owner, state.ObjectKey, c.indexKey)
+	publication, ix, state, err := s.loadPublished(ctx, c)
 	if err != nil {
 		return false, err
 	}
@@ -138,5 +120,5 @@ func (s *Service) needsRepair(ctx context.Context, c caller, embeddingOnly bool)
 	if embeddingOnly {
 		pending = ix.NeedsEmbeddingRepairFor(c.kid)
 	}
-	return loadState != loadOK || ix.Incomplete || state.Incomplete || pending, nil
+	return s.rebuildNeeded(publication, ix, state) || pending, nil
 }

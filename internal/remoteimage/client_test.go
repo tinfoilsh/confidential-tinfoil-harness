@@ -7,11 +7,13 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -68,7 +70,7 @@ func TestFetchReencodesImagesAndStripsRedirectMetadata(t *testing.T) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write(encoded)
 	})
-	result, err := client.Fetch(t.Context(), testImageURL)
+	result, err := client.Fetch(t.Context(), testImageURL, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +86,90 @@ func TestFetchReencodesImagesAndStripsRedirectMetadata(t *testing.T) {
 	}
 }
 
+func TestFetchPreservesGIFAnimationOnlyWhenRequested(t *testing.T) {
+	palette := color.Palette{color.Black, color.White}
+	first := image.NewPaletted(image.Rect(0, 0, 3, 2), palette)
+	first.SetColorIndex(0, 0, 1)
+	second := image.NewPaletted(image.Rect(1, 0, 3, 2), color.Palette{color.Transparent, color.White})
+	second.SetColorIndex(2, 1, 1)
+	animation := &gif.GIF{
+		Image: []*image.Paletted{first, second},
+		Delay: []int{8, 17}, LoopCount: 3,
+		Disposal: []byte{gif.DisposalNone, gif.DisposalBackground},
+		Config:   image.Config{ColorModel: palette, Width: 3, Height: 2},
+	}
+	var input bytes.Buffer
+	if err := gif.EncodeAll(&input, animation); err != nil {
+		t.Fatal(err)
+	}
+	const metadata = "private metadata"
+	input.WriteString(metadata)
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(input.Bytes())
+	})
+	still, err := client.Fetch(t.Context(), testImageURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := png.Decode(bytes.NewReader(still.Bytes))
+	if err != nil || still.ContentType != "image/png" || preview.Bounds() != first.Bounds() {
+		t.Fatalf("still image: %s, %v", still.ContentType, err)
+	}
+	for y := range first.Bounds().Dy() {
+		for x := range first.Bounds().Dx() {
+			if color.NRGBAModel.Convert(preview.At(x, y)) != color.NRGBAModel.Convert(first.At(x, y)) {
+				t.Fatalf("still image differs from the first frame at (%d, %d)", x, y)
+			}
+		}
+	}
+	result, err := client.Fetch(t.Context(), testImageURL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := gif.DecodeAll(bytes.NewReader(result.Bytes))
+	if err != nil || result.ContentType != "image/gif" || bytes.Contains(result.Bytes, []byte(metadata)) {
+		t.Fatalf("expected a re-encoded GIF: %s, %v", result.ContentType, err)
+	}
+	if len(got.Image) != 2 || got.LoopCount != animation.LoopCount || !slices.Equal(got.Delay, animation.Delay) || !slices.Equal(got.Disposal, animation.Disposal) {
+		t.Fatalf("animation changed: %+v", got)
+	}
+	for i, frame := range got.Image {
+		want := animation.Image[i]
+		if frame.Bounds() != want.Bounds() || !bytes.Equal(frame.Pix, want.Pix) || !slices.EqualFunc(frame.Palette, want.Palette, func(a, b color.Color) bool {
+			return color.NRGBAModel.Convert(a) == color.NRGBAModel.Convert(b)
+		}) {
+			t.Fatalf("frame %d changed: %+v", i, frame)
+		}
+	}
+}
+
+// An animation the converter cannot keep whole comes back as the PNG of its
+// first frame that a client not asking for animation gets.
+func TestFetchFallsBackToTheFirstFrameOfAnAnimationItCannotKeep(t *testing.T) {
+	pixel := image.NewPaletted(image.Rect(0, 0, 1, 1), color.Palette{color.Black, color.White})
+	var input bytes.Buffer
+	if err := gif.EncodeAll(&input, &gif.GIF{Image: []*image.Paletted{pixel, pixel}, Delay: []int{5, 5}}); err != nil {
+		t.Fatal(err)
+	}
+	// An extension of no known kind, after the frames, which DecodeAll
+	// refuses and decoding the first frame never reaches.
+	trailer := input.Len() - 1
+	body := slices.Concat(input.Bytes()[:trailer], []byte{0x21, 0x99, 0}, input.Bytes()[trailer:])
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) })
+	still, err := client.Fetch(t.Context(), testImageURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.Fetch(t.Context(), testImageURL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ContentType != imageContentType || !bytes.Equal(result.Bytes, still.Bytes) {
+		t.Fatalf("an animation that could not be kept came back as %s of %d bytes", result.ContentType, len(result.Bytes))
+	}
+}
+
 func TestFetchRefusesUnsafeURLsBeforeNetwork(t *testing.T) {
 	var requests atomic.Int32
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) { requests.Add(1) })
@@ -94,7 +180,7 @@ func TestFetchRefusesUnsafeURLsBeforeNetwork(t *testing.T) {
 		"https://[::ffff:127.0.0.1]/photo", "https://2130706433/photo", "https://0x7f.0.0.1/photo",
 		"https://localhost./photo", "https://service.internal/photo", "file:///private/photo",
 	} {
-		if _, err := client.Fetch(t.Context(), target); api.AsError(err).HTTP != http.StatusBadRequest {
+		if _, err := client.Fetch(t.Context(), target, true); api.AsError(err).HTTP != http.StatusBadRequest {
 			t.Errorf("unsafe URL was not refused: %v", err)
 		}
 	}
@@ -127,7 +213,7 @@ func TestFetchPreservesJPEGDisplayOrientation(t *testing.T) {
 		original := jpegBytes.Bytes()
 		body := append(append(bytes.Clone(original[:2]), metadata...), original[2:]...)
 		client := testClient(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) })
-		result, err := client.Fetch(t.Context(), testImageURL)
+		result, err := client.Fetch(t.Context(), testImageURL, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +305,7 @@ func TestFetchRefusesUnsafeAndExcessiveRedirects(t *testing.T) {
 				requests.Add(1)
 				http.Redirect(w, r, target, http.StatusFound)
 			})
-			_, err := client.Fetch(t.Context(), testImageURL)
+			_, err := client.Fetch(t.Context(), testImageURL, true)
 			if err == nil || strings.Contains(err.Error(), "private-token") || strings.Contains(err.Error(), target) {
 				t.Fatalf("redirect was accepted or exposed its URL: %v", err)
 			}
@@ -253,7 +339,7 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 				w.(http.Flusher).Flush()
 				_, _ = w.Write(tc.body)
 			})
-			if _, err := client.Fetch(t.Context(), testImageURL); api.AsError(err).HTTP != http.StatusBadGateway {
+			if _, err := client.Fetch(t.Context(), testImageURL, true); api.AsError(err).HTTP != http.StatusBadGateway {
 				t.Fatalf("unsafe image was not refused: %v", err)
 			}
 		})
@@ -263,11 +349,11 @@ func TestFetchBoundsBodiesAndDecodedPixels(t *testing.T) {
 // A converter's output that is not a PNG is refused as an image that could not
 // be loaded.
 func TestFetchRefusesAConvertedImageThatIsNotAPNG(t *testing.T) {
-	converttest.Fake(t, "printf 'not a png'")
+	converttest.Fake(t, `printf 'GIF89a\001\000\001\000\000\000\000'`)
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(testPNG(t, image.NewGray(image.Rect(0, 0, 1, 1))))
 	})
-	if _, err := client.Fetch(t.Context(), testImageURL); api.AsError(err).HTTP != http.StatusBadGateway || api.AsError(err).Message != "The image could not be loaded" {
+	if _, err := client.Fetch(t.Context(), testImageURL, false); api.AsError(err).HTTP != http.StatusBadGateway || api.AsError(err).Message != "The image could not be loaded" {
 		t.Fatalf("a PNG copy that is not a PNG: %v", err)
 	}
 }

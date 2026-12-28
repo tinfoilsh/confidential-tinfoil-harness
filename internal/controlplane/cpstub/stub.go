@@ -41,12 +41,13 @@ import (
 // Blob is one stored row: its revision, the key id it was sealed under,
 // the sealed bytes, and the metadata the control plane keeps beside it.
 type Blob struct {
-	ETag         int64
-	KeyID        string
-	Body         []byte
-	ProjectIDSet bool
-	ProjectID    *string
-	UpdatedAt    time.Time
+	TransferReserved bool
+	ETag             int64
+	KeyID            string
+	Body             []byte
+	ProjectIDSet     bool
+	ProjectID        *string
+	UpdatedAt        time.Time
 	// ActivityAt is when a chat's writes said it was last active, or, as
 	// a test seeds it, when a project or one of its chats was; nil when
 	// none was recorded, as for a project from an older control plane.
@@ -98,11 +99,14 @@ type Store struct {
 	// The registered current key: its id, the revision a register names
 	// to replace it, how and when it was made, and the passkey bundles by
 	// key id and credential id.
-	CurrentKeyID      string
-	KeyETag           int64
-	KeyCreatedVia     string
-	KeyRegisteredAt   time.Time
-	Bundles           map[string]map[string]controlplane.CurrentKeyBundle
+	CurrentKeyID    string
+	KeyETag         int64
+	KeyCreatedVia   string
+	KeyRegisteredAt time.Time
+	Bundles         map[string]map[string]controlplane.CurrentKeyBundle
+	// RemovalVerifiers are the bundles' removal verifiers, by "kid/cid",
+	// which the registry checks a removal against and never returns.
+	RemovalVerifiers  map[string]string
 	LegacyAttachments map[string][]byte // attachment id to ciphertext
 	GoneAttachments   map[string]bool   // attachment ids already moved to buckets
 	AttachmentIndex   map[string]string // attachment id to chat id
@@ -150,15 +154,18 @@ type Store struct {
 	// ResearchStarts are when each user last started a deep research, by
 	// user id, or by chat account in a workspace's store; the stub allows one
 	// a researchWindow, as the control plane does.
-	ResearchStarts map[string]time.Time
+	ResearchStarts        map[string][]time.Time
+	ResearchStartsPerHour int
 	// RenewChatToken answers a renewal of the chat token a user's run holds
 	// with the next token, or with the status and code the control plane
 	// refuses it by. Unset, every renewal is refused as not found.
 	RenewChatToken func(user, held string) (token string, refused *controlplane.Error)
+	ChatReply      func(user, id, action string) *controlplane.Error
 	// TradeFreeKey answers the trade of the free key a chat app holds with
 	// the key the enclaves accept in its place, or with the status and code
 	// the control plane refuses it by. Unset, every free key is unknown.
 	TradeFreeKey func(key string) (inner string, refused *controlplane.Error)
+	FreeChatTurn func(user, key, turn string, release bool) (remaining int, refused *controlplane.Error)
 	// answered are the changes made under an idempotency key, by the
 	// caller and the key. The control plane keeps them for a day, the
 	// stub for its life.
@@ -209,6 +216,9 @@ type Store struct {
 	PutArtifactFailures int
 	// CaptureHeaders sees every request before it is served, outside Mu.
 	CaptureHeaders func(r *http.Request)
+	// ChatBunkers are the chat accounts' Bunkers, which the personal store
+	// and every workspace's share, each keeping its own account's.
+	ChatBunkers *ChatBunkers
 
 	mux *http.ServeMux
 }
@@ -217,6 +227,7 @@ func New() *Store {
 	s := &Store{
 		Blobs:                           map[string]*Blob{},
 		Bundles:                         map[string]map[string]controlplane.CurrentKeyBundle{},
+		RemovalVerifiers:                map[string]string{},
 		AttachmentIndex:                 map[string]string{},
 		AttachmentOwners:                map[string]string{},
 		DocumentFiles:                   map[string]DocumentFile{},
@@ -230,14 +241,16 @@ func New() *Store {
 		RegisterAttachmentIndexFailures: map[string][]int{},
 		AttachmentOwnerFailures:         map[string][]int{},
 		ReserveAttachmentPurges:         map[string]int{},
-		ResearchStarts:                  map[string]time.Time{},
+		ResearchStarts:                  map[string][]time.Time{},
 		purgeClaims:                     map[string]string{},
 		searchClaims:                    map[string]string{},
 		answered:                        map[string]idempotentAnswer{},
 		seats:                           map[string]bool{},
 		workspaces:                      map[string]*Store{},
 		mux:                             http.NewServeMux(),
+		ChatBunkers:                     &ChatBunkers{Bunkers: map[string]*ChatBunker{}},
 	}
+	s.registerChatBunkerRoutes()
 	s.mux.HandleFunc("PUT /api/sync/blob/chat/{id}", s.idempotent(s.handlePutBlob("chat")))
 	s.mux.HandleFunc("PUT /api/sync/blob/profile", s.idempotent(s.handlePutBlob("profile")))
 	s.mux.HandleFunc("PUT /api/sync/blob/project/{id}", s.idempotent(s.handlePutBlob("project")))
@@ -249,6 +262,7 @@ func New() *Store {
 	s.mux.HandleFunc("GET /api/sync/blob/connector/{id}", s.handleGetBlob("connector"))
 	s.mux.HandleFunc("GET /api/sync/blob/project_document/{pid}/{did}", s.handleGetBlob("project_document"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/chat/{id}", s.handleHeadBlob("chat"))
+	s.mux.HandleFunc("POST /api/sync/blob/chat/{id}/reserve-transfer", s.reserveChatTransfer)
 	s.mux.HandleFunc("HEAD /api/sync/blob/profile", s.handleHeadBlob("profile"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/project/{id}", s.handleHeadBlob("project"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/connector/{id}", s.handleHeadBlob("connector"))
@@ -295,8 +309,37 @@ func New() *Store {
 	s.mux.HandleFunc("GET "+controlplane.ResearchPath, s.handleResearchAllowance)
 	s.mux.HandleFunc("POST "+controlplane.ResearchPath, s.handleStartResearch)
 	s.mux.HandleFunc("POST "+controlplane.ChatTokenPath, s.handleRenewChatToken)
+	s.mux.HandleFunc("POST "+controlplane.ChatReplyPath, s.handleChatReply)
 	s.mux.HandleFunc("POST "+controlplane.FreeKeyPath, s.handleTradeFreeKey)
+	s.mux.HandleFunc("POST "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
+	s.mux.HandleFunc("DELETE "+controlplane.FreeChatTurnPath, s.handleFreeChatTurn)
 	return s
+}
+
+func (s *Store) handleFreeChatTurn(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Key    string `json:"key"`
+		TurnID string `json:"turn_id"`
+	}
+	if json.NewDecoder(r.Body).Decode(&in) != nil || in.Key == "" || in.TurnID == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if s.FreeChatTurn == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	release := r.Method == http.MethodDelete
+	left, refused := s.FreeChatTurn(r.Header.Get(controlplane.HeaderClerkUserID), in.Key, in.TurnID, release)
+	if refused != nil {
+		writeJSON(w, refused.StatusCode, map[string]string{"code": refused.Code})
+		return
+	}
+	if release {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"remaining": left})
 }
 
 func (s *Store) handleTradeFreeKey(w http.ResponseWriter, r *http.Request) {
@@ -313,6 +356,24 @@ func (s *Store) handleTradeFreeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": inner})
+}
+
+func (s *Store) handleChatReply(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID     string `json:"reply_id"`
+		Action string `json:"action"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.ID == "" || r.Header.Get(controlplane.HeaderChatToken) == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if s.ChatReply != nil {
+		if refused := s.ChatReply(r.Header.Get(controlplane.HeaderClerkUserID), in.ID, in.Action); refused != nil {
+			writeJSON(w, refused.StatusCode, refused)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
@@ -334,13 +395,18 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 // researchWindow is how long after a user starts a deep research the
 // control plane refuses them another.
 const researchWindow = time.Hour
+const defaultResearchStartsPerHour = 1
 
 // researchLimit is when a user's last deep research stops refusing another,
 // and whether it still does.
 func (s *Store) researchLimit(user string) (time.Time, bool) {
-	started, ok := s.ResearchStarts[user]
-	resets := started.Add(researchWindow)
-	return resets, ok && time.Now().Before(resets)
+	limit := max(s.ResearchStartsPerHour, defaultResearchStartsPerHour)
+	starts := s.ResearchStarts[user]
+	if len(starts) < limit {
+		return time.Time{}, false
+	}
+	resets := starts[len(starts)-limit].Add(researchWindow)
+	return resets, time.Now().Before(resets)
 }
 
 func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) {
@@ -359,8 +425,9 @@ func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
 			"resets_at": resets.UTC().Format(time.RFC3339), "retry_after_seconds": int64(time.Until(resets).Seconds()) + 1})
 		return
 	}
-	s.ResearchStarts[user] = time.Now()
-	writeJSON(w, http.StatusOK, map[string]string{"started_at": s.ResearchStarts[user].UTC().Format(time.RFC3339)})
+	now := time.Now()
+	s.ResearchStarts[user] = append(s.ResearchStarts[user], now)
+	writeJSON(w, http.StatusOK, map[string]string{"started_at": now.UTC().Format(time.RFC3339)})
 }
 
 func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -399,6 +466,7 @@ var beforeTheGate = []string{
 	controlplane.ChatTokenPath, controlplane.SafeguardFlagsPath, controlplane.NotifyImportOutcomePath, controlplane.NotifyReplyOutcomePath,
 	"/api/sync/attachment-owner/", "/api/sync/orphan-attachments", "/api/sync/pending-attachments/sweep", "/api/sync/attachment-purges/",
 	controlplane.ClaimSearchIndexDeletionsPath, controlplane.AckSearchIndexDeletionsPath, controlplane.FreeKeyPath,
+	controlplane.FreeChatTurnPath, controlplane.ChatReplyPath,
 }
 
 // gated is whether the control plane serves path for the workspace a request
@@ -429,7 +497,7 @@ func (s *Store) Workspace(user, org string) *Store {
 	workspace := s.workspaces[account]
 	if workspace == nil {
 		workspace = New()
-		workspace.account, workspace.Secret = account, s.Secret
+		workspace.account, workspace.Secret, workspace.ChatBunkers = account, s.Secret, s.ChatBunkers
 		s.workspaces[account] = workspace
 	}
 	return workspace
@@ -576,7 +644,7 @@ func (s *Store) handlePutBlob(scope string) http.HandlerFunc {
 				return
 			}
 		}
-		if blob != nil && ifMatch != FormatETag(blob.ETag) {
+		if blob != nil && (blob.TransferReserved || ifMatch != FormatETag(blob.ETag)) {
 			staleBlob(w, FormatETag(blob.ETag))
 			return
 		}
@@ -703,6 +771,20 @@ func (s *Store) handleHeadBlob(scope string) http.HandlerFunc {
 	}
 }
 
+func (s *Store) reserveChatTransfer(w http.ResponseWriter, r *http.Request) {
+	blob := s.Blobs[Key("chat", r.PathValue("id"))]
+	if blob == nil {
+		staleBlob(w, "0")
+		return
+	}
+	if r.Header.Get(controlplane.HeaderIfMatch) != FormatETag(blob.ETag) {
+		staleBlob(w, FormatETag(blob.ETag))
+		return
+	}
+	blob.TransferReserved = true
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Store) handleDeleteBlob(scope string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := extractID(scope, r)
@@ -795,7 +877,7 @@ func (s *Store) handleRewrap(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "etag": FormatETag(blob.ETag), "key_id": blob.KeyID})
 		return
 	}
-	if blob.KeyID != "" || req.IfMatch != FormatETag(blob.ETag) {
+	if blob.TransferReserved || blob.KeyID != "" || req.IfMatch != FormatETag(blob.ETag) {
 		staleBlob(w, FormatETag(blob.ETag))
 		return
 	}
@@ -1278,6 +1360,10 @@ func (s *Store) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		}
 	case ifMatch == controlplane.IfMatchAnyKey:
 		if s.CurrentKeyID == body.KeyID && body.CreatedVia != "start_fresh" {
+			if s.bundleConflicts(body.KeyID, body.InitialBundle) {
+				keyConflict(w, controlplane.StatusBundleExists, nil)
+				return
+			}
 			s.addBundle(body.KeyID, body.InitialBundle)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key_id": s.CurrentKeyID, "etag": FormatETag(s.KeyETag), "wiped_v2_attachments": wiped})
 			return
@@ -1298,6 +1384,10 @@ func (s *Store) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	changed := s.CurrentKeyID != body.KeyID
+	if !changed && s.bundleConflicts(body.KeyID, body.InitialBundle) {
+		keyConflict(w, controlplane.StatusBundleExists, nil)
+		return
+	}
 	// A search index sealed under the key that was registered, or built
 	// over rows a fresh start wipes, is fenced off: a key registered over
 	// none fences only when it starts fresh, since no index could have
@@ -1312,6 +1402,11 @@ func (s *Store) handleRegisterKey(w http.ResponseWriter, r *http.Request) {
 		for kid := range s.Bundles {
 			if kid != body.KeyID {
 				delete(s.Bundles, kid)
+			}
+		}
+		for at := range s.RemovalVerifiers {
+			if !strings.HasPrefix(at, body.KeyID+"/") {
+				delete(s.RemovalVerifiers, at)
 			}
 		}
 		clear(s.MigrationFailures)
@@ -1345,6 +1440,27 @@ func (s *Store) wipeAll() []string {
 	return wiped
 }
 
+// bundleConflicts is whether the control plane refuses bundle under kid:
+// its credential has a different bundle, or the same one with another
+// removal verifier.
+func (s *Store) bundleConflicts(kid string, bundle *controlplane.RegisterKeyBundle) bool {
+	if bundle == nil {
+		return false
+	}
+	stored, ok := s.Bundles[kid][bundle.CredentialID]
+	if !ok {
+		return false
+	}
+	if stored.KEKIV != bundle.KEKIV || stored.EncryptedKeys != bundle.EncryptedKeys {
+		return true
+	}
+	// Only attach_verifier_only attaches a verifier to a stored bundle.
+	held, ok := s.RemovalVerifiers[kid+"/"+bundle.CredentialID]
+	return bundle.RemovalVerifier != "" && (!ok || held != bundle.RemovalVerifier)
+}
+
+// addBundle stores a new bundle bundleConflicts accepts, with what was sent
+// with it; a stored one is left as it is.
 func (s *Store) addBundle(kid string, bundle *controlplane.RegisterKeyBundle) {
 	if bundle == nil {
 		return
@@ -1352,8 +1468,23 @@ func (s *Store) addBundle(kid string, bundle *controlplane.RegisterKeyBundle) {
 	if s.Bundles[kid] == nil {
 		s.Bundles[kid] = map[string]controlplane.CurrentKeyBundle{}
 	}
-	s.Bundles[kid][bundle.CredentialID] = controlplane.CurrentKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys, RegisteredAt: keyTimestamp(time.Now())}
+	if _, ok := s.Bundles[kid][bundle.CredentialID]; ok {
+		return
+	}
+	stored := controlplane.CurrentKeyBundle{CredentialID: bundle.CredentialID, KEKIV: bundle.KEKIV, EncryptedKeys: bundle.EncryptedKeys, RegisteredAt: keyTimestamp(time.Now()), AuthenticatorAttachment: bundle.AuthenticatorAttachment, Transports: bundle.Transports}
+	if bundle.AAGUID != undisclosedAAGUID {
+		stored.AAGUID = bundle.AAGUID
+	}
+	if bundle.RemovalVerifier != "" {
+		s.RemovalVerifiers[kid+"/"+bundle.CredentialID] = bundle.RemovalVerifier
+		stored.HasRemovalVerifier = true
+	}
+	s.Bundles[kid][bundle.CredentialID] = stored
 }
+
+// undisclosedAAGUID is the AAGUID of an authenticator that does not say
+// which it is, which the control plane keeps as none.
+const undisclosedAAGUID = "00000000-0000-0000-0000-000000000000"
 
 // bundleKey is the key a bundle request names, once it is the current
 // one: without a key the request is not found, and with another it is
@@ -1376,27 +1507,86 @@ func (s *Store) bundleKey(w http.ResponseWriter, r *http.Request) (string, bool)
 }
 
 func (s *Store) handleAddBundle(w http.ResponseWriter, r *http.Request) {
-	var bundle controlplane.RegisterKeyBundle
-	if err := json.NewDecoder(r.Body).Decode(&bundle); err != nil || bundle.CredentialID == "" || bundle.KEKIV == "" || bundle.EncryptedKeys == "" {
+	var body struct {
+		controlplane.RegisterKeyBundle
+		AttachVerifierOnly bool `json:"attach_verifier_only"`
+	}
+	bundle := &body.RegisterKeyBundle
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || bundle.CredentialID == "" || bundle.KEKIV == "" || bundle.EncryptedKeys == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "credential_id, kek_iv, encrypted_keys are required"})
 		return
 	}
+	if body.AttachVerifierOnly && bundle.RemovalVerifier == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "attach_verifier_only needs removal_verifier"})
+		return
+	}
 	kid, ok := s.bundleKey(w, r)
 	if !ok {
 		return
 	}
-	s.addBundle(kid, &bundle)
+	if body.AttachVerifierOnly {
+		s.attachVerifier(w, kid, bundle)
+		return
+	}
+	if s.bundleConflicts(kid, bundle) {
+		keyConflict(w, controlplane.StatusBundleExists, nil)
+		return
+	}
+	s.addBundle(kid, bundle)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// handleRemoveBundle drops a credential's bundle; one the key does not
+// attachVerifier gives the stored bundle, sent again byte for byte, the
+// removal verifier sent with it, as the registry does for
+// attach_verifier_only. It never stores a bundle: one the key no longer
+// has is refused with BUNDLE_NOT_FOUND, and one that differs, or keeps
+// another verifier, with BUNDLE_EXISTS.
+func (s *Store) attachVerifier(w http.ResponseWriter, kid string, bundle *controlplane.RegisterKeyBundle) {
+	stored, ok := s.Bundles[kid][bundle.CredentialID]
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"code": controlplane.StatusBundleNotFound, "error": "bundle not found"})
+		return
+	}
+	held, verified := s.RemovalVerifiers[kid+"/"+bundle.CredentialID]
+	if stored.KEKIV != bundle.KEKIV || stored.EncryptedKeys != bundle.EncryptedKeys || verified && held != bundle.RemovalVerifier {
+		keyConflict(w, controlplane.StatusBundleExists, nil)
+		return
+	}
+	s.RemovalVerifiers[kid+"/"+bundle.CredentialID] = bundle.RemovalVerifier
+	stored.HasRemovalVerifier = true
+	s.Bundles[kid][bundle.CredentialID] = stored
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleRemoveBundle drops a credential's bundle for a caller whose
+// removal secret hashes to the bundle's verifier; one the key does not
 // have is already gone.
 func (s *Store) handleRemoveBundle(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		RemovalSecret string `json:"removal_secret"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "BAD_REQUEST", "error": "invalid request body"})
+			return
+		}
+	}
 	kid, ok := s.bundleKey(w, r)
 	if !ok {
 		return
 	}
-	delete(s.Bundles[kid], r.PathValue("cid"))
+	cid := r.PathValue("cid")
+	if _, held := s.Bundles[kid][cid]; held {
+		verifier := s.RemovalVerifiers[kid+"/"+cid]
+		secret, err := hex.DecodeString(body.RemovalSecret)
+		digest := sha256.Sum256(secret)
+		if verifier == "" || body.RemovalSecret == "" || err != nil || hex.EncodeToString(digest[:]) != verifier {
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": controlplane.StatusBundleProofFailed, "error": "removal proof failed"})
+			return
+		}
+	}
+	delete(s.Bundles[kid], cid)
+	delete(s.RemovalVerifiers, kid+"/"+cid)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

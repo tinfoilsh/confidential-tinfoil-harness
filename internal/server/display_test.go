@@ -32,7 +32,7 @@ func TestSearchesShowWhatTheyFoundAsTheyRun(t *testing.T) {
 			displays[id] = append(displays[id], *e.Display)
 		}
 	}
-	searched := domain.ToolDisplay{Query: "cats", Status: "completed", Sources: []domain.DisplaySource{{URL: "https://a.test/1", Title: "A", Snippet: "alpha"}}}
+	searched := domain.ToolDisplay{Query: "cats", Status: "completed", Sources: []domain.DisplaySource{{URL: "https://a.test/1", Title: "A", Snippet: "alpha"}}, PromptInjection: &domain.PromptInjectionDisplay{Status: "passed", Passed: 1}}
 	want := map[string][]domain.ToolDisplay{
 		"s": {{Query: "cats", Status: "running", Sources: []domain.DisplaySource{}}, searched},
 		"f": {{URL: "https://b.test", Status: "running", Sources: []domain.DisplaySource{}}, {URL: "https://b.test", Status: "failed", Sources: []domain.DisplaySource{}}},

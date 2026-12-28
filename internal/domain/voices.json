@@ -1,0 +1,30 @@
+{
+  "model": "voxtral-tts",
+  "defaultVoice": "neutral_male",
+  "defaultSpeed": 1.2,
+  "minSpeed": 0.8,
+  "maxSpeed": 1.6,
+  "speedStep": 0.01,
+  "voices": [
+    {"id": "neutral_male", "language": "English", "name": "Reed", "style": "Neutral", "gender": "male"},
+    {"id": "neutral_female", "language": "English", "name": "Iris", "style": "Neutral", "gender": "female"},
+    {"id": "casual_male", "language": "English", "name": "Miles", "style": "Casual", "gender": "male"},
+    {"id": "casual_female", "language": "English", "name": "Cleo", "style": "Casual", "gender": "female"},
+    {"id": "cheerful_female", "language": "English", "name": "Sunny", "style": "Cheerful", "gender": "female"},
+    {"id": "ar_male", "language": "Arabic", "name": "Sami", "gender": "male"},
+    {"id": "nl_female", "language": "Dutch", "name": "Lotte", "gender": "female"},
+    {"id": "nl_male", "language": "Dutch", "name": "Bram", "gender": "male"},
+    {"id": "fr_female", "language": "French", "name": "Lucie", "gender": "female"},
+    {"id": "fr_male", "language": "French", "name": "Hugo", "gender": "male"},
+    {"id": "de_female", "language": "German", "name": "Lena", "gender": "female"},
+    {"id": "de_male", "language": "German", "name": "Felix", "gender": "male"},
+    {"id": "hi_female", "language": "Hindi", "name": "Anya", "gender": "female"},
+    {"id": "hi_male", "language": "Hindi", "name": "Arun", "gender": "male"},
+    {"id": "it_female", "language": "Italian", "name": "Viola", "gender": "female"},
+    {"id": "it_male", "language": "Italian", "name": "Luca", "gender": "male"},
+    {"id": "pt_female", "language": "Portuguese", "name": "Clara", "gender": "female"},
+    {"id": "pt_male", "language": "Portuguese", "name": "Rui", "gender": "male"},
+    {"id": "es_female", "language": "Spanish", "name": "Inés", "gender": "female"},
+    {"id": "es_male", "language": "Spanish", "name": "Mateo", "gender": "male"}
+  ]
+}

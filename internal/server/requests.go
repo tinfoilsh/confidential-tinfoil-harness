@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -50,6 +51,8 @@ type updateThreadRequest struct {
 	Title            *string              `json:"title"`
 	Model            *string              `json:"model"`
 	WebSearchEnabled *bool                `json:"webSearchEnabled"`
+	ReasoningEffort  api.Nullable[string] `json:"reasoningEffort"`
+	ThinkingEnabled  api.Nullable[bool]   `json:"thinkingEnabled"`
 	Pinned           *bool                `json:"pinned"`
 	ProjectID        api.Nullable[string] `json:"projectId"`
 	PresetID         api.Nullable[string] `json:"presetId"`
@@ -61,6 +64,12 @@ func (in *updateThreadRequest) Validate() error {
 	}
 	if in.Title != nil && utf8.RuneCountInString(*in.Title) > domain.MaxTitleLength {
 		return api.Err(400, "BAD_REQUEST", "The title is too long")
+	}
+	if err := cmp.Or(in.ReasoningEffort.Check("reasoningEffort"), in.ThinkingEnabled.Check("thinkingEnabled")); err != nil {
+		return err
+	}
+	if in.ReasoningEffort.Value != nil && !slices.Contains(domain.ReasoningEfforts, *in.ReasoningEffort.Value) {
+		return api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
 	}
 	return cmp.Or(in.ProjectID.Check("projectId"), in.PresetID.Check("presetId"), api.RequireID("id", in.ID), in.ThreadSource.Validate())
 }
@@ -76,6 +85,12 @@ func (in *updateThreadRequest) apply(t *domain.Thread, c *domain.Catalog, profil
 	}
 	t.Model = domain.ValueOr(in.Model, t.Model)
 	t.WebSearchEnabled = domain.ValueOr(in.WebSearchEnabled, t.WebSearchEnabled)
+	if in.ReasoningEffort.Set {
+		t.ReasoningEffort = in.ReasoningEffort.Value
+	}
+	if in.ThinkingEnabled.Set {
+		t.ThinkingEnabled = in.ThinkingEnabled.Value
+	}
 }
 
 // messageRequest names a message of a chat; an edit sends its text.
@@ -125,7 +140,15 @@ type searchRequest struct {
 	Limit int    `json:"limit"`
 }
 
+// threadDeleteRequest deletes a chat, and with the account's Bunker keys,
+// its directory in the account's Bunker.
+type threadDeleteRequest struct {
+	api.DeleteRequest
+	api.BunkerRequest
+}
+
 type deleteAllRequest struct {
+	api.BunkerRequest
 	ProjectID  *string  `json:"projectId"`
 	Local      bool     `json:"local"`
 	KeepPinned bool     `json:"keepPinned"`

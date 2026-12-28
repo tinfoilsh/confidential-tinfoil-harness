@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
@@ -40,7 +41,7 @@ func refusedByControlplane(err error) bool {
 // ResearchLimit refuses a deep research its caller started another of within
 // the hour, until resetsAt.
 func ResearchLimit(resetsAt string, retryAfter int64) *api.Error {
-	e := api.Err(429, "RESEARCH_LIMIT_REACHED", "A deep research was already started within the hour")
+	e := api.Err(429, "RESEARCH_LIMIT_REACHED", "Hourly Deep Research limit reached")
 	e.ResetsAt, e.RetryAfter = resetsAt, int(retryAfter)
 	return e
 }
@@ -94,6 +95,12 @@ func FromControlplane(err error) *api.Error {
 		return e
 	case controlplane.StatusStaleBlob:
 		return api.Err(409, "REVISION_CONFLICT", "The stored row changed")
+	case controlplane.StatusBundleExists:
+		return api.Err(409, "BUNDLE_EXISTS", "The passkey's stored bundle differs, or has another removal verifier, and is never replaced")
+	case controlplane.StatusBundleNotFound:
+		return api.Err(404, "BUNDLE_NOT_FOUND", "The passkey has no bundle to attach a verifier to")
+	case controlplane.StatusBundleProofFailed:
+		return api.Err(403, "BUNDLE_PROOF_FAILED", "Removing the bundle takes the removal secret of its passkey")
 	case controlplane.StatusMissingAttachment:
 		e := api.Err(409, "MISSING_ATTACHMENT", "The chat references attachments that are not stored with it")
 		e.Missing = cpe.MissingAttachments
@@ -102,6 +109,22 @@ func FromControlplane(err error) *api.Error {
 		return rowTooLarge()
 	case controlplane.StatusDeepResearchLimitReached:
 		return ResearchLimit(cpe.ResetsAt, cpe.RetryAfterSeconds)
+	case controlplane.StatusChatRepliesBusy, controlplane.StatusChatTokenRate:
+		display := &api.ErrorDisplay{
+			Title:      "Chat token limit reached",
+			Suggestion: "Your chats share a token limit that resets at the start of each minute. Try sending your message again after it resets.",
+		}
+		if cpe.Code == controlplane.StatusChatRepliesBusy {
+			display.Title = "Too many replies in progress"
+			if cpe.MaxActiveReplies > 0 {
+				display.Title = "You already have " + strconv.Itoa(cpe.MaxActiveReplies) + " replies in progress"
+			}
+			display.Suggestion = "Wait for one to finish or stop a reply in another chat, then resend your message."
+		}
+		e := api.Err(http.StatusTooManyRequests, "RATE_LIMITED", display.Title+". "+display.Suggestion)
+		e.Display = display
+		e.RetryAfter = int(cpe.RetryAfterSeconds)
+		return e
 	case controlplane.StatusChatSeatRequired:
 		return SeatRequired()
 	}

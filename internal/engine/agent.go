@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -23,14 +24,29 @@ import (
 
 const (
 	MaxTurns = 16
+	// MaxBunkerTurns gives Bunker runs headroom for multi-file builds, visual
+	// inspection, and exports while still bounding runaway loops; a soft
+	// wrap-up reminder fires BunkerWrapUpTurns before the limit so deliverables
+	// can still be exported.
+	MaxBunkerTurns    = 100
+	BunkerWrapUpTurns = 4
 	// A tool result is bounded twice: what the model reads back, what the caller sees.
 	MaxToolOutput = 30000
 	maxSSEEvent   = 1 << 22
 	// MaxToolCalls bounds the calls one model turn may open.
 	MaxToolCalls = 128
 
-	FinalAnswerInstruction = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
-	ContinueInstruction    = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
+	BunkerWrapUpInstruction = "You have only a few tool iterations remaining in this reply. Finish up now and export or publish any requested deliverables before your final answer."
+	FinalAnswerInstruction  = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
+	ContinueInstruction     = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
+	// SpokenInstruction closes the prompt of a voice session's turn, and
+	// SpokenSourcesInstruction follows it when the turn may search the web,
+	// whose instructions ask for a link to each source.
+	SpokenInstruction        = "The user is talking with you by voice, and your reply is read aloud to them. Answer in plain spoken sentences, briefly unless they ask for more, without Markdown, lists, tables, code blocks, links or emoji, and write numbers, dates and symbols as they are said."
+	SpokenSourcesInstruction = "Write none of the link citations asked for above: where a fact comes from a source, say the source's name in words."
+	// SpokenVoiceInstruction follows them when the voice harness told what
+	// voice the reply is read with: it says how that voice sounds.
+	SpokenVoiceInstruction = "You speak %s."
 	// ClearedResult is what the model reads in place of a tool result it
 	// already answered, once the run's exchange outgrows the window, and in
 	// place of a page an earlier reply observed.
@@ -55,9 +71,14 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		set.Widgets[w.Name] = w
 	}
 	set.Local = eng.widgetResult
+	if req.voice != nil {
+		set.voice = new(*req.voice)
+	}
 	set.browser, set.vision = req.browser, req.vision
 	_, drawsArtifacts := set.Widgets[domain.ArtifactWidget]
 	set.artifacts, set.artifactTools = req.artifacts, req.artifacts != nil && drawsArtifacts
+	set.bunker = req.bunker
+	set.loc = req.loc
 
 	defs, err := offer(set, req.rendered)
 	if err != nil {
@@ -85,15 +106,31 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
+	turnLimit := MaxTurns
+	if req.bunker != nil {
+		turnLimit = MaxBunkerTurns
+	}
 	for turn := 1; ; turn++ {
 		// Past the cap the model answers from what it has, with no tools to call.
 		// A browser turn has no cap: it works until its task is done, the user
 		// stops it, or the run's time runs out.
-		capped := req.browser == nil && turn > MaxTurns
+		capped := req.browser == nil && turn > turnLimit
 		tools := defs
+		if req.browser == nil && req.bunker != nil && turn == turnLimit-BunkerWrapUpTurns+1 {
+			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": BunkerWrapUpInstruction}))
+		}
 		if capped {
 			tools = nil
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
+		}
+		conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
+		// A free reply reads less of what its tools returned rather than
+		// ending, since its turn and searches are already spent.
+		if req.freeChat && !fits(req, conversation, tools) {
+			clearAnswered(conversation[history:])
+			if !shortenResults(req, conversation, history, tools) {
+				return freeChatTooLong()
+			}
 		}
 		// An exchange that outgrows the window first drops the results the
 		// model already answered, then compacts the history before it, if the
@@ -105,6 +142,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			}
 			conversation = append(promptOf(req, searching), exchange...)
 			history = len(conversation) - len(exchange)
+			conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
 			if !fits(req, conversation, tools) {
 				return errExchangeTooLarge()
 			}
@@ -121,10 +159,10 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			return nil
 		}
 		if capped {
-			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", MaxTurns))
+			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
 		}
-		if req.browser != nil {
-			conversation = append(conversation[:history], clearBrowserImages(conversation[history:])...)
+		if req.browser != nil || req.bunker != nil {
+			conversation = append(conversation[:history], clearEphemeralImages(conversation[history:])...)
 		}
 		conversation = append(conversation, replied(out, req, answer, calls))
 		conversation = append(conversation, execute(ctx, out, set, calls)...)
@@ -278,6 +316,15 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 	if set.artifactTools {
 		defs = append(defs, findArtifactsDeclaration, readArtifactDeclaration)
 	}
+	if set.bunker != nil {
+		defs = append(defs, remoteBashDeclaration, bunkerExportDeclaration)
+		if set.vision {
+			defs = append(defs, bunkerViewImageDeclaration)
+		}
+		if set.artifactTools {
+			defs = append(defs, bunkerPublishArtifactDeclaration)
+		}
+	}
 	if len(defs) == 0 {
 		return nil, nil
 	}
@@ -286,8 +333,11 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 
 func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) []json.RawMessage {
 	messages := make([]json.RawMessage, len(calls))
+	set.mu.Lock()
+	set.images = nil
+	set.viewedImages = 0
+	set.mu.Unlock()
 	if set.browser != nil {
-		set.images = nil
 		for i, call := range calls {
 			if set.failure != nil || ctx.Err() != nil {
 				messages[i] = answered(call.ID, `{"error":"not executed"}`)
@@ -297,12 +347,36 @@ func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) [
 		}
 		return append(messages, set.images...)
 	}
+	// A turn's Bunker calls run one after another, in the order the model
+	// made them, since each may read what the one before wrote in the
+	// chat's directory. So do its calls of the voice tool, each of which
+	// starts from the voice the one before left. Its other calls run beside
+	// them.
 	var wg sync.WaitGroup
+	var commands, revoices, timers []int
 	for i, call := range calls {
-		wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
+		switch {
+		case set.usesBunker(call), set.bunker != nil && set.artifactTools && call.Name == readArtifactTool:
+			commands = append(commands, i)
+		case call.Name == domain.VoiceTool:
+			revoices = append(revoices, i)
+		case call.Name == domain.SetTimerTool, call.Name == domain.CancelTimerTool:
+			timers = append(timers, i)
+		default:
+			wg.Go(func() { messages[i] = Invoke(ctx, out, set, call) })
+		}
+	}
+	for _, ordered := range [][]int{commands, revoices, timers} {
+		if len(ordered) > 0 {
+			wg.Go(func() {
+				for _, i := range ordered {
+					messages[i] = Invoke(ctx, out, set, calls[i])
+				}
+			})
+		}
 	}
 	wg.Wait()
-	return messages
+	return append(messages, set.images...)
 }
 
 func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (message json.RawMessage) {
@@ -336,7 +410,19 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		return callApp(ctx, out, set, tool, call)
 	}
 	if set.artifactTools && (call.Name == findArtifactsTool || call.Name == readArtifactTool) {
-		return callArtifactTool(ctx, out, set.artifacts, call)
+		return callArtifactTool(ctx, out, set.artifacts, set.bunker, call)
+	}
+	if set.usesBunker(call) {
+		switch call.Name {
+		case remoteBashTool:
+			return callRemoteBash(ctx, out, set.bunker, call)
+		case bunkerViewImageTool:
+			return callBunkerViewImage(ctx, out, set, call)
+		case bunkerPublishArtifactTool:
+			return callBunkerPublishArtifact(ctx, out, set, call)
+		default:
+			return callBunkerExport(ctx, out, set.bunker, call)
+		}
 	}
 	// A widget is drawn by the caller from TOOL_CALL_ARGS; the model just needs a result.
 	if !set.searches(call.Name) {
@@ -365,6 +451,21 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown)})
 			return answered(call.ID, read)
 		}
+		if call.Name == domain.VoiceTool {
+			result, read := set.revoice(call.Args)
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
+			return answered(call.ID, read)
+		}
+		if call.Name == domain.SetTimerTool {
+			result, read := domain.ScheduleTimer(api.Now(), set.loc, call.Args)
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
+			return answered(call.ID, read)
+		}
+		if call.Name == domain.CancelTimerTool {
+			result, read := domain.CancelTimer()
+			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
+			return answered(call.ID, read)
+		}
 		content, err := set.Local(ctx, call)
 		if err != nil {
 			content = api.Object{"error": api.AsError(err).Message}
@@ -386,16 +487,60 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		// the caller learns only that the call failed, never the tool's own text.
 		failure, _ := json.Marshal(map[string]string{"error": err.Error()})
 		read, meta, shown = string(failure), nil, json.RawMessage(domain.ToolError)
+		var structuredErr *toolCallFailure
+		if errors.As(err, &structuredErr) && structuredErr.code == domain.InjectionCheckUnavailableCode {
+			shown = json.RawMessage(domain.InjectionUnavailableToolError)
+		}
 	} else {
 		shown = domain.NormalizeToolResult(call.Name, call.Args, content)
 	}
 	out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown), Metadata: meta, Display: domain.SearchDisplay(call.Name, call.Args, api.Raw(shown))})
-	return answered(call.ID, clip(read, MaxToolOutput))
+	limit := MaxToolOutput
+	if call.Name == "web_fetch" && set.fetchReadTokens > 0 && len(read) > limit {
+		limit = max(limit, len(inference.Prefix(read, set.fetchReadTokens)))
+	}
+	return answered(call.ID, clip(read, limit))
 }
+
+// shortenResults halves the longest tool result of the exchange from
+// history on until the prompt fits, and reports whether it does. A result
+// too short to shorten further leaves only the model's own messages, which
+// it cannot shorten.
+func shortenResults(req *Request, conversation []json.RawMessage, history int, tools json.RawMessage) bool {
+	for !fits(req, conversation, tools) {
+		longest, id, kept := -1, "", ""
+		for i := history; i < len(conversation); i++ {
+			var m outMessage
+			var content string
+			if json.Unmarshal(conversation[i], &m) != nil || m.Role != "tool" || json.Unmarshal(m.Content, &content) != nil {
+				continue
+			}
+			if content = strings.TrimSuffix(content, truncatedMarker); len(content) > len(kept) {
+				longest, id, kept = i, m.ToolCallID, content
+			}
+		}
+		if longest < 0 || len(kept) < minShortenedResult {
+			return false
+		}
+		cut := len(kept) / 2
+		for cut > 0 && !utf8.RuneStart(kept[cut]) {
+			cut--
+		}
+		conversation[longest] = answered(id, clip(kept, cut))
+	}
+	return true
+}
+
+// minShortenedResult is the length below which a tool result is not cut
+// further: halving it would leave the model nothing to read.
+const minShortenedResult = 256
+
+// truncatedMarker ends a tool result clip cut short.
+const truncatedMarker = "\n[truncated]"
 
 func clip(out string, limit int) string {
 	if len(out) > limit {
-		return out[:limit] + "\n[truncated]"
+		return out[:limit] + truncatedMarker
 	}
 	if out == "" {
 		return "[no output]"
@@ -597,6 +742,11 @@ func announce(out *Stream, message string, calls []ToolCall, delta toolCallDelta
 	}
 	call.Name += delta.Function.Name
 	call.Args += delta.Function.Arguments
+	// Wait for the complete name and ID before routing a voice control.
+	if !call.open && call.Name != "" && strings.HasPrefix(domain.VoiceTool, call.Name) {
+		_, call.held = widgets[call.Name]
+		return calls
+	}
 	if !call.open && call.Name != "" {
 		_, call.held = widgets[call.Name]
 		call.open = true

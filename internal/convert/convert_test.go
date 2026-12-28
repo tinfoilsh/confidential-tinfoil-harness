@@ -139,7 +139,7 @@ func TestAFetchedImageWaitsOnlySoLongForAConverter(t *testing.T) {
 			holders := converters.until(taken.converters)
 			ctx, cancel := context.WithTimeout(context.Background(), startWithin)
 			defer cancel()
-			if _, err := Remote(ctx, image); !errors.Is(err, ErrBusy) || len(converters.running()) != len(holders) {
+			if _, _, err := Remote(ctx, image); !errors.Is(err, ErrBusy) || len(converters.running()) != len(holders) {
 				t.Fatalf("an image fetched with %s taken: %v, with %d converters started", name, err, len(converters.running()))
 			}
 			for _, pid := range holders {

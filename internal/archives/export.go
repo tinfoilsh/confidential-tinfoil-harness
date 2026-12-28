@@ -15,6 +15,8 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,9 +40,39 @@ type Service struct {
 	Store        *store.Store
 	// Imports runs each caller's cloud import.
 	Imports *jobs.Runner[ImportReport]
+	// Delegated marks a single-use archive worker whose concurrency slot was
+	// already acquired by the front process before spawning the worker.
+	Delegated        bool
+	ClaimCloudImport func() bool
+	CloudImportEnded func()
 	// anonymousExports are the signed-out callers with an export running,
 	// and imports the accounts with an import running.
 	anonymousExports, imports runningArchives
+}
+
+// Busy reports whether this archive service holds a running or retained cloud
+// import job.
+func (ar *Service) Busy() bool {
+	return ar != nil && ar.Imports.Busy()
+}
+
+// Only the user-facing summary of a Bunker call belongs in the sealed share.
+// Rebuild the block so new private fields stay out by default.
+func sharedTimeline(timeline []domain.Block) []domain.Block {
+	blocks := domain.CheckedWidgets(timeline)
+	for i, b := range blocks {
+		if !domain.IsBunkerTool(b.Name) {
+			continue
+		}
+		var args struct {
+			Summary string `json:"summary"`
+		}
+		if json.Unmarshal([]byte(domain.HistoryArgs(b.Arguments)), &args) != nil {
+			args.Summary = ""
+		}
+		blocks[i] = domain.Block{ID: b.ID, Type: b.Type, ToolCallID: b.ToolCallID, Name: b.Name, Complete: b.Complete, Arguments: string(api.Raw(args))}
+	}
+	return blocks
 }
 
 func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.ContentKey, in *ShareRequest) (any, error) {
@@ -73,7 +105,7 @@ func (ar *Service) ShareThread(ctx context.Context, p *auth.Principal, _ auth.Co
 		if m.Role == domain.CompactionRole {
 			continue
 		}
-		shared := domain.ShareMessage{Role: m.Role, Content: m.Content, Timestamp: domain.Millis(m.CreatedAt), Timeline: domain.CheckedWidgets(m.Timeline), ModelDisplayName: m.ModelDisplayName, IsError: m.IsError, Quote: m.Quote, Annotations: m.Annotations, Answers: m.Answers}
+		shared := domain.ShareMessage{Role: m.Role, Content: m.Content, Timestamp: domain.Millis(m.CreatedAt), Timeline: sharedTimeline(m.Timeline), ModelDisplayName: m.ModelDisplayName, IsError: m.IsError, Quote: m.Quote, Annotations: m.Annotations, Answers: m.Answers}
 		for _, a := range m.Attachments {
 			view := domain.ViewAttachment(&a).Attachment
 			view.EncryptionKey = a.EncryptionKey
@@ -234,7 +266,8 @@ const (
 
 type exportOptions struct {
 	api.KeyRequest
-	Format string `json:"format"`
+	Format    string `json:"format"`
+	ProjectID string `json:"projectId,omitempty"`
 }
 
 // exportForm is an export request: its options, and its device chats and
@@ -262,12 +295,14 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 	limit := int64(maxExportBody)
 	if p.Anonymous {
 		limit = maxAnonymousExportBody
-		end, err := ar.anonymousExports.start(p, maxAnonymousExports)
-		if err != nil {
-			api.Respond(w, nil, err)
-			return
+		if !ar.Delegated {
+			end, err := ar.anonymousExports.start(p, maxAnonymousExports)
+			if err != nil {
+				api.Respond(w, nil, err)
+				return
+			}
+			defer end()
 		}
-		defer end()
 	}
 	size, err := requestSize(r, limit)
 	if err != nil {
@@ -321,8 +356,25 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", `attachment; filename="projects.json"`)
 		}
 		api.Respond(w, projects, err)
+	case "project":
+		if key == nil {
+			api.Respond(w, nil, api.Err(401, "KEY_REQUIRED", "A content key is required"))
+			return
+		}
+		if err := api.RequireID("projectId", form.options.ProjectID); err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		project, err := ar.Store.LoadProject(ctx, p, *key, form.options.ProjectID)
+		if err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		streamArchive(w, projectExportFilename, func(out *archiveResponse) error {
+			return ar.writeProjectExport(ctx, p, *key, project, out, started)
+		})
 	default:
-		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "format must be native, conversations or claude-projects"))
+		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "format must be native, conversations, claude-projects or project"))
 	}
 }
 
@@ -403,11 +455,11 @@ func readExportForm(r *http.Request, lease *Lease, authorize func(exportOptions)
 			if _, ok := form.originals[id]; ok {
 				return nil, api.Err(400, "BAD_REQUEST", "Each file is sent once")
 			}
-			spooled, err := form.spoolPart(io.LimitReader(part, int64(attach.ImageUploads.MaxBytes)+1))
+			spooled, err := form.spoolPart(io.LimitReader(part, int64(attach.MaxUploadBytes)+1))
 			if err != nil {
 				return nil, err
 			}
-			if spooled.size > int64(attach.ImageUploads.MaxBytes) {
+			if spooled.size > int64(attach.MaxUploadBytes) {
 				return nil, api.Err(413, "ATTACHMENT_TOO_LARGE", "A file exceeds the size limit")
 			}
 			form.originals[id] = spooled
@@ -445,13 +497,26 @@ func (f *exportForm) thread(i int) (domain.Thread, error) {
 	if err != nil {
 		return domain.Thread{}, err
 	}
-	return domain.ReadDeviceThread(id, data)
+	t, err := domain.ReadDeviceThread(id, data)
+	if err != nil {
+		return domain.Thread{}, err
+	}
+	// Device uploads can only refer to files in this multipart request.
+	for i, m := range t.Messages {
+		for j, a := range m.Attachments {
+			t.Messages[i].Attachments[j].Original = nil
+			if _, ok := f.originals[a.ID]; ok && (!a.IsImage() || a.Base64 != "") {
+				t.Messages[i].Attachments[j].Original = &domain.OriginalFile{ID: a.ID}
+			}
+		}
+	}
+	return t, nil
 }
 
 // deviceImage is a device chat image's bytes: the original its client
 // sent, or the copy the chat holds.
 func (f *exportForm) deviceImage(a *domain.Attachment) ([]byte, error) {
-	if part, ok := f.originals[a.ID]; ok {
+	if part, ok := f.originals[a.ID]; ok && a.Original == nil {
 		return f.read(part)
 	}
 	if a.Base64 == "" {
@@ -570,10 +635,20 @@ func (ar *Service) writeBackup(ctx context.Context, p *auth.Principal, key *auth
 				return err
 			}
 			for _, doc := range docs {
-				if doc.File != nil {
-					b.omit(BackupOmission{Kind: "original_file", SourceID: doc.ID, ParentSourceID: project.ID, Category: "unsupported", Reason: "original_not_archived"})
-				}
 				entry := BackupDocument{ID: doc.ID, ProjectID: project.ID, Filename: doc.Filename, ContentType: doc.ContentType, SizeBytes: doc.SizeBytes, ExtractedText: doc.Content, CreatedAt: domain.LooseTime(doc.CreatedAt), UpdatedAt: domain.LooseTime(doc.UpdatedAt)}
+				if doc.File != nil {
+					data, err := readStored(ctx, func() ([]byte, error) { return ar.Store.DocumentFile(ctx, p, &doc) })
+					if missing(err) {
+						b.omit(BackupOmission{Kind: "original_file", SourceID: doc.ID, ParentSourceID: project.ID, Category: "unavailable", Reason: "attachment_unreadable"})
+					} else if err != nil {
+						return err
+					} else {
+						entry.OriginalPath = originalPath(BackupDocumentPath(project.ID, doc.ID))
+						if err := b.Add(originalKind, entry.OriginalPath, data); err != nil {
+							return err
+						}
+					}
+				}
 				if err := b.addJSON("project_documents", BackupDocumentPath(project.ID, doc.ID), entry); err != nil {
 					return err
 				}
@@ -630,10 +705,14 @@ func (ar *Service) writeBackup(ctx context.Context, p *auth.Principal, key *auth
 // of each chat's attachments, leaving out those skip, when given, names. It
 // names each chat this harness or the key cannot read.
 func (ar *Service) eachStoredChat(ctx context.Context, p *auth.Principal, key *auth.ContentKey, unreadable func(id string), skip func(*domain.Thread) bool, write func(t *domain.Thread, image func(*domain.Attachment) ([]byte, error), document func(*domain.Attachment) error) error) error {
+	return ar.eachStoredChatInProject(ctx, p, key, "", unreadable, skip, write)
+}
+
+func (ar *Service) eachStoredChatInProject(ctx context.Context, p *auth.Principal, key *auth.ContentKey, projectID string, unreadable func(id string), skip func(*domain.Thread) bool, write func(t *domain.Thread, image func(*domain.Attachment) ([]byte, error), document func(*domain.Attachment) error) error) error {
 	if err := ar.renewGrant(ctx, p, key); err != nil {
 		return err
 	}
-	return ar.Store.EachPage(ctx, p, *key, "chat", "", func(rows []domain.StoredRow, unopened []string) error {
+	return ar.Store.EachPage(ctx, p, *key, "chat", projectID, func(rows []domain.StoredRow, unopened []string) error {
 		for _, id := range unopened {
 			unreadable(id)
 		}
@@ -698,13 +777,12 @@ func backupChat(b *BackupWriter, rel *backupRelationships, kind string, t *domai
 		message := backupMessage{Message: m}
 		for j, a := range m.Attachments {
 			id := fmt.Sprintf("%s/%d/%d", t.ID, i, j)
-			if a.Original != nil {
-				b.omit(BackupOmission{Kind: "original_file", SourceID: id, ParentSourceID: t.ID, Category: "unsupported", Reason: "original_not_archived"})
-			}
 			if !a.IsImage() && !a.HasContent() && a.StorageKey() != "" {
 				if err := document(&a); missing(err) {
 					omit(id, err)
-					continue
+					if a.Original == nil {
+						continue
+					}
 				} else if err != nil {
 					return err
 				}
@@ -743,6 +821,19 @@ func backupChat(b *BackupWriter, rel *backupRelationships, kind string, t *domai
 					}
 				}
 				attachment.Pages = append(attachment.Pages, shown)
+			}
+			if o := a.Original; o != nil {
+				data, err := image(originalBlob(o))
+				if missing(err) {
+					omit(id, err)
+				} else if err != nil {
+					return err
+				} else {
+					attachment.archiveFile = fileMetadata(&a, chatOriginalPath(kind, t.ID, i, len(message.Attachments)), data)
+					if err := b.Add(originalKind, attachment.OriginalPath, data); err != nil {
+						return err
+					}
+				}
 			}
 			message.Attachments = append(message.Attachments, attachment)
 		}
@@ -787,13 +878,30 @@ type exportThinking struct {
 }
 
 type exportAttachment struct {
-	ID          string `json:"id"`
-	Type        string `json:"type"`
-	FileName    string `json:"fileName"`
-	MimeType    string `json:"mimeType,omitempty"`
-	FileSize    *int64 `json:"fileSize,omitempty"`
-	ExportPath  string `json:"exportPath,omitempty"`
-	TextContent string `json:"textContent,omitempty"`
+	archiveFile
+	Pages       []domain.DocumentPage `json:"pages,omitempty"`
+	ID          string                `json:"id"`
+	Type        string                `json:"type"`
+	FileName    string                `json:"fileName"`
+	MimeType    string                `json:"mimeType,omitempty"`
+	FileSize    *int64                `json:"fileSize,omitempty"`
+	ExportPath  string                `json:"exportPath,omitempty"`
+	TextContent string                `json:"textContent,omitempty"`
+}
+
+// The export's binary reader addresses a blob by id and key regardless of
+// its content type. The kind routes the second read past document parsing.
+func originalBlob(o *domain.OriginalFile) *domain.Attachment {
+	return &domain.Attachment{ID: o.ID, EncryptionKey: o.EncryptionKey, Kind: "image"}
+}
+
+func fileMetadata(a *domain.Attachment, name string, data []byte) archiveFile {
+	f := archiveFile{OriginalPath: name, OriginalFileName: cmp.Or(a.Original.FileName, a.FileName), OriginalMimeType: a.Original.MimeType}
+	if a.IsImage() && f.OriginalMimeType == "" {
+		f.OriginalMimeType = http.DetectContentType(data)
+	}
+	f.OriginalMimeType = cmp.Or(f.OriginalMimeType, a.MimeType)
+	return f
 }
 
 type ConversationsManifest struct {
@@ -1041,6 +1149,21 @@ func (e *conversationsExport) chat(t *domain.Thread, projectID string, image fun
 			if err != nil {
 				return err
 			}
+			if o := a.Original; o != nil {
+				blob := originalBlob(o)
+				data, err := image(blob)
+				if missing(err) {
+					e.manifest.Warnings = append(e.manifest.Warnings, "Could not fetch original file "+a.ID)
+				} else if err != nil {
+					return err
+				} else {
+					name := originalsDir + strconv.Itoa(len(e.manifest.Attachments)) + ".bin"
+					exported.archiveFile = fileMetadata(&a, name, data)
+					sum := api.HashHex(data)
+					e.images = append(e.images, exportedImage{path: name, sha256: sum, attachment: *blob})
+					e.manifest.Attachments = append(e.manifest.Attachments, exportedFile{ExportPath: name, SHA256: sum, FileSize: len(data)})
+				}
+			}
 			message.Attachments = append(message.Attachments, exported)
 		}
 		c.ChatMessages = append(c.ChatMessages, message)
@@ -1072,7 +1195,11 @@ func (e *conversationsExport) attachment(a domain.Attachment, image func(*domain
 				return exportAttachment{}, err
 			}
 		}
-		return exportAttachment{ID: a.ID, Type: "document", FileName: a.FileName, MimeType: a.MimeType, FileSize: a.Size, TextContent: exportDocumentText(a.TextContent, a.Pages)}, nil
+		exported := exportAttachment{ID: a.ID, Type: a.Kind, FileName: a.FileName, MimeType: a.MimeType, FileSize: a.Size, TextContent: exportDocumentText(a.TextContent, a.Pages)}
+		if slices.ContainsFunc(a.Pages, func(p domain.DocumentPage) bool { return p.Image != "" }) {
+			exported.Pages = a.Pages
+		}
+		return exported, nil
 	}
 	safeID := sanitizeFilename(a.ID, "attachment")
 	safeName := sanitizeFilename(a.FileName, safeID+".bin")

@@ -24,6 +24,7 @@ const (
 
 func (h *harness) connectorRoutes() []routeSpec {
 	return []routeSpec{
+		{"/v1/connectors/catalog", false, false, h.connectorCatalog},
 		{"/v1/connectors/list", false, true, h.listConnectors},
 		{"/v1/connectors/add", false, true, decoded(h.addConnector)},
 		{"/v1/connectors/authorize", false, true, decoded(h.authorizeConnector)},
@@ -47,7 +48,7 @@ func (in *connectorAddRequest) Validate() error {
 	if err != nil {
 		return api.Err(400, "BAD_REQUEST", "A connector's address must be a public HTTPS address")
 	}
-	in.URL = server
+	in.URL = domain.CanonicalConnectorURL(server)
 	return nil
 }
 
@@ -113,6 +114,25 @@ func (h *harness) connectorClient() (*connectors.Client, error) {
 // keeps it, under the key the route holds while it runs.
 func (h *harness) stored(p *auth.Principal, key *auth.ContentKey, id string) connectors.Stored {
 	return connectors.Stored{Store: h.store, Principal: p, Key: func() auth.ContentKey { return *key }, ID: id}
+}
+
+func (h *harness) connectorCatalog(_ context.Context, _ *auth.Principal, _ auth.ContentKey, _ json.RawMessage) (any, error) {
+	client, err := h.connectorClient()
+	if err != nil {
+		return nil, err
+	}
+	catalog := domain.BuiltInConnectorCatalog()
+	github := client.GitHubReady()
+	entries := make([]domain.ConnectorCatalogEntry, 0, len(catalog))
+	for _, entry := range catalog {
+		if !github && domain.CanonicalConnectorURL(entry.URL) == domain.GitHubServer {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return struct {
+		Connectors []domain.ConnectorCatalogEntry `json:"connectors"`
+	}{entries}, nil
 }
 
 func (h *harness) listConnectors(ctx context.Context, p *auth.Principal, key auth.ContentKey, _ json.RawMessage) (any, error) {
@@ -233,7 +253,7 @@ func (h *harness) completeConnector(ctx context.Context, p *auth.Principal, key 
 	if err != nil {
 		return nil, err
 	}
-	signed, err := client.Complete(ctx, conn.Pending, in.Code, in.State, in.Issuer)
+	signed, err := client.Complete(ctx, &conn, in.Code, in.State, in.Issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +291,9 @@ func (h *harness) updateConnector(ctx context.Context, p *auth.Principal, key au
 			i := slices.IndexFunc(c.Tools, func(t domain.ConnectorTool) bool { return t.Name == name })
 			if i < 0 {
 				return api.Err(409, "REVISION_CONFLICT", "The connector no longer offers that tool")
+			}
+			if c.URL == domain.GitHubServer && !c.Tools[i].ReadOnly && permission == domain.ToolAllow {
+				return api.Err(400, "BAD_REQUEST", "GitHub changes require approval")
 			}
 			c.Tools[i].Permission = permission
 		}
