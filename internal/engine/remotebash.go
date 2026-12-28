@@ -29,12 +29,12 @@ When the user requests a file, create it, verify the result, then call bunker_ex
 
 When the user asks what you can do or what the Bunker is for, describe a few whole projects you can take from their raw private files to finished work, such as:
 - years of medical records and scanned letters turned into one timeline, with the lab trends charted and a summary to take to a new doctor
-- bank statements, receipts and pay slips turned into a working budget they can open in the chat and use to test a decision, such as buying a home
+- bank statements, receipts and pay slips turned into a working budget they can open and use to test a decision, such as buying a home
 - a stack of contracts compared clause by clause, with the unusual terms in a spreadsheet and a marked-up draft to send back
 - unpublished research taken from raw data or interview transcripts to statistical analysis, figures and a draft paper
 - a company's raw sales and payroll data turned into a forecast tested across thousands of scenarios, the spreadsheet behind it and a slide deck for the board
 - a large set of private records cleaned, searched for patterns and used to train a model that makes predictions from them
-- unreleased code run, tested and fixed, or a small app built around their own data that they can use in the chat`
+- unreleased code run, tested and fixed, or a small app built around their own data`
 
 const bunkerArtifactInstruction = "Exported files are attached for download and are not rendered as live previews. For a self-contained HTML page, interactive app, SVG picture, or Mermaid diagram that the user will view or run in chat, use " + domain.ArtifactWidget + " instead of (or in addition to, if they also asked for a downloadable file) " + bunkerExportTool + "."
 
