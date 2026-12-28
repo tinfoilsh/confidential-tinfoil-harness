@@ -37,6 +37,7 @@ import (
 const (
 	// The stand-ins mint a session for whoever asks, so they listen on loopback alone.
 	listenAddr     = "127.0.0.1:8090"
+	webOrigin      = "http://localhost:3000"
 	publicAPI      = "https://api.tinfoil.sh"
 	measuredConfig = "tinfoil-config.yml"
 	localUser      = "user_local"
@@ -210,6 +211,9 @@ func standIns(env map[string]string, issuer, apiKey string) (http.Handler, error
 	mux.Handle("/api/config/", &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
 		r.SetURL(public)
 		r.Out.Header.Del("Authorization")
+	}, ModifyResponse: func(r *http.Response) error {
+		r.Header.Del("Access-Control-Allow-Origin")
+		return nil
 	}})
 
 	for _, bucket := range []string{env["CHAT_ATTACHMENTS_BUCKET"], env["SEARCH_INDEXES_BUCKET"]} {
@@ -219,6 +223,14 @@ func standIns(env map[string]string, issuer, apiKey string) (http.Handler, error
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != listenAddr {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", webOrigin)
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, *")
+		w.Header().Set("Access-Control-Allow-Methods", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "*")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		mux.ServeHTTP(w, r)
