@@ -238,7 +238,9 @@ containers:
       - VOICE_CREDENTIAL_URL: "http://harness:8082/internal/voice/credential"
       - VOICE_MAX_SESSIONS: "128"
       # What a chat's spoken conversation starts with, whatever its client:
-      # a reply is stopped only by words meant to stop it, and once two
-      # people have been heard only what is meant for the assistant is
-      # answered. A client's own settings still replace these.
-      - VOICE_SESSION_DEFAULTS: '{"interruptions":"intentional","respond":"auto"}'
+      # a reply is stopped only by words meant to stop it, once two people
+      # have been heard only what is meant for the assistant is answered,
+      # and a speaker who thinks aloud is given time before the reply: up to
+      # 20 s after words that break off, and 8 s after a sentence that does
+      # not hand over. A client's own settings still replace these.
+      - VOICE_SESSION_DEFAULTS: '{"interruptions":"intentional","respond":"auto","audio":{"input":{"turn_detection":{"type":"semantic_vad","eagerness":"low","max_hold_ms":20000,"max_pause_ms":8000}}}}'
