@@ -1325,6 +1325,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 	register("POST /v1/attachments/upload", f.frontUpload(true))
 	register("POST /v1/transcriptions", f.frontUpload(true))
 	register("POST /v1/projects/documents/upload", f.frontUpload(false))
+	register("POST /v1/projects/documents/promote", f.frontUpload(false))
 
 	// Voice routes.
 	register("POST /v1/voice/session", f.tenantRoute(true, false))

@@ -92,6 +92,7 @@ func (h *harness) handlers() map[string]http.HandlerFunc {
 		"POST /v1/speech":                      h.attachments.HandleSpeech,
 		"POST /v1/attachments/upload":          h.uploadHandler,
 		"POST /v1/projects/documents/upload":   h.uploadHandler,
+		"POST /v1/projects/documents/promote":  h.promoteHandler,
 		"POST /v1/transcriptions":              h.uploadHandler,
 		"POST /v1/import":                      h.archives.HandleImport,
 		"POST /v1/export":                      h.archives.HandleExport,
@@ -270,6 +271,10 @@ const uploadSlotWait = 10 * time.Second
 
 func (h *harness) uploadHandler(w http.ResponseWriter, r *http.Request) {
 	h.attachments.HandleUploadWithSlot(w, r, takeSlot(uploadSlots, uploadSlotWait))
+}
+
+func (h *harness) promoteHandler(w http.ResponseWriter, r *http.Request) {
+	h.attachments.HandleProjectDocumentPromoteWithSlot(w, r, takeSlot(uploadSlots, uploadSlotWait))
 }
 
 func takeSlot(slots chan struct{}, wait time.Duration) func(http.ResponseWriter, *http.Request) (func(), bool) {

@@ -27,7 +27,6 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
-	"golang.org/x/sync/errgroup"
 )
 
 // A chat's files stay in object storage, and a run that reaches the Bunker
@@ -48,14 +47,13 @@ const (
 	// is not copied, and one past the run's bound waits for a later run.
 	MaxCopiedFile = attach.MaxUploadBytes
 	maxCopiedRun  = 256 << 20
-	// projectInlineTotalLimit caps the combined extracted text of project
-	// documents included inline in <project_context> on Bunker turns; files
-	// past this limit are listed by path for remote_bash to read on demand.
-	projectInlineTotalLimit  = 40_000
-	inputPromptFiles         = 16
-	projectInlineConcurrency = 4
-	inputMountLimit          = 64
-	inputCatalogName         = ".files.jsonl"
+	// uploadInlineTotalLimit caps the combined extracted text of chat uploads
+	// included inline on Bunker turns; files past this limit are listed by path
+	// for remote_bash to read on demand.
+	uploadInlineTotalLimit = 40_000
+	inputPromptFiles       = 16
+	inputMountLimit        = 64
+	inputCatalogName       = ".files.jsonl"
 )
 
 var bunkerExportDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
@@ -190,32 +188,18 @@ func (b *runBunker) projectVersions() []string {
 }
 
 // noteBunkerProjectFiles marks each project document with its read-only Bunker
-// path and caps inline project text on Bunker turns by both per-document and
-// combined byte limits.
-func (b *runBunker) noteBunkerProjectFiles(ctx context.Context) ([]domain.ProjectDocument, error) {
+// path so the model loads needed files on demand through remote_bash without
+// duplicating their text inline in <project_context>.
+func (b *runBunker) noteBunkerProjectFiles() []domain.ProjectDocument {
 	docs := make([]domain.ProjectDocument, len(b.projectFiles))
-	group, ctx := errgroup.WithContext(ctx)
-	group.SetLimit(projectInlineConcurrency)
-	inlined := 0
 	for i, f := range b.projectFiles {
 		d := f.doc
 		docs[i] = domain.ProjectDocument{
 			Filename: d.Filename, ContentType: d.ContentType, SizeBytes: d.SizeBytes,
 			BunkerName: f.name, BunkerTextName: f.textName, BunkerTextOnly: !d.HasFile, NoteOnly: true,
 		}
-		if d.TextBytes == 0 || d.TextBytes > attach.BunkerInlineLimit || inlined+d.TextBytes > projectInlineTotalLimit {
-			continue
-		}
-		inlined += d.TextBytes
-		group.Go(func() error {
-			doc, err := b.store.OpenProjectDocument(ctx, b.principal, *b.key, d)
-			if err == nil {
-				docs[i].Content, docs[i].NoteOnly = doc.Content, false
-			}
-			return err
-		})
 	}
-	return docs, group.Wait()
+	return docs
 }
 
 // BindForkExports follows the fork's copies of the attachments in the
@@ -385,7 +369,7 @@ func noteBunkerFiles(t *domain.Thread, files []bunkerFile) {
 					continue
 				}
 				size := len(attach.DocumentText(attach.Content(a)))
-				a.NoteOnly = !a.HasContent() || attach.IsDataFile(a.FileName) || attach.Unread(a) || size > attach.BunkerInlineLimit || inlined+size > projectInlineTotalLimit
+				a.NoteOnly = !a.HasContent() || attach.IsDataFile(a.FileName) || attach.Unread(a) || size > attach.BunkerInlineLimit || inlined+size > uploadInlineTotalLimit
 				if a.BunkerName == "" && (a.Original != nil || len(a.Pages) == 0) {
 					a.NoteOnly = true
 				}
@@ -782,7 +766,7 @@ func projectFileNote(doc *domain.ProjectDocument) string {
 		lines = append(lines, "Size: "+strconv.Itoa(doc.SizeBytes)+" bytes")
 	}
 	if doc.NoteOnly {
-		lines = append(lines, "Text: not included; read it from "+bunker.SandboxProjectDir)
+		lines = append(lines, "Text: not included; request the file with projectFiles")
 	} else if doc.Content != "" {
 		lines = append(lines, "Text: included below")
 	}

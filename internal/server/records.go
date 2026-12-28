@@ -110,6 +110,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	session.Features["bunkerManagedKeys"] = session.Features["bunker"]
 	session.Features["bunkerSteer"] = session.Features["bunker"]
 	session.Features["projectDocumentMetadata"] = !p.Anonymous
+	session.Features["projectDocumentPromote"] = !p.Anonymous
 	session.Features["connectorCatalog"] = session.Features["connectors"]
 	session.Features["researchSteer"] = session.Features["research"]
 	session.Features["githubConnector"] = session.Features["connectors"] && h.connectors.GitHubReady()
