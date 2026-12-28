@@ -292,6 +292,15 @@ func TestPromoteRefusesInvalidSourcesAndRespectsSessionFeature(t *testing.T) {
 	if missingProj.Code != http.StatusNotFound {
 		t.Fatalf("missing project promote: expected 404, got HTTP %d %s", missingProj.Code, missingProj.Body.String())
 	}
+	missingAttachment := postRoute(h, "/v1/projects/documents/promote", api.Object{
+		"key":          keyBase64(key),
+		"projectId":    projectID,
+		"threadId":     "chat-art",
+		"attachmentId": "no-such-attachment",
+	}, "alice")
+	if missingAttachment.Code != http.StatusNotFound || api.Str(api.Obj(api.Obj(api.Parsed(missingAttachment.Body.Bytes()))["error"])["code"]) != "THREAD_NOT_FOUND" {
+		t.Fatalf("missing attachment promote: expected 404 THREAD_NOT_FOUND, got HTTP %d %s", missingAttachment.Code, missingAttachment.Body.String())
+	}
 
 	// Another user cannot open Alice's sealed project or chat rows (AAD binds owner).
 	bobRes := postRoute(h, "/v1/projects/documents/promote", api.Object{
