@@ -787,10 +787,7 @@ func (at *Service) transcribe(ctx context.Context, filename string, data []byte)
 	if err != nil {
 		return "", err
 	}
-	// The product's name is compared as it is returned: a recording that
-	// holds little else is not dropped for being misspelled one time in two.
-	text = misheard.ReplaceAllString(text, productName)
-	if again := <-sampled; again.made && !heard(text, misheard.ReplaceAllString(again.text, productName)) {
+	if again := <-sampled; again.made && !heard(text, again.text) {
 		return "", nil
 	}
 	return text, nil
