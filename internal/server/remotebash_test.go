@@ -954,7 +954,7 @@ func TestAWidgetRetryReachesNoBunker(t *testing.T) {
 	if len(asked) != 1 {
 		t.Fatalf("the retry asked the model %d times", len(asked))
 	}
-	if sent := string(api.Raw(asked[0])); strings.Contains(sent, "In the working directory as") || len(offered(asked[0])) != 0 || !strings.Contains(sent, "NOTES-BODY") {
+	if sent := string(api.Raw(asked[0])); strings.Contains(sent, "Read-only upload:") || len(offered(asked[0])) != 0 || !strings.Contains(sent, "NOTES-BODY") {
 		t.Fatalf("the retry was built as a Bunker run: %.600s", sent)
 	}
 	if len(stub.Calls()) != 0 {

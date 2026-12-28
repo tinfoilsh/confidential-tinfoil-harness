@@ -35,7 +35,7 @@ const bunkerArtifactInstruction = "Exported files are attached for download and 
 var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": remoteBashTool,
 	"description": "Run a bash script in this chat's private working directory in a Tinfoil Bunker, a private computer for this chat, which keeps its working files. " +
-		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. For project documents, specify projectFiles on each call. Files a script writes in the working directory are kept for later calls in this chat. " +
+		"Request uploads with chatFiles and project documents with projectFiles on each call. Use their read-only paths under " + bunker.SandboxUploadsDir + " and " + bunker.SandboxProjectDir + " respectively. Files a script writes in the working directory are kept for later calls in this chat. " +
 		"To give the user a file you made, write it here and call bunker_export. " +
 		"Each call runs in a fresh sandbox: background processes do not outlive the call, and nothing outside the directory is kept. " +
 		"There is no network access and no sudo, so nothing can be installed; check that a program is there with command -v before relying on it. " +
@@ -44,6 +44,7 @@ var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": a
 	"parameters": api.Object{"type": "object", "properties": api.Object{
 		"script":       api.Object{"type": "string", "description": "The bash script to run. It starts in the chat's directory."},
 		"projectFiles": projectFilesArgument,
+		"chatFiles":    chatFilesArgument,
 		"summary":      api.Object{"type": "string", "description": "What the script does, in a few plain words for the user, shown while it runs, such as \"Counting the rows in sales.csv\". No code, commands or options."},
 	}, "required": []string{"script", "summary"}},
 }})
@@ -104,7 +105,7 @@ func callRemoteBash(ctx context.Context, out *Stream, b *runBunker, call ToolCal
 	var result []byte
 	switch {
 	case parseErr != nil:
-		result = encodeCompact(bunkerToolFailure{Error: errProjectSelection.Error()})
+		result = encodeCompact(bunkerToolFailure{Error: errInputArguments.Error()})
 	case strings.TrimSpace(args.Script) == "":
 		result = encodeCompact(bunkerToolFailure{Error: missingScript})
 	case strings.TrimSpace(args.Summary) == "":
@@ -147,7 +148,7 @@ func inWords(d time.Duration) string {
 // failure is what a Bunker tool's call that did not run, or did not
 // finish, answers.
 func (b *runBunker) failure(ctx context.Context, err error, tool string) bunkerToolFailure {
-	for _, reason := range []error{errProjectSelection, errProjectSize, errProjectRead} {
+	for _, reason := range []error{errProjectSelection, errUploadSelection, errInputSize, errInputLimit, errProjectRead, errUploadRead} {
 		if errors.Is(err, reason) {
 			return bunkerToolFailure{Error: reason.Error()}
 		}
@@ -180,7 +181,7 @@ func (b *runBunker) failure(ctx context.Context, err error, tool string) bunkerT
 func (b *runBunker) run(ctx context.Context, args bashArguments) (bunker.Result, error) {
 	var result bunker.Result
 	err := b.use(ctx, func(session bunker.Session) error {
-		mounts, err := b.projectMounts(ctx, session, args.ProjectFiles)
+		mounts, err := b.inputMounts(ctx, session, args)
 		if err != nil {
 			return err
 		}

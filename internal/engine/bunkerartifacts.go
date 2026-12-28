@@ -303,11 +303,8 @@ func (b *runBunker) stageArtifact(artifactID, title, kind, language, filename st
 	name := b.artifactNames[artifactID]
 	if name == "" {
 		used := map[string]bool{}
-		for _, f := range b.files {
+		for _, f := range b.forkExports {
 			used[f.name] = true
-			if f.textName != "" {
-				used[f.textName] = true
-			}
 		}
 		for _, existing := range b.artifactNames {
 			used[existing] = true

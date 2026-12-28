@@ -962,6 +962,7 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 				io.WriteString(w, toolCallChunk(0, "sub-s-"+subID, "web_search", fmt.Sprintf(`{"query":%q}`, subID))+
 					toolCallChunk(1, "sub-b-"+subID, domain.RemoteBashTool, string(api.Raw(api.Object{
 						"script": "compute-" + subID, "summary": "Computing " + subID + " stats", "projectFiles": []string{subID + ".txt"},
+						"chatFiles": []string{"registry.csv"},
 					})))+"data: [DONE]\n\n")
 			default:
 				count := "65"
@@ -1025,6 +1026,7 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 
 	in := bunkerTurn(key)
 	in["projectId"] = project
+	in["attachments"] = []any{uploaded(t, h, key, "registry.csv", []byte("state,count\n"), nil)}
 	api.Obj(in["options"])["research"] = true
 	chatID := api.Str(in["threadId"])
 	events := finishedRun(t, h, "/v1/threads/turn", in)
@@ -1035,7 +1037,7 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 	}
 	for _, c := range commands {
 		mounted := stub.MountedFiles(aliceAccount, c.Mounts)
-		if len(mounted) != 1 || string(mounted[c.Path+".txt"]) != c.Path {
+		if len(mounted) != 2 || string(mounted[c.Path+".txt"]) != c.Path || string(mounted["registry.csv"]) != "state,count\n" {
 			t.Fatalf("subtask %s got the wrong project files: %v", c.Path, mounted)
 		}
 	}

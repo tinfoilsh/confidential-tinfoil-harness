@@ -151,13 +151,18 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless, freeChat); err != nil {
+	reached := eng.bunkerFor(r, p, t, turn)
+	images := t
+	if latest := lastQuestion(t.Messages); reached != nil && latest >= 0 {
+		images = &domain.Thread{Model: t.Model, Messages: t.Messages[latest:]}
+	}
+	if err := eng.Attachments.HydrateContext(ctx, p, images, s.keyless, freeChat); err != nil {
 		return nil, err
 	}
 	// Offloaded documents are read back for the prompt alone.
 	working := t.Clone()
 	if !s.keyless {
-		if err := eng.Attachments.HydrateDocuments(ctx, p, &working); err != nil {
+		if err := eng.Attachments.HydrateDocuments(ctx, p, &working, reached != nil); err != nil {
 			return nil, err
 		}
 	}
@@ -165,10 +170,13 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	// it, lists them in notes under the names they are copied in by, and
 	// shows only small documents' text, which the model reads from the
 	// files otherwise.
-	reached := eng.bunkerFor(r, p, t, turn)
 	if reached != nil {
-		reached.files = bunkerFiles(t)
-		noteBunkerFiles(&working, reached.files)
+		reached.refreshUploads = row.ETag != ""
+		files := bunkerFiles(t)
+		if err := reached.indexUploads(files); err != nil {
+			return nil, err
+		}
+		noteBunkerFiles(&working, files)
 	}
 	if project != nil {
 		if reached != nil {
@@ -192,6 +200,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.noteArtifacts(ctx, &working)
 	}
 	if reached != nil {
+		if len(reached.uploadInputs) != 0 {
+			request.System += "\n\n" + uploadCatalogNote
+		}
 		if reached.pendingProject != nil {
 			request.System += "\n\n" + projectCatalogNote
 		}
@@ -210,7 +221,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			}
 		}
 		if t.ForkExports != nil {
-			request.instruction += "\n\n" + forkFileNote(reached.files)
+			request.instruction += "\n\n" + forkFileNote(reached.forkExports)
 		}
 		request.remind()
 	}

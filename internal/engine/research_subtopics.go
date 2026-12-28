@@ -65,6 +65,7 @@ var subtopicRemoteBashDeclaration = api.Raw(api.Object{"type": "function", "func
 	"parameters": api.Object{"type": "object", "properties": api.Object{
 		"script":       api.Object{"type": "string", "description": "The bash script to execute in subtasks/<id>/."},
 		"projectFiles": projectFilesArgument,
+		"chatFiles":    chatFilesArgument,
 		"summary":      api.Object{"type": "string", "description": "Short plain-language description of what the script checks or computes."},
 	}, "required": []string{"script", "summary"}},
 }})
@@ -370,7 +371,7 @@ func execSubtopicWebCall(ctx context.Context, out *Stream, set *Toolset, call To
 func execSubtopicBashCall(ctx context.Context, b *runBunker, subtaskID string, call ToolCall, reportStep func(string)) json.RawMessage {
 	var args bashArguments
 	if err := json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args); err != nil {
-		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: errProjectSelection.Error()})))
+		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: errInputArguments.Error()})))
 	}
 	if strings.TrimSpace(args.Script) == "" {
 		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: missingScript})))

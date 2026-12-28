@@ -19,6 +19,7 @@ import (
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/buckets"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -94,6 +95,76 @@ func putPaths(stub *bunkerstub.Stub, n int) []string {
 	return paths
 }
 
+func chatBashCall(index int, id, script, summary string, names ...string) string {
+	return toolCallChunk(index, id, domain.RemoteBashTool, string(api.Raw(api.Object{
+		"script": script, "summary": summary, "chatFiles": names,
+	})))
+}
+
+func lastInputs(t *testing.T, stub *bunkerstub.Stub) map[string][]byte {
+	t.Helper()
+	calls := stub.CallsOf("RunCommand")
+	if len(calls) == 0 {
+		t.Fatal("expected a command to run")
+	}
+	return stub.MountedFiles(aliceAccount, calls[len(calls)-1].Mounts)
+}
+
+func TestChatInputsFetchOnlySelectedBlobsAndExpireAfterEdits(t *testing.T) {
+	h, rows, key, stub, model := fileHarness(t)
+	var reads atomic.Int32
+	objects := http.NewServeMux()
+	objects.HandleFunc("/"+testBucket+"/{key}", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			reads.Add(1)
+		}
+		rows.bk.Handle(w, r)
+	})
+	server := httptest.NewServer(objects)
+	t.Cleanup(server.Close)
+	h.store.Buckets = buckets.NewClient(server.URL, testBucket, nil)
+	chat, attachments := bunkerChatWith(t, h, rows, key,
+		uploaded(t, h, key, "report.pdf", []byte("%PDF-1.7 report"), nil),
+		uploaded(t, h, key, "photo.png", pngFile(), nil),
+		uploaded(t, h, key, "large.txt", []byte(largeText), nil))
+	reads.Store(0)
+	model.next(
+		remoteBashCall(0, "empty", "pwd", "Checking directory"),
+		chatBashCall(0, "unsafe", "true", "Checking paths", "large.txt", "../photo.png"),
+		chatBashCall(0, "list", "cat /workspace/uploads/.files.jsonl", "Listing uploads", ".files.jsonl"),
+	)
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	if reads.Load() != 0 || len(stub.CallsOf("RunCommand")) != 2 || len(stub.CallsOf("PutProjectFile")) != 1 {
+		t.Fatalf("catalog and unrelated calls read %d blobs, operations: %v", reads.Load(), opsOf(stub))
+	}
+	catalog := string(lastInputs(t, stub)[".files.jsonl"])
+	if strings.Count(catalog, "\n") != len(attachments) || !strings.Contains(catalog, `"textName":"report.pdf.md"`) ||
+		strings.Contains(catalog, largeTail) || strings.Contains(catalog, attachments[0].EncryptionKey) {
+		t.Fatal("expected a catalog of upload names without file contents or keys")
+	}
+	model.next(
+		chatBashCall(0, "text", "cat /workspace/uploads/report.pdf.md", "Reading text", "report.pdf.md", "/workspace/uploads/report.pdf.md"),
+		chatBashCall(0, "again", "wc /workspace/uploads/report.pdf.md", "Counting words", "report.pdf.md"),
+	)
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	if got := lastInputs(t, stub); len(got) != 1 || string(got["report.pdf.md"]) != "# Report" || reads.Load() != 1 {
+		t.Fatalf("two reads of Markdown fetched %d blobs, mounted %v", reads.Load(), slices.Collect(maps.Keys(got)))
+	}
+	model.next(viewImageCall(0, "photo", "/workspace/uploads/photo.png", "Inspecting photo"))
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	sent := model.sent()
+	if reads.Load() != 2 || countSentImages(sent[len(sent)-1]) != 1 {
+		t.Fatalf("direct image inspection fetched %d blobs in total and sent %d images", reads.Load(), countSentImages(sent[len(sent)-1]))
+	}
+	edit := bunkerTurnOf(key, chat)
+	edit["kind"], edit["messageId"], edit["attachments"] = "edit", storedChat(t, rows, key, chat).Messages[0].ID, []any{}
+	model.next(chatBashCall(0, "removed", "true", "Checking a removed upload", "report.pdf.md"))
+	finishedRun(t, h, "/v1/threads/turn", edit)
+	if !strings.Contains(readBy(t, model, "removed").Error, "chatFiles") || len(stub.ProjectVersions(aliceAccount, chat)) != 0 {
+		t.Fatal("an edited-out upload remained available or cached")
+	}
+}
+
 // The run's first Bunker call copies the chat's files into its directory
 // before the command runs: a document as it was uploaded with its text
 // beside it, a text file as itself, and an image as it was uploaded. A
@@ -107,16 +178,19 @@ func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
 	if calls := stub.Calls(); len(calls) != 0 {
 		t.Fatalf("a turn without a Bunker call reached the Bunker: %v", opsOf(stub))
 	}
-	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
+	model.next(chatBashCall(0, "ls", "ls /workspace/uploads", "Listing the files", "report.pdf", "report.pdf.md", "notes.txt", "photo.png"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 
-	files := stub.Files("alice", chat)
+	files := lastInputs(t, stub)
+	if len(stub.Files(aliceAccount, chat)) != 0 {
+		t.Fatal("the writable directory contains copies of the uploads")
+	}
 	original := attachmentBytes(t, rows, domain.Attachment{ID: stored[2].Original.ID, EncryptionKey: stored[2].Original.EncryptionKey})
 	if string(files["report.pdf"]) != string(pdf) || string(files["report.pdf.md"]) != "# Report" || string(files["notes.txt"]) != string(notes) || !bytes.Equal(files["photo.png"], original) || len(files) != 4 {
 		t.Fatalf("the chat's directory holds %v", slices.Sorted(maps.Keys(files)))
 	}
 	ops := opsOf(stub)
-	if i := slices.Index(ops, "RunCommand"); i < 0 || slices.Index(ops, "Files") > i || slices.Index(ops[i:], "PutFile") >= 0 {
+	if i := slices.Index(ops, "RunCommand"); i < 0 || slices.Index(ops, "ProjectFiles") > i || slices.Index(ops[i:], "PutProjectFile") >= 0 {
 		t.Fatalf("the files were not copied before the command ran: %v", ops)
 	}
 	if read := readBy(t, model, "ls"); read.ExitCode == nil || len(read.NotCopied) != 0 {
@@ -124,23 +198,23 @@ func TestTheChatsFilesAreInTheDirectoryWhenACommandRuns(t *testing.T) {
 	}
 
 	stub.Put("alice", chat, "summary.csv", []byte("total\n19\n"), nil)
-	puts := len(stub.CallsOf("PutFile"))
-	model.next(remoteBashCall(0, "again", "ls", "Listing the files"), exportCall(0, "out", "summary.csv"))
+	puts := len(stub.CallsOf("PutProjectFile"))
+	model.next(chatBashCall(0, "again", "ls /workspace/uploads", "Listing the files", "notes.txt"), exportCall(0, "out", "summary.csv"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
-	if got := putPaths(stub, puts); len(got) != 0 {
-		t.Fatalf("a later run copied %v again", got)
+	if got := lastInputs(t, stub); len(stub.CallsOf("PutProjectFile")) != puts || len(got) != 1 || !bytes.Equal(got["notes.txt"], notes) {
+		t.Fatal("a later turn restaged files or mounted an unrequested input")
 	}
 
 	// The model replaces the export's file, which a copy back would undo.
 	stub.Put("alice", chat, "summary.csv", []byte("changed\n"), nil)
 	later := bunkerTurnOf(key, chat)
 	later["attachments"] = []any{uploaded(t, h, key, "later.txt", []byte("one more\n"), nil)}
-	model.next(remoteBashCall(0, "later", "ls", "Listing the files"))
+	model.next(chatBashCall(0, "later", "ls /workspace/uploads", "Listing the files", "later.txt"))
 	finishedRun(t, h, "/v1/threads/turn", later)
-	if got := putPaths(stub, puts); !slices.Equal(got, []string{"later.txt"}) {
-		t.Fatalf("the run with a new file copied %v", got)
+	if got := lastInputs(t, stub); len(stub.CallsOf("PutProjectFile")) != puts+1 || len(got) != 1 || string(got["later.txt"]) != "one more\n" {
+		t.Fatalf("the run with a new file mounted %v", got)
 	}
-	if files := stub.Files("alice", chat); string(files["later.txt"]) != "one more\n" || string(files["summary.csv"]) != "changed\n" {
+	if files := stub.Files("alice", chat); len(files) != 1 || string(files["summary.csv"]) != "changed\n" {
 		t.Fatalf("the chat's directory holds %q", files)
 	}
 }
@@ -153,10 +227,10 @@ func TestADocumentsMissingTextIsCopiedIn(t *testing.T) {
 	pdf := []byte("%PDF-1.7 report")
 	chat, _ := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "report.pdf", pdf, nil))
 	stub.Put("alice", chat, "report.pdf", pdf, nil)
-	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
+	model.next(chatBashCall(0, "ls", "cat /workspace/uploads/report.pdf.md", "Reading the text", "report.pdf.md"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
-	if got := putPaths(stub, 0); !slices.Equal(got, []string{"report.pdf.md"}) {
-		t.Fatalf("the run copied %v", got)
+	if got := lastInputs(t, stub); len(got) != 1 || string(got["report.pdf.md"]) != "# Report" || len(putPaths(stub, 0)) != 0 {
+		t.Fatalf("the run mounted %v", got)
 	}
 }
 
@@ -171,18 +245,18 @@ func TestFilesThatShareANameAreCopiedInUnderTheNamesTheNoteGives(t *testing.T) {
 	chat, stored := bunkerChatWith(t, h, rows, key, uploaded(t, h, key, "data.csv", []byte("a,b\n"), nil), uploaded(t, h, key, "data.csv", []byte("c,d\n"), nil), uploaded(t, h, key, ".env", []byte("X=1\n"), nil), uploaded(t, h, key, "mine.txt", []byte("theirs\n"), nil))
 	stub.Put("alice", chat, "mine.txt", []byte("the model's own\n"), nil)
 	second := stored[1].ID[:8] + "-data.csv"
-	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"))
+	model.next(chatBashCall(0, "ls", "ls /workspace/uploads", "Listing the files", "data.csv", second, "_env", "mine.txt"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
-	files := stub.Files("alice", chat)
-	if string(files["data.csv"]) != "a,b\n" || string(files[second]) != "c,d\n" || string(files["_env"]) != "X=1\n" || string(files["mine.txt"]) != "the model's own\n" || len(files) != 4 {
+	files := lastInputs(t, stub)
+	if string(files["data.csv"]) != "a,b\n" || string(files[second]) != "c,d\n" || string(files["_env"]) != "X=1\n" || string(files["mine.txt"]) != "theirs\n" || len(files) != 4 {
 		t.Fatalf("the chat's directory holds %q", files)
 	}
-	if read := readBy(t, model, "ls"); !slices.Equal(read.NotCopied, []string{"mine.txt"}) {
-		t.Fatalf("the model was told %v was not copied", read.NotCopied)
+	if string(stub.Files(aliceAccount, chat)["mine.txt"]) != "the model's own\n" {
+		t.Fatal("the chat's own file was overwritten")
 	}
 	prompt := string(api.Raw(model.sent()[len(model.sent())-1]["messages"]))
 	for _, name := range []string{"data.csv", second, "_env", "mine.txt"} {
-		if !strings.Contains(prompt, `In the working directory as: `+name+`\n`) {
+		if !strings.Contains(prompt, `Read-only upload: /workspace/uploads/`+name+`\n`) {
 			t.Errorf("the note does not name %s:\n%s", name, prompt)
 		}
 	}
@@ -199,10 +273,10 @@ func TestAWorkingFileOfTheSameLengthDoesNotStandInForAnUpload(t *testing.T) {
 	}
 	later := bunkerTurnOf(key, chat)
 	later["attachments"] = []any{uploaded(t, h, key, name, []byte("total\n99\n"), nil)}
-	model.next(remoteBashCall(0, "check", "ls", "Listing results"))
+	model.next(chatBashCall(0, "check", "ls /workspace/uploads", "Listing results", name))
 	finishedRun(t, h, "/v1/threads/turn", later)
-	if got := readBy(t, model, "check"); !slices.Equal(got.NotCopied, []string{name}) || string(stub.Files(aliceAccount, chat)[name]) != working {
-		t.Fatalf("the command must identify the collision and preserve the draft: %+v", got)
+	if got := lastInputs(t, stub); string(got[name]) != "total\n99\n" || string(stub.Files(aliceAccount, chat)[name]) != working {
+		t.Fatalf("the command must see the original and preserve the draft: %+v", got)
 	}
 }
 
@@ -245,11 +319,11 @@ func TestForkStagesOnlyTheUploadsAndExportsThroughTheSelectedReply(t *testing.T)
 	if w := postRoute(h, "/v1/threads/delete", api.Object{"key": keyBase64(key), "id": chat}, "alice"); w.Code != http.StatusOK {
 		t.Fatalf("delete original: HTTP %d", w.Code)
 	}
-	model.next(remoteBashCall(0, "ls", "ls", "Checking files"))
+	model.next(chatBashCall(0, "ls", "ls /workspace/uploads", "Checking files", name))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, fork))
 	staged := stub.Files(aliceAccount, fork)
 	exportName := export.ID[:8] + "-" + name
-	if len(staged) != 2 || string(staged[name]) != "input" || string(staged[exportName]) != "export" {
+	if len(staged) != 1 || string(lastInputs(t, stub)[name]) != "input" || string(staged[exportName]) != "export" {
 		t.Fatalf("fork files: %q", staged)
 	}
 	sent := model.sent()
@@ -269,15 +343,15 @@ func TestAFileThatCannotBeCopiedIsNamedAndTheCommandRuns(t *testing.T) {
 	item, _ := rows.bk.Item(stored[0].Original.ID)
 	item.EncryptionKeys = [][]byte{bytes.Repeat([]byte{7}, 32)}
 	rows.bk.Put(stored[0].Original.ID, item)
-	model.next(remoteBashCall(0, "ls", "ls", "Listing the files"), remoteBashCall(0, "again", "ls", "Listing the files"))
+	model.next(chatBashCall(0, "ls", "ls", "Checking the original", "report.pdf"), chatBashCall(0, "again", "ls", "Listing the files", "notes.txt", "report.pdf.md"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
-	if read := readBy(t, model, "ls"); read.ExitCode == nil || !slices.Equal(read.NotCopied, []string{"report.pdf"}) {
+	if read := readBy(t, model, "ls"); !strings.Contains(read.Error, "could not be read") || len(stub.CallsOf("RunCommand")) != 1 {
 		t.Fatalf("the model read %+v", read)
 	}
 	if read := readBy(t, model, "again"); read.ExitCode == nil || len(read.NotCopied) != 0 {
 		t.Fatalf("the next command read %+v", read)
 	}
-	if files := stub.Files("alice", chat); string(files["notes.txt"]) != "hi\n" || len(files) != 1 {
+	if files := lastInputs(t, stub); string(files["notes.txt"]) != "hi\n" || string(files["report.pdf.md"]) != "# Report" || len(files) != 2 {
 		t.Fatalf("the chat's directory holds %q", files)
 	}
 }
@@ -414,7 +488,7 @@ func TestAnExportedFileIsAttachedToTheReplyAndDownloads(t *testing.T) {
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, fork))
 	sent := model.sent()
 	later := string(api.Raw(sent[len(sent)-1]["messages"]))
-	if strings.Contains(later, "north,12") || strings.Contains(later, "image_url") || strings.Contains(later, "In the working directory as") {
+	if strings.Contains(later, "north,12") || strings.Contains(later, "image_url") || strings.Contains(later, "Read-only upload:") {
 		t.Fatalf("a later turn read the reply's exported files: %s", later)
 	}
 }
@@ -981,16 +1055,16 @@ func TestBunkerTurnOmitsStoredPDFPageImages(t *testing.T) {
 		"original": api.Object{"id": origID, "encryptionKey": origKey, "storageThreadId": chat},
 	})
 
-	model.next(remoteBashCall(0, "ls", "ls", "Listing files"))
+	model.next(chatBashCall(0, "ls", "ls /workspace/uploads", "Listing files", "report.pdf", "report.pdf.md"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	bunkerReq := string(api.Raw(model.sent()[0]))
 	if strings.Contains(bunkerReq, "image_url") {
 		t.Fatalf("Bunker turn sent PDF page images in context: %s", bunkerReq)
 	}
-	if !strings.Contains(bunkerReq, "Quarterly revenue") || !strings.Contains(bunkerReq, "In the working directory as: report.pdf") {
+	if strings.Contains(bunkerReq, "Quarterly revenue") || !strings.Contains(bunkerReq, "Read-only upload: /workspace/uploads/report.pdf") || string(lastInputs(t, stub)["report.pdf.md"]) != "Quarterly revenue" {
 		t.Fatalf("Bunker turn missed PDF text or file note: %s", bunkerReq)
 	}
-	if got := stub.Files("alice", chat)["report.pdf"]; !bytes.Equal(got, []byte("%PDF-1.7 report")) {
+	if got := lastInputs(t, stub)["report.pdf"]; !bytes.Equal(got, []byte("%PDF-1.7 report")) {
 		t.Fatalf("Bunker did not stage raw PDF original: got %q", got)
 	}
 
@@ -1086,7 +1160,10 @@ func TestBunkerDataFileUploads(t *testing.T) {
 		t.Fatalf("project parquet upload got %d: %s", projUpload.Code, projUpload.Body.String())
 	}
 
-	model.next(projectBashCall("ls", "ls", "Listing files", "warehouse.parquet"))
+	model.next(toolCallChunk(0, "ls", domain.RemoteBashTool, string(api.Raw(api.Object{
+		"script": "ls /workspace/uploads /workspace/project", "summary": "Listing files",
+		"chatFiles": []string{"sales.parquet", "bundle.zip", "app.sqlite"}, "projectFiles": []string{"warehouse.parquet"},
+	}))))
 	in := bunkerTurn(key)
 	in["projectId"] = projectID
 	in["attachments"] = []api.Object{
@@ -1097,8 +1174,8 @@ func TestBunkerDataFileUploads(t *testing.T) {
 	chat := api.Str(in["threadId"])
 	finishedRun(t, h, "/v1/threads/turn", in)
 
-	files := stub.Files("alice", chat)
-	if !bytes.Equal(files["sales.parquet"], parquet) || !bytes.Equal(files["bundle.zip"], zipData) || !bytes.Equal(files["app.sqlite"], sqlite) || len(files) != 3 {
+	files := lastInputs(t, stub)
+	if !bytes.Equal(files["sales.parquet"], parquet) || !bytes.Equal(files["bundle.zip"], zipData) || !bytes.Equal(files["app.sqlite"], sqlite) || len(stub.Files("alice", chat)) != 0 {
 		t.Fatalf("Bunker chat files mismatch: %v", slices.Collect(maps.Keys(files)))
 	}
 	runCalls := stub.CallsOf("RunCommand")
@@ -1106,14 +1183,14 @@ func TestBunkerDataFileUploads(t *testing.T) {
 		t.Fatalf("expected 1 RunCommand call, got %d", len(runCalls))
 	}
 	mounted := stub.MountedFiles("alice", runCalls[0].Mounts)
-	if !bytes.Equal(mounted["warehouse.parquet"], parquet) || len(mounted) != 1 {
+	if !bytes.Equal(mounted["warehouse.parquet"], parquet) || len(mounted) != 4 {
 		t.Fatalf("Bunker project files mismatch: %v", slices.Collect(maps.Keys(mounted)))
 	}
 	prompt := string(api.Raw(model.sent()[0]))
 	if strings.Contains(prompt, "Document content:") || strings.Contains(prompt, "Download the original file") {
 		t.Fatalf("Bunker prompt inlined binary placeholder text: %s", prompt)
 	}
-	if !strings.Contains(prompt, "In the working directory as: sales.parquet") || !strings.Contains(prompt, "Read-only in the Bunker at: /workspace/project/warehouse.parquet") {
+	if !strings.Contains(prompt, "Read-only upload: /workspace/uploads/sales.parquet") || !strings.Contains(prompt, "Read-only in the Bunker at: /workspace/project/warehouse.parquet") {
 		t.Fatalf("Bunker prompt missed mounted binary file notes: %s", prompt)
 	}
 }

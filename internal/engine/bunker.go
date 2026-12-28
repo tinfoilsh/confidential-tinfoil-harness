@@ -43,7 +43,11 @@ type runBunker struct {
 	principal   *auth.Principal
 	key         *auth.ContentKey
 	// files are the chat's files, which the run's first call copies in.
-	files []bunkerFile
+	forkExports []bunkerFile
+	// Concurrent research commands share the input cache and transfer budget.
+	inputMu        sync.Mutex
+	uploadInputs   map[string]bunkerInput
+	refreshUploads bool
 	// artifacts are the chat's drawn file-backed artifacts staged into the
 	// chat's working directory on the first Bunker call.
 	artifacts []bunkerArtifactFile
@@ -57,7 +61,7 @@ type runBunker struct {
 	projectKey       string
 	pendingProject   *store.ProjectSnapshot
 	projectFiles     []bunkerProjectFile
-	projectInputs    map[string]projectInput
+	projectInputs    map[string]bunkerInput
 	pinVersions      func([]string) func()
 	pinnedVersions   func() map[string]bool
 	lockProjectCache func(context.Context) (func(), error)
@@ -286,7 +290,7 @@ func (b *runBunker) runSubtask(ctx context.Context, subtaskID string, args bashA
 		b.mu.RUnlock()
 		return bunker.Result{}, bunker.ErrUnavailable
 	}
-	mounts, err := b.projectMounts(ctx, session, args.ProjectFiles)
+	mounts, err := b.inputMounts(ctx, session, args)
 	var result bunker.Result
 	if err == nil {
 		commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
