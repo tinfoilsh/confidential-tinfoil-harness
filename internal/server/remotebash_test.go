@@ -338,6 +338,7 @@ func TestACommandsOutputIsClippedForTheModel(t *testing.T) {
 // it.
 func TestStoppingAReplyAbandonsItsCommand(t *testing.T) {
 	h, _, key := testChatHarness(t, toolTurns(remoteBashCall(0, "slow", "sleep 600", "Waiting"), nil))
+	enableMetrics(h)
 	stub := useBunker(h)
 	running, ended := make(chan struct{}), make(chan error, 1)
 	stub.Answer = func(ctx context.Context, _ bunkerstub.Command) (bunker.Result, error) {
@@ -373,6 +374,9 @@ func TestStoppingAReplyAbandonsItsCommand(t *testing.T) {
 	if ops := opsOf(stub); ops[len(ops)-1] != "Close" {
 		t.Fatalf("the stopped reply left its session open: %v", ops)
 	}
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_bunker_task_steps_sum{mode="chat",outcome="canceled"} 1`,
+		`harness_bunker_task_duration_seconds_count{mode="chat",outcome="canceled"} 1`)
 }
 
 // A Bunker that is starting, or cannot be reached, fails the call, not the
@@ -501,7 +505,11 @@ func TestATurnsCommandsRunInTheOrderTheModelMadeThem(t *testing.T) {
 	if overlapped || !slices.Equal(order, []string{"echo 1 > n.txt", "cat n.txt", "rm n.txt"}) {
 		t.Fatalf("the turn's commands ran as %q, overlapping: %v", order, overlapped)
 	}
-	expectMetric(t, scrapeMetrics(t, h), `harness_bunker_first_command_duration_seconds_count 1`)
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_bunker_first_command_duration_seconds_count 1`,
+		`harness_bunker_task_duration_seconds_count{mode="chat",outcome="completed"} 1`,
+		`harness_bunker_task_steps_count{mode="chat",outcome="completed"} 1`,
+		`harness_bunker_task_steps_sum{mode="chat",outcome="completed"} 3`)
 }
 
 // A run renews its Bunker's lease while a call reaches the Bunker, as it
@@ -1049,6 +1057,7 @@ func lastRunError(t *testing.T, w *httptest.ResponseRecorder) domain.RunError {
 func TestBunkerRunTimeoutReportsStructuredStopAndKeepsReplyInterrupted(t *testing.T) {
 	model := scripted(remoteBashCall(0, "sim", "python sim.py", "Running simulation"), contentChunk("never"))
 	h, _, key := testChatHarness(t, model.ServeHTTP)
+	enableMetrics(h)
 	stub := useBunker(h)
 	h.engine.RunTimeout = 1 * time.Second
 	h.engine.RemoteBashTimeout = 10 * time.Second
@@ -1063,6 +1072,9 @@ func TestBunkerRunTimeoutReportsStructuredStopAndKeepsReplyInterrupted(t *testin
 	if last.Display == nil || last.Display.Title != "This job reached the 1-second limit" || !strings.Contains(last.Display.Suggestion, "ask Chat to continue") {
 		t.Fatalf("unexpected bunker timeout display: %+v", last.Display)
 	}
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_bunker_task_duration_seconds_count{mode="chat",outcome="failed"} 1`,
+		`harness_bunker_task_steps_sum{mode="chat",outcome="failed"} 1`)
 	if last.Metadata == nil || len(last.Metadata.Messages) != 1 || last.Metadata.Messages[0].IsInterrupted == nil || !*last.Metadata.Messages[0].IsInterrupted || last.Metadata.Messages[0].IsError == nil || !*last.Metadata.Messages[0].IsError {
 		t.Fatalf("expected interrupted error reply in metadata, got %+v", last.Metadata)
 	}

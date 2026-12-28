@@ -429,7 +429,7 @@ func (eng *Engine) dropIdle(s *threadSession) {
 // failed with why otherwise. live.mu is held.
 func (eng *Engine) endQueued(r *Run, why error) {
 	eng.Live.forget(r)
-	eng.Metrics.FinishRun(r.admittedAt, why == nil, why != nil)
+	eng.Metrics.FinishRun(r.admittedAt, why == nil, why != nil, 0, false)
 	if why == nil {
 		r.out.emit(domain.RunFinished{ThreadID: r.Thread.ID, RunID: r.Log.ID, Metadata: domain.RunMetadata{Cancelled: new(true)}})
 	} else {
