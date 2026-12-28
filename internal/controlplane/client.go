@@ -197,11 +197,12 @@ func (e *Error) Error() string {
 // chat-scope side-channel that lets clients observe cross-project moves
 // without decrypting the row.
 type BlobMeta struct {
-	ID        string    `json:"id"`
-	ETag      string    `json:"etag"`
-	KeyID     string    `json:"key_id"`
-	ProjectID *string   `json:"project_id,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	DocumentCard []byte    `json:"document_card,omitempty"`
+	ID           string    `json:"id"`
+	ETag         string    `json:"etag"`
+	KeyID        string    `json:"key_id"`
+	ProjectID    *string   `json:"project_id,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
 	// ActivityAt is a chat row's list-ordering time: its last
 	// conversation activity, or UpdatedAt when none was recorded.
 	// A project row's is the later of its UpdatedAt and the latest

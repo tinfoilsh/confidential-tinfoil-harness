@@ -226,16 +226,18 @@ func (b *runBunker) stageInput(ctx context.Context, session bunker.Session, m bu
 		if size > limit {
 			return errors.Join(errKept, errInputSize)
 		}
-		doc, err := b.store.OpenProjectDocument(ctx, b.principal, *b.key, f.doc)
-		if errors.Is(err, store.ErrDocumentChanged) {
-			return errors.Join(errKept, err)
-		}
-		if err == nil {
-			if original {
-				data, err = b.store.DocumentFile(ctx, b.principal, &doc)
-			} else {
+		var err error
+		if original {
+			data, err = b.store.OpenProjectOriginal(ctx, b.principal, *b.key, f.doc)
+		} else {
+			var doc domain.ProjectDocument
+			doc, err = b.store.OpenProjectDocument(ctx, b.principal, *b.key, f.doc)
+			if err == nil {
 				data = []byte(doc.Content)
 			}
+		}
+		if errors.Is(err, store.ErrDocumentChanged) {
+			return errors.Join(errKept, err)
 		}
 		if err != nil {
 			return errors.Join(errKept, errProjectRead)

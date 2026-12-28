@@ -1,8 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -28,11 +32,73 @@ func TestProjectCatalogRequiresTheSameKeyAndRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot); !errors.Is(err, ErrDocumentChanged) {
-		t.Fatalf("old snapshot read the new catalog: %v", err)
+	if old, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot); err != nil || len(old) != 1 || old[0].Version != entries[0].Version {
+		t.Fatalf("old snapshot lost the pinned catalog: %v", err)
 	}
 	if _, err := h.store.OpenProjectDocument(ctx, h.p, h.key, entries[0]); !errors.Is(err, ErrDocumentChanged) {
 		t.Fatalf("old catalog read a replacement: %v", err)
+	}
+}
+
+func TestColdProjectCatalogAndOriginalDoNotReadDocumentBodies(t *testing.T) {
+	h := newRowsHarness(t)
+	ctx := t.Context()
+	const project, id = "library", "report"
+	const rowID = project + "/" + id
+	file, err := h.store.PutDocumentFile(ctx, h.p, project, id, []byte("pdf bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Repeat("extracted text\n", 10_000)
+	_, err = h.store.SaveProjectDocument(ctx, h.p, h.key, domain.ProjectDocument{
+		ID: id, ProjectID: project, Filename: "private.pdf", ContentType: "application/pdf",
+		SizeBytes: len("pdf bytes"), Content: text, File: file,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := h.stored("project_document", rowID)
+	if len(blob.DocumentCard) == 0 || bytes.Contains(blob.DocumentCard, []byte("private.pdf")) || bytes.Contains(blob.DocumentCard, []byte(file.Key)) {
+		t.Fatal("upload did not publish sealed metadata")
+	}
+	var bodyReads atomic.Int32
+	h.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path == "/api/sync/list-status" && r.URL.Query().Get("project_id") != project {
+			t.Error("unscoped project listing")
+		}
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/sync/blob/project_document/") {
+			bodyReads.Add(1)
+		}
+	}
+	cold := func() DocumentSummary {
+		t.Helper()
+		s := &Store{Rows: h.rows, Controlplane: h.store.Controlplane, Buckets: h.store.Buckets}
+		snap, err := s.ProjectSnapshot(ctx, h.p, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := s.ProjectDocumentSummaries(ctx, h.p, h.key, snap)
+		if err != nil || len(entries) != 1 || entries[0].Filename != "private.pdf" || entries[0].TextBytes != len(text) || !entries[0].HasFile {
+			t.Fatalf("cold catalog lost document metadata: %v", err)
+		}
+		return entries[0]
+	}
+	entry := cold()
+	original, err := h.store.OpenProjectOriginal(ctx, h.p, h.key, entry)
+	if err != nil || string(original) != "pdf bytes" || bodyReads.Load() != 0 {
+		t.Fatalf("listing and downloading original fetched %d document bodies: %v", bodyReads.Load(), err)
+	}
+	doc, err := h.store.OpenProjectDocument(ctx, h.p, h.key, entry)
+	if err != nil || doc.Content != text || bodyReads.Load() != 1 {
+		t.Fatalf("reading extracted text fetched %d document bodies: %v", bodyReads.Load(), err)
+	}
+	for _, broken := range [][]byte{nil, []byte("bad metadata")} {
+		blob.DocumentCard = broken
+		h.cp.SetBlob("project_document", rowID, blob)
+		bodyReads.Store(0)
+		if cold().Version != entry.Version || cold().Version != entry.Version || bodyReads.Load() != 1 {
+			t.Fatalf("missing or invalid metadata was not repaired in one body read: %d", bodyReads.Load())
+		}
 	}
 }
 

@@ -64,6 +64,7 @@ type Blob struct {
 	// DocumentFile is the file a project document's writes last named;
 	// empty when none did.
 	DocumentFile string
+	DocumentCard []byte
 	// Card is a chat's sealed card, and ArtifactRefsETag the revision its
 	// artifacts were last named at; 0 when they never were.
 	Card             []byte
@@ -284,6 +285,7 @@ func New() *Store {
 	s.mux.HandleFunc("POST "+controlplane.ChatActivityPath, s.handleBackfillChatActivity)
 	s.mux.HandleFunc("POST "+controlplane.ChatCreatedAtPath, s.handleBackfillChatCreatedAt)
 	s.mux.HandleFunc("GET /api/sync/list-status", s.handleListStatus)
+	s.mux.HandleFunc("PUT "+controlplane.DocumentCardsPath, s.handleDocumentCards)
 	s.mux.HandleFunc("GET "+controlplane.RevisionSummaryPath, s.handleRevisionSummary)
 	s.mux.HandleFunc("GET /api/sync/needs-migration", s.handleNeedsMigration)
 	s.mux.HandleFunc("POST /api/sync/migration-failure", s.handleMigrationFailure)
@@ -903,6 +905,7 @@ func (s *Store) handleRewrap(w http.ResponseWriter, r *http.Request) {
 	}
 	resealed := *blob
 	resealed.ETag, resealed.KeyID, resealed.Body = blob.ETag+1, req.KeyID, ciphertext
+	resealed.DocumentCard = nil
 	s.Blobs[key] = &resealed
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "etag": FormatETag(resealed.ETag), "key_id": req.KeyID})
 }
@@ -954,6 +957,23 @@ type listCursor struct {
 	Sort controlplane.ListSort `json:"sort"`
 }
 
+func (s *Store) handleDocumentCards(w http.ResponseWriter, r *http.Request) {
+	var batch controlplane.DocumentCardsRequest
+	if json.NewDecoder(r.Body).Decode(&batch) != nil || batch.ProjectID == "" || len(batch.Cards) == 0 || len(batch.Cards) > controlplane.MaxDocumentCards {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	indexed := 0
+	for _, item := range batch.Cards {
+		blob := s.Blobs[Key("project_document", batch.ProjectID+"/"+item.ID)]
+		if blob != nil && FormatETag(blob.ETag) == item.ETag && blob.KeyID == r.Header.Get(controlplane.HeaderKeyID) {
+			blob.DocumentCard = item.Card
+			indexed++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"indexed": indexed})
+}
+
 // handleListStatus lists a scope's rows, the last written first unless
 // asked for the oldest, in pages of limit; chats can be narrowed to a
 // project. As the control plane does, a page that fills names a cursor at
@@ -993,8 +1013,17 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 	var all []listed
 	for key, blob := range s.Blobs {
 		rowScope, id, _ := strings.Cut(key, "/")
-		if rowScope != scope || project != "" && (blob.ProjectID == nil || *blob.ProjectID != project) {
+		if rowScope != scope {
 			continue
+		}
+		if project != "" {
+			if scope == "project_document" {
+				if !strings.HasPrefix(id, project+"/") {
+					continue
+				}
+			} else if blob.ProjectID == nil || *blob.ProjectID != project {
+				continue
+			}
 		}
 		all = append(all, listed{id, blob})
 	}
@@ -1039,7 +1068,11 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	updates := []controlplane.BlobMeta{}
 	for _, item := range page {
-		updates = append(updates, controlplane.BlobMeta{ID: item.id, ETag: FormatETag(item.blob.ETag), KeyID: item.blob.KeyID, ProjectID: item.blob.ProjectID, UpdatedAt: item.blob.UpdatedAt, ActivityAt: item.blob.ActivityAt})
+		meta := controlplane.BlobMeta{ID: item.id, ETag: FormatETag(item.blob.ETag), KeyID: item.blob.KeyID, ProjectID: item.blob.ProjectID, UpdatedAt: item.blob.UpdatedAt, ActivityAt: item.blob.ActivityAt}
+		if scope == "project_document" && project != "" {
+			meta.DocumentCard = item.blob.DocumentCard
+		}
+		updates = append(updates, meta)
 	}
 	writeJSON(w, http.StatusOK, controlplane.ListStatusResponse{Updates: updates, NextCursor: next})
 }

@@ -74,8 +74,9 @@ type Page struct {
 // Revision is a row as a listing names it, unopened: its id and revision,
 // and for a chat the project the control plane files it under.
 type Revision struct {
-	ID, ETag string
-	Project  *string
+	ID, ETag     string
+	DocumentCard []byte
+	Project      *string
 	// ActivityAt is when the control plane says the row was last active,
 	// a project's counting its chats; nil when it does not say.
 	ActivityAt *time.Time
@@ -256,6 +257,14 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	resp, err := r.Controlplane.PutBlob(ctx, req)
 	if err != nil {
 		return "", FromControlplane(err)
+	}
+	if scope == "project_document" {
+		project, _, ok := strings.Cut(row.ID, "/")
+		if ok {
+			if doc, err := domain.ReadProjectDocument(row, project); err == nil {
+				indexDocumentCards(ctx, r.Controlplane, p, key, project, []documentCard{cardFor(doc, resp.ETag)})
+			}
+		}
 	}
 	if artifacts != nil && len(resp.PendingArtifacts) > 0 {
 		// A failure leaves the chat to be indexed when a listing finds it,
@@ -467,11 +476,11 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 	if p.Grant != nil && !(*grantScope)(p.Grant).permitsList(scope, project) {
 		return nil, "", errRunScope
 	}
-	chatsOf := ""
-	if scope == "chat" {
-		chatsOf = project
+	filter := ""
+	if scope == "chat" || scope == "project_document" {
+		filter = project
 	}
-	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), chatsOf, "desc", sort, true)
+	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), filter, "desc", sort, true)
 	if err != nil {
 		return nil, "", FromControlplane(err)
 	}
@@ -482,7 +491,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 		if scope == "project_document" && project != "" && !strings.HasPrefix(item.ID, project+"/") {
 			continue
 		}
-		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID, ActivityAt: item.ActivityAt})
+		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID, ActivityAt: item.ActivityAt, DocumentCard: item.DocumentCard})
 	}
 	return listed, list.NextCursor, nil
 }

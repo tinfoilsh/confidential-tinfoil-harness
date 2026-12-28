@@ -17,10 +17,12 @@ import (
 // directory entry across turns, never document bodies, thumbnails or keys.
 type DocumentSummary struct {
 	ID, ProjectID, Filename, ContentType, CreatedAt string
+	UpdatedAt                                       string
 	SizeBytes, TextBytes                            int
 	HasFile                                         bool
 	Version                                         string
 	etag                                            string
+	sealed                                          []byte
 }
 
 const maxDocumentSummaries = 10_000
@@ -54,11 +56,7 @@ func documentVersion(doc domain.ProjectDocument) string {
 }
 
 func (s *Store) keepDocumentSummary(p *auth.Principal, kid string, row *domain.StoredRow, doc domain.ProjectDocument) DocumentSummary {
-	entry := DocumentSummary{
-		ID: doc.ID, ProjectID: doc.ProjectID, Filename: doc.Filename, ContentType: doc.ContentType,
-		CreatedAt: doc.CreatedAt, SizeBytes: doc.SizeBytes, TextBytes: len(doc.Content),
-		HasFile: doc.File != nil, Version: documentVersion(doc), etag: row.ETag,
-	}
+	entry := cardFor(doc, row.ETag).DocumentSummary
 	if row.ETag != "" {
 		s.documentCache().Add(summaryKey{p.Scope(), kid, row.ID}, entry)
 	}
@@ -69,20 +67,24 @@ func (s *Store) keepDocumentSummary(p *auth.Principal, kid string, row *domain.S
 // opening any document. A repeated row on a later page supersedes the first.
 type ProjectSnapshot struct {
 	project   string
-	revisions map[string]string
+	revisions map[string]Revision
+	order     []string
 }
 
 func (snap *ProjectSnapshot) Len() int { return len(snap.revisions) }
 
 func (s *Store) ProjectSnapshot(ctx context.Context, p *auth.Principal, project string) (*ProjectSnapshot, error) {
-	snap := &ProjectSnapshot{project: project, revisions: make(map[string]string)}
+	snap := &ProjectSnapshot{project: project, revisions: make(map[string]Revision)}
 	for cursor := ""; ; {
 		page, next, err := s.Rows.Revisions(ctx, p, "project_document", cursor, project, controlplane.ListByActivity, maxListPage)
 		if err != nil {
 			return nil, err
 		}
 		for _, rev := range page {
-			snap.revisions[rev.ID] = rev.ETag
+			if _, ok := snap.revisions[rev.ID]; !ok {
+				snap.order = append(snap.order, rev.ID)
+			}
+			snap.revisions[rev.ID] = rev
 		}
 		if next == "" {
 			return snap, nil
@@ -97,15 +99,26 @@ func (s *Store) ProjectSnapshot(ctx context.Context, p *auth.Principal, project 
 // On a cold listing only one batch of decrypted rows needs to fit in memory.
 func (s *Store) ProjectDocumentSummaries(ctx context.Context, p *auth.Principal, key auth.ContentKey, snap *ProjectSnapshot) ([]DocumentSummary, error) {
 	kid, cache := keyID(key), s.documentCache()
-	entries := make([]DocumentSummary, 0, snap.Len())
+	found := make(map[string]DocumentSummary, snap.Len())
 	var missing []string
-	for id, etag := range snap.revisions {
-		if entry, ok := cache.Get(summaryKey{p.Scope(), kid, id}); ok && entry.etag == etag {
-			entries = append(entries, entry)
-		} else {
-			missing = append(missing, id)
+	for id, rev := range snap.revisions {
+		cacheKey := summaryKey{p.Scope(), kid, id}
+		if entry, ok := cache.Get(cacheKey); ok && entry.etag == rev.ETag {
+			entry.sealed = rev.DocumentCard
+			found[id] = entry
+			continue
 		}
+		if len(rev.DocumentCard) != 0 {
+			if card, err := openDocumentCard(key, p.Account(), snap.project, rev); err == nil {
+				cache.Add(cacheKey, card.DocumentSummary)
+				card.sealed = rev.DocumentCard
+				found[id] = card.DocumentSummary
+				continue
+			}
+		}
+		missing = append(missing, id)
 	}
+	var backfill []documentCard
 	for batch := range slices.Chunk(missing, pullConcurrency) {
 		rows, failed, err := s.Rows.Pull(ctx, p, key, "project_document", batch)
 		if err != nil {
@@ -121,15 +134,22 @@ func (s *Store) ProjectDocumentSummaries(ctx context.Context, p *auth.Principal,
 		}
 		for i := range rows {
 			row := &rows[i]
-			if row.ETag != snap.revisions[row.ID] {
+			if row.ETag != snap.revisions[row.ID].ETag {
 				return nil, ErrDocumentChanged
 			}
 			doc, err := domain.ReadProjectDocument(row, snap.project)
 			if err != nil {
 				return nil, err
 			}
-			entries = append(entries, s.keepDocumentSummary(p, kid, row, doc))
+			entry := s.keepDocumentSummary(p, kid, row, doc)
+			found[row.ID] = entry
+			backfill = append(backfill, documentCard{DocumentSummary: entry, File: doc.File})
 		}
+	}
+	indexDocumentCards(ctx, s.Controlplane, p, key, snap.project, backfill)
+	entries := make([]DocumentSummary, 0, snap.Len())
+	for _, id := range snap.order {
+		entries = append(entries, found[id])
 	}
 	return entries, nil
 }
