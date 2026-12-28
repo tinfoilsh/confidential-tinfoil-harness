@@ -435,7 +435,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			return err
 		}
 		out.muse(!writing)
-		calls, answer, err := eng.ask(c, out, m, payload, set.Widgets)
+		calls, answer, err := eng.ask(c, out, m, payload, set)
 		if err != nil {
 			return err
 		}
