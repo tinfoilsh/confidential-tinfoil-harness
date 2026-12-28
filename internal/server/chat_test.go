@@ -2643,6 +2643,34 @@ func TestAWidgetCanAnswerAfterASearch(t *testing.T) {
 	}
 }
 
+func TestInternalAndRejectedCallsDoNotAnswerASearch(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	for name, tc := range map[string]struct {
+		call, result string
+	}{
+		"lookup":  {toolCallChunk(0, "extra", "find_artifacts", `{"query":"maine"}`), `"artifacts":[]`},
+		"unknown": {toolCallChunk(0, "extra", "read_file", `{"path":"todo.md"}`), `"unknown tool"`},
+		"refused": {toolCallChunk(0, "extra", domain.ArtifactWidget, `{"title":"Maine"}`), `"error"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(toolCallChunk(0, "s", "web_search", `{"query":"maine"}`), contentChunk("Checking.")+tc.call, "")
+			h, _, key := testChatHarness(t, model.ServeHTTP)
+			keptAtControlplane(h)
+			h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+			in := searchInput(key)
+			in["widgets"] = []string{domain.ArtifactWidget}
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+			sent := model.sent()
+			if len(sent) != 3 || !strings.Contains(toolMessage(api.Arr(sent[2]["messages"]), "extra"), tc.result) {
+				t.Fatalf("expected the model to read %s after the search", tc.result)
+			}
+			if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry {
+				t.Fatalf("got %s %s %s", last.Type, last.Code, last.Action)
+			}
+		})
+	}
+}
+
 func TestAWidgetAloneIsNotAnEmptyReply(t *testing.T) {
 	call := toolCallChunk(0, "clock", "render_clock", `{}`)
 	for _, truncated := range []bool{false, true} {

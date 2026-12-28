@@ -254,7 +254,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 					continue
 				}
 			}
-			if !c.hasReply {
+			if !out.hasReply.Load() {
 				return api.Err(http.StatusBadGateway, "EMPTY_REPLY", "The model returned no answer")
 			}
 			return nil
@@ -294,10 +294,9 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 // runCaller is who a run's model turns are asked for: the caller whose key
 // they carry, under the run's usage, and whose request the first turn is.
 type runCaller struct {
-	ctx      context.Context
-	usage    usagereporting.Context
-	turns    int
-	hasReply bool
+	ctx   context.Context
+	usage usagereporting.Context
+	turns int
 }
 
 func newRunCaller(ctx context.Context, req *Request) *runCaller {
@@ -589,27 +588,35 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 				}
 				return answered(call.ID, string(refused))
 			}
+			out.hasReply.Store(true)
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(shown)})
 			return answered(call.ID, read)
 		}
 		if call.Name == domain.VoiceTool {
 			result, read := set.revoice(call.Args)
+			if _, changed := result.(domain.Voice); changed {
+				out.hasReply.Store(true)
+			}
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
 			return answered(call.ID, read)
 		}
 		if call.Name == domain.SetTimerTool {
 			result, read := domain.ScheduleTimer(api.Now(), set.loc, call.Args)
+			out.hasReply.Store(true)
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
 			return answered(call.ID, read)
 		}
 		if call.Name == domain.CancelTimerTool {
 			result, read := domain.CancelTimer()
+			out.hasReply.Store(true)
 			out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(result)})
 			return answered(call.ID, read)
 		}
 		content, err := set.Local(ctx, call)
 		if err != nil {
 			content = api.Object{"error": api.AsError(err).Message}
+		} else {
+			out.hasReply.Store(true)
 		}
 		out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: api.Raw(content)})
 		if call.Name == domain.QuestionsWidget {
@@ -828,24 +835,16 @@ func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []
 		return calls, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model stream ended before completion")
 	}
 	// Text accompanying a search comes before its results and can be just a progress note.
-	searching := false
-	for _, call := range calls {
-		if !call.open || call.skipped {
-			continue
-		}
-		if !cutOff && set.searches(call.Name) {
-			searching = true
-			continue
-		}
-		// An open call counts as output even when the model ran out of room to finish it.
-		c.hasReply = true
-	}
-	if !searching && strings.TrimSpace(answer.String()) != "" {
-		c.hasReply = true
+	if (len(calls) == 0 || cutOff) && strings.TrimSpace(answer.String()) != "" {
+		out.hasReply.Store(true)
 	}
 	// A turn cut off at the end of the window ends the reply there. Its calls
 	// stay open, as a cut stream's do, and none of them runs.
 	if cutOff {
+		// An open call counts as output even when the model ran out of room to finish it.
+		if slices.ContainsFunc(calls, func(call ToolCall) bool { return call.open && !call.skipped }) {
+			out.hasReply.Store(true)
+		}
 		out.mu.Lock()
 		out.truncated = true
 		out.mu.Unlock()
