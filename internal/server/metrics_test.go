@@ -42,6 +42,20 @@ func expectMetric(t *testing.T, text string, samples ...string) {
 	}
 }
 
+func TestBunkerRefusalIsCountedEvenWhenTheTurnFinishes(t *testing.T) {
+	model := scripted(remoteBashCall(0, "files", "ls", "Listing the files"), contentChunk("done"))
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	useControlplaneBunker(t, h)
+	enableMetrics(h)
+	rows.cp.ChatBunkers.Fail = http.StatusForbidden
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_bunker_connect_duration_seconds_count{outcome="denied"} 1`,
+		`harness_bunker_connect_duration_seconds_count{outcome="connected"} 0`,
+		`harness_bunker_first_command_duration_seconds_count 0`,
+		`harness_run_duration_seconds_count{outcome="completed"} 1`)
+}
+
 func TestMetricsPreserveStreamingAndCountInStreamFailures(t *testing.T) {
 	h, rows, key := testChatHarness(t, nil)
 	enableMetrics(h)
