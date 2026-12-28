@@ -79,8 +79,12 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	}()
 	continued := r.turn.Kind == "continue"
 	bunkerTimedOut := !cancelled && errors.Is(runErr, errRunTimeout) && !r.researchRun && usedBunker(messages)
-	if bunkerTimedOut {
+	bunkerStepLimit := !cancelled && !r.researchRun && usedBunker(messages) && runErr != nil && api.AsError(runErr).Code == "MAX_TURNS"
+	switch {
+	case bunkerTimedOut:
 		runErr = bunkerTimeoutError(eng.RunTimeoutDuration())
+	case bunkerStepLimit:
+		runErr = bunkerStepLimitError()
 	}
 	sources = append(sources, threadSources(r.row.Messages)...)
 	committed := []domain.CommittedReply{}
@@ -88,7 +92,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 		m := &messages[i]
 		// A reply cut off at the end of the window is stopped where it ended,
 		// for a continue turn to go on from.
-		m.IsInterrupted, m.IsError = new(cancelled || truncated || bunkerTimedOut), new(runErr != nil && !cancelled)
+		m.IsInterrupted, m.IsError = new(cancelled || truncated || bunkerTimedOut || bunkerStepLimit), new(runErr != nil && !cancelled)
 		m.Model = cmp.Or(r.out.concreteModel, r.row.Model)
 		m.ModelDisplayName = eng.Models.Catalog.Get().DisplayName(m.Model)
 		m.Usage = api.Raw(domain.MessageUsage{PromptTokens: spend.Prompt, CompletionTokens: spend.Completion})

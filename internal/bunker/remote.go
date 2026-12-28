@@ -54,6 +54,7 @@ const (
 	// attestation endpoint settle.
 	defaultStartWait     = 60 * time.Second
 	defaultPoll          = 2 * time.Second
+	minStartPoll         = 100 * time.Millisecond
 	defaultReconnectWait = time.Minute
 	defaultAttestWait    = 15 * time.Second
 )
@@ -177,7 +178,7 @@ func (r *Remote) Ensure(ctx context.Context, caller Caller, keys *Keys, sealed S
 }
 
 func (r *Remote) ensureRequest(keys *Keys, sealed SealedKeys) controlplane.EnsureChatBunkerRequest {
-	return controlplane.EnsureChatBunkerRequest{OwnerPublicKey: keys.OwnerPublicKey(), SealedKeys: sealed.Sealed, KeyID: sealed.KeyID}
+	return controlplane.EnsureChatBunkerRequest{OwnerPublicKey: keys.OwnerPublicKey(), SealedKeys: sealed.Sealed, KeyID: sealed.KeyID, DeferredCleanup: true}
 }
 
 func (r *Remote) Renew(ctx context.Context, caller Caller) error {
@@ -192,23 +193,23 @@ func (r *Remote) Renew(ctx context.Context, caller Caller) error {
 }
 
 func (r *Remote) Exists(ctx context.Context, caller Caller) (bool, error) {
-	_, exists, err := r.StoredKeys(ctx, caller)
-	return exists, err
+	record, err := r.StoredKeys(ctx, caller)
+	return record != nil, err
 }
 
-func (r *Remote) StoredKeys(ctx context.Context, caller Caller) ([]byte, bool, error) {
+func (r *Remote) StoredKeys(ctx context.Context, caller Caller) (*KeyRecord, error) {
 	// An account without chat access may still have a Bunker, and its
 	// deletes must find it, so the status goes without a token the caller
 	// does not hold.
 	token, _ := chatToken(ctx, caller)
 	b, err := r.cfg.Controlplane.ChatBunkerStatus(ctx, caller.Account, token)
 	if refused := (*controlplane.Error)(nil); errors.As(err, &refused) && refused.StatusCode == http.StatusNotFound {
-		return nil, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, false, controlplaneError(err)
+		return nil, controlplaneError(err)
 	}
-	return b.SealedKeys, true, nil
+	return &KeyRecord{Sealed: b.SealedKeys, DeferredCleanup: b.DeferredCleanup}, nil
 }
 
 func (r *Remote) Decommission(ctx context.Context, caller Caller) error {
@@ -251,6 +252,12 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 	if err != nil {
 		return nil, err
 	}
+	if b.DeferredCleanup {
+		if err := r.cleanWorkspace(ctx, conn, caller, token, b.ID); err != nil {
+			conn.Close()
+			return nil, ended(ctx, unavailable(err))
+		}
+	}
 	// Ensuring renewed the lease already; a renewal that fails now leaves
 	// the working connection to the next renewal.
 	if _, err := r.cfg.Controlplane.RenewChatBunker(ctx, caller.Account, token); err != nil {
@@ -286,15 +293,20 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 	if d, ok := ctx.Deadline(); ok && d.Add(-time.Second).Before(deadline) {
 		deadline = d.Add(-time.Second)
 	}
+	ctx, cancel := context.WithDeadlineCause(ctx, deadline, ErrStarting)
+	defer cancel()
 	b, err := r.cfg.Controlplane.EnsureChatBunker(ctx, caller.Account, token, ensure)
-	if err != nil {
-		return nil, controlplaneError(err)
-	}
 	var preparing bool
 	for {
-		status, err := knownStatus(b.Status)
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		if err != nil {
-			return nil, err
+			return nil, controlplaneError(err)
+		}
+		status, statusErr := knownStatus(b.Status)
+		if statusErr != nil {
+			return nil, statusErr
 		}
 		switch {
 		case status == StatusRunning && b.SSHPort > 0 && b.SSHPort <= 65535 && b.Config != "":
@@ -304,18 +316,17 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 		case status == StatusFailed:
 			return nil, unavailable(errors.New("bunker: the Bunker failed to start"))
 		}
-		if !r.now().Add(r.cfg.Poll).Before(deadline) {
-			return nil, ErrStarting
-		}
 		if !preparing && b.Status == string(StatusStarting) && b.Config != "" {
 			preparing = true
 			finish := r.prepareRelease(ctx, b)
 			defer finish()
 		}
+		// Fit a last status check inside the budget, including the HTTP call.
+		remaining := deadline.Sub(r.now())
 		select {
-		case <-time.After(r.cfg.Poll):
+		case <-time.After(min(r.cfg.Poll, max(minStartPoll, remaining/2))):
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, context.Cause(ctx)
 		}
 		// A stopped Bunker is started by ensuring it, and a stopping one,
 		// which may be one a start fresh is tearing down and the status
@@ -324,9 +335,6 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 			b, err = r.cfg.Controlplane.EnsureChatBunker(ctx, caller.Account, token, ensure)
 		} else {
 			b, err = r.cfg.Controlplane.ChatBunkerStatus(ctx, caller.Account, token)
-		}
-		if err != nil {
-			return nil, controlplaneError(err)
 		}
 	}
 }

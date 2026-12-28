@@ -960,7 +960,10 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 			switch step {
 			case 1:
 				io.WriteString(w, toolCallChunk(0, "sub-s-"+subID, "web_search", fmt.Sprintf(`{"query":%q}`, subID))+
-					remoteBashCall(1, "sub-b-"+subID, "compute-"+subID, "Computing "+subID+" stats")+"data: [DONE]\n\n")
+					toolCallChunk(1, "sub-b-"+subID, domain.RemoteBashTool, string(api.Raw(api.Object{
+						"script": "compute-" + subID, "summary": "Computing " + subID + " stats", "projectFiles": []string{subID + ".txt"},
+						"chatFiles": []string{"registry.csv"},
+					})))+"data: [DONE]\n\n")
 			default:
 				count := "65"
 				if subID == "vermont" {
@@ -990,6 +993,17 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 	h, rows, key := testChatHarness(t, modelHandler)
 	stub := useBunker(h)
 
+	const project = "lighthouses"
+	p := &auth.Principal{ID: "alice"}
+	rows.rows[rowMapKey(p, "project", project)] = domain.StoredRow{ID: project, ETag: "1", Data: api.Raw(api.Object{"name": "Lighthouses"})}
+	for _, state := range []string{"maine", "vermont"} {
+		id := project + "/" + state
+		rows.rows[rowMapKey(p, "project_document", id)] = domain.StoredRow{
+			ID: id, ETag: "1", Project: new(project), ProjectSet: true,
+			Data: api.Raw(api.Object{"filename": state + ".txt", "content": state}),
+		}
+	}
+
 	// Barrier proves both subtask remote_bash commands run concurrently under RLock.
 	entered := make(chan string, 2)
 	release := make(chan struct{})
@@ -1011,10 +1025,22 @@ func TestBunkerResearchSubtopicsRunConcurrentlyInIsolatedSubtaskDirs(t *testing.
 	}
 
 	in := bunkerTurn(key)
+	in["projectId"] = project
+	in["attachments"] = []any{uploaded(t, h, key, "registry.csv", []byte("state,count\n"), nil)}
 	api.Obj(in["options"])["research"] = true
 	chatID := api.Str(in["threadId"])
 	events := finishedRun(t, h, "/v1/threads/turn", in)
 
+	commands := stub.CallsOf("RunSubtaskCommand")
+	if len(commands) != 2 {
+		t.Fatalf("expected two research commands, got %d", len(commands))
+	}
+	for _, c := range commands {
+		mounted := stub.MountedFiles(aliceAccount, c.Mounts)
+		if len(mounted) != 2 || string(mounted[c.Path+".txt"]) != c.Path || string(mounted["registry.csv"]) != "state,count\n" {
+			t.Fatalf("subtask %s got the wrong project files: %v", c.Path, mounted)
+		}
+	}
 	ranSubtasks := []string{<-entered, <-entered}
 	slices.Sort(ranSubtasks)
 	if !slices.Equal(ranSubtasks, []string{"maine", "vermont"}) {

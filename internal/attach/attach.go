@@ -721,6 +721,8 @@ const convertedExt = ".jpg"
 // with a delay, which a conversion waits out while it fits the deadline.
 var ConversionDeadline = 10 * time.Minute
 
+const documentConversionPath = "/v1/convert/file?mode=text&page_labels=true"
+
 func (at *Service) Convert(ctx context.Context, filename string, data []byte) ([]byte, error) {
 	router := at.Models.Services["router"]
 	if router == nil {
@@ -730,7 +732,7 @@ func (at *Service) Convert(ctx context.Context, filename string, data []byte) ([
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	for {
-		result, err := multipartCall(ctx, router, "/v1/convert/file?mode=text", "files", filename, data, nil)
+		result, err := multipartCall(ctx, router, documentConversionPath, "files", filename, data, nil)
 		delay := capacityDelay(err)
 		if delay == 0 || !time.Now().Add(delay).Before(deadline) {
 			return result, err

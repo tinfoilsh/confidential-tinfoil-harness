@@ -395,7 +395,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 	for turn := 1; ; turn++ {
 		if !writing {
 			if notes := r.steerer.drain(); len(notes) > 0 {
-				s.pending = joinReminders(s.pending, applySteeringNotes(out, notes))
+				s.pending = joinReminders(s.pending, applySteeringNotes(out, notes, true))
 				idleSinceTools = 0
 				lastCritiquedWave = -1
 			}
@@ -487,7 +487,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			budgetRemains := turn < maxTurns && now.Before(deadline)
 			if budgetRemains {
 				if notes := r.steerer.drain(); len(notes) > 0 {
-					s.pending = applySteeringNotes(out, notes)
+					s.pending = applySteeringNotes(out, notes, true)
 					idleSinceTools = 0
 					lastCritiquedWave = -1
 					continue
@@ -520,7 +520,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 					continue
 				}
 				if notes, closed := r.steerer.closeIfEmpty(); !closed {
-					s.pending = applySteeringNotes(out, notes)
+					s.pending = applySteeringNotes(out, notes, true)
 					idleSinceTools = 0
 					lastCritiquedWave = -1
 					continue
@@ -530,13 +530,13 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 			default:
 				if budgetRemains {
 					if notes, closed := r.steerer.closeIfEmpty(); !closed {
-						s.pending = applySteeringNotes(out, notes)
+						s.pending = applySteeringNotes(out, notes, true)
 						idleSinceTools = 0
 						lastCritiquedWave = -1
 						continue
 					}
 				} else if late := r.steerer.closeAndDrain(); len(late) > 0 {
-					report = applySteeringNotes(out, late) + "\n\n" + report
+					report = applySteeringNotes(out, late, true) + "\n\n" + report
 				} else {
 					r.steerer.close()
 				}
@@ -573,7 +573,7 @@ func (eng *Engine) research(ctx context.Context, r *Run, req *Request, m *infere
 		if turn >= maxTurns || !eng.now().Before(deadline) {
 			nextReport := researchSpent + " " + report
 			if late := r.steerer.closeAndDrain(); len(late) > 0 {
-				nextReport = applySteeringNotes(out, late) + "\n\n" + nextReport
+				nextReport = applySteeringNotes(out, late, true) + "\n\n" + nextReport
 			}
 			req.bunker.flushVault(c.ctx)
 			writing, s.pending = true, nextReport

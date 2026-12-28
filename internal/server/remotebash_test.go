@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
@@ -673,25 +675,30 @@ func TestAWorkspaceTurnReachesTheWorkspacesBunker(t *testing.T) {
 }
 
 func TestBunkerTurnUsesHigherLimitAndWrapUpNudge(t *testing.T) {
-	// Script MaxBunkerTurns tool calls followed by a final answer so we verify:
+	// Script MaxBunkerTurns remote_bash calls, an export on the export-only turn,
+	// and a final answer so we verify:
 	// 1. Bunker turns run past standard MaxTurns (16) with tools still offered.
 	// 2. BunkerWrapUpInstruction arrives with BunkerWrapUpTurns remaining while tools are still offered.
-	// 3. Past MaxBunkerTurns, tools are withheld and FinalAnswerInstruction arrives.
-	turns := make([]string, 0, engine.MaxBunkerTurns+1)
+	// 3. On turn MaxBunkerTurns+1, only deliverable export tools are offered with BunkerExportOnlyInstruction.
+	// 4. On turn MaxBunkerTurns+2, tools are withheld and FinalAnswerInstruction arrives.
+	turns := make([]string, 0, engine.MaxBunkerTurns+2)
 	for i := range engine.MaxBunkerTurns {
 		turns = append(turns, remoteBashCall(0, fmt.Sprintf("step_%d", i+1), "echo ok", fmt.Sprintf("Running step %d", i+1)))
 	}
-	turns = append(turns, contentChunk("All done"))
+	turns = append(turns, exportCall(0, "export_final", "result.txt"), contentChunk("All done"))
 	model := scripted(turns...)
 	h, _, key := testChatHarness(t, model.ServeHTTP)
 	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 18
-	useBunker(h)
+	stub := useBunker(h)
+	seedBunker(t, h, key, stub)
+	turn := bunkerTurn(key)
+	stub.Put("alice", api.Str(turn["threadId"]), "result.txt", []byte("ready"), nil)
 
-	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
+	finishedRun(t, h, "/v1/threads/turn", turn)
 
 	sent := model.sent()
-	if len(sent) != engine.MaxBunkerTurns+1 {
-		t.Fatalf("expected %d model turns, got %d", engine.MaxBunkerTurns+1, len(sent))
+	if len(sent) != engine.MaxBunkerTurns+2 {
+		t.Fatalf("expected %d model turns, got %d", engine.MaxBunkerTurns+2, len(sent))
 	}
 	// Past standard MaxTurns (turn MaxTurns+1, 0-based index MaxTurns), tools must still be offered with no FinalAnswerInstruction.
 	afterStandard := sent[engine.MaxTurns]
@@ -707,10 +714,216 @@ func TestBunkerTurnUsesHigherLimitAndWrapUpNudge(t *testing.T) {
 	if strings.Contains(string(api.Raw(sent[wrapIdx-1]["messages"])), engine.BunkerWrapUpInstruction) {
 		t.Fatalf("wrap-up nudge appeared too early at turn %d", wrapIdx)
 	}
-	// On turn MaxBunkerTurns+1 (index MaxBunkerTurns), tools must be omitted and FinalAnswerInstruction injected.
-	last := sent[engine.MaxBunkerTurns]
+	// On turn MaxBunkerTurns+1 (index MaxBunkerTurns), only bunker_export is offered with BunkerExportOnlyInstruction.
+	exportTurn := sent[engine.MaxBunkerTurns]
+	if !slices.Equal(offered(exportTurn), []string{"bunker_export"}) || !strings.Contains(string(api.Raw(exportTurn["messages"])), engine.BunkerExportOnlyInstruction) {
+		t.Fatalf("expected export-only turn at %d; offered %v", engine.MaxBunkerTurns+1, offered(exportTurn))
+	}
+	// On turn MaxBunkerTurns+2 (index MaxBunkerTurns+1), tools must be omitted and FinalAnswerInstruction injected.
+	last := sent[engine.MaxBunkerTurns+1]
 	if len(offered(last)) != 0 || !strings.Contains(string(api.Raw(last["messages"])), engine.FinalAnswerInstruction) {
 		t.Fatalf("Bunker turn did not enforce MaxBunkerTurns (%d) final answer cap; offered %v", engine.MaxBunkerTurns, offered(last))
+	}
+}
+
+func TestBunkerTimeWrapUpAndExportOnlyBeforeTimeout(t *testing.T) {
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := base
+	var modelCalls int
+	turns := []string{
+		remoteBashCall(0, "step_1", "echo 1", "First step"),
+		remoteBashCall(0, "step_2", "echo 2", "Second step"),
+		remoteBashCall(0, "disallowed", "echo 3", "Should be refused"),
+		contentChunk("Wrapped up in time"),
+	}
+	var sent []api.Object
+	h, _, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		var body api.Object
+		json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		idx := modelCalls
+		modelCalls++
+		sent = append(sent, body)
+		switch idx {
+		case 0:
+			// After turn 1, advance to 83% of the 30-minute budget (5m left) -> soft time wrap-up.
+			clock = base.Add(25 * time.Minute)
+		case 1:
+			// After turn 2, advance to 93% of the 30-minute budget (2m left) -> export-only turn.
+			clock = base.Add(28 * time.Minute)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, turns[idx]+"data: [DONE]\n\n")
+	})
+	h.engine.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}
+	stub := useBunker(h)
+
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
+
+	if len(sent) != 4 {
+		t.Fatalf("expected 4 model turns, got %d", len(sent))
+	}
+	// Turn 2: soft time wrap-up reminder arrives with full tools still offered.
+	turn2Msgs := string(api.Raw(sent[1]["messages"]))
+	if !slices.Contains(offered(sent[1]), "remote_bash") || !strings.Contains(turn2Msgs, engine.BunkerTimeWrapUpInstruction) || !strings.Contains(turn2Msgs, "5 minutes") {
+		t.Fatalf("expected time wrap-up nudge with full tools on turn 2; offered %v", offered(sent[1]))
+	}
+	// Turn 3: export-only turn strips remote_bash and injects BunkerExportOnlyInstruction.
+	if !slices.Equal(offered(sent[2]), []string{"bunker_export"}) || !strings.Contains(string(api.Raw(sent[2]["messages"])), engine.BunkerExportOnlyInstruction) {
+		t.Fatalf("expected export-only tools on turn 3; offered %v", offered(sent[2]))
+	}
+	// The hallucinated remote_bash call on turn 3 must not execute on the stub.
+	if got := len(stub.CallsOf("RunCommand")); got != 2 {
+		t.Fatalf("expected only 2 executed remote_bash commands (turn 3 refused), got %d", got)
+	}
+	// Turn 4: tools withheld and FinalAnswerInstruction injected.
+	if len(offered(sent[3])) != 0 || !strings.Contains(string(api.Raw(sent[3]["messages"])), engine.FinalAnswerInstruction) {
+		t.Fatalf("expected final answer turn after export-only turn; offered %v", offered(sent[3]))
+	}
+}
+
+func TestBunkerStepLimitReportsStructuredStopAndKeepsReplyInterrupted(t *testing.T) {
+	turns := make([]string, 0, engine.MaxBunkerTurns+2)
+	for i := range engine.MaxBunkerTurns + 2 {
+		turns = append(turns, remoteBashCall(0, fmt.Sprintf("step_%d", i+1), "echo loop", fmt.Sprintf("Loop %d", i+1)))
+	}
+	model := scripted(turns...)
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 1 << 18
+	useBunker(h)
+
+	last := lastRunError(t, postRoute(h, "/v1/threads/turn", bunkerTurn(key), "alice"))
+	if last.Code != "MAX_TURNS" || last.Kind != api.BunkerTimeoutKind || last.Action != api.ActionStop {
+		t.Fatalf("expected bunker MAX_TURNS with stop action, got %+v", last)
+	}
+	if last.Display == nil || last.Display.Title != "This job reached the step limit" || !strings.Contains(last.Display.Suggestion, "ask Chat to continue") {
+		t.Fatalf("unexpected bunker step limit display: %+v", last.Display)
+	}
+	if last.Metadata == nil || len(last.Metadata.Messages) != 1 || last.Metadata.Messages[0].IsInterrupted == nil || !*last.Metadata.Messages[0].IsInterrupted || last.Metadata.Messages[0].IsError == nil || !*last.Metadata.Messages[0].IsError {
+		t.Fatalf("expected interrupted error reply in metadata, got %+v", last.Metadata)
+	}
+}
+
+func TestBunkerLiveSteeringDeliversMidRunNoteAndRejectsUnauthorized(t *testing.T) {
+	step1Started := make(chan struct{})
+	allowStep1Finish := make(chan struct{})
+	model := scripted(
+		remoteBashCall(0, "step_1", "echo working", "Working on image"),
+		contentChunk("Switched to a simple cartoon hat as requested."),
+	)
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	stub := useBunker(h)
+	stub.Answer = func(ctx context.Context, _ bunkerstub.Command) (bunker.Result, error) {
+		close(step1Started)
+		select {
+		case <-allowStep1Finish:
+			return bunker.Result{Stdout: []byte("ok\n")}, nil
+		case <-ctx.Done():
+			return bunker.Result{}, ctx.Err()
+		}
+	}
+	screened := screenedBy(t, h)
+
+	in := bunkerTurn(key)
+	chatID := api.Str(in["threadId"])
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+	if err != nil {
+		t.Fatalf("AcceptTurn: %v", err)
+	}
+	t.Cleanup(run.Log.Frames.Detach)
+	runID := run.Log.ID
+
+	<-step1Started
+
+	steerID := uuid.NewString()
+	steerBody := api.Object{
+		"key":             keyBase64(key),
+		"threadId":        chatID,
+		"runId":           runID,
+		"clientRequestId": steerID,
+		"content":         "Skip 3D curves and draw a simple cartoon hat instead.",
+	}
+	if w := postRoute(h, "/v1/threads/steer", steerBody, "bob"); w.Code != http.StatusNotFound {
+		close(allowStep1Finish)
+		t.Fatalf("bob steering alice's bunker run: HTTP %d %s", w.Code, w.Body.String())
+	}
+	var steerResp string
+	for i := range 2 {
+		w := postRoute(h, "/v1/threads/steer", steerBody, "alice")
+		if w.Code != http.StatusOK || api.Obj(api.Parsed(w.Body.Bytes()))["accepted"] != true {
+			close(allowStep1Finish)
+			t.Fatalf("alice steer attempt %d: HTTP %d %s", i+1, w.Code, w.Body.String())
+		}
+		if i == 0 {
+			steerResp = w.Body.String()
+		} else if w.Body.String() != steerResp {
+			close(allowStep1Finish)
+			t.Fatalf("idempotent steer retry body %q != first %q", w.Body.String(), steerResp)
+		}
+	}
+	conflictBody := maps.Clone(steerBody)
+	conflictBody["content"] = "Different instruction under same nonce"
+	if w := postRoute(h, "/v1/threads/steer", conflictBody, "alice"); w.Code != http.StatusConflict {
+		close(allowStep1Finish)
+		t.Fatalf("expected 409 REVISION_CONFLICT on nonce reuse, got HTTP %d %s", w.Code, w.Body.String())
+	}
+
+	close(allowStep1Finish)
+	followEvents := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"key": keyBase64(key), "threadId": chatID, "runId": runID}, "alice"))
+	<-run.Finished
+	if last := followEvents[len(followEvents)-1]; last.Type != "RUN_FINISHED" {
+		t.Fatalf("expected RUN_FINISHED, got %+v", last)
+	}
+
+	sent := model.sent()
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 model turns, got %d", len(sent))
+	}
+	sawSteerPrompt := false
+	for _, msg := range sent[1]["messages"].([]any) {
+		content := api.Str(api.Obj(msg)["content"])
+		if strings.Contains(content, "<user_steering>") && strings.Contains(content, "Skip 3D curves and draw a simple cartoon hat instead.") {
+			sawSteerPrompt = true
+		}
+	}
+	if !sawSteerPrompt {
+		t.Fatalf("steering instruction missing from turn 2 prompt: %s", string(api.Raw(sent[1]["messages"])))
+	}
+	reply := storedChat(t, rows, key, chatID).Messages[1]
+	steerBlocks := 0
+	for _, b := range reply.Timeline {
+		if b.Type == "tool_call" && b.Name == domain.ResearchSteerTool {
+			steerBlocks++
+		}
+	}
+	if steerBlocks != 1 {
+		t.Fatalf("expected 1 %s timeline block, got %d (%+v)", domain.ResearchSteerTool, steerBlocks, reply.Timeline)
+	}
+	// Steering after completion must be rejected.
+	lateBody := maps.Clone(steerBody)
+	lateBody["clientRequestId"] = uuid.NewString()
+	lateBody["content"] = "Too late"
+	if w := postRoute(h, "/v1/threads/steer", lateBody, "alice"); w.Code != http.StatusNotFound && w.Code != http.StatusConflict {
+		t.Fatalf("expected 404 or 409 steering finished bunker run, got HTTP %d %s", w.Code, w.Body.String())
+	}
+	submissions := screened()
+	sawSteer := false
+	for _, sub := range submissions {
+		for _, m := range sub.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, "Skip 3D curves and draw a simple cartoon hat instead.") {
+				sawSteer = true
+			}
+		}
+	}
+	if !sawSteer {
+		t.Fatalf("expected steered instruction in safeguards submission, got %+v", submissions)
 	}
 }
 
@@ -752,7 +965,7 @@ func TestAWidgetRetryReachesNoBunker(t *testing.T) {
 	if len(asked) != 1 {
 		t.Fatalf("the retry asked the model %d times", len(asked))
 	}
-	if sent := string(api.Raw(asked[0])); strings.Contains(sent, "In the working directory as") || len(offered(asked[0])) != 0 || !strings.Contains(sent, "NOTES-BODY") {
+	if sent := string(api.Raw(asked[0])); strings.Contains(sent, "Read-only upload:") || len(offered(asked[0])) != 0 || !strings.Contains(sent, "NOTES-BODY") {
 		t.Fatalf("the retry was built as a Bunker run: %.600s", sent)
 	}
 	if len(stub.Calls()) != 0 {

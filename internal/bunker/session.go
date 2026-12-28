@@ -115,12 +115,13 @@ func (s *sshSession) DeleteChat(ctx context.Context, chatID string) error {
 	if err != nil {
 		return err
 	}
-	return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(dir, sourceDir))
+	return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(dir, sourceDir, ChatInputsDir+"/"+chatID))
 }
 
 func (s *sshSession) DeleteAllChats(ctx context.Context) error {
 	return s.harnessCommand(ctx,
 		"([ ! -d "+shellQuote(ChatsDir)+" ] || find "+shellQuote(ChatsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
+			"([ ! -d "+shellQuote(ChatInputsDir)+" ] || find "+shellQuote(ChatInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
 			"([ ! -d "+shellQuote(ProjectInputsDir)+" ] || find "+shellQuote(ProjectInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
 			"([ ! -d "+shellQuote(ResearchSourcesDir)+" ] || find "+shellQuote(ResearchSourcesDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +)")
 }
@@ -413,8 +414,8 @@ func (s *sshSession) writeAtomic(ctx context.Context, files *sftp.Client, dir, t
 	return nil
 }
 
-func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error) {
-	dir, err := ProjectInputDir(projectKey)
+func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error) {
+	dir, err := InputDir(projectKey)
 	if err != nil {
 		return nil, err
 	}
@@ -423,19 +424,26 @@ func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[s
 	if err != nil {
 		return nil, ended(ctx, err)
 	}
-	versions, err := files.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]map[string]int64{}, nil
-	}
-	if err != nil {
-		return nil, ended(ctx, s.fileError(err))
+	if len(versions) == 0 {
+		all, err := files.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return map[string]map[string]int64{}, nil
+		}
+		if err != nil {
+			return nil, ended(ctx, s.fileError(err))
+		}
+		for _, v := range all {
+			if v.IsDir() && CheckCacheKey(v.Name()) == nil {
+				versions = append(versions, v.Name())
+			}
+		}
 	}
 	listed := make(map[string]map[string]int64, len(versions))
 	for _, v := range versions {
-		if !v.IsDir() || CheckCacheKey(v.Name()) != nil {
-			continue
+		if err := CheckCacheKey(v); err != nil {
+			return nil, err
 		}
-		entries, err := files.ReadDir(dir + "/" + v.Name())
+		entries, err := files.ReadDir(dir + "/" + v)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -448,7 +456,7 @@ func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[s
 				byName[e.Name()] = e.Size()
 			}
 		}
-		listed[v.Name()] = byName
+		listed[v] = byName
 	}
 	return listed, nil
 }
@@ -535,7 +543,7 @@ func (p *projectFile) Close() error {
 }
 
 func (s *sshSession) PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error {
-	dir, err := ProjectInputDir(projectKey)
+	dir, err := InputDir(projectKey)
 	if err != nil {
 		return err
 	}

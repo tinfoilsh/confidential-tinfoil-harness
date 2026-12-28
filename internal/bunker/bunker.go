@@ -77,6 +77,11 @@ func (c Caller) AccountID() string {
 	return auth.ChatWorkspaceAccountID(c.Account.UserID, c.Account.OrgID)
 }
 
+type KeyRecord struct {
+	Sealed          []byte
+	DeferredCleanup bool
+}
+
 // Client reaches one chat account's Bunker at a time. Every call names the
 // account by its Caller; the keys are the caller's, which the call uses and
 // does not keep.
@@ -98,7 +103,7 @@ type Client interface {
 	Exists(ctx context.Context, caller Caller) (bool, error)
 	// StoredKeys reads the sealed record without starting the Bunker. Only
 	// a missing Bunker permits generation of a new pair.
-	StoredKeys(ctx context.Context, caller Caller) (sealed []byte, exists bool, err error)
+	StoredKeys(ctx context.Context, caller Caller) (*KeyRecord, error)
 	// Decommission marks the account's Bunker and its workspace volume for
 	// deletion without starting compute.
 	Decommission(ctx context.Context, caller Caller) error
@@ -106,8 +111,11 @@ type Client interface {
 
 // ReadOnlyMount binds one staged project file read-only at
 // SandboxProjectDir/MountName inside a chat's sandbox.
+// It also binds cached chat uploads at SandboxUploadsDir/MountName.
+// CacheKey is the project hash for project files or the current chat's ID
+// for uploads; Destination rejects uploads belonging to another chat.
 type ReadOnlyMount struct {
-	ProjectKey string
+	CacheKey   string
 	VersionKey string
 	SourceName string
 	MountName  string
@@ -146,7 +154,7 @@ type Session interface {
 	// regular file's size, or -1 for anything else there.
 	Files(ctx context.Context, chatID string) (map[string]int64, error)
 	// ProjectFiles lists staged files under projectKey as versionKey -> name -> size.
-	ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error)
+	ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error)
 	// PutProjectFile writes one staged file into projectKey/versionKey/name.
 	PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error
 	// GetProjectFile reads one staged file from projectKey/versionKey/name.

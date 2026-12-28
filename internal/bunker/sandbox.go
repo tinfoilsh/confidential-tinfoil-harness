@@ -120,14 +120,14 @@ func buildSandboxArgs(chatID, subtaskID string, timeout time.Duration, writable 
 	}
 	args = append(args, "--ro-bind-try", sourceDir, SandboxSourcesDir)
 	if len(mounts) > 0 {
-		args = append(args, "--dir", SandboxProjectDir)
+		args = append(args, "--dir", SandboxProjectDir, "--dir", SandboxUploadsDir)
 		seen := make(map[string]bool, len(mounts))
 		for _, m := range mounts {
-			src, err := ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName)
+			src, err := ProjectInputPath(m.CacheKey, m.VersionKey, m.SourceName)
 			if err != nil {
 				return nil, err
 			}
-			dst, err := SandboxProjectPath(m.MountName)
+			dst, err := m.Destination(chatID)
 			if err != nil {
 				return nil, err
 			}

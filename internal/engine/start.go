@@ -85,10 +85,6 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 				return nil, err
 			}
 			project = &stored
-			docs, err = eng.Store.ProjectDocuments(ctx, p, r.key, id, store.RefuseUnreadable)
-			if err != nil {
-				return nil, err
-			}
 		}
 	}
 	t := &row.Thread
@@ -155,13 +151,18 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless, freeChat); err != nil {
+	reached := eng.bunkerFor(r, p, t, turn)
+	images := t
+	if latest := lastQuestion(t.Messages); reached != nil && latest >= 0 {
+		images = &domain.Thread{Model: t.Model, Messages: t.Messages[latest:]}
+	}
+	if err := eng.Attachments.HydrateContext(ctx, p, images, s.keyless, freeChat); err != nil {
 		return nil, err
 	}
 	// Offloaded documents are read back for the prompt alone.
 	working := t.Clone()
 	if !s.keyless {
-		if err := eng.Attachments.HydrateDocuments(ctx, p, &working); err != nil {
+		if err := eng.Attachments.HydrateDocuments(ctx, p, &working, reached != nil); err != nil {
 			return nil, err
 		}
 	}
@@ -169,13 +170,22 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	// it, lists them in notes under the names they are copied in by, and
 	// shows only small documents' text, which the model reads from the
 	// files otherwise.
-	reached := eng.bunkerFor(r, p, t, turn)
 	if reached != nil {
-		reached.files = bunkerFiles(t)
-		noteBunkerFiles(&working, reached.files)
-		if project != nil {
-			reached.projectKey, reached.projectFiles = bunkerProjectFiles(project.ID, docs)
-			noteBunkerProjectFiles(docs, reached.projectFiles)
+		reached.refreshUploads = row.ETag != ""
+		files := bunkerFiles(t)
+		if err := reached.indexUploads(files); err != nil {
+			return nil, err
+		}
+		noteBunkerFiles(&working, files)
+	}
+	if project != nil {
+		if reached != nil {
+			docs, err = reached.prepareProject(ctx, project.ID)
+		} else {
+			docs, err = eng.Store.ProjectDocuments(ctx, p, r.key, project.ID, store.RefuseUnreadable)
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID, freeChat)
@@ -190,6 +200,12 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.noteArtifacts(ctx, &working)
 	}
 	if reached != nil {
+		if len(reached.uploadInputs) != 0 {
+			request.System += "\n\n" + uploadCatalogNote
+		}
+		if reached.pendingProject != nil {
+			request.System += "\n\n" + projectCatalogNote
+		}
 		if request.research {
 			request.System += "\n\n" + researchBunkerInstructions
 		} else {
@@ -205,7 +221,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			}
 		}
 		if t.ForkExports != nil {
-			request.instruction += "\n\n" + forkFileNote(reached.files)
+			request.instruction += "\n\n" + forkFileNote(reached.forkExports)
 		}
 		request.remind()
 	}
@@ -374,8 +390,8 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}
 	snapshot := fittedSnapshot(shown.Messages, shown.HasOlder)
 	r.row, r.running = row, true
-	if request.research {
-		r.steerer = newResearchSteerer()
+	if request.research || (request.bunker != nil && request.browser == nil) {
+		r.steerer = newRunSteerer(request.research)
 	}
 	if request.apps != nil {
 		r.approvals = request.apps.approvals
@@ -395,6 +411,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
 	runCtx, cancel := eng.runContextFor(stopped, request.research, request.researchDuration)
+	request.startedAt = eng.now()
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
@@ -415,7 +432,12 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}()
 	if request.bunker != nil && request.bunker.projectKey != "" {
 		account, projectKey := request.bunker.caller.AccountID(), request.bunker.projectKey
-		request.bunker.releasePins = eng.pinProjectVersions(account, projectKey, request.bunker.projectVersions())
+		request.bunker.pinVersions = func(versions []string) func() {
+			return eng.pinProjectVersions(account, projectKey, versions)
+		}
+		if request.bunker.pendingProject == nil {
+			request.bunker.releasePins = request.bunker.pinVersions(request.bunker.projectVersions())
+		}
 		request.bunker.pinnedVersions = func() map[string]bool {
 			return eng.pinnedProjectVersions(account, projectKey)
 		}
@@ -440,7 +462,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		} else if request.research {
 			runErr = eng.research(runCtx, r, request, model)
 		} else {
-			runErr = eng.loop(runCtx, r.out, request, model)
+			runErr = eng.loop(runCtx, r.out, request, model, r.steerer)
 		}
 		runErr = endedWith(runCtx, runErr)
 		if cause, ok := context.Cause(stopped).(*api.Error); ok {

@@ -92,11 +92,8 @@ func (req *Request) noteArtifacts(ctx context.Context, t *domain.Thread) {
 	var bunkerPaths map[drawing]string
 	if req.bunker != nil && slices.ContainsFunc(req.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
 		taken := map[string]bool{}
-		for _, f := range req.bunker.files {
+		for _, f := range req.bunker.forkExports {
 			taken[f.name] = true
-			if f.textName != "" {
-				taken[f.textName] = true
-			}
 		}
 		files, paths, idToName := bunkerArtifactFiles(drawn, ids, changed, taken)
 		req.bunker.artifacts = files

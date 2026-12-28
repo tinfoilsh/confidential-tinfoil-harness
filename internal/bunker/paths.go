@@ -20,6 +20,11 @@ const ProjectInputsDir = "/workspace/project-inputs"
 // documents, separate from the chat's writable working directory.
 const SandboxProjectDir = "/workspace/project"
 
+const (
+	ChatInputsDir     = "/workspace/chat-inputs"
+	SandboxUploadsDir = "/workspace/uploads"
+)
+
 // ResearchSourcesDir holds each chat's harness-archived research sources
 // outside any writable chat directory.
 const ResearchSourcesDir = "/workspace/research-sources"
@@ -112,9 +117,18 @@ func ProjectInputDir(projectKey string) (string, error) {
 	return ProjectInputsDir + "/" + projectKey, nil
 }
 
+// Chat IDs and hashed project keys have disjoint formats. Neither cache
+// is nested under the writable tree mounted for a chat.
+func InputDir(key string) (string, error) {
+	if CheckChatID(key) == nil {
+		return ChatInputsDir + "/" + key, nil
+	}
+	return ProjectInputDir(key)
+}
+
 // ProjectVersionDir is the cache directory for one immutable document version.
 func ProjectVersionDir(projectKey, versionKey string) (string, error) {
-	dir, err := ProjectInputDir(projectKey)
+	dir, err := InputDir(projectKey)
 	if err != nil {
 		return "", err
 	}
@@ -145,6 +159,20 @@ func SandboxProjectPath(name string) (string, error) {
 		return "", err
 	}
 	return SandboxProjectDir + "/" + clean, nil
+}
+
+func (m ReadOnlyMount) Destination(chatID string) (string, error) {
+	if CheckCacheKey(m.CacheKey) == nil {
+		return SandboxProjectPath(m.MountName)
+	}
+	if m.CacheKey != chatID || CheckChatID(chatID) != nil {
+		return "", errChatID
+	}
+	name, err := cleanPlainName(m.MountName)
+	if err != nil {
+		return "", err
+	}
+	return SandboxUploadsDir + "/" + name, nil
 }
 
 // ResearchSourceDir is the host directory of a chat's archived research sources.

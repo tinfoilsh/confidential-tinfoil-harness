@@ -61,10 +61,12 @@ var researchSubtopicsDeclaration = api.Raw(api.Object{"type": "function", "funct
 
 var subtopicRemoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name":        remoteBashTool,
-	"description": "Run a bash script in this sub-researcher's isolated writable directory (subtasks/<id>/) in the Tinfoil Bunker. The parent chat directory, archived sources in " + bunker.SandboxSourcesDir + ", and project documents in " + bunker.SandboxProjectDir + " are mounted read-only. There is no network access and no sudo.",
+	"description": "Run a bash script in this sub-researcher's isolated writable directory (subtasks/<id>/) in the Tinfoil Bunker. The parent chat directory, archived sources in " + bunker.SandboxSourcesDir + ", and requested projectFiles in " + bunker.SandboxProjectDir + " are mounted read-only. There is no network access and no sudo.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
-		"script":  api.Object{"type": "string", "description": "The bash script to execute in subtasks/<id>/."},
-		"summary": api.Object{"type": "string", "description": "Short plain-language description of what the script checks or computes."},
+		"script":       api.Object{"type": "string", "description": "The bash script to execute in subtasks/<id>/."},
+		"projectFiles": projectFilesArgument,
+		"chatFiles":    chatFilesArgument,
+		"summary":      api.Object{"type": "string", "description": "Short plain-language description of what the script checks or computes."},
 	}, "required": []string{"script", "summary"}},
 }})
 
@@ -367,18 +369,17 @@ func execSubtopicWebCall(ctx context.Context, out *Stream, set *Toolset, call To
 }
 
 func execSubtopicBashCall(ctx context.Context, b *runBunker, subtaskID string, call ToolCall, reportStep func(string)) json.RawMessage {
-	var args struct {
-		Script  string `json:"script"`
-		Summary string `json:"summary"`
+	var args bashArguments
+	if err := json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args); err != nil {
+		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: errInputArguments.Error()})))
 	}
-	_ = json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args)
 	if strings.TrimSpace(args.Script) == "" {
 		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: missingScript})))
 	}
 	if s := strings.TrimSpace(args.Summary); s != "" {
 		reportStep(s)
 	}
-	ran, err := b.runSubtask(ctx, subtaskID, args.Script)
+	ran, err := b.runSubtask(ctx, subtaskID, args)
 	if err != nil {
 		return answered(call.ID, string(encodeCompact(b.failure(ctx, err, remoteBashTool))))
 	}
@@ -499,15 +500,16 @@ type steeredNote struct {
 }
 
 type researchSteerer struct {
-	mu      sync.Mutex
-	closed  bool
-	seen    map[string]string
-	pending []steeredNote
-	notes   []string
+	mu         sync.Mutex
+	isResearch bool
+	closed     bool
+	seen       map[string]string
+	pending    []steeredNote
+	notes      []string
 }
 
-func newResearchSteerer() *researchSteerer {
-	return &researchSteerer{seen: map[string]string{}}
+func newRunSteerer(isResearch bool) *researchSteerer {
+	return &researchSteerer{isResearch: isResearch, seen: map[string]string{}}
 }
 
 func (g *researchSteerer) submit(requestID, content string) error {
@@ -521,10 +523,16 @@ func (g *researchSteerer) submit(requestID, content string) error {
 		return nil
 	}
 	if g.closed {
-		return api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
+		if g.isResearch {
+			return api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
+		}
+		return api.Err(409, "RUN_IN_FLIGHT", "This reply is already finishing")
 	}
 	if len(g.notes) >= maxSteeringNotes {
-		return api.Err(429, "QUEUE_FULL", "Too many steering updates for one research session")
+		if g.isResearch {
+			return api.Err(429, "QUEUE_FULL", "Too many steering updates for one research session")
+		}
+		return api.Err(429, "QUEUE_FULL", "Too many steering updates for one reply")
 	}
 	g.seen[requestID] = digest
 	g.pending = append(g.pending, steeredNote{id: requestID, content: content})
@@ -613,7 +621,7 @@ func (g *researchSteerer) scrub() {
 
 var steeringTags = regexp.MustCompile(`(?i)<(/?user_steering)`)
 
-func applySteeringNotes(out *Stream, notes []steeredNote) string {
+func applySteeringNotes(out *Stream, notes []steeredNote, isResearch bool) string {
 	if len(notes) == 0 {
 		return ""
 	}
@@ -632,7 +640,11 @@ func applySteeringNotes(out *Stream, notes []steeredNote) string {
 		})
 		lines = append(lines, "- "+steeringTags.ReplaceAllString(n.content, "&lt;$1"))
 	}
-	return "The user sent live steering instructions while this research was running. Incorporate them before concluding:\n\n<user_steering>\n" + strings.Join(lines, "\n") + "\n</user_steering>"
+	intro := "The user sent live steering instructions while you were working. Incorporate them in your next steps before concluding:"
+	if isResearch {
+		intro = "The user sent live steering instructions while this research was running. Incorporate them before concluding:"
+	}
+	return intro + "\n\n<user_steering>\n" + strings.Join(lines, "\n") + "\n</user_steering>"
 }
 
 // SteerRequest delivers a live user steering note to an active research run.
@@ -674,7 +686,7 @@ func (eng *Engine) SteerResearch(ctx context.Context, p *auth.Principal, _ auth.
 	steerer := r.steerer
 	eng.Live.mu.Unlock()
 	if !active || steerer == nil {
-		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is not accepting research steering")
+		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is not accepting live steering")
 	}
 	if err := steerer.submit(in.ClientRequestID, in.Content); err != nil {
 		return nil, err

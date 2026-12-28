@@ -251,7 +251,7 @@ func (s *Stub) MountedFiles(account string, mounts []bunker.ReadOnlyMount) map[s
 	}
 	out := make(map[string][]byte, len(mounts))
 	for _, m := range mounts {
-		if data, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]; ok {
+		if data, ok := b.projects[m.CacheKey][m.VersionKey][m.SourceName]; ok {
 			out[m.MountName] = slices.Clone(data)
 		}
 	}
@@ -376,25 +376,25 @@ func (s *Stub) Connect(ctx context.Context, caller bunker.Caller, keys *bunker.K
 }
 
 func (s *Stub) Exists(ctx context.Context, caller bunker.Caller) (bool, error) {
-	_, exists, err := s.StoredKeys(ctx, caller)
-	return exists, err
+	record, err := s.StoredKeys(ctx, caller)
+	return record != nil, err
 }
 
-func (s *Stub) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
+func (s *Stub) StoredKeys(ctx context.Context, caller bunker.Caller) (*bunker.KeyRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	account := caller.AccountID()
 	s.record(Call{Op: "Exists", Account: account})
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if s.condition == Unavailable {
-		return nil, false, bunker.ErrUnavailable
+		return nil, bunker.ErrUnavailable
 	}
 	if b := s.bunkers[account]; b != nil {
-		return slices.Clone(b.sealed), true, nil
+		return &bunker.KeyRecord{Sealed: slices.Clone(b.sealed)}, nil
 	}
-	return nil, false, nil
+	return nil, nil
 }
 
 func (s *Stub) Decommission(ctx context.Context, caller bunker.Caller) error {
@@ -502,6 +502,7 @@ func (x *session) DeleteChat(ctx context.Context, chatID string) error {
 		return err
 	}
 	delete(b.chats, chatID)
+	delete(b.projects, chatID)
 	delete(b.sources, chatID)
 	return nil
 }
@@ -519,25 +520,26 @@ func (x *session) DeleteAllChats(ctx context.Context) error {
 	return nil
 }
 
-func checkProjectMounts(b *fakeBunker, mounts []bunker.ReadOnlyMount) error {
+func checkInputMounts(b *fakeBunker, chatID string, mounts []bunker.ReadOnlyMount) error {
 	if len(mounts) == 0 {
 		return nil
 	}
 	mounted := make(map[string]bool, len(mounts))
 	for _, m := range mounts {
-		if _, pathErr := bunker.ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName); pathErr != nil {
+		if _, pathErr := bunker.ProjectInputPath(m.CacheKey, m.VersionKey, m.SourceName); pathErr != nil {
 			return pathErr
 		}
-		if _, dstErr := bunker.SandboxProjectPath(m.MountName); dstErr != nil {
+		dst, dstErr := m.Destination(chatID)
+		if dstErr != nil {
 			return dstErr
 		}
-		if mounted[m.MountName] {
+		if mounted[dst] {
 			return fmt.Errorf("bunkerstub: duplicate mount %q", m.MountName)
 		}
-		if _, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]; !ok {
-			return fmt.Errorf("bunkerstub: missing project mount %s/%s/%s: %w", m.ProjectKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
+		if _, ok := b.projects[m.CacheKey][m.VersionKey][m.SourceName]; !ok {
+			return fmt.Errorf("bunkerstub: missing input mount %s/%s/%s: %w", m.CacheKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
 		}
-		mounted[m.MountName] = true
+		mounted[dst] = true
 	}
 	return nil
 }
@@ -549,7 +551,7 @@ func (x *session) RunCommand(ctx context.Context, chatID, script string, mounts 
 		_, err = chat(b, chatID)
 	}
 	if err == nil {
-		err = checkProjectMounts(b, mounts)
+		err = checkInputMounts(b, chatID, mounts)
 	}
 	answer := x.stub.Answer
 	x.stub.mu.Unlock()
@@ -580,7 +582,7 @@ func (x *session) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, scri
 		_, err = chat(b, chatID)
 	}
 	if err == nil {
-		err = checkProjectMounts(b, mounts)
+		err = checkInputMounts(b, chatID, mounts)
 	}
 	answer := x.stub.Answer
 	x.stub.mu.Unlock()
@@ -703,18 +705,26 @@ func (x *session) Files(ctx context.Context, chatID string) (map[string]int64, e
 	return listed, nil
 }
 
-func (x *session) ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error) {
+func (x *session) ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error) {
 	x.stub.mu.Lock()
 	defer x.stub.mu.Unlock()
 	b, err := x.open(ctx, Call{Op: "ProjectFiles", Path: projectKey})
 	if err != nil {
 		return nil, err
 	}
-	if err := bunker.CheckCacheKey(projectKey); err != nil {
+	if _, err := bunker.InputDir(projectKey); err != nil {
 		return nil, err
+	}
+	for _, version := range versions {
+		if err := bunker.CheckCacheKey(version); err != nil {
+			return nil, err
+		}
 	}
 	out := map[string]map[string]int64{}
 	for ver, files := range b.projects[projectKey] {
+		if len(versions) != 0 && !slices.Contains(versions, ver) {
+			continue
+		}
 		byName := make(map[string]int64, len(files))
 		for name, data := range files {
 			byName[name] = int64(len(data))
@@ -777,7 +787,7 @@ func (x *session) PruneProjectVersions(ctx context.Context, projectKey string, k
 	if err != nil {
 		return err
 	}
-	if err := bunker.CheckCacheKey(projectKey); err != nil {
+	if _, err := bunker.InputDir(projectKey); err != nil {
 		return err
 	}
 	for ver := range keep {

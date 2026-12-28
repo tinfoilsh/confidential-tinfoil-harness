@@ -269,6 +269,7 @@ func New() *Store {
 	s.mux.HandleFunc("HEAD /api/sync/blob/connector/{id}", s.handleHeadBlob("connector"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/project_document/{pid}/{did}", s.handleHeadBlob("project_document"))
 	s.mux.HandleFunc("DELETE /api/sync/blob/chat/{id}", s.idempotent(s.handleDeleteBlob("chat")))
+	s.mux.HandleFunc("DELETE /api/sync/blob/chat/{id}"+controlplane.DeferredCleanupSuffix, s.idempotent(s.handleDeleteBlob("chat")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/profile", s.idempotent(s.handleDeleteBlob("profile")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/project/{id}", s.idempotent(s.handleDeleteBlob("project")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/connector/{id}", s.idempotent(s.handleDeleteBlob("connector")))
@@ -821,6 +822,15 @@ func (s *Store) handleDeleteBlob(scope string) http.HandlerFunc {
 		// so the enclave can wipe the bytes in buckets.
 		wiped := []string{}
 		if scope == "chat" {
+			if strings.HasSuffix(r.Pattern, controlplane.DeferredCleanupSuffix) {
+				cb := s.ChatBunkers
+				cb.Mu.Lock()
+				if b := cb.Bunkers[s.owner(r)]; b != nil && !b.TornDown {
+					b.nextDeletion++
+					b.Deletions = append(b.Deletions, controlplane.BunkerDeletion{ChatID: id, DeletionID: b.nextDeletion})
+				}
+				cb.Mu.Unlock()
+			}
 			s.SourceRevision++
 			delete(s.Versions, id)
 			for aid, cid := range s.AttachmentIndex {

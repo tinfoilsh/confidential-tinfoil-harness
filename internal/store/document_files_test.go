@@ -8,6 +8,34 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
 
+func TestProjectCatalogRequiresTheSameKeyAndRevision(t *testing.T) {
+	h := newRowsHarness(t)
+	ctx := context.Background()
+	h.push(t, "project_document", "trip/plan", `{"filename":"plan.txt","content":"Rome"}`)
+	h.push(t, "project_document", "other/plan", `{"filename":"notes.txt","content":"Lima"}`)
+	snapshot, err := h.store.ProjectSnapshot(ctx, h.p, "trip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot)
+	if err != nil || len(entries) != 1 || entries[0].Filename != "plan.txt" {
+		t.Fatalf("project catalog: %+v, %v", entries, err)
+	}
+	if got, err := h.store.ProjectDocumentSummaries(ctx, h.p, randomKey(), snapshot); codeOf(err) != "KEY_MISMATCH" || len(got) != 0 {
+		t.Fatalf("a different key read the cached catalog: %+v, %v", got, err)
+	}
+	_, err = h.store.SaveProjectDocument(ctx, h.p, h.key, domain.ProjectDocument{ID: "plan", ProjectID: "trip", Filename: "plan.txt", Content: "Oslo"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot); !errors.Is(err, ErrDocumentChanged) {
+		t.Fatalf("old snapshot read the new catalog: %v", err)
+	}
+	if _, err := h.store.OpenProjectDocument(ctx, h.p, h.key, entries[0]); !errors.Is(err, ErrDocumentChanged) {
+		t.Fatalf("old catalog read a replacement: %v", err)
+	}
+}
+
 // A document's write names the file it keeps, so the purge sweep deletes
 // a version's file once a newer version replaces it, and the last file
 // once the document is deleted, while the file the document names stays
