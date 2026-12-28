@@ -1405,6 +1405,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 		"/v1/projects/delete",
 		"/v1/projects/delete-all",
 		"/v1/projects/documents/delete",
+		"/v1/projects/documents/get",
 		"/v1/projects/documents/download",
 		"/v1/artifacts/list",
 		"/v1/artifacts/get",

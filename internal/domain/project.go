@@ -68,6 +68,7 @@ type DocumentFile struct {
 type DocumentView struct {
 	ProjectDocument
 	HasFile bool `json:"hasFile"`
+	HasText bool `json:"hasText,omitempty"`
 }
 
 func (d ProjectDocument) View() DocumentView {

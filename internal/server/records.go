@@ -34,6 +34,7 @@ func (h *harness) apiRoutes() []routeSpec {
 		{"/v1/projects/list", false, true, decoded(h.listProjects)}, {"/v1/projects/get", false, true, decoded(h.getProject)},
 		{"/v1/projects/create", false, true, decoded(h.createProject)}, {"/v1/projects/update", false, true, decoded(h.updateProject)},
 		{"/v1/projects/delete", false, true, decoded(h.deleteProject)}, {"/v1/projects/documents/delete", false, true, decoded(h.deleteDocument)},
+		{"/v1/projects/documents/get", false, true, decoded(h.getDocument)},
 		{"/v1/artifacts/list", false, true, decoded(h.listArtifacts)}, {"/v1/artifacts/get", false, true, decoded(h.getArtifact)},
 		{"/v1/artifacts/thread", false, true, decoded(h.chatArtifacts)},
 		{"/v1/shares/open", true, false, decoded(h.archives.OpenShare)},
@@ -108,6 +109,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	}
 	session.Features["bunkerManagedKeys"] = session.Features["bunker"]
 	session.Features["bunkerSteer"] = session.Features["bunker"]
+	session.Features["projectDocumentMetadata"] = !p.Anonymous
 	session.Features["connectorCatalog"] = session.Features["connectors"]
 	session.Features["researchSteer"] = session.Features["research"]
 	session.Features["githubConnector"] = session.Features["connectors"] && h.connectors.GitHubReady()
@@ -665,18 +667,40 @@ func (h *harness) listProjects(ctx context.Context, p *auth.Principal, key auth.
 		NextCursor string                 `json:"nextCursor"`
 	}{projects, next}, nil
 }
-func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.IDRequest) (any, error) {
+func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *getProjectRequest) (any, error) {
 	project, err := h.store.LoadProject(ctx, p, key, in.ID)
 	if err != nil {
 		return nil, err
 	}
-	docs, err := h.store.ProjectDocuments(ctx, p, key, in.ID, store.RefuseUnreadable)
-	if err != nil {
-		return nil, err
-	}
-	views := make([]domain.DocumentView, len(docs))
-	for i, doc := range docs {
-		views[i] = doc.View()
+	var views []domain.DocumentView
+	if in.MetadataOnly {
+		snapshot, err := h.store.ProjectSnapshot(ctx, p, in.ID)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := h.store.ProjectDocumentSummaries(ctx, p, key, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		views = make([]domain.DocumentView, len(entries))
+		for i, d := range entries {
+			views[i] = domain.DocumentView{
+				ProjectDocument: domain.ProjectDocument{
+					ID: d.ID, ProjectID: d.ProjectID, Filename: d.Filename, ContentType: d.ContentType,
+					SizeBytes: d.SizeBytes, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+				},
+				HasFile: d.HasFile, HasText: d.TextBytes > 0,
+			}
+		}
+	} else {
+		docs, err := h.store.ProjectDocuments(ctx, p, key, in.ID, store.RefuseUnreadable)
+		if err != nil {
+			return nil, err
+		}
+		views = make([]domain.DocumentView, len(docs))
+		for i, doc := range docs {
+			views[i] = doc.View()
+		}
 	}
 	return struct {
 		domain.Project
@@ -714,6 +738,14 @@ func (h *harness) deleteAllProjects(ctx context.Context, p *auth.Principal, key 
 		return nil, err
 	}
 	return deletedCount{deleted}, nil
+}
+
+func (h *harness) getDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *projectDocumentRequest) (any, error) {
+	doc, err := h.store.ProjectDocument(ctx, p, key, in.ProjectID, in.DocumentID)
+	if err != nil {
+		return nil, err
+	}
+	return doc.View(), nil
 }
 
 func (h *harness) deleteDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *projectDocumentRequest) (any, error) {
