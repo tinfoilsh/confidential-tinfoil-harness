@@ -581,12 +581,12 @@ func userContent(message *domain.Message, msgIdx int, vision bool, loc *time.Loc
 			omittedTextPages := 0
 			docParts := make([]api.Object, 0, len(a.Pages)*2+1)
 			for pageIdx, page := range a.Pages {
-				includeImage := page.Image != "" && media.allowsPage(msgIdx, i, pageIdx)
+				includeImage := a.BunkerName == "" && page.Image != "" && media.allowsPage(msgIdx, i, pageIdx)
 				label := fmt.Sprintf("Page %d", page.Page)
 				if page.IsScanned {
 					label += " (scanned)"
 				}
-				if page.Image != "" && !includeImage {
+				if a.BunkerName == "" && page.Image != "" && !includeImage {
 					if page.IsScanned || strings.TrimSpace(page.Text) == "" {
 						label += fmt.Sprintf(" (image omitted to fit the %d-image request limit)", MaxRequestMediaItems)
 					} else {

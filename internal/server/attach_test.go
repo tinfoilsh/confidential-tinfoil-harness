@@ -52,7 +52,7 @@ func TestDocumentsConvertThroughTheRouter(t *testing.T) {
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		file, header, err := r.FormFile("files")
 		data, _ := io.ReadAll(file)
-		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.RawQuery != "mode=images" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
+		if err != nil || r.URL.Path != "/v1/convert/file" || r.URL.RawQuery != "mode=text" || header.Filename != "report.pdf" || string(data) != "%PDF-1.7 report" || r.Header.Get("Authorization") != "Bearer free_anonymous-key" {
 			t.Errorf("router got %s %s?%s auth %q", r.Method, r.URL.Path, r.URL.RawQuery, r.Header.Get("Authorization"))
 		}
 		io.WriteString(w, reply.Load().(string))

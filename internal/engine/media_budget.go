@@ -85,7 +85,7 @@ func selectRequestMedia(messages []domain.Message, latest int, vision bool, limi
 				}
 				continue
 			}
-			if a.NoteOnly || len(a.Pages) == 0 {
+			if a.NoteOnly || a.BunkerName != "" || len(a.Pages) == 0 {
 				continue
 			}
 			for k, page := range a.Pages {
