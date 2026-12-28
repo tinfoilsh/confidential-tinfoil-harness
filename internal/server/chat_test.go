@@ -2573,6 +2573,46 @@ func TestAModelChunkOverAMebibyteIsRead(t *testing.T) {
 	}
 }
 
+func TestEmptyReplyFailsWithoutRepeatingTheRequest(t *testing.T) {
+	for name, chunk := range map[string]string{
+		"stop":       "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":42,\"total_tokens\":51}}\n\n",
+		"length":     lengthCutChunk(""),
+		"whitespace": contentChunk(" \n"),
+		"reasoning":  "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(chunk, contentChunk("second attempt"))
+			h, _, key := testChatHarness(t, model.ServeHTTP)
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", sendInput(key), "alice"))
+			last := events[len(events)-1]
+			if last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry || len(model.sent()) != 1 {
+				t.Fatalf("after %d requests got %s %s %s", len(model.sent()), last.Type, last.Code, last.Action)
+			}
+		})
+	}
+}
+
+func TestAToolCallAloneIsNotAnEmptyReply(t *testing.T) {
+	call := toolCallChunk(0, "clock", "render_clock", `{}`)
+	for _, truncated := range []bool{false, true} {
+		t.Run(strconv.FormatBool(truncated), func(t *testing.T) {
+			model := scripted(call, "")
+			if truncated {
+				model = scripted(call + lengthCutChunk(""))
+			}
+			h, rows, key := testChatHarness(t, model.ServeHTTP)
+			h.models.Catalog.Get().EnabledWidgets = []string{"render_clock"}
+			in := sendInput(key)
+			in["widgets"] = []string{"render_clock"}
+			events := finishedRun(t, h, "/v1/threads/turn", in)
+			reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+			if len(reply.Timeline) != 1 || reply.Timeline[0].Complete == truncated || domain.ValueOr(reply.IsInterrupted, false) != truncated {
+				t.Fatalf("unexpected tool-only reply: %+v", reply)
+			}
+		})
+	}
+}
+
 func TestToolCapEndsWithOneTurnWithoutTools(t *testing.T) {
 	for _, obeys := range []bool{true, false} {
 		t.Run(strconv.FormatBool(obeys), func(t *testing.T) {

@@ -254,6 +254,9 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 					continue
 				}
 			}
+			if !c.hasReply {
+				return api.Err(http.StatusBadGateway, "EMPTY_REPLY", "The model returned no answer")
+			}
 			return nil
 		}
 		if capped {
@@ -291,9 +294,10 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 // runCaller is who a run's model turns are asked for: the caller whose key
 // they carry, under the run's usage, and whose request the first turn is.
 type runCaller struct {
-	ctx   context.Context
-	usage usagereporting.Context
-	turns int
+	ctx      context.Context
+	usage    usagereporting.Context
+	turns    int
+	hasReply bool
 }
 
 func newRunCaller(ctx context.Context, req *Request) *runCaller {
@@ -315,12 +319,6 @@ func (c *runCaller) turnCtx() context.Context {
 	billing := c.usage
 	billing.BillCustomerRequest = true
 	return auth.WithUsage(c.ctx, billing)
-}
-
-// ask streams one model turn for the caller.
-func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []byte, widgets map[string]domain.Widget) ([]ToolCall, string, error) {
-	c.turns++
-	return eng.turn(c.turnCtx(), out, m, payload, widgets)
 }
 
 // replied is the message a model turn that called tools adds to its run's
@@ -695,8 +693,10 @@ func clip(out string, limit int) string {
 	return out
 }
 
-func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, payload []byte, widgets map[string]domain.Widget) ([]ToolCall, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.Endpoint, bytes.NewReader(payload))
+// ask streams one model turn for the caller.
+func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []byte, widgets map[string]domain.Widget) ([]ToolCall, string, error) {
+	c.turns++
+	req, err := http.NewRequestWithContext(c.turnCtx(), http.MethodPost, m.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, "", err
 	}
@@ -823,6 +823,10 @@ func (eng *Engine) turn(ctx context.Context, out *Stream, m *inference.Model, pa
 	if !ended {
 		return calls, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model stream ended before completion")
 	}
+	// An open call counts as output even when the model ran out of room to finish it.
+	c.hasReply = c.hasReply || strings.TrimSpace(answer.String()) != "" || slices.ContainsFunc(calls, func(call ToolCall) bool {
+		return call.open && !call.skipped
+	})
 	// A turn cut off at the end of the window ends the reply there. Its calls
 	// stay open, as a cut stream's do, and none of them runs.
 	if cutOff {
