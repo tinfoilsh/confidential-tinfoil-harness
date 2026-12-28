@@ -296,6 +296,11 @@ func TestBunkerArtifactInstructionFollowsArtifactWidget(t *testing.T) {
 			if got := strings.Contains(system, "not rendered as live previews"); got != tc.want {
 				t.Errorf("bunker artifact instruction present: %v, want %v", got, tc.want)
 			}
+			for _, sizing := range []string{"3:2", "viewBox", "width: 100%"} {
+				if got := strings.Contains(system, sizing); got != tc.want {
+					t.Errorf("artifact sizing guidance for %q present: %v, want %v", sizing, got, tc.want)
+				}
+			}
 		})
 	}
 }
