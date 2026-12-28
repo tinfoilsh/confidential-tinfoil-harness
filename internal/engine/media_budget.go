@@ -41,6 +41,10 @@ func errTooManyMedia() *api.Error {
 	return api.Err(413, "CONTEXT_TOO_LARGE", fmt.Sprintf("This message carries more than %d images. Send fewer images at once.", MaxRequestMediaItems)).WithAction(api.ActionRevise)
 }
 
+func bunkerHasOriginal(a *domain.Attachment) bool {
+	return a.BunkerName != "" && a.Original != nil && (a.Size == nil || *a.Size <= maxCopiedFile)
+}
+
 // selectRequestMedia allocates up to limit image items across messages after
 // the latest compaction marker. Explicit image uploads take priority over
 // scanned/image-only PDF pages, which take priority over redundant text-backed
@@ -85,7 +89,7 @@ func selectRequestMedia(messages []domain.Message, latest int, vision bool, limi
 				}
 				continue
 			}
-			if a.NoteOnly || a.BunkerName != "" || len(a.Pages) == 0 {
+			if a.NoteOnly || bunkerHasOriginal(a) || len(a.Pages) == 0 {
 				continue
 			}
 			for k, page := range a.Pages {

@@ -869,7 +869,7 @@ func TestAnExportOutlivesTheRunStoppingOrFailing(t *testing.T) {
 func TestBunkerTurnOmitsStoredPDFPageImages(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
 	seedBunker(t, h, key, stub)
-	chat := "pdf-images-chat"
+	chat := domain.RowID()
 	blobID, blobKey, err := h.store.PutAttachment(context.Background(), &auth.Principal{ID: "alice"}, key, chat, "att_pdf",
 		api.Raw(api.Object{"pages": []api.Object{{"page": 1, "text": "Quarterly revenue", "image": "cGFnZQ=="}}}))
 	if err != nil {
@@ -885,6 +885,7 @@ func TestBunkerTurnOmitsStoredPDFPageImages(t *testing.T) {
 		"original": api.Object{"id": origID, "encryptionKey": origKey, "storageThreadId": chat},
 	})
 
+	model.next(remoteBashCall(0, "ls", "ls", "Listing files"))
 	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
 	bunkerReq := string(api.Raw(model.sent()[0]))
 	if strings.Contains(bunkerReq, "image_url") {
@@ -893,13 +894,33 @@ func TestBunkerTurnOmitsStoredPDFPageImages(t *testing.T) {
 	if !strings.Contains(bunkerReq, "Quarterly revenue") || !strings.Contains(bunkerReq, "In the working directory as: report.pdf") {
 		t.Fatalf("Bunker turn missed PDF text or file note: %s", bunkerReq)
 	}
+	if got := stub.Files("alice", chat)["report.pdf"]; !bytes.Equal(got, []byte("%PDF-1.7 report")) {
+		t.Fatalf("Bunker did not stage raw PDF original: got %q", got)
+	}
 
 	nonBunker := bunkerTurnOf(key, chat)
 	delete(nonBunker, "bunker")
 	finishedRun(t, h, "/v1/threads/turn", nonBunker)
-	plainReq := string(api.Raw(model.sent()[1]))
+	plainReq := string(api.Raw(model.sent()[len(model.sent())-1]))
 	if !strings.Contains(plainReq, "image_url") {
 		t.Fatalf("non-Bunker turn dropped legacy stored PDF page image: %s", plainReq)
+	}
+
+	// A legacy stored PDF without an original retains its stored page image on Bunker turns.
+	legacyChat := domain.RowID()
+	legacyBlobID, legacyBlobKey, err := h.store.PutAttachment(context.Background(), &auth.Principal{ID: "alice"}, key, legacyChat, "att_legacy",
+		api.Raw(api.Object{"pages": []api.Object{{"page": 1, "text": "Legacy scan", "image": "cGFnZQ==", "is_scanned": true}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedThread(rows, "alice", legacyChat, api.Object{
+		"id": legacyBlobID, "kind": "document", "fileName": "scan.pdf", "mimeType": "application/pdf",
+		"encryptionKey": legacyBlobKey, "storageThreadId": legacyChat,
+	})
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, legacyChat))
+	legacyReq := string(api.Raw(model.sent()[len(model.sent())-1]))
+	if !strings.Contains(legacyReq, "image_url") {
+		t.Fatalf("Bunker turn dropped page image for legacy PDF without original: %s", legacyReq)
 	}
 }
 
@@ -928,7 +949,7 @@ func TestBunkerDataFileUploads(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &sessionWith); err != nil {
 		t.Fatal(err)
 	}
-	for _, ext := range []string{".parquet", ".zip", ".sqlite"} {
+	for _, ext := range []string{".parquet", ".zip", ".sqlite", ".sqlite3", ".db", ".gz", ".tgz", ".arrow", ".feather"} {
 		if !hasExt(sessionWith.Composer.Attachments, ext) || !hasExt(sessionWith.Composer.ProjectDocuments, ext) {
 			t.Fatalf("session with Bunkers omitted %s from composer", ext)
 		}

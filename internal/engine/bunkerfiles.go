@@ -300,6 +300,9 @@ func bunkerFiles(t *domain.Thread) []bunkerFile {
 			if a.ID == "" || seen[a.ID] || t.Messages[i].Role != "user" && !inherited {
 				continue
 			}
+			if !inherited && attach.IsDataFile(a.FileName) && a.Original == nil {
+				continue
+			}
 			seen[a.ID] = true
 			converted := !inherited && convertedText(&a)
 			free := func(name string) bool { return !taken[name] && !(converted && taken[name+".md"]) }
@@ -342,7 +345,7 @@ func noteBunkerFiles(t *domain.Thread, files []bunkerFile) {
 				a.BunkerName, a.BunkerTextName = f.name, f.textName
 				// A document the turn did not read back is read from its
 				// file too, rather than shown as a placeholder.
-				a.NoteOnly = !a.IsImage() && (attach.IsDataFile(a.FileName) || attach.Unread(a) || len(attach.DocumentText(attach.Content(a))) > attach.BunkerInlineLimit)
+				a.NoteOnly = !a.IsImage() && ((attach.IsDataFile(a.FileName) && a.Original != nil) || attach.Unread(a) || len(attach.DocumentText(attach.Content(a))) > attach.BunkerInlineLimit)
 			}
 		}
 	}
