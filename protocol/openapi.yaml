@@ -676,11 +676,13 @@ paths:
       operationId: delete
       summary: Delete a chat
       description: >-
-        The harness handles workspace cleanup for all stored chats. Keep the
+        The harness handles workspace cleanup for all stored chats. Deleting
+        a chat can queue its encrypted working files for removal when the
+        harness next connects to the Bunker, before it uses the workspace. Keep the
         chat until the request succeeds. When moving to a device, save the
         transcript first and send its revision. On REVISION_CONFLICT fetch a
-        new transcript. While cleanup runs, the copied revision is temporarily
-        read-only. Retry an interrupted move with that revision. Abandoned
+        new transcript. The copied revision may be temporarily read-only
+        during the move. Retry an interrupted move with that revision. Abandoned
         reservations expire automatically.
       tags: [threads]
       requestBody:
@@ -704,6 +706,9 @@ paths:
     post:
       operationId: deleteAll
       summary: Delete every chat
+      description: >-
+        Workspace cleanup for each deleted chat follows the same rules as
+        /v1/threads/delete. Chats kept by the request retain their files.
       tags: [threads]
       requestBody:
         required: true

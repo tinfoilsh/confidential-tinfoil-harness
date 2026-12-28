@@ -619,14 +619,27 @@ func (r *Rows) RemoveRevision(ctx context.Context, p *auth.Principal, key auth.C
 	return nil
 }
 
+type deferredCleanupKey struct{}
+
+// Only a control plane that advertised transactional cleanup may handle
+// a deletion for which the harness left the directory in place.
+func WithDeferredBunkerCleanup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferredCleanupKey{}, true)
+}
+
 func (r *Rows) removeAt(ctx context.Context, p *auth.Principal, key auth.ContentKey, scope, path, id, revision, nonce string) (*controlplane.DeleteBlobResponse, error) {
+	deferred := scope == "chat" && ctx.Value(deferredCleanupKey{}) == true && domain.RowIDPattern.MatchString(id)
+	if deferred {
+		path += controlplane.DeferredCleanupSuffix
+	}
 	return r.Controlplane.DeleteBlob(ctx, controlplane.DeleteBlobRequest{
-		Scope:          scope,
-		ID:             id,
-		Caller:         CallerOf(p),
-		IfMatch:        revision,
-		IdempotencyKey: nonce,
-		OperationHash:  operationHash(key, http.MethodDelete, path, keyID(key), revision, nonce, 0, nil, nil),
+		DeferredCleanup: deferred,
+		Scope:           scope,
+		ID:              id,
+		Caller:          CallerOf(p),
+		IfMatch:         revision,
+		IdempotencyKey:  nonce,
+		OperationHash:   operationHash(key, http.MethodDelete, path, keyID(key), revision, nonce, 0, nil, nil),
 	})
 }
 

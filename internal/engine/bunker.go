@@ -193,7 +193,7 @@ func (b *runBunker) use(ctx context.Context, do func(bunker.Session) error) erro
 
 // connect opens the run's session, which renews the lease; b.mu is held.
 func (b *runBunker) connect(ctx context.Context) error {
-	session, err := b.store.ConnectBunker(ctx, b.principal, *b.key, b.client, b.caller, true)
+	session, err := b.store.ConnectBunker(ctx, b.principal, *b.key, b.client, b.caller)
 	if err != nil {
 		return err
 	}

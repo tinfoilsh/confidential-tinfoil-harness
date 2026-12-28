@@ -376,25 +376,25 @@ func (s *Stub) Connect(ctx context.Context, caller bunker.Caller, keys *bunker.K
 }
 
 func (s *Stub) Exists(ctx context.Context, caller bunker.Caller) (bool, error) {
-	_, exists, err := s.StoredKeys(ctx, caller)
-	return exists, err
+	record, err := s.StoredKeys(ctx, caller)
+	return record != nil, err
 }
 
-func (s *Stub) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
+func (s *Stub) StoredKeys(ctx context.Context, caller bunker.Caller) (*bunker.KeyRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	account := caller.AccountID()
 	s.record(Call{Op: "Exists", Account: account})
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if s.condition == Unavailable {
-		return nil, false, bunker.ErrUnavailable
+		return nil, bunker.ErrUnavailable
 	}
 	if b := s.bunkers[account]; b != nil {
-		return slices.Clone(b.sealed), true, nil
+		return &bunker.KeyRecord{Sealed: slices.Clone(b.sealed)}, nil
 	}
-	return nil, false, nil
+	return nil, nil
 }
 
 func (s *Stub) Decommission(ctx context.Context, caller bunker.Caller) error {

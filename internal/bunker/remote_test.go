@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -821,6 +822,81 @@ func TestChatDirectories(t *testing.T) {
 	}
 }
 
+func TestConnectDrainsDeletionsBeforeReturningTheWorkspace(t *testing.T) {
+	needs(t, "/usr/bin/flock")
+	r := newRig(t, nil)
+	ctx := t.Context()
+	s := r.connect(ctx)
+	for _, id := range []string{chat1, chat2} {
+		if err := s.CreateChat(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutFile(ctx, id, "work", strings.NewReader(id)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutResearchSource(ctx, id, "source.md", strings.NewReader(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	cb := r.cp.ChatBunkers
+	cb.Mu.Lock()
+	b := cb.Bunkers[r.caller.AccountID()]
+	b.DeferredCleanup = true
+	b.Deletions = []controlplane.BunkerDeletion{{DeletionID: 1, ChatID: chat1}}
+	cb.Mu.Unlock()
+
+	// Lose the acknowledgment after the filesystem has been cleaned.
+	root, err := os.Open(filepath.Join(r.fake.root, "workspace"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var requests atomic.Int32
+	r.cp.Mu.Lock()
+	r.cp.CaptureHeaders = func(req *http.Request) {
+		if req.URL.Path != controlplane.ChatBunkerPath+"/deletions" {
+			return
+		}
+		if err := syscall.Flock(int(root.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			if err == nil {
+				_ = syscall.Flock(int(root.Fd()), syscall.LOCK_UN)
+			}
+			t.Errorf("another connection could race cleanup: %v", err)
+		}
+		if requests.Add(1) == 2 {
+			cb.Mu.Lock()
+			cb.Fail = http.StatusServiceUnavailable
+			cb.Mu.Unlock()
+		}
+	}
+	r.cp.Mu.Unlock()
+	if got, err := r.remote.Connect(ctx, r.caller, r.keys, testSealed); got != nil || !errors.Is(err, ErrUnavailable) || len(r.bunker().Deletions) != 1 {
+		t.Fatalf("failed acknowledgment: session=%v err=%v", got != nil, err)
+	}
+	for _, dir := range []string{ChatsDir, ResearchSourcesDir} {
+		if _, err := os.Stat(filepath.Join(r.fake.root, dir, chat1)); !os.IsNotExist(err) {
+			t.Fatalf("deleted folder in %s: %v", dir, err)
+		}
+	}
+	cb.Mu.Lock()
+	cb.Fail = 0
+	cb.Mu.Unlock()
+	next := r.connect(ctx)
+	if len(r.bunker().Deletions) != 0 || read(t, next, chat2, "work") != chat2 {
+		t.Fatal("retry did not settle cleanup and preserve the other chat")
+	}
+	if err := next.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.PutFile(ctx, chat1, "work", strings.NewReader("restored")); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, r.connect(ctx), chat1, "work") != "restored" {
+		t.Fatal("a later connection cleaned a restored chat again")
+	}
+}
+
 // Each Connect opens a connection of its own, attested afresh, which closes
 // with its session, and renews the lease; another owner key is refused as
 // keys that are not the account's before any handshake.
@@ -846,6 +922,26 @@ func TestEachConnectOpensItsOwnConnection(t *testing.T) {
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, testKeys(9, 101), testSealed); code(err) != "BUNKER_KEY_MISMATCH" || r.fake.count() != 2 {
 		t.Fatalf("another owner key: %v, %d handshakes", err, r.fake.count())
+	}
+}
+
+func TestConnectChecksReadinessInsideTheLastPollInterval(t *testing.T) {
+	r := newRig(t, func(c *Config) {
+		c.StartWait = time.Second
+		c.Poll = c.StartWait
+	})
+	cb := r.cp.ChatBunkers
+	cb.StartAs = "starting"
+	r.cp.CaptureHeaders = func(req *http.Request) {
+		if req.URL.Path == controlplane.ChatBunkerPath+"/status" {
+			cb.Mu.Lock()
+			cb.Bunkers[r.caller.AccountID()].Status = "running"
+			cb.Mu.Unlock()
+		}
+	}
+	s := r.connect(t.Context())
+	if s.Attestation().Release != testTag {
+		t.Fatal("the last readiness check did not reach the attested workspace")
 	}
 }
 

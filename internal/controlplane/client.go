@@ -734,12 +734,13 @@ func (c *Client) ReserveChatTransfer(ctx context.Context, caller Caller, id, rev
 }
 
 type DeleteBlobRequest struct {
-	Scope          string
-	ID             string
-	Caller         Caller
-	IfMatch        string
-	IdempotencyKey string
-	OperationHash  string
+	DeferredCleanup bool
+	Scope           string
+	ID              string
+	Caller          Caller
+	IfMatch         string
+	IdempotencyKey  string
+	OperationHash   string
 }
 
 // DeleteBlobResponse mirrors the controlplane's `writeDeleteResponse*`
@@ -756,6 +757,9 @@ func (c *Client) DeleteBlob(ctx context.Context, req DeleteBlobRequest) (*Delete
 	endpoint, err := c.urlFor(req.Scope, req.ID)
 	if err != nil {
 		return nil, err
+	}
+	if req.DeferredCleanup {
+		endpoint += DeferredCleanupSuffix
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {

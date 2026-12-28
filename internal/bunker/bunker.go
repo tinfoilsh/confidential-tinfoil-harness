@@ -77,6 +77,11 @@ func (c Caller) AccountID() string {
 	return auth.ChatWorkspaceAccountID(c.Account.UserID, c.Account.OrgID)
 }
 
+type KeyRecord struct {
+	Sealed          []byte
+	DeferredCleanup bool
+}
+
 // Client reaches one chat account's Bunker at a time. Every call names the
 // account by its Caller; the keys are the caller's, which the call uses and
 // does not keep.
@@ -98,7 +103,7 @@ type Client interface {
 	Exists(ctx context.Context, caller Caller) (bool, error)
 	// StoredKeys reads the sealed record without starting the Bunker. Only
 	// a missing Bunker permits generation of a new pair.
-	StoredKeys(ctx context.Context, caller Caller) (sealed []byte, exists bool, err error)
+	StoredKeys(ctx context.Context, caller Caller) (*KeyRecord, error)
 	// Decommission marks the account's Bunker and its workspace volume for
 	// deletion without starting compute.
 	Decommission(ctx context.Context, caller Caller) error

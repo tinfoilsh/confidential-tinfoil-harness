@@ -131,18 +131,6 @@ func (eng *Engine) ReserveAccountDecommission(p *auth.Principal) (release func()
 	}, nil
 }
 
-func (eng *Engine) FinishTransfer(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.DeleteRequest, before func() error) error {
-	release, err := eng.ReserveIdleThreads(p, []string{in.ID})
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := before(); err != nil {
-		return err
-	}
-	return eng.Store.RemoveThreadRevision(ctx, p, key, in.ID, in.Revision)
-}
-
 // HandleThreadImport stores a chat from the device as a cloud chat under the
 // same id. Its attachments are stored under the new chat first, as the control plane
 // requires; the chat itself is a create, so an existing cloud chat is never
