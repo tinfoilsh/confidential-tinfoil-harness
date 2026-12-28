@@ -359,7 +359,8 @@ func longCompacted(rows *memoryRows, id string) {
 	answer := filler(350)
 	recent := api.Obj(api.Arr(thread["messages"])[4])
 	recent["content"], recent["timeline"] = answer, []any{
-		api.Object{"id": "f4", "type": "tool_call", "toolCallId": "f4", "name": "web_fetch", "arguments": `{"url":"https://tides.test"}`, "complete": true, "result": api.Object{"error": "tool_error"}},
+		api.Object{"id": "f4", "type": "tool_call", "toolCallId": "f4", "name": "web_fetch", "arguments": `{"url":"https://tides.test"}`, "result": api.Object{"error": "tool_error"}},
+		api.Object{"id": "f5", "type": "tool_call", "toolCallId": "f5", "name": "remote_bash", "arguments": `{"script":"ls`, "result": nil},
 		api.Object{"id": "b4", "type": "content", "content": answer}}
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "chat", id)] = domain.StoredRow{ID: id, ETag: "1", Data: api.Raw(thread)}
 }
@@ -382,7 +383,7 @@ func TestALongChatIsCompactedBeforeItsQuestion(t *testing.T) {
 	events := finishedRun(t, h, "/v1/threads/turn", continueInput(key, "chat-1"))
 	if len(asked) != 1 || !strings.Contains(asked[0], "<previous_summary>\n"+compactionSummary+"\n</previous_summary>") ||
 		!strings.Contains(asked[0], `<message from="user" sent=`) || !strings.Contains(asked[0], "recent question") || strings.Contains(asked[0], "old question") || strings.Contains(asked[0], "test message") ||
-		!strings.Contains(asked[0], "[Tried to read https://tides.test, but it failed]") {
+		!strings.Contains(asked[0], "[Tried to read https://tides.test, but it failed]") || strings.Contains(asked[0], "remote_bash") {
 		t.Fatalf("the summarizer was asked %q", asked)
 	}
 	prompt := <-prompts
@@ -701,34 +702,37 @@ func TestAReplyCutOffAtTheEndOfTheWindowIsStoppedThere(t *testing.T) {
 	searched := serveWebsearch(t, func(string, map[string]any) (*mcp.CallToolResult, any) {
 		return nil, api.Object{"results": []api.Object{}}
 	})
-	continued := make(chan []any, 1)
-	var turns atomic.Int32
-	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
-		if turns.Add(1) > 1 {
-			continued <- lastRequest(r)
-			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\" Done.\"}}]}\n\ndata: [DONE]\n\n")
-			return
-		}
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Let me look that up.\"}}]}\n\n"+toolCallChunk(0, "s", "web_search", `{"query":"ti`)+
-			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
-	})
+	const partial = "Let me look that up."
+	model := scripted(
+		contentChunk(partial)+toolCallChunk(0, "s", "web_search", `{"query":"ti`)+lengthCutChunk(""),
+		"", contentChunk(" Done."), contentChunk("Next answer."),
+	)
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
 	events := finishedRun(t, h, "/v1/threads/turn", searchInput(key))
 	var metadata domain.RunMetadata
 	if err := json.Unmarshal(events[len(events)-1].Metadata, &metadata); err != nil || !metadata.Truncated || len(metadata.Messages) != 1 ||
 		!domain.ValueOr(metadata.Messages[0].IsInterrupted, false) || domain.ValueOr(metadata.Messages[0].IsError, false) {
 		t.Fatalf("the run finished with %s", events[len(events)-1].Metadata)
 	}
-	reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
-	if reply.Content != "Let me look that up." || !domain.ValueOr(reply.IsInterrupted, false) || len(searched.list()) != 0 {
+	thread := events[0].ThreadID
+	reply := storedChat(t, rows, key, thread).Messages[1]
+	if reply.Content != partial || !domain.ValueOr(reply.IsInterrupted, false) || len(searched.list()) != 0 {
 		t.Fatalf("the run stored %+v after %d searches", reply, len(searched.list()))
 	}
-	in := continueInput(key, events[0].ThreadID)
-	in["kind"], in["messageId"] = "continue", reply.ID
-	delete(in, "content")
-	finishedRun(t, h, "/v1/threads/turn", in)
-	messages := <-continued
-	if strings.Contains(fmt.Sprint(messages), "tool_call") || toolMessage(messages, "s") != "" {
-		t.Fatalf("the continued reply was sent as %v", messages)
+	failed := eventsIn(t, postRoute(h, "/v1/threads/turn", continueTurn(key, thread, reply.ID), "alice"))
+	if last := failed[len(failed)-1]; last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" {
+		t.Fatalf("empty continuation ended with %+v", last)
+	}
+	retry := continueTurn(key, thread, "")
+	retry["kind"] = "retry"
+	finishedRun(t, h, "/v1/threads/turn", retry)
+	finishedRun(t, h, "/v1/threads/turn", continueInput(key, thread))
+	sent := model.sent()
+	for i, want := range []string{partial, partial, partial + " Done."} {
+		messages := api.Arr(sent[i+1]["messages"])
+		if len(messages) < 3 || api.Obj(messages[2])["content"] != want || api.Obj(messages[2])["tool_calls"] != nil || toolMessage(messages, "s") != "" {
+			t.Fatalf("turn %d read %v, want %q without the unfinished search", i+2, messages, want)
+		}
 	}
 }
 

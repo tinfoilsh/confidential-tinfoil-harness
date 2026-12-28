@@ -480,6 +480,11 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 	return renderMessage(message, -1, vision, policy, loc, drawn, nil, nil)
 }
 
+// Continuing a reply clears its interrupted flag without finishing its open calls.
+func replayableCall(block *domain.Block) bool {
+	return block.Complete || len(block.Result) > 0 && string(block.Result) != "null"
+}
+
 func renderMessage(message *domain.Message, msgIdx int, vision bool, policy string, loc *time.Location, drawn, drawnArgs map[drawing]string, media *mediaSelection) []json.RawMessage {
 	if message.Role == "user" {
 		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, msgIdx, vision, loc, media)})}
@@ -499,7 +504,7 @@ func renderMessage(message *domain.Message, msgIdx int, vision bool, policy stri
 		case "tool_call":
 			// A stopped reply's call that never finished never ran, so the
 			// model is not told it did.
-			if !block.Complete && block.Result == nil && domain.ValueOr(message.IsInterrupted, false) {
+			if !replayableCall(&block) {
 				continue
 			}
 			id := block.CallID()

@@ -283,7 +283,7 @@ func replyText(m *domain.Message) string {
 			b.WriteString(block.Content)
 			wrote = wrote || block.Content != ""
 		case "tool_call":
-			if m.Research == nil || reportBlock(block) {
+			if replayableCall(&block) && (m.Research == nil || reportBlock(block)) {
 				b.WriteString("\n[" + callLine(&block) + "]\n")
 			}
 		}
