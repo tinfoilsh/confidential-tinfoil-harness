@@ -329,6 +329,7 @@ type modelConfig struct {
 	Deprecated      bool    `json:"deprecated"`
 	DeprecationDate *string `json:"deprecationDate"`
 	ChatConfig      struct {
+		CompactName      string `json:"compactName"`
 		DescriptionShort string `json:"descriptionShort"`
 		ReasoningConfig  *struct {
 			SupportsToggle bool  `json:"supportsToggle"`
@@ -341,16 +342,17 @@ type modelConfig struct {
 // SessionModel is a chat model as a client offers it, every field ready to
 // show. Auto is the entry that has the router choose a model for each turn.
 type SessionModel struct {
-	ID          string           `json:"id"`
-	Label       string           `json:"label"`
-	ShortLabel  string           `json:"shortLabel"`
-	Icon        string           `json:"icon"`
-	Description string           `json:"description"`
-	Badges      []lifecycleBadge `json:"badges"`
-	Reasoning   *reasoningView   `json:"reasoning"`
-	Deprecated  bool             `json:"deprecated"`
-	Multimodal  bool             `json:"multimodal"`
-	Auto        bool             `json:"auto,omitempty"`
+	ID           string           `json:"id"`
+	Label        string           `json:"label"`
+	ShortLabel   string           `json:"shortLabel"`
+	CompactLabel string           `json:"compactLabel"`
+	Icon         string           `json:"icon"`
+	Description  string           `json:"description"`
+	Badges       []lifecycleBadge `json:"badges"`
+	Reasoning    *reasoningView   `json:"reasoning"`
+	Deprecated   bool             `json:"deprecated"`
+	Multimodal   bool             `json:"multimodal"`
+	Auto         bool             `json:"auto,omitempty"`
 }
 
 type reasoningView struct {
@@ -377,7 +379,7 @@ const (
 func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
 	models := []SessionModel{}
 	if !freeChat {
-		models = append(models, SessionModel{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true})
+		models = append(models, SessionModel{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, CompactLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true})
 	}
 	for _, m := range append(slices.Clone(c.Models), c.Deprecated...) {
 		if autoOnly(m) || freeChat && api.Bool(m["freeChatRestricted"], false) {
@@ -385,7 +387,7 @@ func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
 		}
 		var config modelConfig
 		readLenient(api.Raw(m), &config)
-		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
+		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), CompactLabel: config.ChatConfig.CompactName, Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
 			Deprecated: config.Deprecated, Multimodal: config.Multimodal, Badges: []lifecycleBadge{}}
 		if reason := config.ChatConfig.ReasoningConfig; reason != nil {
 			display.Reasoning = &reasoningView{Toggle: reason.SupportsToggle, Effort: reason.SupportsEffort, DefaultEnabled: ValueOr(reason.DefaultEnabled, true)}
