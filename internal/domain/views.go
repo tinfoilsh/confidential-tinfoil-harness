@@ -63,6 +63,7 @@ func Summarize(t *Thread) ThreadSummary {
 // Current is the summary as it reads now: its run hint lapses with the
 // run's deadline.
 func (s ThreadSummary) Current() ThreadSummary {
+	s.Model = ChatModelName(s.Model)
 	if run := s.ActiveRun; run != nil {
 		if expires, err := time.Parse(time.RFC3339Nano, run.ExpiresAt); err != nil || !api.Now().Before(expires) {
 			s.ActiveRun = nil

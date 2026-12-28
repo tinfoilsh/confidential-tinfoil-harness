@@ -125,7 +125,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	}
 	markResearch(t, turn)
 	options := r.input.Options
-	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
+	t.Model = domain.ChatModelName(cmp.Or(options.Model, t.Model, domain.AutoModelName))
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
 	if t.ReasoningEffort != nil && options.ReasoningEffort != "" {
 		if !slices.Contains(domain.ReasoningEfforts, options.ReasoningEffort) {

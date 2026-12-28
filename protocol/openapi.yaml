@@ -6,6 +6,10 @@ info:
   description: |
     The protocol between Tinfoil Chat clients and the harness enclave.
 
+    Model selections in chats, profiles and presets use the current model ID.
+    The harness accepts `deepseek-v4-1-flash-1214` as `deepseek-v4-1-flash`.
+    Earlier replies keep the model ID recorded when they were generated.
+
     Every chat request is a POST through an attested, EHBP-sealed transport, so
     bodies are end-to-end encrypted between the client and the enclave while
     headers are visible to the gateway. Headers carry only what is not private:
