@@ -499,15 +499,16 @@ type steeredNote struct {
 }
 
 type researchSteerer struct {
-	mu      sync.Mutex
-	closed  bool
-	seen    map[string]string
-	pending []steeredNote
-	notes   []string
+	mu         sync.Mutex
+	isResearch bool
+	closed     bool
+	seen       map[string]string
+	pending    []steeredNote
+	notes      []string
 }
 
-func newResearchSteerer() *researchSteerer {
-	return &researchSteerer{seen: map[string]string{}}
+func newRunSteerer(isResearch bool) *researchSteerer {
+	return &researchSteerer{isResearch: isResearch, seen: map[string]string{}}
 }
 
 func (g *researchSteerer) submit(requestID, content string) error {
@@ -521,10 +522,16 @@ func (g *researchSteerer) submit(requestID, content string) error {
 		return nil
 	}
 	if g.closed {
-		return api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
+		if g.isResearch {
+			return api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
+		}
+		return api.Err(409, "RUN_IN_FLIGHT", "This reply is already finishing")
 	}
 	if len(g.notes) >= maxSteeringNotes {
-		return api.Err(429, "QUEUE_FULL", "Too many steering updates for one research session")
+		if g.isResearch {
+			return api.Err(429, "QUEUE_FULL", "Too many steering updates for one research session")
+		}
+		return api.Err(429, "QUEUE_FULL", "Too many steering updates for one reply")
 	}
 	g.seen[requestID] = digest
 	g.pending = append(g.pending, steeredNote{id: requestID, content: content})
@@ -613,7 +620,7 @@ func (g *researchSteerer) scrub() {
 
 var steeringTags = regexp.MustCompile(`(?i)<(/?user_steering)`)
 
-func applySteeringNotes(out *Stream, notes []steeredNote) string {
+func applySteeringNotes(out *Stream, notes []steeredNote, isResearch bool) string {
 	if len(notes) == 0 {
 		return ""
 	}
@@ -632,7 +639,11 @@ func applySteeringNotes(out *Stream, notes []steeredNote) string {
 		})
 		lines = append(lines, "- "+steeringTags.ReplaceAllString(n.content, "&lt;$1"))
 	}
-	return "The user sent live steering instructions while this research was running. Incorporate them before concluding:\n\n<user_steering>\n" + strings.Join(lines, "\n") + "\n</user_steering>"
+	intro := "The user sent live steering instructions while you were working. Incorporate them in your next steps before concluding:"
+	if isResearch {
+		intro = "The user sent live steering instructions while this research was running. Incorporate them before concluding:"
+	}
+	return intro + "\n\n<user_steering>\n" + strings.Join(lines, "\n") + "\n</user_steering>"
 }
 
 // SteerRequest delivers a live user steering note to an active research run.
@@ -674,7 +685,7 @@ func (eng *Engine) SteerResearch(ctx context.Context, p *auth.Principal, _ auth.
 	steerer := r.steerer
 	eng.Live.mu.Unlock()
 	if !active || steerer == nil {
-		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is not accepting research steering")
+		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is not accepting live steering")
 	}
 	if err := steerer.submit(in.ClientRequestID, in.Content); err != nil {
 		return nil, err

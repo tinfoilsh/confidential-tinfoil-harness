@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -30,15 +31,25 @@ const (
 	// can still be exported.
 	MaxBunkerTurns    = 100
 	BunkerWrapUpTurns = 4
+	// bunkerTimeWrapPercent triggers a one-time wrap-up reminder once a Bunker
+	// run has spent this share of its wall-clock budget, leaving headroom to
+	// export deliverables and answer before RUN_TIMEOUT.
+	bunkerTimeWrapPercent = 80
+	// bunkerTimeExportOnlyPercent switches a Bunker run to export-only tools
+	// before RUN_TIMEOUT cuts it off, so finished files can still be delivered.
+	bunkerTimeExportOnlyPercent = 90
 	// A tool result is bounded twice: what the model reads back, what the caller sees.
 	MaxToolOutput = 30000
 	maxSSEEvent   = 1 << 22
 	// MaxToolCalls bounds the calls one model turn may open.
 	MaxToolCalls = 128
 
-	BunkerWrapUpInstruction = "You have only a few tool iterations remaining in this reply. Finish up now and export or publish any requested deliverables before your final answer."
-	FinalAnswerInstruction  = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
-	ContinueInstruction     = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
+	BunkerWrapUpInstruction     = "You have only a few tool iterations remaining in this reply. Finish up now and export or publish any requested deliverables before your final answer."
+	BunkerTimeWrapUpInstruction = "You are approaching the time limit for this reply. Finish up now and export or publish any requested deliverables before your final answer."
+	BunkerExportOnlyInstruction = "You have reached the tool limit for commands. Do not run more commands. Call bunker_export or bunker_publish_artifact now for any deliverables ready in the workspace, or provide your final answer."
+	bunkerExportOnlyRefusal     = "The step limit for commands has been reached. Only bunker_export and bunker_publish_artifact are available to deliver finished files before your final answer."
+	FinalAnswerInstruction      = "You have reached the maximum number of tool iterations. Do not call any more tools. Provide the best answer you can."
+	ContinueInstruction         = "Continue your previous response exactly where it left off. Do not repeat, summarize, or restate anything you already wrote, and do not add any preamble."
 	// SpokenInstruction closes the prompt of a voice session's turn, and
 	// SpokenSourcesInstruction follows it when the turn may search the web,
 	// whose instructions ask for a link to each source.
@@ -57,7 +68,8 @@ const (
 	lengthFinish = "length"
 )
 
-func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *inference.Model) error {
+func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *inference.Model, steerer *researchSteerer) error {
+	defer steerer.close()
 	c := newRunCaller(ctx, req)
 	ctx = c.ctx
 
@@ -110,17 +122,64 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 	if req.bunker != nil {
 		turnLimit = MaxBunkerTurns
 	}
+	startedAt := eng.now()
+	runBudget := eng.RunTimeoutDuration()
+	softWrapAt := startedAt.Add(runBudget * bunkerTimeWrapPercent / 100)
+	hardWrapAt := startedAt.Add(runBudget * bunkerTimeExportOnlyPercent / 100)
+	deadline := startedAt.Add(runBudget)
+	turnWrapReminded := false
+	timeWrapReminded := false
+	bunkerUsed := false
+	exportOnlyTurn := 0
+	exportDefs, err := offerBunkerExports(set)
+	if err != nil {
+		return fmt.Errorf("tools: %w", err)
+	}
 	for turn := 1; ; turn++ {
-		// Past the cap the model answers from what it has, with no tools to call.
-		// A browser turn has no cap: it works until its task is done, the user
-		// stops it, or the run's time runs out.
-		capped := req.browser == nil && turn > turnLimit
+		now := eng.now()
+		// Past the cap (or near the wall-clock deadline) a Bunker run gets one
+		// export-only turn so ready files can still be delivered, then the
+		// model answers from what it has, with no tools to call. A browser
+		// turn has no cap: it works until its task is done, the user stops it,
+		// or the run's time runs out.
+		timeHardWrap := runBudget > 0 && !now.Before(hardWrapAt)
+		exportOnly := req.browser == nil && req.bunker != nil && bunkerUsed && exportOnlyTurn == 0 && len(exportDefs) > 0 && (turn == turnLimit+1 || timeHardWrap)
+		capped := req.browser == nil && !exportOnly && (turn > turnLimit || (exportOnlyTurn > 0 && turn > exportOnlyTurn))
+		set.exportOnly = exportOnly
 		tools := defs
-		if req.browser == nil && req.bunker != nil && turn == turnLimit-BunkerWrapUpTurns+1 {
-			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": BunkerWrapUpInstruction}))
+		if !capped && !exportOnly {
+			if notes := steerer.drain(); len(notes) > 0 {
+				conversation = append(conversation, instructed(applySteeringNotes(out, notes, false)))
+			}
+		}
+		if req.browser == nil && req.bunker != nil && !exportOnly && !capped {
+			var wrapNotes []string
+			if !turnWrapReminded && turn >= turnLimit-BunkerWrapUpTurns+1 {
+				turnWrapReminded = true
+				wrapNotes = append(wrapNotes, fmt.Sprintf("%s (%d tool turns remaining.)", BunkerWrapUpInstruction, turnLimit-turn+1))
+			}
+			if !timeWrapReminded && runBudget > 0 && !now.Before(softWrapAt) {
+				timeWrapReminded = true
+				remaining := max(time.Duration(0), deadline.Sub(now))
+				wrapNotes = append(wrapNotes, fmt.Sprintf("%s About %s remaining.", BunkerTimeWrapUpInstruction, formatResearchMinutes(remaining)))
+			}
+			if len(wrapNotes) > 0 {
+				conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": strings.Join(wrapNotes, "\n")}))
+			}
+		}
+		if exportOnly {
+			exportOnlyTurn = turn
+			tools = exportDefs
+			if late := steerer.closeAndDrain(); len(late) > 0 {
+				conversation = append(conversation, instructed(applySteeringNotes(out, late, false)))
+			}
+			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": BunkerExportOnlyInstruction}))
 		}
 		if capped {
 			tools = nil
+			if late := steerer.closeAndDrain(); len(late) > 0 {
+				conversation = append(conversation, instructed(applySteeringNotes(out, late, false)))
+			}
 			conversation = append(conversation, api.Raw(api.Object{"role": "system", "content": FinalAnswerInstruction}))
 		}
 		conversation = enforceMediaCap(conversation, history, MaxRequestMediaItems)
@@ -156,10 +215,22 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 			return err
 		}
 		if len(calls) == 0 {
+			if !capped && !exportOnly {
+				if notes, closed := steerer.closeIfEmpty(); !closed {
+					if answer != "" {
+						conversation = append(conversation, requested(answer, nil))
+					}
+					conversation = append(conversation, instructed(applySteeringNotes(out, notes, false)))
+					continue
+				}
+			}
 			return nil
 		}
 		if capped {
 			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
+		}
+		if !bunkerUsed && slices.ContainsFunc(calls, set.usesBunker) {
+			bunkerUsed = true
 		}
 		if req.browser != nil || req.bunker != nil {
 			conversation = append(conversation[:history], clearEphemeralImages(conversation[history:])...)
@@ -331,6 +402,21 @@ func offer(set *Toolset, rendered []json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(defs)
 }
 
+func offerBunkerExports(set *Toolset) (json.RawMessage, error) {
+	if set.bunker == nil {
+		return nil, nil
+	}
+	defs := []json.RawMessage{bunkerExportDeclaration}
+	if set.artifactTools {
+		defs = append(defs, bunkerPublishArtifactDeclaration)
+	}
+	return json.Marshal(defs)
+}
+
+func isBunkerDeliverableTool(name string) bool {
+	return name == bunkerExportTool || name == bunkerPublishArtifactTool
+}
+
 func execute(ctx context.Context, out *Stream, set *Toolset, calls []ToolCall) []json.RawMessage {
 	messages := make([]json.RawMessage, len(calls))
 	set.mu.Lock()
@@ -388,6 +474,11 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 			message = answered(call.ID, string(failure))
 		}
 	}()
+	if set.exportOnly && !isBunkerDeliverableTool(call.Name) {
+		result := api.Raw(api.Object{"error": bunkerExportOnlyRefusal})
+		out.emit(domain.ToolCallResult{MessageID: "msg_" + api.Token(), ToolCallID: call.ID, Role: "tool", Content: result})
+		return answered(call.ID, string(result))
+	}
 	if call.Name == domain.BrowserTool && set.browser != nil {
 		result, err := set.browser.call(ctx, out, call)
 		if err != nil && api.AsError(err).Code == browserTimeoutCode {

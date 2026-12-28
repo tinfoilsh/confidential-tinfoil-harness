@@ -379,8 +379,8 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}
 	snapshot := fittedSnapshot(shown.Messages, shown.HasOlder)
 	r.row, r.running = row, true
-	if request.research {
-		r.steerer = newResearchSteerer()
+	if request.research || (request.bunker != nil && request.browser == nil) {
+		r.steerer = newRunSteerer(request.research)
 	}
 	if request.apps != nil {
 		r.approvals = request.apps.approvals
@@ -450,7 +450,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		} else if request.research {
 			runErr = eng.research(runCtx, r, request, model)
 		} else {
-			runErr = eng.loop(runCtx, r.out, request, model)
+			runErr = eng.loop(runCtx, r.out, request, model, r.steerer)
 		}
 		runErr = endedWith(runCtx, runErr)
 		if cause, ok := context.Cause(stopped).(*api.Error); ok {

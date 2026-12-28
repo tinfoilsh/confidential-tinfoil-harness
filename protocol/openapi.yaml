@@ -325,17 +325,18 @@ paths:
   /v1/threads/steer:
     post:
       operationId: steerResearch
-      summary: Steer a live deep research run
+      summary: Steer a live deep research or Bunker run
       tags: [runs]
       description: |
         Delivers a live steering instruction to an active deep research run
-        before it begins writing its final report, without cancelling the run
-        or consuming another hourly research slot. The instruction is applied at
-        the next research turn boundary and recorded as a research_steer step on
-        the reply's timeline. An identical retry with the same clientRequestId
-        is accepted; a different instruction under the same clientRequestId is
+        before it begins writing its final report, or to an active Bunker run
+        before it begins its final answer, without cancelling the run or
+        consuming another hourly research slot. The instruction is applied at
+        the next turn boundary and recorded as a research_steer step on the
+        reply's timeline. An identical retry with the same clientRequestId is
+        accepted; a different instruction under the same clientRequestId is
         refused with REVISION_CONFLICT, and steering a run that is not
-        accepting research steering is refused with RUN_IN_FLIGHT.
+        accepting live steering is refused with RUN_IN_FLIGHT.
       parameters: [{$ref: "#/components/parameters/HarnessInstance"}]
       requestBody:
         required: true
@@ -2412,7 +2413,7 @@ components:
         message: {type: string, description: "A description for logs and developers, in English. Clients choose what to show from the code and action."}
         display: {$ref: "#/components/schemas/ErrorDisplay"}
         action: {$ref: "#/components/schemas/ErrorAction"}
-        kind: {type: string, description: "For QUOTA_EXHAUSTED, the kind of quota: free_daily, hourly, or credits for a chat paid with API credits that can no longer pay. For CONTEXT_TOO_LARGE, ATTACHMENT_TOO_LARGE, MODEL_UNAVAILABLE or SUBSCRIPTION_REQUIRED, free_chat identifies a free plan restriction. For RUN_TIMEOUT, bunker identifies a non-research run that used the chat's Bunker, whose partial files remain in the chat. Shorten the full prompt (including history, attachments and tools), choose a model the session offers, or start a new chat instead of compacting."}
+        kind: {type: string, description: "For QUOTA_EXHAUSTED, the kind of quota: free_daily, hourly, or credits for a chat paid with API credits that can no longer pay. For CONTEXT_TOO_LARGE, ATTACHMENT_TOO_LARGE, MODEL_UNAVAILABLE or SUBSCRIPTION_REQUIRED, free_chat identifies a free plan restriction. For RUN_TIMEOUT or MAX_TURNS, bunker identifies a non-research run that used the chat's Bunker, whose partial files remain in the chat. Shorten the full prompt (including history, attachments and tools), choose a model the session offers, or start a new chat instead of compacting."}
         retryAfter: {type: integer, description: "Seconds to wait before retrying."}
         resetsAt: {$ref: "#/components/schemas/Timestamp"}
         status: {type: integer, description: "The status a downstream service answered with."}
@@ -2569,6 +2570,7 @@ components:
             projectExport is true while /v1/export accepts format project with a projectId for a signed-in caller.
             timers is true while a turn with options.timers offers set_timer and cancel_timer so web and browser extension clients can schedule follow-up wake-up turns locally.
             researchSteer is true while /v1/threads/steer accepts live steering updates for an active deep research run.
+            bunkerSteer is true while /v1/threads/steer accepts live steering updates for an active Bunker run.
           type: object
           additionalProperties: {type: boolean}
 
@@ -3368,7 +3370,7 @@ components:
         message: {type: string}
         display: {$ref: "#/components/schemas/ErrorDisplay"}
         action: {$ref: "#/components/schemas/ErrorAction"}
-        kind: {type: string, description: "As on a refusal, free_chat identifies a free plan restriction, and bunker identifies a RUN_TIMEOUT on a non-research run that used the chat's Bunker."}
+        kind: {type: string, description: "As on a refusal, free_chat identifies a free plan restriction, and bunker identifies a RUN_TIMEOUT or MAX_TURNS on a non-research run that used the chat's Bunker."}
         retryAfter: {type: integer}
         resetsAt: {$ref: "#/components/schemas/Timestamp"}
         status: {type: integer}

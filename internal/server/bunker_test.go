@@ -88,8 +88,8 @@ func TestTheBunkerFeatureIsOfferedOnlyToSignedInCallersOfAnOfferingHarness(t *te
 		if w.Code != http.StatusOK {
 			t.Fatalf("session: HTTP %d %s", w.Code, w.Body.String())
 		}
-		if session.Features["bunkerManagedKeys"] != session.Features["bunker"] {
-			t.Fatal("the Bunker and its managed keys were offered to different callers")
+		if session.Features["bunkerManagedKeys"] != session.Features["bunker"] || session.Features["bunkerSteer"] != session.Features["bunker"] {
+			t.Fatal("the Bunker, its managed keys, and live steering were offered to different callers")
 		}
 		return session.Features["bunker"]
 	}

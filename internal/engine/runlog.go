@@ -115,6 +115,17 @@ func bunkerTimeoutError(d time.Duration) *api.Error {
 	return e
 }
 
+func bunkerStepLimitError() *api.Error {
+	title := "This job reached the step limit"
+	e := api.Err(http.StatusBadGateway, "MAX_TURNS", title).WithAction(api.ActionStop)
+	e.Kind = api.BunkerTimeoutKind
+	e.Display = &api.ErrorDisplay{
+		Title:      title,
+		Suggestion: "Files made so far are still in this chat, so you can ask Chat to continue.",
+	}
+	return e
+}
+
 // runContext is what a run carries out its turn under: done once the run is
 // stopped, or once its time runs out.
 func runContext(stopped context.Context, research bool) (context.Context, context.CancelFunc) {
