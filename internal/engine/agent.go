@@ -172,7 +172,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 		}
 		if exportOnly {
 			exportOnlyTurn = turn
-			if timeHardWrap {
+			if timeHardWrap && turn <= turnLimit {
 				timeHardWrapped = true
 			}
 			tools = exportDefs
@@ -233,7 +233,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 			return nil
 		}
 		if capped {
-			if timeHardWrapped && turn <= turnLimit {
+			if timeHardWrapped {
 				return errRunTimeout
 			}
 			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
