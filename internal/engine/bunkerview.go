@@ -155,16 +155,14 @@ func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.
 		)
 		switch {
 		case isProject:
-			var found *bunker.ReadOnlyMount
-			for i := range b.projectMounts {
-				if b.projectMounts[i].MountName == projectName {
-					found = &b.projectMounts[i]
-					break
-				}
-			}
-			if found == nil {
+			mounts, mountErr := b.projectMounts(ctx, session, []string{projectName})
+			if errors.Is(mountErr, errProjectSelection) {
 				return errors.Join(errKept, fs.ErrNotExist)
 			}
+			if mountErr != nil {
+				return mountErr
+			}
+			found := mounts[0]
 			file, err = session.GetProjectFile(ctx, found.ProjectKey, found.VersionKey, found.SourceName)
 		case isSource:
 			file, err = session.GetResearchSource(ctx, b.chatID, sourceName)

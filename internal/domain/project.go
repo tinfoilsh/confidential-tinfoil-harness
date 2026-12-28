@@ -52,6 +52,7 @@ type ProjectDocument struct {
 	// its text out of the system prompt when the model reads it from disk.
 	BunkerName     string `json:"-"`
 	BunkerTextName string `json:"-"`
+	BunkerTextOnly bool   `json:"-"`
 	NoteOnly       bool   `json:"-"`
 }
 

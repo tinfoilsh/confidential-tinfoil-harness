@@ -146,7 +146,7 @@ type Session interface {
 	// regular file's size, or -1 for anything else there.
 	Files(ctx context.Context, chatID string) (map[string]int64, error)
 	// ProjectFiles lists staged files under projectKey as versionKey -> name -> size.
-	ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error)
+	ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error)
 	// PutProjectFile writes one staged file into projectKey/versionKey/name.
 	PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error
 	// GetProjectFile reads one staged file from projectKey/versionKey/name.

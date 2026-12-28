@@ -13,6 +13,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
 
 // A reply that reaches the caller's Bunker runs commands in the chat's
@@ -34,15 +35,16 @@ const bunkerArtifactInstruction = "Exported files are attached for download and 
 var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": remoteBashTool,
 	"description": "Run a bash script in this chat's private working directory in a Tinfoil Bunker, a private computer for this chat, which keeps its working files. " +
-		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. When this chat belongs to a project with documents, those files are mounted read-only under " + bunker.SandboxProjectDir + ". Files a script writes in the working directory are kept for later calls in this chat. " +
+		"Files the user attached to this chat are in that directory; the note in the conversation lists their names. For project documents, specify projectFiles on each call. Files a script writes in the working directory are kept for later calls in this chat. " +
 		"To give the user a file you made, write it here and call bunker_export. " +
 		"Each call runs in a fresh sandbox: background processes do not outlive the call, and nothing outside the directory is kept. " +
 		"There is no network access and no sudo, so nothing can be installed; check that a program is there with command -v before relying on it. " +
 		"A call that runs longer than 5 minutes is stopped. " +
 		"The result is JSON with the script's exitCode, stdout and stderr, and truncated when output was cut.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
-		"script":  api.Object{"type": "string", "description": "The bash script to run. It starts in the chat's directory."},
-		"summary": api.Object{"type": "string", "description": "What the script does, in a few plain words for the user, shown while it runs, such as \"Counting the rows in sales.csv\". No code, commands or options."},
+		"script":       api.Object{"type": "string", "description": "The bash script to run. It starts in the chat's directory."},
+		"projectFiles": projectFilesArgument,
+		"summary":      api.Object{"type": "string", "description": "What the script does, in a few plain words for the user, shown while it runs, such as \"Counting the rows in sales.csv\". No code, commands or options."},
 	}, "required": []string{"script", "summary"}},
 }})
 
@@ -97,19 +99,18 @@ var errCommandTimeout = errors.New("remote_bash: the command ran out of time")
 // not finish, answers why, which the model can act on, and leaves the run
 // going, as a tool that fails does.
 func callRemoteBash(ctx context.Context, out *Stream, b *runBunker, call ToolCall) json.RawMessage {
-	var args struct {
-		Script  string `json:"script"`
-		Summary string `json:"summary"`
-	}
-	_ = json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args)
+	var args bashArguments
+	parseErr := json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args)
 	var result []byte
 	switch {
+	case parseErr != nil:
+		result = encodeCompact(bunkerToolFailure{Error: errProjectSelection.Error()})
 	case strings.TrimSpace(args.Script) == "":
 		result = encodeCompact(bunkerToolFailure{Error: missingScript})
 	case strings.TrimSpace(args.Summary) == "":
 		result = encodeCompact(bunkerToolFailure{Error: missingSummary})
 	default:
-		ran, err := b.run(ctx, args.Script)
+		ran, err := b.run(ctx, args)
 		if err != nil {
 			result = encodeCompact(b.failure(ctx, err, remoteBashTool))
 		} else {
@@ -146,6 +147,14 @@ func inWords(d time.Duration) string {
 // failure is what a Bunker tool's call that did not run, or did not
 // finish, answers.
 func (b *runBunker) failure(ctx context.Context, err error, tool string) bunkerToolFailure {
+	for _, reason := range []error{errProjectSelection, errProjectSize, errProjectRead} {
+		if errors.Is(err, reason) {
+			return bunkerToolFailure{Error: reason.Error()}
+		}
+	}
+	if errors.Is(err, store.ErrDocumentChanged) {
+		return bunkerToolFailure{Error: "The project document changed during this turn. Start a new turn to read the current version."}
+	}
 	switch code := api.AsError(err).Code; {
 	case ctx.Err() != nil:
 		return bunkerToolFailure{Error: commandStopped, Code: callStopped}
@@ -168,13 +177,16 @@ func (b *runBunker) failure(ctx context.Context, err error, tool string) bunkerT
 
 // run runs script in the chat's directory, for as long as the run's
 // timeout allows.
-func (b *runBunker) run(ctx context.Context, script string) (bunker.Result, error) {
+func (b *runBunker) run(ctx context.Context, args bashArguments) (bunker.Result, error) {
 	var result bunker.Result
 	err := b.use(ctx, func(session bunker.Session) error {
+		mounts, err := b.projectMounts(ctx, session, args.ProjectFiles)
+		if err != nil {
+			return err
+		}
 		commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
 		defer cancel()
-		var err error
-		result, err = session.RunCommand(commandCtx, b.chatID, script, b.projectMounts...)
+		result, err = session.RunCommand(commandCtx, b.chatID, args.Script, mounts...)
 		if err != nil && ctx.Err() == nil && errors.Is(context.Cause(commandCtx), errCommandTimeout) {
 			return errCommandTimeout
 		}

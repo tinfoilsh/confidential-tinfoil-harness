@@ -61,10 +61,11 @@ var researchSubtopicsDeclaration = api.Raw(api.Object{"type": "function", "funct
 
 var subtopicRemoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name":        remoteBashTool,
-	"description": "Run a bash script in this sub-researcher's isolated writable directory (subtasks/<id>/) in the Tinfoil Bunker. The parent chat directory, archived sources in " + bunker.SandboxSourcesDir + ", and project documents in " + bunker.SandboxProjectDir + " are mounted read-only. There is no network access and no sudo.",
+	"description": "Run a bash script in this sub-researcher's isolated writable directory (subtasks/<id>/) in the Tinfoil Bunker. The parent chat directory, archived sources in " + bunker.SandboxSourcesDir + ", and requested projectFiles in " + bunker.SandboxProjectDir + " are mounted read-only. There is no network access and no sudo.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
-		"script":  api.Object{"type": "string", "description": "The bash script to execute in subtasks/<id>/."},
-		"summary": api.Object{"type": "string", "description": "Short plain-language description of what the script checks or computes."},
+		"script":       api.Object{"type": "string", "description": "The bash script to execute in subtasks/<id>/."},
+		"projectFiles": projectFilesArgument,
+		"summary":      api.Object{"type": "string", "description": "Short plain-language description of what the script checks or computes."},
 	}, "required": []string{"script", "summary"}},
 }})
 
@@ -367,18 +368,17 @@ func execSubtopicWebCall(ctx context.Context, out *Stream, set *Toolset, call To
 }
 
 func execSubtopicBashCall(ctx context.Context, b *runBunker, subtaskID string, call ToolCall, reportStep func(string)) json.RawMessage {
-	var args struct {
-		Script  string `json:"script"`
-		Summary string `json:"summary"`
+	var args bashArguments
+	if err := json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args); err != nil {
+		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: errProjectSelection.Error()})))
 	}
-	_ = json.Unmarshal([]byte(domain.HistoryArgs(call.Args)), &args)
 	if strings.TrimSpace(args.Script) == "" {
 		return answered(call.ID, string(encodeCompact(bunkerToolFailure{Error: missingScript})))
 	}
 	if s := strings.TrimSpace(args.Summary); s != "" {
 		reportStep(s)
 	}
-	ran, err := b.runSubtask(ctx, subtaskID, args.Script)
+	ran, err := b.runSubtask(ctx, subtaskID, args)
 	if err != nil {
 		return answered(call.ID, string(encodeCompact(b.failure(ctx, err, remoteBashTool))))
 	}

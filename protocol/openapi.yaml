@@ -4080,6 +4080,11 @@ components:
       required: [script, summary]
       properties:
         script: {type: string, description: "The bash script the command runs."}
+        projectFiles:
+          type: array
+          maxItems: 64
+          items: {type: string}
+          description: "Project files requested read-only for this command under /workspace/project. The .files.jsonl catalog lists available filenames and extracted text copies."
         summary: {type: string, description: "What the command does, in a few plain words for the user."}
 
     RemoteBashResult:

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"slices"
 	"sync"
 	"time"
 
@@ -56,7 +55,10 @@ type runBunker struct {
 	// projectKey and projectFiles are the chat's project's documents, staged
 	// once per version and mounted read-only under /workspace/project.
 	projectKey       string
+	pendingProject   *store.ProjectSnapshot
 	projectFiles     []bunkerProjectFile
+	projectInputs    map[string]projectInput
+	pinVersions      func([]string) func()
 	pinnedVersions   func() map[string]bool
 	lockProjectCache func(context.Context) (func(), error)
 	releasePins      func()
@@ -70,13 +72,13 @@ type runBunker struct {
 
 	// mu runs top-level calls one at a time on session and allows isolated
 	// subtask commands to share an initialized session concurrently under RLock.
-	mu            sync.RWMutex
-	session       bunker.Session
-	verified      bunker.Attestation
-	chatMade      bool
-	copied        bool
-	projectMounts []bunker.ReadOnlyMount
-	notCopied     []string
+	mu          sync.RWMutex
+	session     bunker.Session
+	verified    bunker.Attestation
+	chatMade    bool
+	copied      bool
+	copiedBytes int
+	notCopied   []string
 	// lease guards renewed, when the lease was last renewed, which a
 	// call's renewals set while it runs.
 	lease   sync.Mutex
@@ -257,7 +259,7 @@ func (b *runBunker) readyForSubtaskLocked() bool {
 // executes script inside subtasks/<subtaskID> under RLock so parallel
 // sub-researchers run concurrently without blocking one another while b.close
 // still waits for all in-flight subtasks.
-func (b *runBunker) runSubtask(ctx context.Context, subtaskID, script string) (bunker.Result, error) {
+func (b *runBunker) runSubtask(ctx context.Context, subtaskID string, args bashArguments) (bunker.Result, error) {
 	b.mu.RLock()
 	ready := b.readyForSubtaskLocked()
 	b.mu.RUnlock()
@@ -269,13 +271,17 @@ func (b *runBunker) runSubtask(ctx context.Context, subtaskID, script string) (b
 	b.renew(ctx)
 	b.mu.RLock()
 	session := b.session
-	mounts := slices.Clone(b.projectMounts)
 	if session == nil {
 		b.mu.RUnlock()
 		return bunker.Result{}, bunker.ErrUnavailable
 	}
+	mounts, err := b.projectMounts(ctx, session, args.ProjectFiles)
+	if err != nil {
+		b.mu.RUnlock()
+		return bunker.Result{}, err
+	}
 	commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
-	result, err := session.RunSubtaskCommand(commandCtx, b.chatID, subtaskID, script, mounts...)
+	result, err := session.RunSubtaskCommand(commandCtx, b.chatID, subtaskID, args.Script, mounts...)
 	cancel()
 	b.mu.RUnlock()
 

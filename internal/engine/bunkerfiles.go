@@ -26,6 +26,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // A chat's files stay in object storage, and a run that reaches the Bunker
@@ -49,7 +51,11 @@ const (
 	// projectInlineTotalLimit caps the combined extracted text of project
 	// documents included inline in <project_context> on Bunker turns; files
 	// past this limit are listed by path for remote_bash to read on demand.
-	projectInlineTotalLimit = 40_000
+	projectInlineTotalLimit  = 40_000
+	projectPromptFiles       = 16
+	projectInlineConcurrency = 4
+	projectMountLimit        = 64
+	projectCatalogName       = ".files.jsonl"
 )
 
 var bunkerExportDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
@@ -120,10 +126,9 @@ type bunkerFile struct {
 // bunkerProjectFile is a project document staged in the Bunker's versioned
 // project cache and mounted read-only under /workspace/project.
 type bunkerProjectFile struct {
-	doc        domain.ProjectDocument
-	versionKey string
-	name       string
-	textName   string
+	doc      store.DocumentSummary
+	name     string
+	textName string
 }
 
 func projectCacheKey(projectID string) string {
@@ -131,48 +136,25 @@ func projectCacheKey(projectID string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-func projectDocumentVersionKey(doc domain.ProjectDocument) string {
-	h := sha256.New()
-	if doc.File != nil {
-		h.Write([]byte("file\x00"))
-		h.Write([]byte(doc.ProjectID))
-		h.Write([]byte{0})
-		h.Write([]byte(doc.ID))
-		h.Write([]byte{0})
-		h.Write([]byte(doc.File.ID))
-		h.Write([]byte{0})
-		h.Write([]byte(doc.Content))
-	} else {
-		h.Write([]byte("text\x00"))
-		h.Write([]byte(doc.ProjectID))
-		h.Write([]byte{0})
-		h.Write([]byte(doc.ID))
-		h.Write([]byte{0})
-		h.Write([]byte(doc.Content))
-	}
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
 // bunkerProjectFiles orders project documents stably by creation time and id
 // (which document replacement preserves) and assigns deterministic,
 // collision-free read-only filenames under /workspace/project.
-func bunkerProjectFiles(projectID string, docs []domain.ProjectDocument) (string, []bunkerProjectFile) {
-	slices.SortStableFunc(docs, func(a, b domain.ProjectDocument) int {
+func bunkerProjectFiles(docs []store.DocumentSummary) []bunkerProjectFile {
+	slices.SortStableFunc(docs, func(a, b store.DocumentSummary) int {
 		return cmp.Or(cmp.Compare(a.CreatedAt, b.CreatedAt), cmp.Compare(a.ID, b.ID))
 	})
-	projectKey := projectCacheKey(projectID)
 	var files []bunkerProjectFile
 	taken, seen := map[string]bool{}, map[string]bool{}
 	for _, doc := range docs {
-		if doc.ID == "" || seen[doc.ID] || (doc.File == nil && doc.Content == "") {
+		if doc.ID == "" || seen[doc.ID] || (!doc.HasFile && doc.TextBytes == 0) {
 			continue
 		}
 		seen[doc.ID] = true
 		base := safeName(doc.Filename)
-		if doc.File == nil && !uploadedAsText(base) {
+		if !doc.HasFile && !uploadedAsText(base) {
 			base = safeName(base + ".md")
 		}
-		converted := doc.File != nil && !uploadedAsText(doc.Filename) && doc.Content != ""
+		converted := doc.HasFile && !uploadedAsText(doc.Filename) && doc.TextBytes != 0
 		free := func(name string) bool { return !taken[name] && !(converted && taken[name+".md"]) }
 		name := base
 		idPrefix := doc.ID[:min(8, len(doc.ID))]
@@ -185,7 +167,7 @@ func bunkerProjectFiles(projectID string, docs []domain.ProjectDocument) (string
 		for n := 2; !free(name); n++ {
 			name = safeName(fmt.Sprintf("%s-%d-%s", idPrefix, n, base))
 		}
-		f := bunkerProjectFile{doc: doc, versionKey: projectDocumentVersionKey(doc), name: name}
+		f := bunkerProjectFile{doc: doc, name: name}
 		taken[name] = true
 		if converted {
 			f.textName = name + ".md"
@@ -193,13 +175,16 @@ func bunkerProjectFiles(projectID string, docs []domain.ProjectDocument) (string
 		}
 		files = append(files, f)
 	}
-	return projectKey, files
+	return files
 }
 
 func (b *runBunker) projectVersions() []string {
 	versions := make([]string, 0, len(b.projectFiles))
 	for _, f := range b.projectFiles {
-		versions = append(versions, f.versionKey)
+		versions = append(versions, f.doc.Version)
+	}
+	if catalog, ok := b.projectInputs[projectCatalogName]; ok {
+		versions = append(versions, catalog.version)
 	}
 	return versions
 }
@@ -207,26 +192,30 @@ func (b *runBunker) projectVersions() []string {
 // noteBunkerProjectFiles marks each project document with its read-only Bunker
 // path and caps inline project text on Bunker turns by both per-document and
 // combined byte limits.
-func noteBunkerProjectFiles(docs []domain.ProjectDocument, files []bunkerProjectFile) {
-	named := make(map[string]*bunkerProjectFile, len(files))
-	for i := range files {
-		named[files[i].doc.ID] = &files[i]
-	}
+func (b *runBunker) noteBunkerProjectFiles(ctx context.Context) ([]domain.ProjectDocument, error) {
+	docs := make([]domain.ProjectDocument, len(b.projectFiles))
+	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(projectInlineConcurrency)
 	inlined := 0
-	for i := range docs {
-		f := named[docs[i].ID]
-		if f == nil {
+	for i, f := range b.projectFiles {
+		d := f.doc
+		docs[i] = domain.ProjectDocument{
+			Filename: d.Filename, ContentType: d.ContentType, SizeBytes: d.SizeBytes,
+			BunkerName: f.name, BunkerTextName: f.textName, BunkerTextOnly: !d.HasFile, NoteOnly: true,
+		}
+		if d.TextBytes == 0 || d.TextBytes > attach.BunkerInlineLimit || inlined+d.TextBytes > projectInlineTotalLimit {
 			continue
 		}
-		docs[i].BunkerName, docs[i].BunkerTextName = f.name, f.textName
-		textLen := len(docs[i].Content)
-		if textLen == 0 || textLen > attach.BunkerInlineLimit || inlined+textLen > projectInlineTotalLimit {
-			docs[i].NoteOnly = true
-		} else {
-			docs[i].NoteOnly = false
-			inlined += textLen
-		}
+		inlined += d.TextBytes
+		group.Go(func() error {
+			doc, err := b.store.OpenProjectDocument(ctx, b.principal, *b.key, d)
+			if err == nil {
+				docs[i].Content, docs[i].NoteOnly = doc.Content, false
+			}
+			return err
+		})
 	}
+	return docs, group.Wait()
 }
 
 // BindForkExports follows the fork's copies of the attachments in the
@@ -363,7 +352,8 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 		return nil
 	}
 	var missed []string
-	total := 0
+	total := b.copiedBytes
+	defer func() { b.copiedBytes = total }()
 	if len(b.files) > 0 || len(b.artifacts) > 0 {
 		listed, err := session.Files(ctx, b.chatID)
 		if err != nil {
@@ -431,8 +421,13 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 			}
 		}
 	}
-	if b.projectKey != "" {
-		if err := b.copyProjectFiles(ctx, session, &total, &missed); err != nil {
+	if b.projectKey != "" && b.pendingProject == nil {
+		unlock, err := b.lockProjectCache(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := b.pruneProjectFiles(ctx, session); err != nil {
 			return err
 		}
 	}
@@ -443,90 +438,11 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 	return nil
 }
 
-func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session, total *int, missed *[]string) error {
-	if b.lockProjectCache != nil {
-		unlock, err := b.lockProjectCache(ctx)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-	}
-	existing, err := session.ProjectFiles(ctx, b.projectKey)
-	if err != nil {
-		return err
-	}
-	mounts := make([]bunker.ReadOnlyMount, 0, len(b.projectFiles))
+func (b *runBunker) pruneProjectFiles(ctx context.Context, session bunker.Session) error {
 	keep := map[string]bool{}
-	for i := range b.projectFiles {
-		f := &b.projectFiles[i]
-		keep[f.versionKey] = true
-		staged := existing[f.versionKey]
-		_, hasMain := staged[f.name]
-		hasText := f.textName == ""
-		if !hasText {
-			_, hasText = staged[f.textName]
-		}
-		if !hasMain {
-			var mainData []byte
-			var readErr error
-			if f.doc.File != nil {
-				mainData, readErr = b.store.DocumentFile(ctx, b.principal, &f.doc)
-				if readErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					slog.Warn("a project document file could not be read to stage it in the Bunker", "error", readErr)
-					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
-				}
-			} else {
-				mainData = []byte(f.doc.Content)
-			}
-			if readErr == nil {
-				if len(mainData) <= MaxCopiedFile && *total+len(mainData) <= maxCopiedRun {
-					putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.name, bytes.NewReader(mainData))
-					clear(mainData)
-					if putErr != nil {
-						if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {
-							return putErr
-						}
-						slog.Warn("a project file could not be staged in the Bunker", "error", putErr)
-						*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
-					} else {
-						*total += len(mainData)
-						hasMain = true
-					}
-				} else {
-					clear(mainData)
-					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.name)
-				}
-			}
-		}
-		if hasMain {
-			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.name, MountName: f.name})
-		}
-		if f.textName != "" && !hasText {
-			textData := []byte(f.doc.Content)
-			if len(textData) <= MaxCopiedFile && *total+len(textData) <= maxCopiedRun {
-				putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.textName, bytes.NewReader(textData))
-				if putErr != nil {
-					if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {
-						return putErr
-					}
-					slog.Warn("a project document text copy could not be staged in the Bunker", "error", putErr)
-					*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.textName)
-				} else {
-					*total += len(textData)
-					hasText = true
-				}
-			} else {
-				*missed = append(*missed, bunker.SandboxProjectDir+"/"+f.textName)
-			}
-		}
-		if f.textName != "" && hasText {
-			mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: f.versionKey, SourceName: f.textName, MountName: f.textName})
-		}
+	for _, version := range b.projectVersions() {
+		keep[version] = true
 	}
-	b.projectMounts = mounts
 	if b.pinnedVersions != nil {
 		for ver := range b.pinnedVersions() {
 			keep[ver] = true
@@ -788,7 +704,7 @@ func fileNote(a *domain.Attachment) string {
 
 // bunkerProjectFilesNote explains where read-only project documents appear in
 // the Bunker sandbox.
-const bunkerProjectFilesNote = "These project files are mounted read-only under " + bunker.SandboxProjectDir + " whenever " + remoteBashTool + " runs. Write any modified copies or outputs in the chat's working directory (.) and use " + bunkerExportTool + " to share them."
+const bunkerProjectFilesNote = "Only project files requested in remote_bash's projectFiles array are mounted read-only under " + bunker.SandboxProjectDir + " for that command. Request the exact filenames on each call. Prefer the .md copy for searching text. Write modified copies or outputs in the chat's working directory (.) and use " + bunkerExportTool + " to share them."
 
 func projectFileNote(doc *domain.ProjectDocument) string {
 	lines := []string{
@@ -798,7 +714,7 @@ func projectFileNote(doc *domain.ProjectDocument) string {
 	if doc.BunkerTextName != "" {
 		lines = append(lines, "Text also at: "+bunker.SandboxProjectDir+"/"+doc.BunkerTextName)
 	}
-	if doc.File == nil {
+	if doc.BunkerTextOnly {
 		lines = append(lines, "Original file: unavailable (extracted text only)")
 	}
 	if doc.ContentType != "" {

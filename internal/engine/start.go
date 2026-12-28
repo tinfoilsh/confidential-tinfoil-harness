@@ -85,10 +85,6 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 				return nil, err
 			}
 			project = &stored
-			docs, err = eng.Store.ProjectDocuments(ctx, p, r.key, id, store.RefuseUnreadable)
-			if err != nil {
-				return nil, err
-			}
 		}
 	}
 	t := &row.Thread
@@ -173,9 +169,15 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	if reached != nil {
 		reached.files = bunkerFiles(t)
 		noteBunkerFiles(&working, reached.files)
-		if project != nil {
-			reached.projectKey, reached.projectFiles = bunkerProjectFiles(project.ID, docs)
-			noteBunkerProjectFiles(docs, reached.projectFiles)
+	}
+	if project != nil {
+		if reached != nil {
+			docs, err = reached.prepareProject(ctx, project.ID)
+		} else {
+			docs, err = eng.Store.ProjectDocuments(ctx, p, r.key, project.ID, store.RefuseUnreadable)
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID, freeChat)
@@ -190,6 +192,9 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.noteArtifacts(ctx, &working)
 	}
 	if reached != nil {
+		if reached.pendingProject != nil {
+			request.System += "\n\n" + projectCatalogNote
+		}
 		if request.research {
 			request.System += "\n\n" + researchBunkerInstructions
 		} else {
@@ -415,7 +420,12 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}()
 	if request.bunker != nil && request.bunker.projectKey != "" {
 		account, projectKey := request.bunker.caller.AccountID(), request.bunker.projectKey
-		request.bunker.releasePins = eng.pinProjectVersions(account, projectKey, request.bunker.projectVersions())
+		request.bunker.pinVersions = func(versions []string) func() {
+			return eng.pinProjectVersions(account, projectKey, versions)
+		}
+		if request.bunker.pendingProject == nil {
+			request.bunker.releasePins = request.bunker.pinVersions(request.bunker.projectVersions())
+		}
 		request.bunker.pinnedVersions = func() map[string]bool {
 			return eng.pinnedProjectVersions(account, projectKey)
 		}

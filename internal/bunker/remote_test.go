@@ -1068,6 +1068,9 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	if err != nil || listed[ver1]["budget.csv"] != 4 || listed[ver2]["budget.csv"] != 4 {
 		t.Fatalf("ProjectFiles after stage: %v, %v", listed, err)
 	}
+	if selected, err := s.ProjectFiles(ctx, projKey, ver2); err != nil || len(selected) != 1 || selected[ver2]["budget.csv"] != 4 {
+		t.Fatalf("selected project version: %v, %v", selected, err)
+	}
 	pf, err := s.GetProjectFile(ctx, projKey, ver2, "budget.csv")
 	if err != nil {
 		t.Fatalf("GetProjectFile v2: %v", err)
