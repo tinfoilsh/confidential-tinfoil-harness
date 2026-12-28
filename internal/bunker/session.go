@@ -194,13 +194,20 @@ func (s *sshSession) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, s
 	if err != nil {
 		return Result{}, err
 	}
+	dir, _ := ChatDir(chatID)
 	subDir, _ := SubtaskDir(chatID, subtaskID)
 	files, err := s.sftpClient()
 	if err != nil {
 		return Result{}, ended(ctx, err)
 	}
+	if err := s.chatDirExists(files, dir); err != nil {
+		return Result{}, ended(ctx, err)
+	}
 	if err := files.MkdirAll(subDir); err != nil {
 		return Result{}, ended(ctx, s.fileError(err))
+	}
+	if err := s.confined(files, subDir); err != nil {
+		return Result{}, ended(ctx, err)
 	}
 	return s.execSandboxed(ctx, command, script, nil)
 }

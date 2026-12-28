@@ -1163,8 +1163,21 @@ func TestConcurrentSubtaskCancellationPreservesSiblingSubtasks(t *testing.T) {
 	ctx := context.Background()
 	s := r.connect(ctx)
 	defer s.Close()
+	if _, err := s.RunSubtaskCommand(ctx, chat1, "missing", "true"); err == nil {
+		t.Fatal("RunSubtaskCommand ran in a chat with no directory")
+	}
 	if err := s.CreateChat(ctx, chat1); err != nil {
 		t.Fatal(err)
+	}
+	outside := filepath.Join(r.fake.root, "outside-subtask")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunCommand(ctx, chat1, "mkdir -p subtasks && ln -s "+shellQuote(outside)+" subtasks/escaped"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunSubtaskCommand(ctx, chat1, "escaped", "true"); err == nil {
+		t.Fatal("RunSubtaskCommand accepted a symlinked subtask directory escaping the chat")
 	}
 
 	tmp := t.TempDir()
