@@ -601,8 +601,13 @@ func LocalProfile(data []byte) *Profile {
 func (c *Catalog) EffectiveProfile(p Profile) Profile {
 	p.CustomPromptPresets = slices.Clone(p.CustomPromptPresets)
 	for i := range p.CustomPromptPresets {
-		if model := p.CustomPromptPresets[i].Model; model != nil && c.retired(*model) {
-			p.CustomPromptPresets[i].Model = nil
+		if model := p.CustomPromptPresets[i].Model; model != nil {
+			name := ChatModelName(*model)
+			if c.retired(name) {
+				p.CustomPromptPresets[i].Model = nil
+			} else if name != *model {
+				p.CustomPromptPresets[i].Model = &name
+			}
 		}
 	}
 	p.SelectedModel = new(c.SelectedModel(&p))
@@ -612,7 +617,7 @@ func (c *Catalog) EffectiveProfile(p Profile) Profile {
 // SelectedModel is the model new chats start on: the profile's while it is
 // offered, and Auto otherwise.
 func (c *Catalog) SelectedModel(p *Profile) string {
-	if model := ValueOr(p.SelectedModel, ""); c.Offers(model) {
+	if model := ChatModelName(ValueOr(p.SelectedModel, "")); c.Offers(model) {
 		return model
 	}
 	return AutoModelName

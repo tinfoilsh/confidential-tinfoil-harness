@@ -213,8 +213,12 @@ func (h *harness) updateThread(ctx context.Context, p *auth.Principal, key auth.
 		ctx, cancel = committing(ctx)
 		defer cancel()
 	}
-	if in.Model != nil && !h.models.Catalog.Get().Offers(*in.Model) {
-		return nil, api.Err(404, "MODEL_UNAVAILABLE", "Unknown model")
+	if in.Model != nil {
+		model := domain.ChatModelName(*in.Model)
+		if !h.models.Catalog.Get().Offers(model) {
+			return nil, api.Err(404, "MODEL_UNAVAILABLE", "Unknown model")
+		}
+		in.Model = &model
 	}
 	if project := domain.ValueOr(in.ProjectID.Value, ""); project != "" {
 		if _, err := h.store.LoadProject(ctx, p, key, project); err != nil {
