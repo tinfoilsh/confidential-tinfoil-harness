@@ -884,6 +884,20 @@ func TestBunkerLiveSteeringDeliversMidRunNoteAndRejectsUnauthorized(t *testing.T
 
 	in := bunkerTurn(key)
 	chatID := api.Str(in["threadId"])
+	committing := make(chan struct{})
+	allowCommit := make(chan struct{})
+	resumeCommit := sync.OnceFunc(func() { close(allowCommit) })
+	defer resumeCommit()
+	waitForRetry := sync.OnceFunc(func() {
+		close(committing)
+		<-allowCommit
+	})
+	rows.refuse = func(row *domain.StoredRow) error {
+		if row.ID == chatID && mustRead(domain.ReadThreadRow(row)).ActiveRun == nil {
+			waitForRetry()
+		}
+		return nil
+	}
 	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
 	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
 	if err != nil {
@@ -928,11 +942,22 @@ func TestBunkerLiveSteeringDeliversMidRunNoteAndRejectsUnauthorized(t *testing.T
 	}
 
 	close(allowStep1Finish)
-	followEvents := eventsIn(t, postRoute(h, "/v1/threads/follow", api.Object{"key": keyBase64(key), "threadId": chatID, "runId": runID}, "alice"))
-	<-run.Finished
-	if last := followEvents[len(followEvents)-1]; last.Type != "RUN_FINISHED" {
-		t.Fatalf("expected RUN_FINISHED, got %+v", last)
+	select {
+	case <-committing:
+	case <-run.Finished:
+		t.Fatal("reply ended before the commit")
 	}
+	if w := postRoute(h, "/v1/threads/steer", steerBody, "alice"); w.Code != http.StatusOK || w.Body.String() != steerResp {
+		t.Fatalf("retry during commit: HTTP %d %s", w.Code, w.Body.String())
+	}
+	newNote := maps.Clone(steerBody)
+	newNote["clientRequestId"] = uuid.NewString()
+	if w := postRoute(h, "/v1/threads/steer", newNote, "alice"); w.Code != http.StatusConflict {
+		t.Fatalf("new steering during commit: HTTP %d %s", w.Code, w.Body.String())
+	}
+	resumeCommit()
+	awaitFrame(t, run.Log, "RUN_FINISHED")
+	<-run.Finished
 
 	sent := model.sent()
 	if len(sent) != 2 {

@@ -514,7 +514,7 @@ func newRunSteerer(isResearch bool) *researchSteerer {
 	return &researchSteerer{isResearch: isResearch, seen: map[string]steeredNote{}}
 }
 
-func (g *researchSteerer) submit(requestID, content string) (string, error) {
+func (g *researchSteerer) submit(requestID, content string, active bool) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if prev, ok := g.seen[requestID]; ok {
@@ -523,7 +523,7 @@ func (g *researchSteerer) submit(requestID, content string) (string, error) {
 		}
 		return prev.callID, nil
 	}
-	if g.closed {
+	if !active || g.closed {
 		if g.isResearch {
 			return "", api.Err(409, "RUN_IN_FLIGHT", "This research is already finishing its report")
 		}
@@ -687,10 +687,10 @@ func (eng *Engine) SteerResearch(ctx context.Context, p *auth.Principal, _ auth.
 	active := r.Thread.Active == r && !r.ending
 	steerer := r.steerer
 	eng.Live.mu.Unlock()
-	if !active || steerer == nil {
+	if steerer == nil {
 		return nil, api.Err(409, "RUN_IN_FLIGHT", "This run is not accepting live steering")
 	}
-	callID, err := steerer.submit(in.ClientRequestID, in.Content)
+	callID, err := steerer.submit(in.ClientRequestID, in.Content, active)
 	if err != nil {
 		return nil, err
 	}
