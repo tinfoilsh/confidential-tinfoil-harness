@@ -27,12 +27,7 @@ const bunkerInstructions = `Use remote_bash for work on files. Keep commands, co
 
 When the user requests a file, create it, verify the result, then call bunker_export for each requested deliverable before finishing your reply. Check that each export returned an attachmentId. A working path or a successful command alone does not deliver a file. If an export fails, fix the problem if possible or tell the user which files could not be attached. Never claim a file is attached without a successful export. Keep drafts, scratch files and unrelated inputs private.
 
-When the user asks what you can do or what the Bunker is for, say that you can write code and run it on their private files, and give a few examples, such as:
-- a simulation that runs a retirement plan 10,000 times, using someone's real savings and spending
-- a trading bot coded from a private strategy and backtested on ten years of price data
-- a script that searches a raw DNA file, hundreds of thousands of lines long, for specific genetic variants
-- a machine learning model trained on customer records to predict who will cancel
-- a bug in unreleased code reproduced, fixed and retested`
+When the user asks what you can do or what the Bunker is for, say that you can write code and run it on their private files, and tailor a few concrete examples rather than reciting a fixed list—such as running a retirement simulation on their own savings and spending, backtesting a private trading strategy on historical price data, scanning a raw DNA file for specific genetic variants, building a churn model from customer records, or reproducing and fixing a bug in unreleased code.`
 
 const bunkerArtifactInstruction = "Exported files are attached for download and are not rendered as live previews. For a self-contained HTML page, interactive app, SVG picture, or Mermaid diagram that the user will view or run in chat, use " + domain.ArtifactWidget + " instead of (or in addition to, if they also asked for a downloadable file) " + bunkerExportTool + "."
 
