@@ -163,7 +163,7 @@ func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.
 				return mountErr
 			}
 			found := mounts[0]
-			file, err = session.GetProjectFile(ctx, found.ProjectKey, found.VersionKey, found.SourceName)
+			file, err = session.GetProjectFile(ctx, found.CacheKey, found.VersionKey, found.SourceName)
 		case isSource:
 			file, err = session.GetResearchSource(ctx, b.chatID, sourceName)
 		default:

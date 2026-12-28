@@ -112,7 +112,7 @@ type Client interface {
 // ReadOnlyMount binds one staged project file read-only at
 // SandboxProjectDir/MountName inside a chat's sandbox.
 type ReadOnlyMount struct {
-	ProjectKey string
+	CacheKey   string
 	VersionKey string
 	SourceName string
 	MountName  string

@@ -80,8 +80,9 @@ func TestProjectInputPathsAndSandboxMounts(t *testing.T) {
 	}
 
 	mounts := []ReadOnlyMount{
-		{ProjectKey: projKey, VersionKey: verKey, SourceName: "spec.pdf", MountName: "spec.pdf"},
-		{ProjectKey: projKey, VersionKey: verKey, SourceName: "spec.pdf.md", MountName: "spec.pdf.md"},
+		{CacheKey: projKey, VersionKey: verKey, SourceName: "spec.pdf", MountName: "spec.pdf"},
+		{CacheKey: projKey, VersionKey: verKey, SourceName: "spec.pdf.md", MountName: "spec.pdf.md"},
+		{CacheKey: chat, VersionKey: verKey, SourceName: "spec.pdf", MountName: "spec.pdf"},
 	}
 	args, err := SandboxArgs(chat, time.Minute, true, mounts...)
 	if err != nil {
@@ -93,8 +94,12 @@ func TestProjectInputPathsAndSandboxMounts(t *testing.T) {
 		t.Fatalf("project dir must be created before --remount-ro: %v", args)
 	}
 	for _, m := range mounts {
-		src, _ := ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName)
+		src, _ := ProjectInputPath(m.CacheKey, m.VersionKey, m.SourceName)
 		dst, _ := SandboxProjectPath(m.MountName)
+		if m.CacheKey == chat {
+			src = ChatInputsDir + "/" + chat + "/" + verKey + "/spec.pdf"
+			dst = "/workspace/uploads/spec.pdf"
+		}
 		found := false
 		for i := 0; i+2 < remountIdx; i++ {
 			if args[i] == "--ro-bind" && args[i+1] == src && args[i+2] == dst {
@@ -109,6 +114,11 @@ func TestProjectInputPathsAndSandboxMounts(t *testing.T) {
 
 	if _, err := SandboxArgs(chat, time.Minute, true, mounts[0], mounts[0]); err == nil {
 		t.Fatal("duplicate mount destination was accepted")
+	}
+	other := mounts[2]
+	other.CacheKey = "1734400000001_0123abcd-0123-abcd-0123-0123456789ab"
+	if _, err := SandboxArgs(chat, time.Minute, true, other); err == nil {
+		t.Fatal("an upload from another chat was accepted")
 	}
 
 	for _, bad := range []string{"", "../escape", "UPPER", "a/b", "-bad"} {

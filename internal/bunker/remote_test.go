@@ -837,6 +837,9 @@ func TestConnectDrainsDeletionsBeforeReturningTheWorkspace(t *testing.T) {
 		if err := s.PutResearchSource(ctx, id, "source.md", strings.NewReader(id)); err != nil {
 			t.Fatal(err)
 		}
+		if err := s.PutProjectFile(ctx, id, strings.Repeat("a", 32), "input.txt", strings.NewReader(id)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	s.Close()
 	cb := r.cp.ChatBunkers
@@ -874,7 +877,7 @@ func TestConnectDrainsDeletionsBeforeReturningTheWorkspace(t *testing.T) {
 	if got, err := r.remote.Connect(ctx, r.caller, r.keys, testSealed); got != nil || !errors.Is(err, ErrUnavailable) || len(r.bunker().Deletions) != 1 {
 		t.Fatalf("failed acknowledgment: session=%v err=%v", got != nil, err)
 	}
-	for _, dir := range []string{ChatsDir, ResearchSourcesDir} {
+	for _, dir := range []string{ChatsDir, ResearchSourcesDir, ChatInputsDir} {
 		if _, err := os.Stat(filepath.Join(r.fake.root, dir, chat1)); !os.IsNotExist(err) {
 			t.Fatalf("deleted folder in %s: %v", dir, err)
 		}
@@ -883,6 +886,9 @@ func TestConnectDrainsDeletionsBeforeReturningTheWorkspace(t *testing.T) {
 	cb.Fail = 0
 	cb.Mu.Unlock()
 	next := r.connect(ctx)
+	if data, err := os.ReadFile(filepath.Join(r.fake.root, ChatInputsDir, chat2, strings.Repeat("a", 32), "input.txt")); err != nil || string(data) != chat2 {
+		t.Fatalf("other chat's upload: %q, %v", data, err)
+	}
 	if len(r.bunker().Deletions) != 0 || read(t, next, chat2, "work") != chat2 {
 		t.Fatal("retry did not settle cleanup and preserve the other chat")
 	}
@@ -1182,7 +1188,7 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	if _, err := s.GetProjectFile(ctx, projKey, ver2, "missing.csv"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("GetProjectFile missing = %v, want fs.ErrNotExist", err)
 	}
-	mount := ReadOnlyMount{ProjectKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
+	mount := ReadOnlyMount{CacheKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
 	if _, err := s.RunCommand(ctx, chat1, "true", mount); err != nil {
 		t.Fatalf("RunCommand with mount: %v", err)
 	}

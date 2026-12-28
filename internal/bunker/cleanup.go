@@ -17,7 +17,7 @@ const cleanupScript = `remove() { ` + removeTree + `; }
 echo ready
 while IFS= read -r id; do
     if [ -n "$id" ]; then
-        remove "$1/$id" "$2/$id"
+        remove "$1/$id" "$2/$id" "$4/$id"
     else
         sync -f "$3" || exit 1
         echo ready
@@ -42,7 +42,7 @@ func (r *Remote) cleanWorkspace(ctx context.Context, conn *ssh.Client, caller Ca
 	if err != nil {
 		return err
 	}
-	if err := cmd.Start("flock -x " + shellQuote(workspaceRoot, "sh", "-c", cleanupScript, "sh", ChatsDir, ResearchSourcesDir, workspaceRoot)); err != nil {
+	if err := cmd.Start("flock -x " + shellQuote(workspaceRoot, "sh", "-c", cleanupScript, "sh", ChatsDir, ResearchSourcesDir, workspaceRoot, ChatInputsDir)); err != nil {
 		return err
 	}
 	ready := bufio.NewScanner(out)

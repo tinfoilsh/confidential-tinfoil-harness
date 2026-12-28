@@ -131,7 +131,7 @@ func (b *runBunker) projectMounts(ctx context.Context, session bunker.Session, n
 			versions[in.version] = true
 			wanted = append(wanted, in.version)
 		}
-		mounts = append(mounts, bunker.ReadOnlyMount{ProjectKey: b.projectKey, VersionKey: in.version, SourceName: name, MountName: name})
+		mounts = append(mounts, bunker.ReadOnlyMount{CacheKey: b.projectKey, VersionKey: in.version, SourceName: name, MountName: name})
 	}
 	existing, err := session.ProjectFiles(ctx, b.projectKey, wanted...)
 	if err != nil {
@@ -180,7 +180,7 @@ func (b *runBunker) stageProjectInput(ctx context.Context, session bunker.Sessio
 	if len(data) > limit {
 		return errors.Join(errKept, errProjectSize)
 	}
-	if err := session.PutProjectFile(ctx, m.ProjectKey, m.VersionKey, m.SourceName, bytes.NewReader(data)); err != nil {
+	if err := session.PutProjectFile(ctx, m.CacheKey, m.VersionKey, m.SourceName, bytes.NewReader(data)); err != nil {
 		return err
 	}
 	b.copiedBytes += len(data)

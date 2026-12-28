@@ -597,7 +597,7 @@ func TestProjectDocumentsMountReadOnlyInBunkerAndTrackChanges(t *testing.T) {
 	if !slices.Equal(noteContents, []string{"second note\n", "version one\n"}) {
 		t.Fatalf("duplicate filenames collided in project mounts: %q", noteContents)
 	}
-	projectKey := runCalls[0].Mounts[0].ProjectKey
+	projectKey := runCalls[0].Mounts[0].CacheKey
 	putsAfterChat1 := len(stub.CallsOf("PutProjectFile"))
 	if putsAfterChat1 != 5 {
 		t.Fatalf("expected 5 staged project files (spec.pdf, spec.pdf.md, 2 notes, legacy.pdf.md), got %d", putsAfterChat1)
