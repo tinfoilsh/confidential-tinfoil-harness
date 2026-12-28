@@ -420,7 +420,7 @@ func TestProjectDocumentsKeepTheFileTheyWereReadFrom(t *testing.T) {
 	var catalog struct {
 		Documents []api.Object `json:"documents"`
 	}
-	if json.Unmarshal(metadata.Body.Bytes(), &catalog) != nil || len(catalog.Documents) != 1 {
+	if metadata.Code != http.StatusOK || json.Unmarshal(metadata.Body.Bytes(), &catalog) != nil || len(catalog.Documents) != 1 {
 		t.Fatalf("catalog: HTTP %d %s", metadata.Code, metadata.Body)
 	}
 	info := catalog.Documents[0]
@@ -428,7 +428,7 @@ func TestProjectDocumentsKeepTheFileTheyWereReadFrom(t *testing.T) {
 		t.Fatalf("unexpected document metadata: %v", info)
 	}
 	single := postRoute(h, "/v1/projects/documents/get", api.Object{"key": keyBase64(key), "projectId": trip, "documentId": added.ID}, "alice")
-	if doc := api.Obj(api.Parsed(single.Body.Bytes())); doc["content"] != "Bring boots" || doc["file"] != nil {
+	if doc := api.Obj(api.Parsed(single.Body.Bytes())); single.Code != http.StatusOK || doc["content"] != "Bring boots" || doc["file"] != nil {
 		t.Fatalf("individual document: HTTP %d %s", single.Code, single.Body)
 	}
 	if w := download(added.ID); w.Code != 200 || w.Body.String() != "Bring boots" {
