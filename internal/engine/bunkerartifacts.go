@@ -13,7 +13,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -98,18 +97,6 @@ var codeExtToLanguage = map[string]string{
 	".svg": "svg", ".txt": "text", ".dockerfile": "dockerfile", ".r": "r", ".lua": "lua",
 }
 
-var languageToExt = map[string]string{
-	"python": ".py", "py": ".py", "javascript": ".js", "js": ".js", "jsx": ".jsx",
-	"typescript": ".ts", "ts": ".ts", "tsx": ".tsx", "go": ".go", "golang": ".go",
-	"rust": ".rs", "rs": ".rs", "ruby": ".rb", "rb": ".rb", "java": ".java",
-	"kotlin": ".kt", "kt": ".kt", "swift": ".swift", "c": ".c", "cpp": ".cpp",
-	"c++": ".cpp", "csharp": ".cs", "cs": ".cs", "php": ".php", "sql": ".sql",
-	"bash": ".sh", "sh": ".sh", "shell": ".sh", "css": ".css", "scss": ".scss",
-	"json": ".json", "yaml": ".yaml", "yml": ".yaml", "toml": ".toml", "xml": ".xml",
-	"html": ".html", "markdown": ".md", "md": ".md", "svg": ".svg", "r": ".r",
-	"lua": ".lua", "text": ".txt", "plaintext": ".txt",
-}
-
 func inferCodeLanguage(filePath, filename string) string {
 	for _, candidate := range []string{filename, filePath} {
 		if ext := strings.ToLower(path.Ext(strings.TrimSpace(candidate))); ext != "" {
@@ -125,84 +112,15 @@ func inferCodeLanguage(filePath, filename string) string {
 // render_artifact_preview arguments JSON object. URL artifacts have no file
 // content and return ok=false.
 func extractArtifactSource(arguments string) (kind, title, language, filename, content string, ok bool) {
-	var parsed struct {
-		Title  string `json:"title"`
-		Source struct {
-			Type     string `json:"type"`
-			HTML     string `json:"html"`
-			Markdown string `json:"markdown"`
-			SVG      string `json:"svg"`
-			Mermaid  string `json:"mermaid"`
-			Code     string `json:"code"`
-			Language string `json:"language"`
-			Filename string `json:"filename"`
-		} `json:"source"`
-	}
-	if json.Unmarshal([]byte(arguments), &parsed) != nil {
-		return "", "", "", "", "", false
-	}
-	switch parsed.Source.Type {
-	case "html":
-		content = parsed.Source.HTML
-	case "markdown":
-		content = parsed.Source.Markdown
-	case "svg":
-		content = parsed.Source.SVG
-	case "mermaid":
-		content = parsed.Source.Mermaid
-	case "code":
-		content, language, filename = parsed.Source.Code, parsed.Source.Language, parsed.Source.Filename
-	default:
-		return "", "", "", "", "", false
-	}
-	if content == "" {
-		return "", "", "", "", "", false
-	}
-	return parsed.Source.Type, parsed.Title, language, filename, content, true
+	return domain.ExtractArtifactSource(arguments)
 }
 
 func artifactSlug(s string) string {
-	var b strings.Builder
-	prevDash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if r <= unicode.MaxASCII {
-				b.WriteRune(r)
-				prevDash = false
-				if b.Len() >= 48 {
-					break
-				}
-			}
-		} else if !prevDash && b.Len() > 0 {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return "artifact"
-	}
-	return out
+	return domain.ArtifactSlug(s)
 }
 
 func artifactExtension(kind, language string) string {
-	switch kind {
-	case "html":
-		return ".html"
-	case "markdown":
-		return ".md"
-	case "svg":
-		return ".svg"
-	case "mermaid":
-		return ".mmd"
-	case "code":
-		if ext, ok := languageToExt[strings.ToLower(strings.TrimSpace(language))]; ok {
-			return ext
-		}
-		return ".txt"
-	default:
-		return ".txt"
-	}
+	return domain.ArtifactExtension(kind, language)
 }
 
 func artifactBunkerName(artifactID, title, kind, language, filename string) string {

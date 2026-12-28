@@ -424,50 +424,55 @@ func (at *Service) HandleUploadWithSlot(w http.ResponseWriter, r *http.Request, 
 			api.Respond(w, nil, err)
 			return
 		}
-		if _, err := at.Store.LoadProject(ctx, p, key, projectID); err != nil {
-			api.Respond(w, nil, err)
-			return
-		}
 		// A document named is replaced by the upload, as a new version. Its
 		// id is granted with the file, so it comes before the file.
-		documentID, replace := fields["documentId"], fields["documentId"] != ""
+		documentID := fields["documentId"]
 		if documentID != p.Grant.DocumentID {
 			api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "documentId must come before the file"))
 			return
 		}
-		if replace {
-			if _, err := at.Store.ProjectDocument(ctx, p, key, projectID, documentID); err != nil {
-				api.Respond(w, nil, err)
-				return
-			}
-		} else {
-			documentID = domain.RowID()
-		}
-		if descriptor.IsImage() {
-			var tiles []string
-			if tiles, err = imageTiles(ctx, kept); err == nil {
-				descriptor.TextContent, err = at.describeImage(ctx, tiles, freeFile)
-			}
-			if err != nil {
-				api.Respond(w, nil, auth.WithQuota(p, cred.Limit, err))
-				return
-			}
-		}
-		if DataUploads.accepts(filename) {
-			descriptor.TextContent = ""
-		} else if descriptor.TextContent == "" {
-			api.Respond(w, nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "Project documents require extracted text"))
-			return
-		}
-		kept, err := at.Store.PutDocumentFile(ctx, p, projectID, documentID, source)
-		if err != nil {
-			api.Respond(w, nil, err)
-			return
-		}
-		doc, err := at.Store.SaveProjectDocument(ctx, p, key, domain.ProjectDocument{ID: documentID, ProjectID: projectID, Filename: sourceName, ContentType: sourceType, SizeBytes: len(source), Content: descriptor.TextContent, File: kept}, replace)
-		api.Respond(w, doc.View(), err)
+		view, err := at.saveProjectDocument(ctx, p, cred, key, projectID, documentID, filename, descriptor, kept, source, sourceName, sourceType, freeFile)
+		api.Respond(w, view, err)
 		return
 	}
+}
+
+func (at *Service) saveProjectDocument(ctx context.Context, p *auth.Principal, cred auth.Credential, key auth.ContentKey, projectID, documentID, filename string, descriptor domain.Attachment, kept, source []byte, sourceName, sourceType string, freeFile bool) (domain.DocumentView, error) {
+	if _, err := at.Store.LoadProject(ctx, p, key, projectID); err != nil {
+		return domain.DocumentView{}, err
+	}
+	replace := documentID != ""
+	if replace {
+		if _, err := at.Store.ProjectDocument(ctx, p, key, projectID, documentID); err != nil {
+			return domain.DocumentView{}, err
+		}
+	} else {
+		documentID = domain.RowID()
+	}
+	if descriptor.IsImage() {
+		var tiles []string
+		var err error
+		if tiles, err = imageTiles(ctx, kept); err == nil {
+			descriptor.TextContent, err = at.describeImage(ctx, tiles, freeFile)
+		}
+		if err != nil {
+			return domain.DocumentView{}, auth.WithQuota(p, cred.Limit, err)
+		}
+	}
+	if DataUploads.accepts(filename) {
+		descriptor.TextContent = ""
+	} else if descriptor.TextContent == "" {
+		return domain.DocumentView{}, api.Err(415, "ATTACHMENT_UNSUPPORTED", "Project documents require extracted text")
+	}
+	stored, err := at.Store.PutDocumentFile(ctx, p, projectID, documentID, source)
+	if err != nil {
+		return domain.DocumentView{}, err
+	}
+	doc, err := at.Store.SaveProjectDocument(ctx, p, key, domain.ProjectDocument{ID: documentID, ProjectID: projectID, Filename: sourceName, ContentType: sourceType, SizeBytes: len(source), Content: descriptor.TextContent, File: stored}, replace)
+	if err != nil {
+		return domain.DocumentView{}, err
+	}
+	return doc.View(), nil
 }
 
 // keepOriginal stores an upload's file as it was uploaded, filed under an
