@@ -2904,9 +2904,10 @@ components:
             The turn researches its question on the web at length before it
             answers with a report, for up to the exploration duration of the
             account's plan (15 minutes on Chat, 30 minutes on Pro, or 1 hour
-            on Ultra) plus a report phase. A client sends it only while the
-            session's features.research is true, and only on a send, edit,
-            regenerate or retry.
+            on Ultra) plus a report phase. A client sends it only on a stored
+            chat while the session's features.research is true, and only on a
+            send, edit, regenerate or retry; a local turn is refused with
+            TOOL_UNAVAILABLE.
 
             The run searches the web whatever the chat's web search setting,
             and is refused with TOOL_UNAVAILABLE when the settings turn web

@@ -306,6 +306,11 @@ func TestAResearchIsRefusedWithinTheHourAndWithoutASubscription(t *testing.T) {
 	if w := postRoute(h, "/v1/threads/turn", anonymous, ""); w.Code != 403 || api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])["code"] != "TOOL_UNAVAILABLE" {
 		t.Fatalf("a signed-out research: HTTP %d %s", w.Code, w.Body.String())
 	}
+	localResearch := localInput("", priorThread())
+	api.Obj(localResearch["options"])["research"] = true
+	if w := postRoute(h, "/v1/threads/turn", localResearch, "alice"); w.Code != 403 || api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])["code"] != "TOOL_UNAVAILABLE" {
+		t.Fatalf("a local signed-in research: HTTP %d %s", w.Code, w.Body.String())
+	}
 	continued := researchInput(key)
 	continued["kind"] = "continue"
 	if w := postRoute(h, "/v1/threads/turn", continued, "alice"); w.Code != 400 || api.Obj(api.Obj(api.Parsed(w.Body.Bytes()))["error"])["code"] != "BAD_REQUEST" {

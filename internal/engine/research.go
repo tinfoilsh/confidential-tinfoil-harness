@@ -839,6 +839,9 @@ func (eng *Engine) allowResearch(ctx context.Context, r *Run, p *auth.Principal,
 	if p.Anonymous || !r.credential.FirstParty {
 		return 0, errResearchUnavailable()
 	}
+	if r.Thread.local || r.Thread.keyless {
+		return 0, api.Err(403, "TOOL_UNAVAILABLE", "Deep research requires cloud sync").WithAction(api.ActionStop)
+	}
 	allowance, err := eng.Store.Controlplane.ResearchAllowance(ctx, store.CallerOf(p))
 	if err != nil {
 		return 0, store.FromControlplane(err)
