@@ -240,7 +240,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 		if err != nil {
 			return err
 		}
-		calls, answer, err := eng.ask(c, out, m, payload, set.Widgets)
+		calls, answer, err := eng.ask(c, out, m, payload, set)
 		if err != nil {
 			return err
 		}
@@ -698,7 +698,7 @@ func clip(out string, limit int) string {
 }
 
 // ask streams one model turn for the caller.
-func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []byte, widgets map[string]domain.Widget) ([]ToolCall, string, error) {
+func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []byte, set *Toolset) ([]ToolCall, string, error) {
 	c.turns++
 	req, err := http.NewRequestWithContext(c.turnCtx(), http.MethodPost, m.Endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -817,7 +817,7 @@ func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []
 			if called.Index >= MaxToolCalls {
 				continue
 			}
-			calls = announce(out, message, calls, called, widgets)
+			calls = announce(out, message, calls, called, set.Widgets)
 		}
 	}
 	// A cut stream leaves its calls open: TOOL_CALL_END would mark truncated arguments complete.
@@ -827,10 +827,22 @@ func (eng *Engine) ask(c *runCaller, out *Stream, m *inference.Model, payload []
 	if !ended {
 		return calls, answer.String(), api.Err(502, "UPSTREAM_REFUSED", "The model stream ended before completion")
 	}
-	// An open call counts as output even when the model ran out of room to finish it.
-	c.hasReply = c.hasReply || strings.TrimSpace(answer.String()) != "" || slices.ContainsFunc(calls, func(call ToolCall) bool {
-		return call.open && !call.skipped
-	})
+	// Text accompanying a search comes before its results and can be just a progress note.
+	searching := false
+	for _, call := range calls {
+		if !call.open || call.skipped {
+			continue
+		}
+		if !cutOff && set.searches(call.Name) {
+			searching = true
+			continue
+		}
+		// An open call counts as output even when the model ran out of room to finish it.
+		c.hasReply = true
+	}
+	if !searching && strings.TrimSpace(answer.String()) != "" {
+		c.hasReply = true
+	}
 	// A turn cut off at the end of the window ends the reply there. Its calls
 	// stay open, as a cut stream's do, and none of them runs.
 	if cutOff {

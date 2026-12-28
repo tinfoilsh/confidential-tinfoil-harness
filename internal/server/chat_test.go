@@ -2592,7 +2592,58 @@ func TestEmptyReplyFailsWithoutRepeatingTheRequest(t *testing.T) {
 	}
 }
 
-func TestAToolCallAloneIsNotAnEmptyReply(t *testing.T) {
+func TestSearchActivityAloneIsNotAnAnswer(t *testing.T) {
+	const page = "High tide at noon."
+	serveWebsearch(t, func(name string, _ map[string]any) (*mcp.CallToolResult, any) {
+		if name == "fetch" {
+			return nil, api.Object{"pages": []api.Object{{"url": "https://tides.test", "content": page}}}
+		}
+		return nil, api.Object{"results": []api.Object{{"url": "https://tides.test", "title": "Tides"}}}
+	})
+	search := toolCallChunk(0, "s", "web_search", `{"query":"tides"}`)
+	fetch := toolCallChunk(0, "f", "web_fetch", `{"urls":["https://tides.test"]}`)
+	for name, tc := range map[string]struct {
+		turns   []string
+		fetched string
+	}{
+		"search":           {[]string{search, ""}, ""},
+		"fetch with prose": {[]string{search, contentChunk("Let me check the page.") + fetch, contentChunk(" \n")}, page},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(tc.turns...)
+			h, rows, key := testChatHarness(t, model.ServeHTTP)
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", searchInput(key), "alice"))
+			if got := api.Str(toolResult(events, "f")["text"]); got != tc.fetched {
+				t.Fatalf("fetched %q, want %q", got, tc.fetched)
+			}
+			last := events[len(events)-1]
+			if last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry || len(model.sent()) != len(tc.turns) {
+				t.Fatalf("after %d requests got %s %s %s", len(model.sent()), last.Type, last.Code, last.Action)
+			}
+			reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+			if !domain.ValueOr(reply.IsError, false) || toolResult(events, "s")["query"] != "tides" {
+				t.Fatalf("search did not end in a failed reply: %+v", reply)
+			}
+		})
+	}
+}
+
+func TestAWidgetCanAnswerAfterASearch(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	model := scripted(toolCallChunk(0, "s", "web_search", `{"query":"maine"}`),
+		toolCallChunk(0, "w", "render_stat_cards", `{"stats":[{"label":"Lighthouses","value":65}]}`), "")
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().EnabledWidgets = []string{"render_stat_cards"}
+	in := searchInput(key)
+	in["widgets"] = []string{"render_stat_cards"}
+	events := finishedRun(t, h, "/v1/threads/turn", in)
+	reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+	if len(reply.Timeline) != 2 || reply.Timeline[1].Name != "render_stat_cards" || !reply.Timeline[1].Complete || reply.Content != "" {
+		t.Fatalf("unexpected widget reply: %+v", reply)
+	}
+}
+
+func TestAWidgetAloneIsNotAnEmptyReply(t *testing.T) {
 	call := toolCallChunk(0, "clock", "render_clock", `{}`)
 	for _, truncated := range []bool{false, true} {
 		t.Run(strconv.FormatBool(truncated), func(t *testing.T) {
