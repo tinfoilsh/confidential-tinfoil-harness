@@ -111,6 +111,9 @@ type Client interface {
 
 // ReadOnlyMount binds one staged project file read-only at
 // SandboxProjectDir/MountName inside a chat's sandbox.
+// It also binds cached chat uploads at SandboxUploadsDir/MountName.
+// CacheKey is the project hash for project files or the current chat's ID
+// for uploads; Destination rejects uploads belonging to another chat.
 type ReadOnlyMount struct {
 	CacheKey   string
 	VersionKey string
