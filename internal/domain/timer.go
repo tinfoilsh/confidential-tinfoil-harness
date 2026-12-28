@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 )
@@ -55,10 +57,21 @@ type TimerResult struct {
 }
 
 type setTimerCall struct {
-	DelaySeconds int    `json:"delaySeconds"`
-	TimeOfDay    string `json:"timeOfDay"`
-	Repeat       bool   `json:"repeat"`
-	Reason       string `json:"reason"`
+	DelaySeconds *float64 `json:"delaySeconds"`
+	TimeOfDay    string   `json:"timeOfDay"`
+	Repeat       bool     `json:"repeat"`
+	Reason       string   `json:"reason"`
+}
+
+func (c setTimerCall) delayInt() (int, bool) {
+	if c.DelaySeconds == nil {
+		return 0, false
+	}
+	v := *c.DelaySeconds
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+		return 0, false
+	}
+	return int(v), true
 }
 
 func checkSetTimerCall(args string) error {
@@ -66,7 +79,7 @@ func checkSetTimerCall(args string) error {
 	if json.Unmarshal([]byte(cmp.Or(args, "{}")), &call) != nil {
 		return errors.New("invalid timer arguments")
 	}
-	hasDelay := call.DelaySeconds != 0
+	hasDelay := call.DelaySeconds != nil
 	hasTime := call.TimeOfDay != ""
 	if !hasDelay && !hasTime {
 		return errors.New("provide either delaySeconds or timeOfDay")
@@ -74,14 +87,17 @@ func checkSetTimerCall(args string) error {
 	if hasDelay && hasTime {
 		return errors.New("provide either delaySeconds or timeOfDay, not both")
 	}
-	if hasDelay && (call.DelaySeconds < MinTimerDelaySeconds || call.DelaySeconds > MaxTimerDelaySeconds) {
-		return fmt.Errorf("delaySeconds must be between %d and %d", MinTimerDelaySeconds, MaxTimerDelaySeconds)
+	if hasDelay {
+		delay, ok := call.delayInt()
+		if !ok || delay < MinTimerDelaySeconds || delay > MaxTimerDelaySeconds {
+			return fmt.Errorf("delaySeconds must be an integer between %d and %d", MinTimerDelaySeconds, MaxTimerDelaySeconds)
+		}
 	}
 	if hasTime && !timerTimeOfDayPattern.MatchString(call.TimeOfDay) {
 		return errors.New("timeOfDay must be HH:MM in 24-hour format")
 	}
 	reason := strings.TrimSpace(call.Reason)
-	if reason == "" || len(reason) > MaxTimerReasonLength {
+	if reason == "" || utf8.RuneCountInString(reason) > MaxTimerReasonLength {
 		return fmt.Errorf("reason must be 1 to %d characters", MaxTimerReasonLength)
 	}
 	return nil
@@ -149,17 +165,18 @@ func ScheduleTimer(now time.Time, loc *time.Location, args string) (TimerResult,
 	_ = json.Unmarshal([]byte(cmp.Or(args, "{}")), &call)
 	reason := strings.TrimSpace(call.Reason)
 
+	delaySeconds, _ := call.delayInt()
 	var fireAt time.Time
 	if call.TimeOfDay != "" {
 		fireAt = nextTimeOfDay(now.In(loc), call.TimeOfDay, loc)
 	} else {
-		fireAt = now.Add(time.Duration(call.DelaySeconds) * time.Second)
+		fireAt = now.Add(time.Duration(delaySeconds) * time.Second)
 	}
 
 	timer := ScheduledTimer{
 		ID:           "tmr_" + api.Token(),
 		FireAt:       fireAt.UTC().Format(time.RFC3339),
-		DelaySeconds: call.DelaySeconds,
+		DelaySeconds: delaySeconds,
 		TimeOfDay:    call.TimeOfDay,
 		Repeat:       call.Repeat,
 		Reason:       reason,
@@ -170,7 +187,7 @@ func ScheduleTimer(now time.Time, loc *time.Location, args string) (TimerResult,
 		if call.TimeOfDay != "" {
 			cadence = "repeating daily at " + call.TimeOfDay
 		} else {
-			cadence = fmt.Sprintf("repeating every %ds", call.DelaySeconds)
+			cadence = fmt.Sprintf("repeating every %ds", delaySeconds)
 		}
 	}
 	read := fmt.Sprintf("[Timer scheduled (%s) for %s: %s. The client will wake this chat automatically while the browser stays open.]", cadence, fireAt.In(loc).Format(time.RFC1123), reason)

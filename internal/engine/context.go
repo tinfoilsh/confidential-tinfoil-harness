@@ -392,7 +392,7 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		req.voice, req.widgets, req.rendered = in.voice, append(req.widgets, w), append(req.rendered, w.Declaration())
 		req.instruction += " " + fmt.Sprintf(SpokenVoiceInstruction, domain.BuiltInVoices().Describe(*in.voice))
 	}
-	if options.Timers && !freeChat && !req.research && in.Kind != "ask" && in.Kind != "compact" {
+	if options.Timers && !freeChat && !req.research && in.Kind != "ask" && in.Kind != "compact" && in.Kind != "retryToolCall" {
 		setTimer, cancelTimer := domain.SetTimerWidget(), domain.CancelTimerWidget()
 		req.widgets = append(req.widgets, setTimer, cancelTimer)
 		req.rendered = append(req.rendered, setTimer.Declaration(), cancelTimer.Declaration())

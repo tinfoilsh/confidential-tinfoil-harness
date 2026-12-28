@@ -133,7 +133,7 @@ func TestSetTimerRejectsInvalidArgumentsAndRetries(t *testing.T) {
 	model := scripted(
 		toolCallChunk(0, "call_bad", domain.SetTimerTool, `{"delaySeconds":10,"reason":"Too short"}`),
 		toolCallChunk(0, "call_both", domain.SetTimerTool, `{"delaySeconds":60,"timeOfDay":"08:00","reason":"Both set"}`),
-		toolCallChunk(0, "call_good", domain.SetTimerTool, `{"delaySeconds":60,"reason":"Valid timer"}`),
+		toolCallChunk(0, "call_good", domain.SetTimerTool, `{"delaySeconds":60.0,"reason":"`+strings.Repeat("é", domain.MaxTimerReasonLength)+`"}`),
 		contentChunk("Scheduled."),
 	)
 	h, _, key := testChatHarness(t, model.ServeHTTP)
