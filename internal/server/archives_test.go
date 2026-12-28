@@ -130,9 +130,19 @@ func importLines(t *testing.T, w *httptest.ResponseRecorder) imported {
 		t.Fatalf("import: HTTP %d: %s", w.Code, w.Body.String())
 	}
 	out := imported{originals: map[string][]byte{}}
-	scanner := bufio.NewScanner(w.Body)
-	scanner.Buffer(nil, 128<<20)
-	for scanner.Scan() {
+	reader := bufio.NewReader(w.Body)
+	for {
+		raw, readErr := reader.ReadBytes('\n')
+		if len(raw) == 0 && readErr == io.EOF {
+			break
+		}
+		if readErr != nil && readErr != io.EOF {
+			t.Fatalf("read import line: %v", readErr)
+		}
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
+			continue
+		}
 		var line struct {
 			Thread *domain.Thread       `json:"thread"`
 			Done   *archives.ImportDone `json:"done"`
@@ -140,8 +150,8 @@ func importLines(t *testing.T, w *httptest.ResponseRecorder) imported {
 		var originals struct {
 			Thread *archives.ImportThread `json:"thread"`
 		}
-		if err := json.Unmarshal(scanner.Bytes(), &line); err != nil || json.Unmarshal(scanner.Bytes(), &originals) != nil || out.done != nil {
-			t.Fatalf("a line after the last, or not JSON: %s", scanner.Bytes())
+		if err := json.Unmarshal(raw, &line); err != nil || json.Unmarshal(raw, &originals) != nil || out.done != nil {
+			t.Fatalf("a line after the last, or not JSON: %s", raw)
 		}
 		switch {
 		case line.Thread != nil:
@@ -156,7 +166,10 @@ func importLines(t *testing.T, w *httptest.ResponseRecorder) imported {
 		case line.Done != nil:
 			out.done = line.Done
 		default:
-			t.Fatalf("import failed: %s", scanner.Bytes())
+			t.Fatalf("import failed: %s", raw)
+		}
+		if readErr == io.EOF {
+			break
 		}
 	}
 	if out.done == nil {

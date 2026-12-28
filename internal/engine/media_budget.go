@@ -42,7 +42,7 @@ func errTooManyMedia() *api.Error {
 }
 
 func bunkerHasOriginal(a *domain.Attachment) bool {
-	return a.BunkerName != "" && a.Original != nil && (a.Size == nil || *a.Size <= maxCopiedFile)
+	return a.BunkerName != "" && a.Original != nil && (a.Size == nil || *a.Size <= MaxCopiedFile)
 }
 
 // selectRequestMedia allocates up to limit image items across messages after

@@ -79,6 +79,14 @@ func (eng *Engine) runBudget(research bool) time.Duration {
 	return eng.RunTimeoutDuration()
 }
 
+func (eng *Engine) runNeeds() time.Duration {
+	return CommitTimeout + max(eng.RunTimeoutDuration(), maxResearchTimeout) + CommitTimeout
+}
+
+func (eng *Engine) runGrant() time.Duration {
+	return 2 * eng.runNeeds()
+}
+
 // errRunTimeout ends a run whose time ran out before its turn was done. Its
 // client carries a longer task on with a new turn.
 var errRunTimeout = api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", "The reply ran out of time")
