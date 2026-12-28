@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1153,5 +1154,72 @@ func TestResearchSourceStagingAndCleanup(t *testing.T) {
 	}
 	if listed, err := s.ResearchSources(ctx, chat2); err != nil || len(listed) != 0 {
 		t.Fatalf("ResearchSources chat2 after DeleteAllChats = %v, %v", listed, err)
+	}
+}
+
+func TestConcurrentSubtaskCancellationPreservesSiblingSubtasks(t *testing.T) {
+	needs(t, "/usr/bin/timeout")
+	r := newRig(t, nil)
+	ctx := context.Background()
+	s := r.connect(ctx)
+	defer s.Close()
+	if err := s.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	siblingGate := filepath.Join(tmp, "sibling.fifo")
+	cancelledGate := filepath.Join(tmp, "cancelled.fifo")
+	if err := syscall.Mkfifo(siblingGate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(cancelledGate, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	siblingPipe, err := os.OpenFile(siblingGate, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer siblingPipe.Close()
+	cancelledPipe, err := os.OpenFile(cancelledGate, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancelledPipe.Close()
+
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+
+	type outcome struct {
+		res Result
+		err error
+	}
+	siblingDone := make(chan outcome, 1)
+	cancelledDone := make(chan error, 1)
+
+	go func() {
+		res, err := s.RunSubtaskCommand(ctx, chat1, "sibling", "IFS= read -r line < "+shellQuote(siblingGate)+" && printf '%s' \"$line\"")
+		siblingDone <- outcome{res, err}
+	}()
+	go func() {
+		_, err := s.RunSubtaskCommand(subCtx, chat1, "cancelled", "IFS= read -r _ < "+shellQuote(cancelledGate))
+		cancelledDone <- err
+	}()
+
+	<-r.fake.started
+	<-r.fake.started
+	cancelSub()
+
+	if err := <-cancelledDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled subtask err = %v, want context.Canceled", err)
+	}
+	<-r.fake.ended
+
+	if _, err := siblingPipe.WriteString("sibling-ok\n"); err != nil {
+		t.Fatal(err)
+	}
+	got := <-siblingDone
+	if got.err != nil || string(got.res.Stdout) != "sibling-ok" {
+		t.Fatalf("sibling subtask = %q, err = %v; want sibling-ok without connection loss", got.res.Stdout, got.err)
 	}
 }

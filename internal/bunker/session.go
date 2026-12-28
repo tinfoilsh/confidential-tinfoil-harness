@@ -187,17 +187,22 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 }
 
 func (s *sshSession) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, script string, mounts ...ReadOnlyMount) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	command, err := subtaskSandboxCommand(chatID, subtaskID, mounts...)
 	if err != nil {
 		return Result{}, err
 	}
 	subDir, _ := SubtaskDir(chatID, subtaskID)
-	stop := closeOnDone(ctx, s.conn)
-	defer stop()
-	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(subDir)); err != nil {
+	files, err := s.sftpClient()
+	if err != nil {
 		return Result{}, ended(ctx, err)
 	}
-	return s.execSandboxed(ctx, command, script, stop)
+	if err := files.MkdirAll(subDir); err != nil {
+		return Result{}, ended(ctx, s.fileError(err))
+	}
+	return s.execSandboxed(ctx, command, script, nil)
 }
 
 func (s *sshSession) execSandboxed(ctx context.Context, command, script string, stop func() bool) (Result, error) {
