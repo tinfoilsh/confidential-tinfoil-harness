@@ -674,6 +674,50 @@ func TestAWorkspaceTurnReachesTheWorkspacesBunker(t *testing.T) {
 	}
 }
 
+func TestBunkerReassessesScopeWithoutLosingWorkOrWithholdingTools(t *testing.T) {
+	base := time.Now()
+	var mu sync.Mutex
+	now := base
+	var batch strings.Builder
+	for i := range 5 {
+		batch.WriteString(remoteBashCall(i, fmt.Sprintf("call_%d", i), "first", "Checking inputs"))
+	}
+	model := scripted(batch.String(), remoteBashCall(0, "next", "next", "Checking the result"),
+		remoteBashCall(0, "slow", "slow", "Validating output"), contentChunk("Complete"))
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	h.engine.Now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	stub := useBunker(h)
+	stub.Answer = func(_ context.Context, command bunkerstub.Command) (bunker.Result, error) {
+		if command.Script == "slow" {
+			mu.Lock()
+			now = base.Add(3 * time.Minute)
+			mu.Unlock()
+		}
+		return bunker.Result{Stdout: []byte("result of " + command.Script)}, nil
+	}
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurn(key))
+	sent := model.sent()
+	if len(sent) != 4 || len(stub.CallsOf("RunCommand")) != 7 {
+		t.Fatalf("got %d model requests and %d commands", len(sent), len(stub.CallsOf("RunCommand")))
+	}
+	for i, want := range []string{"", "Bunker steps: 5.", "", "Bunker steps: 7. Time in this reply: 3m0s."} {
+		prompt := string(api.Raw(sent[i]["messages"]))
+		if !strings.Contains(prompt, "Scope the work") || !slices.Contains(offered(sent[i]), "remote_bash") {
+			t.Fatalf("turn %d lost its task guidance or command tool", i+1)
+		}
+		if got := strings.Count(prompt, "Reassess the remaining work"); (want == "" && got != 0) || (want != "" && (got != 1 || !strings.Contains(prompt, want))) {
+			t.Fatalf("turn %d: expected progress %q, got %d checks", i+1, want, got)
+		}
+		if i > 0 && !strings.Contains(prompt, "result of first") {
+			t.Fatalf("turn %d lost earlier tool results", i+1)
+		}
+	}
+}
+
 func TestBunkerTurnUsesHigherLimitAndWrapUpNudge(t *testing.T) {
 	// Script MaxBunkerTurns remote_bash calls, an export on the export-only turn,
 	// and a final answer so we verify:
@@ -896,7 +940,14 @@ func TestBunkerLiveSteeringDeliversMidRunNoteAndRejectsUnauthorized(t *testing.T
 	if !sawSteerPrompt {
 		t.Fatalf("steering instruction missing from turn 2 prompt: %s", string(api.Raw(sent[1]["messages"])))
 	}
+	if !strings.Contains(toolMessage(sent[1]["messages"].([]any), "step_1"), "ok") {
+		t.Fatal("the model lost the in-flight command's output when applying steering")
+	}
 	reply := storedChat(t, rows, key, chatID).Messages[1]
+	if len(reply.Timeline) < 3 || reply.Timeline[0].CallID() != "step_1" ||
+		!strings.Contains(string(reply.Timeline[0].Result), "ok") || reply.Timeline[1].Name != domain.ResearchSteerTool {
+		t.Fatalf("expected the completed step before the steering note, got %+v", reply.Timeline)
+	}
 	steerBlocks := 0
 	for _, b := range reply.Timeline {
 		if b.Type == "tool_call" && b.Name == domain.ResearchSteerTool {

@@ -31,6 +31,12 @@ const (
 	// can still be exported.
 	MaxBunkerTurns    = 100
 	BunkerWrapUpTurns = 4
+
+	// Reassess effort between tool rounds without reducing the remaining budget.
+	bunkerCheckSteps       = 5
+	bunkerCheckTime        = 2 * time.Minute
+	bunkerCheckInstruction = "Reassess the remaining work against the user's request and any steering. If the result is ready, deliver it now. Otherwise focus on the requirements or checks still outstanding."
+
 	// bunkerTimeWrapPercent triggers a one-time wrap-up reminder once a Bunker
 	// run has spent this share of its wall-clock budget, leaving headroom to
 	// export deliverables and answer before RUN_TIMEOUT.
@@ -131,7 +137,10 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 	}
 	turnWrapReminded := false
 	timeWrapReminded := false
-	bunkerUsed := false
+	bunkerSteps := 0
+	startedAt := deadline.Add(-runBudget)
+	nextCheckStep := bunkerCheckSteps
+	nextCheckAt := startedAt.Add(bunkerCheckTime)
 	timeHardWrapped := false
 	exportOnlyTurn := 0
 	exportDefs, err := offerBunkerExports(set)
@@ -146,6 +155,7 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 		// turn has no cap: it works until its task is done, the user stops it,
 		// or the run's time runs out.
 		timeHardWrap := runBudget > 0 && !now.Before(hardWrapAt)
+		bunkerUsed := bunkerSteps > 0
 		exportOnly := req.browser == nil && req.bunker != nil && bunkerUsed && exportOnlyTurn == 0 && len(exportDefs) > 0 && (turn == turnLimit+1 || timeHardWrap)
 		capped := req.browser == nil && !exportOnly && (turn > turnLimit || (exportOnlyTurn > 0 && turn > exportOnlyTurn))
 		set.exportOnly = exportOnly
@@ -212,7 +222,21 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 				return errExchangeTooLarge()
 			}
 		}
-		payload, err := body(req, conversation, tools)
+		// A progress check describes this round only. Keep it out of the
+		// saved exchange and never evict a tool result to make room for it.
+		prompt := conversation
+		if req.browser == nil && bunkerUsed && !exportOnly && !capped && !turnWrapReminded && !timeWrapReminded &&
+			(bunkerSteps >= nextCheckStep || !now.Before(nextCheckAt)) {
+			elapsed := now.Sub(startedAt).Round(time.Second)
+			note := fmt.Sprintf("Bunker steps: %d. Time in this reply: %s. %s", bunkerSteps, elapsed, bunkerCheckInstruction)
+			withCheck := append(conversation, api.Raw(api.Object{"role": "system", "content": note}))
+			if fits(req, withCheck, tools) {
+				prompt = withCheck
+			}
+			nextCheckStep = bunkerSteps + bunkerCheckSteps
+			nextCheckAt = now.Add(bunkerCheckTime)
+		}
+		payload, err := body(req, prompt, tools)
 		if err != nil {
 			return err
 		}
@@ -238,8 +262,10 @@ func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.
 			}
 			return api.Err(502, "MAX_TURNS", fmt.Sprintf("The model called tools for %d turns without answering", turnLimit))
 		}
-		if !bunkerUsed && slices.ContainsFunc(calls, set.usesBunker) {
-			bunkerUsed = true
+		for _, call := range calls {
+			if set.usesBunker(call) {
+				bunkerSteps++
+			}
 		}
 		if req.browser != nil || req.bunker != nil {
 			conversation = append(conversation[:history], clearEphemeralImages(conversation[history:])...)
