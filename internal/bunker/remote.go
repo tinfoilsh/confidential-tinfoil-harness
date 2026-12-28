@@ -268,19 +268,16 @@ func (r *Remote) Connect(ctx context.Context, caller Caller, keys *Keys, sealed 
 
 // Populate only the verifier's cache of signed templates and verified images
 // while the guest boots. attest always checks the final running configuration.
-func (r *Remote) prepareRelease(ctx context.Context, starting *controlplane.ChatBunker) func() {
+func (r *Remote) prepareRelease(ctx context.Context, starting *controlplane.ChatBunker, wg *sync.WaitGroup) context.CancelFunc {
 	ctx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
 	wg.Go(func() {
+		defer cancel()
 		defer func() { api.Rescued("Bunker release preparation", recover()) }()
 		if _, err := r.releases.resolveWorkload(ctx, starting); err != nil && ctx.Err() == nil {
 			slog.Debug("could not prepare Bunker release during boot")
 		}
 	})
-	return func() {
-		cancel()
-		wg.Wait()
-	}
+	return cancel
 }
 
 // waitRunning ensures the Bunker and waits for it to run with its SSH port
@@ -294,9 +291,14 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 		deadline = d.Add(-time.Second)
 	}
 	ctx, cancel := context.WithDeadlineCause(ctx, deadline, ErrStarting)
-	defer cancel()
+	var preparation sync.WaitGroup
+	defer func() {
+		cancel()
+		preparation.Wait()
+	}()
 	b, err := r.cfg.Controlplane.EnsureChatBunker(ctx, caller.Account, token, ensure)
-	var preparing bool
+	var preparing *controlplane.ChatBunker
+	var stopPreparation context.CancelFunc
 	for {
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
@@ -308,18 +310,24 @@ func (r *Remote) waitRunning(ctx context.Context, caller Caller, token string, e
 		if statusErr != nil {
 			return nil, statusErr
 		}
+		if preparing != nil && (b.ID != preparing.ID || b.InstanceID != preparing.InstanceID ||
+			b.Repo != preparing.Repo || b.Tag != preparing.Tag || b.ConfigName != preparing.ConfigName || b.Config != preparing.Config) {
+			stopPreparation()
+			preparation.Wait()
+			preparing = nil
+		}
 		switch {
 		case status == StatusRunning && b.SSHPort > 0 && b.SSHPort <= 65535 && b.Config != "":
+			preparation.Wait()
 			return b, nil
 		case status == StatusRunning && (b.SSHPort < 0 || b.SSHPort > 65535):
 			return nil, unavailable(fmt.Errorf("bunker: the control plane reported SSH port %d", b.SSHPort))
 		case status == StatusFailed:
 			return nil, unavailable(errors.New("bunker: the Bunker failed to start"))
 		}
-		if !preparing && b.Status == string(StatusStarting) && b.Config != "" {
-			preparing = true
-			finish := r.prepareRelease(ctx, b)
-			defer finish()
+		if preparing == nil && b.Status == string(StatusStarting) && b.Config != "" {
+			preparing = b
+			stopPreparation = r.prepareRelease(ctx, b, &preparation)
 		}
 		// Fit a last status check inside the budget, including the HTTP call.
 		remaining := deadline.Sub(r.now())

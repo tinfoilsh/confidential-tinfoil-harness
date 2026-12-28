@@ -152,6 +152,7 @@ type fakeGitHub struct {
 	fetches   int
 	verified  int
 	onImage   func()
+	onFetch   func(string)
 }
 
 func provenanceKey(repo, workflow, ref string, digest [32]byte) string {
@@ -162,6 +163,9 @@ func (g *fakeGitHub) FetchReleaseAsset(ctx context.Context, repo, tag, name stri
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.fetches++
+	if g.onFetch != nil {
+		g.onFetch(tag)
+	}
 	if g.fail != nil {
 		return nil, g.fail
 	}
@@ -409,6 +413,28 @@ func TestConnectRefusesABunkerThatIsNotItsRelease(t *testing.T) {
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" || r.fake.count() != 0 {
 		t.Fatalf("a replayed document: %v, %d handshakes", err, r.fake.count())
+	}
+}
+
+func TestConnectPreparesAReplacementReleaseDuringBoot(t *testing.T) {
+	const replacement = "v0.1.62"
+	r := newRig(t, nil)
+	r.cp.ChatBunkers.StartAs = "starting"
+	r.github.publish(sandboxRepo, replacement, readTestdata(t, "tinfoil-config.yml"), releaseImage)
+	r.github.onFetch = func(tag string) {
+		r.cp.ChatBunkers.Mu.Lock()
+		defer r.cp.ChatBunkers.Mu.Unlock()
+		b := r.cp.ChatBunkers.Bunkers[r.caller.AccountID()]
+		if tag == testTag {
+			b.Tag = replacement
+		} else if tag == replacement {
+			b.Status = "running"
+		}
+	}
+	s := r.connect(t.Context())
+	defer s.Close()
+	if got := s.Attestation().Release; got != replacement || r.github.fetches != 2 {
+		t.Fatalf("connected to %s after %d release fetches", got, r.github.fetches)
 	}
 }
 
