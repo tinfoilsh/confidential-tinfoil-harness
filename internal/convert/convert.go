@@ -24,7 +24,7 @@ import (
 // Limits on the images uploads and turns send, which the converter holds an
 // image to before decoding it.
 const (
-	MaxImageBytes  = 33 << 20
+	MaxImageBytes  = 50 << 20
 	MaxImagePixels = 40_000_000
 	// Resizing an image takes buffers that grow with its longest side as well as
 	// its pixels: megabytes at MaxImageDimension, the most a JPEG can have, and

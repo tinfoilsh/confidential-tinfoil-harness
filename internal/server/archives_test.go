@@ -131,7 +131,7 @@ func importLines(t *testing.T, w *httptest.ResponseRecorder) imported {
 	}
 	out := imported{originals: map[string][]byte{}}
 	scanner := bufio.NewScanner(w.Body)
-	scanner.Buffer(nil, 64<<20)
+	scanner.Buffer(nil, 128<<20)
 	for scanner.Scan() {
 		var line struct {
 			Thread *domain.Thread       `json:"thread"`

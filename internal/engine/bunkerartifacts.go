@@ -344,7 +344,7 @@ func (b *runBunker) copyChatArtifacts(ctx context.Context, session bunker.Sessio
 		if there {
 			file, err := session.GetFile(ctx, b.chatID, a.name)
 			if err == nil {
-				disk, readErr := io.ReadAll(io.LimitReader(file, maxCopiedFile+1))
+				disk, readErr := io.ReadAll(io.LimitReader(file, MaxCopiedFile+1))
 				file.Close()
 				if readErr == nil {
 					if bytes.Equal(disk, a.content) {
@@ -381,7 +381,7 @@ func (b *runBunker) copyChatArtifacts(ctx context.Context, session bunker.Sessio
 				continue
 			}
 		}
-		if len(a.content) <= maxCopiedFile && *total+len(a.content) <= maxCopiedRun {
+		if len(a.content) <= MaxCopiedFile && *total+len(a.content) <= maxCopiedRun {
 			err := session.PutFile(ctx, b.chatID, a.name, bytes.NewReader(a.content))
 			if err == nil {
 				*total += len(a.content)
@@ -408,7 +408,7 @@ func (b *runBunker) copyPendingArtifacts(ctx context.Context, session bunker.Ses
 		next := b.pendingArtifacts[0]
 		b.pendingMu.Unlock()
 
-		if len(next.content) <= maxCopiedFile {
+		if len(next.content) <= MaxCopiedFile {
 			err := session.PutFile(ctx, b.chatID, next.name, bytes.NewReader(next.content))
 			if err != nil {
 				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {

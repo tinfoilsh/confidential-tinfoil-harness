@@ -38,8 +38,8 @@ type Service struct {
 
 // Text is read whole into a chat, so a text file may be larger than the
 // files the harness converts. No upload is read past maxTextBytes.
-const MaxUploadBytes = 33 << 20
-const maxTextBytes = 50 << 20
+const MaxUploadBytes = 50 << 20
+const maxTextBytes = MaxUploadBytes
 
 const (
 	freeUploadBytes  = 1 << 20
@@ -94,14 +94,15 @@ type UploadGroup struct {
 	MaxBytes         int      `json:"maxBytes"`
 	ImageMaxSide     int      `json:"imageMaxSide,omitempty"`
 	ImageMaxLongSide int      `json:"imageMaxLongSide,omitempty"`
+	Bunker           bool     `json:"bunker,omitempty"`
 	kind             string   // the kind of attachment an upload of the group makes
 }
 
 var (
-	TextUploads     = UploadGroup{Accept: strings.Fields(".txt .md .mdx .markdown .py .js .jsx .ts .tsx .vue .svelte .astro .css .scss .sass .less .json .jsonc .json5 .jsonl .ndjson .ipynb .xml .xsd .xsl .plist .yaml .yml .toml .sh .bash .zsh .fish .rb .java .cpp .c .h .hpp .go .rs .swift .kt .kts .r .sql .lua .pl .php .cs .csx .vb .fs .fsx .scala .dart .ex .exs .erl .hs .ml .mli .clj .cljs .groovy .gradle .m .mm .zig .nim .jl .ps1 .psm1 .bat .cmd .asm .s .proto .graphql .gql .tf .tfvars .hcl .dockerfile .makefile .cmake .bzl .nix .tex .bib .rst .adoc .org .svg .properties .lock .diff .patch .env .ini .cfg .conf .log .srt .vtt .html .htm .xhtml .csv .tsv .geojson .gpx .kml .qfx .qif .ofx .ifs .qbo .qbx .bai .bai2 .mt940 .sta .ics .vcf .eml"), MaxBytes: maxTextBytes, kind: "document"}
+	TextUploads     = UploadGroup{Accept: strings.Fields(".txt .md .mdx .markdown .py .js .jsx .ts .tsx .vue .svelte .astro .css .scss .sass .less .json .jsonc .json5 .jsonl .ndjson .ipynb .xml .xsd .xsl .plist .yaml .yml .toml .sh .bash .zsh .fish .rb .java .cpp .c .h .hpp .go .rs .swift .kt .kts .r .sql .lua .pl .php .cs .csx .vb .fs .fsx .scala .dart .ex .exs .erl .hs .ml .mli .clj .cljs .groovy .gradle .m .mm .zig .nim .jl .ps1 .psm1 .bat .cmd .asm .s .proto .graphql .gql .tf .tfvars .hcl .dockerfile .makefile .cmake .bzl .nix .tex .bib .rst .adoc .org .svg .properties .lock .diff .patch .env .ini .cfg .conf .log .srt .vtt .html .htm .xhtml .csv .tsv .geojson .gpx .kml .qfx .qif .ofx .ifs .qbo .qbx .bai .bai2 .mt940 .sta .ics .vcf .eml"), MaxBytes: maxTextBytes, Bunker: true, kind: "document"}
 	ImageUploads    = UploadGroup{Accept: strings.Fields(".jpg .jpeg .png .gif .webp .bmp .tiff .tif .heic .heif"), MaxBytes: convert.MaxImageBytes, ImageMaxSide: convert.ModelImageSide, ImageMaxLongSide: convert.ModelStripSide, kind: "image"}
-	documentUploads = UploadGroup{Accept: strings.Fields(".pdf .docx .pptx .xlsx .xls .odt .ods .odp .epub .rtf"), MaxBytes: MaxUploadBytes, kind: "document"}
-	DataUploads     = UploadGroup{Accept: strings.Fields(".parquet .zip .sqlite .sqlite3 .db .gz .tgz .arrow .feather"), MaxBytes: MaxUploadBytes, kind: "document"}
+	documentUploads = UploadGroup{Accept: strings.Fields(".pdf .docx .pptx .xlsx .xls .odt .ods .odp .epub .rtf"), MaxBytes: MaxUploadBytes, Bunker: true, kind: "document"}
+	DataUploads     = UploadGroup{Accept: strings.Fields(".parquet .zip .sqlite .sqlite3 .db .gz .tgz .arrow .feather"), MaxBytes: MaxUploadBytes, Bunker: true, kind: "document"}
 	audioUploads    = UploadGroup{Accept: strings.Fields(".mp3 .wav .ogg .m4a .aac .flac .webm .wma"), MaxBytes: MaxUploadBytes, kind: "audio"}
 )
 

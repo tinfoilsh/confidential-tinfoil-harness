@@ -41,10 +41,10 @@ const (
 	MaxBunkerExport = attach.MaxUploadBytes
 	// maxFileName bounds the name a file is copied in under.
 	maxFileName = 200
-	// maxCopiedFile bounds a file copied into the chat's directory, as an
+	// MaxCopiedFile bounds a file copied into the chat's directory, as an
 	// upload is bounded, and maxCopiedRun all a run copies: a larger file
 	// is not copied, and one past the run's bound waits for a later run.
-	maxCopiedFile = attach.MaxUploadBytes
+	MaxCopiedFile = attach.MaxUploadBytes
 	maxCopiedRun  = 256 << 20
 	// projectInlineTotalLimit caps the combined extracted text of project
 	// documents included inline in <project_context> on Bunker turns; files
@@ -390,7 +390,7 @@ func (b *runBunker) copyFiles(ctx context.Context, session bunker.Session) error
 				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
 					return cmp.Or(ctx.Err(), err)
 				}
-			case !there && len(data) <= maxCopiedFile && total+len(data) <= maxCopiedRun:
+			case !there && len(data) <= MaxCopiedFile && total+len(data) <= maxCopiedRun:
 				err := session.PutFile(ctx, b.chatID, name, bytes.NewReader(data))
 				if err == nil {
 					written[name], total = true, total+len(data)
@@ -482,7 +482,7 @@ func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session
 				mainData = []byte(f.doc.Content)
 			}
 			if readErr == nil {
-				if len(mainData) <= maxCopiedFile && *total+len(mainData) <= maxCopiedRun {
+				if len(mainData) <= MaxCopiedFile && *total+len(mainData) <= maxCopiedRun {
 					putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.name, bytes.NewReader(mainData))
 					clear(mainData)
 					if putErr != nil {
@@ -506,7 +506,7 @@ func (b *runBunker) copyProjectFiles(ctx context.Context, session bunker.Session
 		}
 		if f.textName != "" && !hasText {
 			textData := []byte(f.doc.Content)
-			if len(textData) <= maxCopiedFile && *total+len(textData) <= maxCopiedRun {
+			if len(textData) <= MaxCopiedFile && *total+len(textData) <= maxCopiedRun {
 				putErr := session.PutProjectFile(ctx, b.projectKey, f.versionKey, f.textName, bytes.NewReader(textData))
 				if putErr != nil {
 					if ctx.Err() != nil || errors.Is(putErr, bunker.ErrUnavailable) {

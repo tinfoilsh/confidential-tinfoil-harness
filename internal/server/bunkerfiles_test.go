@@ -650,7 +650,7 @@ func TestOnlyAFileOfTheChatsDirectoryWithinTheLimitIsExported(t *testing.T) {
 	if connects := stub.CallsOf("Connect"); len(connects) != 1 {
 		t.Errorf("refused exports connected %d times", len(connects))
 	}
-	for call, says := range map[string]string{"up": "inside the working directory", "abs": "inside the working directory", "huge": "larger than 33 MB", "none": "no file", "dir": `"out" is not a regular file in the working directory`} {
+	for call, says := range map[string]string{"up": "inside the working directory", "abs": "inside the working directory", "huge": "larger than 50 MB", "none": "no file", "dir": `"out" is not a regular file in the working directory`} {
 		if read := readBy(t, model, call); read.AttachmentID != "" || !strings.Contains(read.Error, says) {
 			t.Errorf("%s: the model read %+v", call, read)
 		}
