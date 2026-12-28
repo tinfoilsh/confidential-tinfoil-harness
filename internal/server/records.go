@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
@@ -17,6 +18,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 )
+
+const dedicatedBunkerURL = "https://tinfoil.sh/bunkers"
 
 func (h *harness) apiRoutes() []routeSpec {
 	routes := []routeSpec{
@@ -112,6 +115,15 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	}
 	if session.Features["voice"] {
 		session.VoiceCatalog = domain.BuiltInVoices()
+	}
+	if session.Features["bunker"] {
+		session.Bunker = &bunkerSessionView{
+			RunTimeoutSeconds:     int(h.engine.RunTimeoutDuration() / time.Second),
+			CommandTimeoutSeconds: int(h.engine.CommandTimeoutDuration() / time.Second),
+			MaxFileBytes:          engine.MaxCopiedFile,
+			MaxExportBytes:        engine.MaxBunkerExport,
+			DedicatedURL:          dedicatedBunkerURL,
+		}
 	}
 	return session, nil
 }

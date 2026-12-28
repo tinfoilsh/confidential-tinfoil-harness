@@ -112,7 +112,10 @@ func Err(status int, code, message string) *Error {
 	return &Error{HTTP: status, Code: code, Message: message, Action: Actions[code]}
 }
 
-const FreeChatKind = "free_chat"
+const (
+	FreeChatKind      = "free_chat"
+	BunkerTimeoutKind = "bunker"
+)
 
 func FreeChatError(status int, code, message string) *Error {
 	e := Err(status, code, message)

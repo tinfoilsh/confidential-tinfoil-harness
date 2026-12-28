@@ -1,13 +1,16 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 )
 
 const (
@@ -51,6 +54,16 @@ func researchRunBudget(d time.Duration) time.Duration {
 	return d + researchReportTime
 }
 
+// RunTimeoutDuration is the configured non-research run time limit.
+func (eng *Engine) RunTimeoutDuration() time.Duration {
+	return cmp.Or(eng.RunTimeout, RunTimeout)
+}
+
+// CommandTimeoutDuration is the configured per-command Bunker time limit.
+func (eng *Engine) CommandTimeoutDuration() time.Duration {
+	return cmp.Or(eng.RemoteBashTimeout, bunker.CommandTimeout)
+}
+
 // runBudget is how long a run may last.
 func runBudget(research bool) time.Duration {
 	if research {
@@ -59,9 +72,40 @@ func runBudget(research bool) time.Duration {
 	return RunTimeout
 }
 
+func (eng *Engine) runBudget(research bool) time.Duration {
+	if research {
+		return researchTimeout
+	}
+	return eng.RunTimeoutDuration()
+}
+
 // errRunTimeout ends a run whose time ran out before its turn was done. Its
 // client carries a longer task on with a new turn.
 var errRunTimeout = api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", "The reply ran out of time")
+
+func durationLimitLabel(d time.Duration) string {
+	switch {
+	case d >= time.Hour && d%time.Hour == 0:
+		return fmt.Sprintf("%d-hour", d/time.Hour)
+	case d >= time.Minute && d%time.Minute == 0:
+		return fmt.Sprintf("%d-minute", d/time.Minute)
+	case d >= time.Second && d%time.Second == 0:
+		return fmt.Sprintf("%d-second", d/time.Second)
+	default:
+		return d.String()
+	}
+}
+
+func bunkerTimeoutError(d time.Duration) *api.Error {
+	title := fmt.Sprintf("This job reached the %s limit", durationLimitLabel(d))
+	e := api.Err(http.StatusRequestTimeout, "RUN_TIMEOUT", title).WithAction(api.ActionStop)
+	e.Kind = api.BunkerTimeoutKind
+	e.Display = &api.ErrorDisplay{
+		Title:      title,
+		Suggestion: "Files made so far are still in this chat, so you can ask Chat to continue.",
+	}
+	return e
+}
 
 // runContext is what a run carries out its turn under: done once the run is
 // stopped, or once its time runs out.
@@ -71,6 +115,14 @@ func runContext(stopped context.Context, research bool) (context.Context, contex
 
 func runContextFor(stopped context.Context, research bool, exploration time.Duration) (context.Context, context.CancelFunc) {
 	budget := RunTimeout
+	if research {
+		budget = researchRunBudget(exploration)
+	}
+	return context.WithTimeoutCause(stopped, budget, errRunTimeout)
+}
+
+func (eng *Engine) runContextFor(stopped context.Context, research bool, exploration time.Duration) (context.Context, context.CancelFunc) {
+	budget := eng.RunTimeoutDuration()
 	if research {
 		budget = researchRunBudget(exploration)
 	}

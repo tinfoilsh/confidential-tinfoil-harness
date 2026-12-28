@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -745,5 +746,63 @@ func TestAWidgetRetryReachesNoBunker(t *testing.T) {
 	}
 	if len(stub.Calls()) != 0 {
 		t.Fatalf("the retry reached the Bunker: %v", opsOf(stub))
+	}
+}
+
+func lastRunError(t *testing.T, w *httptest.ResponseRecorder) domain.RunError {
+	t.Helper()
+	events := eventsIn(t, w)
+	if len(events) == 0 || events[len(events)-1].Type != "RUN_ERROR" {
+		t.Fatalf("expected RUN_ERROR terminal event, got %+v", events)
+	}
+	var lastLine string
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if data, ok := strings.CutPrefix(line, "data: "); ok {
+			lastLine = data
+		}
+	}
+	var ev domain.RunError
+	if err := json.Unmarshal([]byte(lastLine), &ev); err != nil {
+		t.Fatalf("decode RUN_ERROR: %v", err)
+	}
+	return ev
+}
+
+func TestBunkerRunTimeoutReportsStructuredStopAndKeepsReplyInterrupted(t *testing.T) {
+	model := scripted(remoteBashCall(0, "sim", "python sim.py", "Running simulation"), contentChunk("never"))
+	h, _, key := testChatHarness(t, model.ServeHTTP)
+	stub := useBunker(h)
+	h.engine.RunTimeout = 1 * time.Second
+	h.engine.RemoteBashTimeout = 10 * time.Second
+	stub.Answer = func(ctx context.Context, _ bunkerstub.Command) (bunker.Result, error) {
+		<-ctx.Done()
+		return bunker.Result{}, ctx.Err()
+	}
+	last := lastRunError(t, postRoute(h, "/v1/threads/turn", bunkerTurn(key), "alice"))
+	if last.Code != "RUN_TIMEOUT" || last.Kind != api.BunkerTimeoutKind || last.Action != api.ActionStop {
+		t.Fatalf("expected bunker RUN_TIMEOUT with stop action, got %+v", last)
+	}
+	if last.Display == nil || last.Display.Title != "This job reached the 1-second limit" || !strings.Contains(last.Display.Suggestion, "ask Chat to continue") {
+		t.Fatalf("unexpected bunker timeout display: %+v", last.Display)
+	}
+	if last.Metadata == nil || len(last.Metadata.Messages) != 1 || last.Metadata.Messages[0].IsInterrupted == nil || !*last.Metadata.Messages[0].IsInterrupted || last.Metadata.Messages[0].IsError == nil || !*last.Metadata.Messages[0].IsError {
+		t.Fatalf("expected interrupted error reply in metadata, got %+v", last.Metadata)
+	}
+}
+
+func TestNonBunkerRunTimeoutKeepsRetryAction(t *testing.T) {
+	done := make(chan struct{})
+	h, _, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	t.Cleanup(func() { close(done) })
+	h.engine.RunTimeout = 100 * time.Millisecond
+	last := lastRunError(t, postRoute(h, "/v1/threads/turn", sendInput(key), "alice"))
+	if last.Code != "RUN_TIMEOUT" || last.Kind != "" || last.Action != api.ActionRetry || last.Display != nil {
+		t.Fatalf("expected standard retry RUN_TIMEOUT, got %+v", last)
 	}
 }

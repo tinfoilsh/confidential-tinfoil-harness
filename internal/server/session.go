@@ -31,7 +31,16 @@ type sessionView struct {
 	Composer        attach.ComposerView   `json:"composer"`
 	Presets         []domain.Preset       `json:"presets"`
 	VoiceCatalog    *domain.VoiceCatalog  `json:"voiceCatalog,omitempty"`
+	Bunker          *bunkerSessionView    `json:"bunker,omitempty"`
 	Features        map[string]bool       `json:"features"`
+}
+
+type bunkerSessionView struct {
+	RunTimeoutSeconds     int    `json:"runTimeoutSeconds"`
+	CommandTimeoutSeconds int    `json:"commandTimeoutSeconds"`
+	MaxFileBytes          int    `json:"maxFileBytes"`
+	MaxExportBytes        int    `json:"maxExportBytes"`
+	DedicatedURL          string `json:"dedicatedUrl"`
 }
 
 type sessionUser struct {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -103,6 +104,32 @@ func TestTheBunkerFeatureIsOfferedOnlyToSignedInCallersOfAnOfferingHarness(t *te
 	}
 	if got := feature(on, ""); got != false {
 		t.Errorf("a signed-out caller was announced bunker %v", got)
+	}
+	w := postRoute(on, "/v1/session", api.Object{}, "alice")
+	var session sessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Bunker == nil {
+		t.Fatal("signed-in Bunker session omitted bunker config")
+	}
+	if session.Bunker.RunTimeoutSeconds != int(engine.RunTimeout/time.Second) ||
+		session.Bunker.CommandTimeoutSeconds != int(bunker.CommandTimeout/time.Second) ||
+		session.Bunker.MaxFileBytes != engine.MaxCopiedFile ||
+		session.Bunker.MaxExportBytes != engine.MaxBunkerExport ||
+		session.Bunker.DedicatedURL != dedicatedBunkerURL {
+		t.Fatalf("unexpected session bunker config: %+v", session.Bunker)
+	}
+	if session.Bunker.MaxFileBytes != 50<<20 {
+		t.Fatalf("expected 50 MiB Bunker file limit, got %d", session.Bunker.MaxFileBytes)
+	}
+	wOff := postRoute(off, "/v1/session", api.Object{}, "alice")
+	var offSession sessionView
+	if err := json.Unmarshal(wOff.Body.Bytes(), &offSession); err != nil {
+		t.Fatal(err)
+	}
+	if offSession.Bunker != nil {
+		t.Fatalf("session without Bunkers still announced bunker config: %+v", offSession.Bunker)
 	}
 }
 

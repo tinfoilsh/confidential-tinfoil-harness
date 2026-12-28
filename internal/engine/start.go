@@ -233,7 +233,7 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		}
 	}
 	t.ContextUsage = request.usage
-	t.ActiveRun, t.LastRequestID = activeRun(r.Log.ID, runBudget(request.research)), r.nonce
+	t.ActiveRun, t.LastRequestID = activeRun(r.Log.ID, eng.runBudget(request.research)), r.nonce
 	// A compaction is what a retry repeats only once it fails.
 	if turn.Kind != "compact" {
 		t.LastRequestKind = turn.Kind
@@ -346,7 +346,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		}
 	}
 	row, request, model, titleText := plan.row, plan.request, plan.model, plan.titleText
-	r.screening, r.retryTarget, r.turn = eng.screening(request), plan.retryTarget, plan.turn
+	r.screening, r.retryTarget, r.turn, r.researchRun = eng.screening(request), plan.retryTarget, plan.turn, request.research
 	request.cacheScope = cacheScope(p, s.ID, r.input.Options.CacheSecret)
 	request.browser = r.browser
 	request.searchBilled = r.credential.APIKey || r.credential.Credits
@@ -394,7 +394,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	eng.Live.working.Add(1)
 	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := runContextFor(stopped, request.research, request.researchDuration)
+	runCtx, cancel := eng.runContextFor(stopped, request.research, request.researchDuration)
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)

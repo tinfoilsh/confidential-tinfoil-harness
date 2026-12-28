@@ -46,6 +46,7 @@ type Engine struct {
 	// DefaultBunkerRenewal.
 	RemoteBashTimeout time.Duration
 	BunkerRenewal     time.Duration
+	RunTimeout        time.Duration
 	// Now returns the current UTC time; nil uses api.Now.
 	Now func() time.Time
 	// ResearchTime overrides the fallback exploration duration when the
@@ -302,6 +303,7 @@ type Run struct {
 	profile                  *domain.Profile // a local thread's settings, sent by its client
 	screening                *screening
 	compacted                *compaction // what the run's compaction left, once it compacted
+	researchRun              bool        // the run is a deep research turn
 	researched               bool        // the run started a research, which its reply records
 	steerer                  *researchSteerer
 	browser                  *browserSession
