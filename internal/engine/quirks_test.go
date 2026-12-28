@@ -111,10 +111,11 @@ func TestContinuationReplaysRepairedArguments(t *testing.T) {
 
 func TestStoredToolCallsReplayWithRepairedArguments(t *testing.T) {
 	message := &domain.Message{Role: "assistant", Timeline: []domain.Block{
-		{Type: "tool_call", ToolCallID: "call_1", Name: "web_search", Arguments: `{"query":"cats"}`},
-		{Type: "tool_call", ToolCallID: "call_2", Name: "web_search", Arguments: `{"query":"`},
-		{Type: "tool_call", ToolCallID: "call_3", Name: "web_fetch", Arguments: `{"urls":["https://a.test"]} Now fetching`},
-		{Type: "tool_call", ToolCallID: "call_4", Name: "web_search"},
+		{Type: "tool_call", ToolCallID: "call_1", Name: "web_search", Arguments: `{"query":"cats"}`, Result: json.RawMessage(`{"results":[]}`)},
+		{Type: "tool_call", ToolCallID: "call_2", Name: "web_search", Arguments: `{"query":"`, Complete: true},
+		{Type: "tool_call", ToolCallID: "unfinished", Name: "web_search", Arguments: `{"query":"dogs"}`},
+		{Type: "tool_call", ToolCallID: "call_3", Name: "web_fetch", Arguments: `{"urls":["https://a.test"]} Now fetching`, Complete: true},
+		{Type: "tool_call", ToolCallID: "call_4", Name: "web_search", Complete: true},
 	}}
 	var assistant struct {
 		ToolCalls []toolCallJSON `json:"tool_calls"`
