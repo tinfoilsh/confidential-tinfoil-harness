@@ -9,8 +9,44 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 )
+
+func TestFirstProjectListingCanResealButCannotSubstituteADocument(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		h := newRowsHarness(t)
+		h.cp.CurrentKeyID = h.kid
+		ctx := t.Context()
+		const id = "trip/notes"
+		seed := func(revision int64, text string) {
+			h.cp.SetBlob("project_document", id, cpstub.Blob{ETag: revision,
+				Body: sealLegacyV0(t, h.key, []byte(`{"filename":"notes.txt","content":"`+text+`"}`))})
+		}
+		seed(1, "Rome")
+		snapshot, err := h.store.ProjectSnapshot(ctx, h.p, "trip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if replace {
+			seed(2, "Oslo")
+		}
+		entries, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot)
+		if replace {
+			if !errors.Is(err, ErrDocumentChanged) || len(entries) != 0 {
+				t.Fatalf("a replacement resealed during the read was accepted: %v", err)
+			}
+			continue
+		}
+		if err != nil || len(entries) != 1 || entries[0].etag != "2" {
+			t.Fatalf("first listing after reseal: entries=%d, err=%v", len(entries), err)
+		}
+		doc, err := h.store.OpenProjectDocument(ctx, h.p, h.key, entries[0])
+		if err != nil || doc.Content != "Rome" || len(h.stored("project_document", id).DocumentCard) == 0 {
+			t.Fatalf("resealed document was not readable and indexed: %v", err)
+		}
+	}
+}
 
 func TestProjectCatalogRequiresTheSameKeyAndRevision(t *testing.T) {
 	h := newRowsHarness(t)

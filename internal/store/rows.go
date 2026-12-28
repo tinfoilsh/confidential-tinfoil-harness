@@ -426,7 +426,7 @@ func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, 
 		// Best effort: a row that stays legacy is still read, and the
 		// next read reseals it.
 		if etag, err := r.rewrapRow(ctx, p, scope, id, row.Data, blob.ETag, target); err == nil {
-			row.ETag = etag
+			row.RewrappedFrom, row.ETag = blob.ETag, etag
 		}
 	}
 	r.backfillChatTimes(ctx, p, scope, id, blob, row.ETag, row.Data)

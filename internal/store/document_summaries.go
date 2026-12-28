@@ -134,7 +134,8 @@ func (s *Store) ProjectDocumentSummaries(ctx context.Context, p *auth.Principal,
 		}
 		for i := range rows {
 			row := &rows[i]
-			if row.ETag != snap.revisions[row.ID].ETag {
+			pinned := snap.revisions[row.ID].ETag
+			if row.ETag != pinned && (row.RewrappedFrom == "" || row.RewrappedFrom != pinned) {
 				return nil, ErrDocumentChanged
 			}
 			doc, err := domain.ReadProjectDocument(row, snap.project)
