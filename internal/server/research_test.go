@@ -802,6 +802,7 @@ func TestBunkerResearchDownloadsPrimaryFilesAndStripsBase64FromEvents(t *testing
 
 	h, rows, key := testChatHarness(t, model.ServeHTTP)
 	stub := useBunker(h)
+	enableMetrics(h)
 
 	var foundPDF, foundSidecar bool
 	stub.Answer = func(_ context.Context, c bunkerstub.Command) (bunker.Result, error) {
@@ -843,6 +844,10 @@ func TestBunkerResearchDownloadsPrimaryFilesAndStripsBase64FromEvents(t *testing
 	if !slices.Contains(offered(model.sent()[0]), domain.WebDownloadTool) {
 		t.Fatalf("expected %s offered on Bunker research turn, got %v", domain.WebDownloadTool, offered(model.sent()[0]))
 	}
+	expectMetric(t, scrapeMetrics(t, h),
+		`harness_bunker_task_duration_seconds_count{mode="research",outcome="completed"} 1`,
+		`harness_bunker_task_steps_sum{mode="research",outcome="completed"} 1`,
+		`harness_bunker_task_steps_count{mode="chat",outcome="completed"} 0`)
 	if !foundPDF || !foundSidecar {
 		t.Fatalf("expected raw PDF and .pdf.md sidecar staged in Bunker sources (pdf=%v sidecar=%v): %v", foundPDF, foundSidecar, stub.ResearchSources(aliceAccount, chatID))
 	}

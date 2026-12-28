@@ -37,6 +37,8 @@ type Stream struct {
 	sources  []citationSource     // pages the run's tools showed the model
 	exports  []exportedAttachment // files the run's calls gave the user
 
+	bunkerSteps int
+
 	// folding is set while the reply streams, when a log past its budget is
 	// folded into a checkpoint; not before the reply starts or once it ends.
 	folding bool

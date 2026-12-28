@@ -533,7 +533,7 @@ func (eng *Engine) endUnstarted(r *Run, err error) *Run {
 
 // fail ends a run with err, and returns the queued turn to start after it.
 func (eng *Engine) fail(r *Run, err error) *Run {
-	eng.Metrics.FinishRun(r.admittedAt, false, true)
+	eng.Metrics.FinishRun(r.admittedAt, false, true, 0, false)
 	eng.Live.mu.Lock()
 	next := eng.advance(r, true)
 	told := eng.takeNotice(r)

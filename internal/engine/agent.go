@@ -540,6 +540,10 @@ func Invoke(ctx context.Context, out *Stream, set *Toolset, call ToolCall) (mess
 		return set.researchSubtopics(ctx, out, call)
 	}
 	if set.usesBunker(call) {
+		// Count dispatches, not replayed frames or the steps of a continued reply.
+		out.mu.Lock()
+		out.bunkerSteps++
+		out.mu.Unlock()
 		switch call.Name {
 		case remoteBashTool:
 			return callRemoteBash(ctx, out, set.bunker, call)

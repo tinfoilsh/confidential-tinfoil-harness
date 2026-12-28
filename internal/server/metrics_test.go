@@ -147,6 +147,9 @@ func TestMetricsTrackQueueOutcomesWithoutCountingRetries(t *testing.T) {
 		`harness_run_duration_seconds_count{outcome="completed"} 1`,
 		`harness_run_duration_seconds_count{outcome="canceled"} 1`,
 		`harness_run_duration_seconds_count{outcome="failed"} 1`,
+		`harness_bunker_task_steps_count{mode="chat",outcome="completed"} 0`,
+		`harness_bunker_task_duration_seconds_count{mode="chat",outcome="failed"} 0`,
+		`harness_bunker_task_duration_seconds_count{mode="chat",outcome="canceled"} 0`,
 	)
 }
 

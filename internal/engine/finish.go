@@ -55,6 +55,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	attachExports(messages, r.out.exports)
 	spend, sources, reply, truncated := r.out.spend, r.out.sources, r.out.replyID, r.out.truncated
 	appUsage := r.out.appUsage
+	bunkerSteps := r.out.bunkerSteps
 	r.out.Observe, r.out.folding, r.out.activities, r.out.sources = nil, false, nil, nil
 	if r.out.thoughts != nil {
 		r.out.thoughts.close()
@@ -236,7 +237,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	eng.Live.mu.Unlock()
 	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queue, RateLimit: limit}})
 	metadata.RateLimit = &limit
-	eng.Metrics.FinishRun(r.admittedAt, cancelled, runErr != nil)
+	eng.Metrics.FinishRun(r.admittedAt, cancelled, runErr != nil, bunkerSteps, r.researchRun)
 	if runErr != nil && !cancelled {
 		r.out.emit(domain.FailedRun(s.ID, r.Log.ID, api.AsError(runErr), &metadata))
 	} else {
