@@ -196,7 +196,7 @@ func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 	c := h.models.Catalog.Get()
 	c.Models = []api.Object{
 		{"modelName": "kimi-k3", "name": "Kimi K3", "image": "moonshot.png", "description": "A long description", "multimodal": true, "paid": true, "experimental": true,
-			"chatConfig": api.Object{"descriptionShort": "Thinks deeply", "attributes": []any{"reasoning"}, "reasoningConfig": api.Object{"supportsToggle": true}}},
+			"chatConfig": api.Object{"compactName": "K3", "descriptionShort": "Thinks deeply", "attributes": []any{"reasoning"}, "reasoningConfig": api.Object{"supportsToggle": true}}},
 		{"modelName": "gpt-oss-120b", "name": "Free", "paid": false},
 	}
 	c.Deprecated = []api.Object{{"modelName": "old", "name": "Old", "nameShort": "O", "deprecated": true, "deprecationDate": "2026-12-01"}}
@@ -205,9 +205,9 @@ func TestSessionModelsAreReadyToDisplay(t *testing.T) {
 		Auto   json.RawMessage `json:"auto"`
 	}
 	json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session)
-	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"multimodal":true,"auto":true},` +
-		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false,"multimodal":true},` +
-		`{"id":"old","label":"Old","shortLabel":"O","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true,"multimodal":false}]`
+	want := `[{"id":"auto","label":"Auto","shortLabel":"Auto","compactLabel":"Auto","icon":"","description":"","badges":[],"reasoning":null,"deprecated":false,"multimodal":true,"auto":true},` +
+		`{"id":"kimi-k3","label":"Kimi K3","shortLabel":"Kimi K3","compactLabel":"K3","icon":"moonshot.png","description":"Thinks deeply","badges":[{"kind":"experimental","label":"Experimental","tooltip":"` + domain.ExperimentalTooltip + `"}],"reasoning":{"toggle":true,"effort":false,"defaultEnabled":true},"deprecated":false,"multimodal":true},` +
+		`{"id":"old","label":"Old","shortLabel":"O","compactLabel":"","icon":"","description":"","badges":[{"kind":"deprecated","label":"Deprecated","tooltip":"This model will be taken offline on 2026-12-01."}],"reasoning":null,"deprecated":true,"multimodal":false}]`
 	if string(session.Models) != want {
 		t.Fatalf("the session offers\n%s\nwant\n%s", session.Models, want)
 	}

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
@@ -106,6 +107,9 @@ type Toolset struct {
 	// bunker is the caller's Bunker, which remote_bash runs commands in;
 	// nil unless the run's request reaches one.
 	bunker *runBunker
+
+	// loc is the turn's timezone for resolving wall-clock timer schedules.
+	loc *time.Location
 }
 
 // retry counts a widget call whose arguments failed validation, reporting

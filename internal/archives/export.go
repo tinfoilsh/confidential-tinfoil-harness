@@ -266,7 +266,8 @@ const (
 
 type exportOptions struct {
 	api.KeyRequest
-	Format string `json:"format"`
+	Format    string `json:"format"`
+	ProjectID string `json:"projectId,omitempty"`
 }
 
 // exportForm is an export request: its options, and its device chats and
@@ -355,8 +356,25 @@ func (ar *Service) HandleExport(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Disposition", `attachment; filename="projects.json"`)
 		}
 		api.Respond(w, projects, err)
+	case "project":
+		if key == nil {
+			api.Respond(w, nil, api.Err(401, "KEY_REQUIRED", "A content key is required"))
+			return
+		}
+		if err := api.RequireID("projectId", form.options.ProjectID); err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		project, err := ar.Store.LoadProject(ctx, p, *key, form.options.ProjectID)
+		if err != nil {
+			api.Respond(w, nil, err)
+			return
+		}
+		streamArchive(w, projectExportFilename, func(out *archiveResponse) error {
+			return ar.writeProjectExport(ctx, p, *key, project, out, started)
+		})
 	default:
-		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "format must be native, conversations or claude-projects"))
+		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "format must be native, conversations, claude-projects or project"))
 	}
 }
 
@@ -687,10 +705,14 @@ func (ar *Service) writeBackup(ctx context.Context, p *auth.Principal, key *auth
 // of each chat's attachments, leaving out those skip, when given, names. It
 // names each chat this harness or the key cannot read.
 func (ar *Service) eachStoredChat(ctx context.Context, p *auth.Principal, key *auth.ContentKey, unreadable func(id string), skip func(*domain.Thread) bool, write func(t *domain.Thread, image func(*domain.Attachment) ([]byte, error), document func(*domain.Attachment) error) error) error {
+	return ar.eachStoredChatInProject(ctx, p, key, "", unreadable, skip, write)
+}
+
+func (ar *Service) eachStoredChatInProject(ctx context.Context, p *auth.Principal, key *auth.ContentKey, projectID string, unreadable func(id string), skip func(*domain.Thread) bool, write func(t *domain.Thread, image func(*domain.Attachment) ([]byte, error), document func(*domain.Attachment) error) error) error {
 	if err := ar.renewGrant(ctx, p, key); err != nil {
 		return err
 	}
-	return ar.Store.EachPage(ctx, p, *key, "chat", "", func(rows []domain.StoredRow, unopened []string) error {
+	return ar.Store.EachPage(ctx, p, *key, "chat", projectID, func(rows []domain.StoredRow, unopened []string) error {
 		for _, id := range unopened {
 			unreadable(id)
 		}

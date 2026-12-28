@@ -176,6 +176,12 @@ func artifactMAC(key []byte, label string, parts ...string) string {
 	return hex.EncodeToString(mac.Sum(nil))[:artifactMACLength]
 }
 
+// DrawnArtifactID is the artifact a reply of a chat drew in a call: the one
+// its arguments revise, or the one it made, named after its version.
+func DrawnArtifactID(key auth.ContentKey, chatID, messageID, toolCallID, arguments string) (string, error) {
+	return drawnArtifactID(key, chatID, messageID, toolCallID, arguments)
+}
+
 // drawnArtifactID is the artifact a reply of a chat drew in a call: the one
 // its arguments revise, or the one it made, named after its version.
 func drawnArtifactID(key auth.ContentKey, chatID, messageID, toolCallID, arguments string) (string, error) {

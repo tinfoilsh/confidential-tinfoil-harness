@@ -24,6 +24,7 @@ const (
 
 func (h *harness) connectorRoutes() []routeSpec {
 	return []routeSpec{
+		{"/v1/connectors/catalog", false, false, h.connectorCatalog},
 		{"/v1/connectors/list", false, true, h.listConnectors},
 		{"/v1/connectors/add", false, true, decoded(h.addConnector)},
 		{"/v1/connectors/authorize", false, true, decoded(h.authorizeConnector)},
@@ -113,6 +114,25 @@ func (h *harness) connectorClient() (*connectors.Client, error) {
 // keeps it, under the key the route holds while it runs.
 func (h *harness) stored(p *auth.Principal, key *auth.ContentKey, id string) connectors.Stored {
 	return connectors.Stored{Store: h.store, Principal: p, Key: func() auth.ContentKey { return *key }, ID: id}
+}
+
+func (h *harness) connectorCatalog(_ context.Context, _ *auth.Principal, _ auth.ContentKey, _ json.RawMessage) (any, error) {
+	client, err := h.connectorClient()
+	if err != nil {
+		return nil, err
+	}
+	catalog := domain.BuiltInConnectorCatalog()
+	github := client.GitHubReady()
+	entries := make([]domain.ConnectorCatalogEntry, 0, len(catalog))
+	for _, entry := range catalog {
+		if !github && domain.CanonicalConnectorURL(entry.URL) == domain.GitHubServer {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return struct {
+		Connectors []domain.ConnectorCatalogEntry `json:"connectors"`
+	}{entries}, nil
 }
 
 func (h *harness) listConnectors(ctx context.Context, p *auth.Principal, key auth.ContentKey, _ json.RawMessage) (any, error) {

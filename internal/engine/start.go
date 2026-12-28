@@ -131,6 +131,15 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	options := r.input.Options
 	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
+	if t.ReasoningEffort != nil && options.ReasoningEffort != "" {
+		if !slices.Contains(domain.ReasoningEfforts, options.ReasoningEffort) {
+			return nil, api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
+		}
+		t.ReasoningEffort = new(options.ReasoningEffort)
+	}
+	if t.ThinkingEnabled != nil && options.Thinking != nil {
+		t.ThinkingEnabled = new(*options.Thinking)
+	}
 	freeChat := r.credential.FreeKey != ""
 	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {
 		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model needs Premium. Choose another model to keep going for free.")
