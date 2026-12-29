@@ -316,7 +316,7 @@ func (j *importRun) complete(ctx context.Context) error {
 		return api.Err(400, "IMPORT_INVALID", "This file is not a Tinfoil backup or a ChatGPT, Claude or Tinfoil export")
 	}
 	if j.key == nil && !j.out.started && j.warnings.projectsSkipped > 0 {
-		return api.Err(400, "PROJECTS_REQUIRE_CLOUD", "Projects are kept in the cloud; turn on cloud sync to import them")
+		return api.Err(400, "PROJECTS_REQUIRE_CLOUD", "This import accepts chats only. Select the conversations ZIP or JSON files.")
 	}
 	if j.cloud == nil {
 		return nil
@@ -871,7 +871,7 @@ func (w importWarnings) list() []string {
 		{w.imagesLeftOut, "%d images were left out: the archive does not hold them, or they are not supported images."},
 		{w.filesLeftOut, "%d original files were missing or unreadable."},
 		{w.documentsLeftOut, "%d documents were left out: the archive holds no text for them."},
-		{w.projectsSkipped, "%d projects were not imported: projects are kept in the cloud."},
+		{w.projectsSkipped, "Projects skipped: %d. This import includes chats only."},
 		{w.projectLinksDropped, "%d chats were imported without their project."},
 		{w.backupOmissions, "The backup left out %d items when it was made."},
 	} {

@@ -606,7 +606,7 @@ func TestWebAppBackupsRestore(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	result := importOf(t, h, "alice", fixture(t, "web-backup-v1.zip"), "backup.zip", api.Object{"target": "device"})
 	if len(result.threads) != 3 || result.threads[0].Title != "Evidence" || result.threads[0].ProjectID != nil || result.done.JobID != nil ||
-		!reflect.DeepEqual(result.done.Warnings, []string{"1 projects were not imported: projects are kept in the cloud.", "1 chats were imported without their project."}) {
+		!reflect.DeepEqual(result.done.Warnings, []string{"Projects skipped: 1. This import includes chats only.", "1 chats were imported without their project."}) {
 		t.Fatalf("a restore to the device: %d chats, %+v", len(result.threads), result.done)
 	}
 }
@@ -661,7 +661,7 @@ func TestExportsImportAlikeToCloudAndDevice(t *testing.T) {
 				t.Fatalf("the photo came as %s, its original as %d bytes", decodedImage(cat.Base64), len(originals[cat.ID]))
 			}
 		}},
-		{"claude-export.zip", nil, 1, []string{"1 projects were not imported: projects are kept in the cloud."}, []string{}, nil, func(t *testing.T, threads map[string]domain.Thread, _ map[string][]byte) {
+		{"claude-export.zip", nil, 1, []string{"Projects skipped: 1. This import includes chats only."}, []string{}, nil, func(t *testing.T, threads map[string]domain.Thread, _ map[string][]byte) {
 			messages := threads["Reading a spec"].Messages
 			if len(messages) != 2 || messages[0].Attachments[0].TextContent != "The contents" || messages[0].Attachments[1].FileName != "diagram.png" || messages[1].Timeline[0].Content != "Reading carefully" {
 				t.Fatalf("claude chat: %s", api.Raw(messages))
@@ -1174,7 +1174,7 @@ func TestClaudeProjectsRequireTheCloud(t *testing.T) {
 		}
 	}
 	full := importOf(t, h, "alice", fixture(t, "claude-export.zip"), "claude.zip", api.Object{"target": "device"})
-	if len(full.threads) != 1 || !reflect.DeepEqual(full.done.Warnings, []string{"1 projects were not imported: projects are kept in the cloud."}) {
+	if len(full.threads) != 1 || !reflect.DeepEqual(full.done.Warnings, []string{"Projects skipped: 1. This import includes chats only."}) {
 		t.Fatalf("a full export to the device: %+v", full.done)
 	}
 }
