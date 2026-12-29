@@ -58,7 +58,11 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	events := finishedRun(t, h, "/v1/threads/turn", in)
 
 	var csvAttID, pqAttID, artifactID string
+	var drawing domain.ProjectDocumentSource
 	for _, e := range events {
+		if e.Type == "TOOL_CALL_START" && e.ToolName == domain.ArtifactWidget {
+			drawing = domain.ProjectDocumentSource{ThreadID: chatID, MessageID: e.ParentID, ToolCallID: e.ToolCallID}
+		}
 		if e.Type != "TOOL_CALL_RESULT" {
 			continue
 		}
@@ -134,8 +138,8 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	if csvDoc.PromotedFrom == nil || *csvDoc.PromotedFrom != (domain.ProjectDocumentSource{ThreadID: chatID, AttachmentID: csvAttID}) {
 		t.Fatalf("missing attachment source: %+v", csvDoc.PromotedFrom)
 	}
-	if origin := artDoc.PromotedFrom; origin == nil || origin.ThreadID != chatID || origin.MessageID == "" || origin.ToolCallID == "" || origin.AttachmentID != "" {
-		t.Fatalf("missing drawing for latest artifact: %+v", origin)
+	if drawing.MessageID == "" || drawing.ToolCallID == "" || artDoc.PromotedFrom == nil || *artDoc.PromotedFrom != drawing {
+		t.Fatalf("wrong drawing for latest artifact: %+v, want %+v", artDoc.PromotedFrom, drawing)
 	}
 
 	// Replace the promoted CSV document using documentId + filename override.
@@ -169,7 +173,8 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 			sources[doc.ID] = *doc.PromotedFrom
 		}
 	}
-	if sources[csvDoc.ID] != *artDoc.PromotedFrom || sources[artDoc.ID] != *artDoc.PromotedFrom || sources[pqDoc.ID].AttachmentID != pqAttID {
+	parquet := domain.ProjectDocumentSource{ThreadID: chatID, AttachmentID: pqAttID}
+	if sources[csvDoc.ID] != drawing || sources[artDoc.ID] != drawing || sources[pqDoc.ID] != parquet {
 		t.Fatalf("incorrect sources after replacement: %+v", sources)
 	}
 
