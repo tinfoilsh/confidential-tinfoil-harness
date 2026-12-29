@@ -1204,6 +1204,29 @@ func TestProjectPickerNeverStoresChats(t *testing.T) {
 	}
 }
 
+func TestClaudeProjectImportedTogetherAndSeparatelyIsStoredOnce(t *testing.T) {
+	h, _, key := cloudImportHarness(t)
+	combined := fixture(t, "claude-export.zip")
+	files, _ := unzipped(t, combined)
+	for owner, order := range map[string][]string{"alice": {"cloud", "projects"}, "bob": {"projects", "cloud"}} {
+		for i, target := range order {
+			data, name := combined, "claude.zip"
+			if target == "projects" {
+				data, name = files["projects.json"], "projects.json"
+			}
+			result := importOf(t, h, owner, data, name, api.Object{"target": target, "key": keyBase64(key)})
+			status := importEnded(t, h, owner, result.done)
+			want := archives.ImportKindCounts{Imported: 1}
+			if i > 0 {
+				want = archives.ImportKindCounts{Skipped: 1}
+			}
+			if status.Counts["project"] != want || status.Counts["document"] != want || (target == "cloud" && status.Counts["chat"].Imported != 1) {
+				t.Fatalf("%s after %v: %+v", target, order[:i], status)
+			}
+		}
+	}
+}
+
 // Chats a cloud import stored, and their user then deleted, are stored
 // again when the same export is imported again, though the control plane
 // answers a write under an idempotency key it has seen with that write's

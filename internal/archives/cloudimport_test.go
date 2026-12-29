@@ -388,7 +388,7 @@ func TestACloudImportBlocksWhatDependsOnAProjectItCouldNotStore(t *testing.T) {
 	if projects, documents, chats := h.rowIDs("project"), h.rowIDs("project_document"), h.rowIDs("chat"); len(projects) != 0 || len(documents) != 0 || !reflect.DeepEqual(chats, []string{importedID(h.p.ID, testSource, "chat", "c2", 0)}) {
 		t.Fatalf("stored %v, %v and %v, want only the chat outside the project", projects, documents, chats)
 	}
-	if told := h.outcomes(); len(told) != 1 || told[0] != (controlplane.ImportOutcome{ClerkUserID: h.p.ID, JobID: id, Source: cloudImportSource, Status: controlplane.ImportOutcomeCompleted, Imported: 1, Failed: 1}) {
+	if told := h.outcomes(); len(told) != 1 || told[0] != (controlplane.ImportOutcome{ClerkUserID: h.p.ID, JobID: id, Source: cloudImportSource, Status: controlplane.ImportOutcomeCompleted, Imported: 1, Failed: 3}) {
 		t.Fatalf("the control plane was told %+v", told)
 	}
 }
