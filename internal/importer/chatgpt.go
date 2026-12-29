@@ -39,6 +39,7 @@ type chatgptMessage struct {
 	} `json:"content"`
 	CreateTime float64 `json:"create_time"`
 	Metadata   struct {
+		Hidden      bool `json:"is_visually_hidden_from_conversation"`
 		Attachments []struct {
 			ID       string `json:"id"`
 			Name     string `json:"name"`
@@ -49,6 +50,8 @@ type chatgptMessage struct {
 
 type chatgptAssetPointer struct {
 	AssetPointer string `json:"asset_pointer"`
+	ContentType  string `json:"content_type"`
+	Text         string `json:"text"`
 }
 
 // chatgptRoot is the parent ChatGPT gives a conversation's first nodes.
@@ -73,7 +76,7 @@ func ReadChatGPT(record json.RawMessage, index *Index) (*Conversation, error) {
 		}
 		visited[nodeID] = true
 		node, ok := conv.Mapping[nodeID]
-		if !ok || node.Message == nil {
+		if !ok || node.Message == nil || node.Message.Metadata.Hidden {
 			return
 		}
 		switch msg := node.Message; {
@@ -172,7 +175,12 @@ func chatgptMessageOf(nodeID string, conv *chatgptConversation, index *Index) (M
 			continue
 		}
 		var pointer chatgptAssetPointer
-		if json.Unmarshal(part, &pointer) == nil && pointer.AssetPointer != "" {
+		if json.Unmarshal(part, &pointer) != nil {
+			continue
+		}
+		if pointer.ContentType == "audio_transcription" {
+			texts = append(texts, pointer.Text)
+		} else if pointer.AssetPointer != "" && (pointer.ContentType == "" || pointer.ContentType == "image_asset_pointer") {
 			pointers = append(pointers, pointer.AssetPointer)
 		}
 	}
@@ -211,7 +219,9 @@ func chatgptAttachments(msg *chatgptMessage, pointers []string, index *Index) []
 		att := Attachment{FileName: a.Name, MimeType: a.MimeType, Image: isImage(a.MimeType, a.Name)}
 		if name, ok := index.ByIDPrefix(id); ok {
 			att.Image = att.Image || isImage(a.MimeType, name)
-			att.Entry = name
+			if att.Image || strings.HasPrefix(id, "file-") || strings.HasPrefix(id, "file_") {
+				att.Entry = name
+			}
 			if att.FileName == "" {
 				att.FileName = path.Base(name)
 			}

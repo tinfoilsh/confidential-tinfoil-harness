@@ -815,6 +815,40 @@ func TestChatGPTPrivacyExportOpensOnlyConversationParts(t *testing.T) {
 	}
 }
 
+func TestChatGPTTranscriptsAndUploadedDocuments(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	pdf := []byte("%PDF-1.7\nOriginal report")
+	archive := zipOf(map[string][]byte{
+		"file-DOC.dat": pdf,
+		"user.json":    []byte(`{"name":"Account"}`),
+		"conversations.json": []byte(`[{"id":"voice","title":"Voice","current_node":"reply","mapping":{
+			"hidden":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["hidden context"]},"metadata":{"is_visually_hidden_from_conversation":true}}},
+			"ask":{"parent":"hidden","message":{"author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"audio_transcription","text":"Read my report."},{"content_type":"audio_asset_pointer","asset_pointer":"file-service://file-speech"}]},"metadata":{"attachments":[{"id":"file-DOC","name":"report.pdf","mime_type":"application/pdf"},{"id":"user","name":"other.json"}]}}},
+			"reply":{"parent":"ask","message":{"author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"audio_transcription","text":"Here it is."}]}}}
+		}}]`),
+	})
+	result := importOf(t, h, "alice", archive, "chatgpt.zip", api.Object{"target": "device"})
+	if len(result.threads) != 1 || len(result.threads[0].Messages) != 2 {
+		t.Fatalf("imported threads: %s", api.Raw(result.threads))
+	}
+	messages := result.threads[0].Messages
+	if messages[0].Content != "Read my report." || messages[1].Content != "Here it is." || len(messages[0].Attachments) != 1 {
+		t.Fatalf("transcript: %s", api.Raw(messages))
+	}
+	if a := messages[0].Attachments[0]; a.FileName != "report.pdf" || a.MimeType != "application/pdf" || !bytes.Equal(result.originals[a.ID], pdf) {
+		t.Fatalf("device document: %s", api.Raw(a))
+	}
+	importEnded(t, h, "alice", importOf(t, h, "alice", archive, "chatgpt.zip", api.Object{"target": "cloud", "key": keyBase64(key)}).done)
+	chat := storedChats(rows, "alice")["Voice"]
+	if len(chat.Messages) != 2 || len(chat.Messages[0].Attachments) != 1 {
+		t.Fatalf("cloud messages: %s", api.Raw(chat.Messages))
+	}
+	got := postRoute(h, "/v1/attachments/get", api.Object{"threadId": chat.ID, "id": chat.Messages[0].Attachments[0].ID, "key": keyBase64(key), "original": true}, "alice")
+	if got.Code != 200 || !bytes.Equal(got.Body.Bytes(), pdf) {
+		t.Fatalf("cloud document: %d %q", got.Code, got.Body.String())
+	}
+}
+
 func TestClaudeConversationPartKeepsTextBlocks(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	archive := zipOf(map[string][]byte{"conversations.json": []byte(`[{"uuid":"blocks","chat_messages":[

@@ -600,6 +600,17 @@ func (j *importRun) conversationThread(c *importer.Conversation, read func(strin
 			if a.Audio {
 				attachment.Kind = "audio"
 			}
+			// ChatGPT names original uploads by file ID, often with a .dat
+			// extension. Only the archive index can supply this entry.
+			if !a.Image && a.Entry != "" && read != nil {
+				if data, err := read(a.Entry); err == nil && len(data) != 0 {
+					if loaded += len(data); loaded > maxChatContent {
+						return domain.Thread{}, errContentTooLarge
+					}
+					attachment.Size = new(int64(len(data)))
+					attachment.Original = &domain.OriginalFile{ArchiveBytes: data, FileName: a.FileName, MimeType: a.MimeType}
+				}
+			}
 			if a.OriginalPath != "" {
 				if read == nil || !strings.HasPrefix(a.OriginalPath, originalsDir) || path.Clean(a.OriginalPath) != a.OriginalPath {
 					j.warnings.filesLeftOut++
