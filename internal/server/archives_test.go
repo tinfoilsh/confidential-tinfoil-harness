@@ -766,6 +766,51 @@ func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 	}
 }
 
+func TestChatGPTNumberedFilesShareTheArchiveImages(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	files, _ := unzipped(t, fixture(t, "chatgpt-export.zip"))
+	var chats []json.RawMessage
+	if err := json.Unmarshal(files["conversations.json"], &chats); err != nil || len(chats) != 2 {
+		t.Fatalf("ChatGPT fixture: %v", err)
+	}
+	photo := files["file_00000000abc-cat.png"]
+	archive := zipOf(map[string][]byte{
+		"export_manifest.json":   []byte(`{"export_files":[{"path":"conversations-000.json"},{"path":"conversations-001.json"}]}`),
+		"conversations-001.json": api.Raw(chats[1:]),
+		"conversations-000.json": api.Raw(chats[:1]),
+		"file_00000000abc.dat":   photo,
+	})
+	result := importOf(t, h, "alice", archive, "chatgpt.zip", api.Object{"target": "device"})
+	if len(result.threads) != 2 || result.threads[0].Title != "Branching" || result.threads[1].Title != "Photo question" {
+		t.Fatalf("numbered conversations: %s", api.Raw(result.threads))
+	}
+	images := result.threads[1].Messages[0].Attachments
+	if len(images) != 1 || images[0].FileName != "cat.png" || !bytes.Equal(result.originals[images[0].ID], photo) {
+		t.Fatalf("photo in the second part: %s", api.Raw(images))
+	}
+}
+
+func TestClaudeConversationPartKeepsTextBlocks(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	archive := zipOf(map[string][]byte{"conversations.json": []byte(`[{"uuid":"blocks","chat_messages":[
+		{"sender":"human","text":"Read this","content":[{"type":"text","text":"Read this"}]},
+		{"sender":"assistant","text":"","content":[
+			{"type":"thinking","thinking":"Comparing"},
+			{"type":"text","text":"First."},
+			{"type":"tool_result","text":"Internal result"},
+			{"type":"text","text":"Second."}
+		]}
+	]}]`)})
+	result := importOf(t, h, "alice", archive, "conversations-000.zip", api.Object{"target": "device"})
+	if len(result.threads) != 1 || len(result.threads[0].Messages) != 2 {
+		t.Fatalf("imported threads: %s", api.Raw(result.threads))
+	}
+	messages := result.threads[0].Messages
+	if messages[0].Content != "Read this" || messages[1].Content != "First.\n\nSecond." || len(messages[1].Timeline) != 2 || messages[1].Timeline[0].Content != "Comparing" {
+		t.Fatalf("imported messages: %s", api.Raw(messages))
+	}
+}
+
 // A Claude image is found by its file id before its name, which another
 // conversation's image may share.
 func TestClaudeImagesAreFoundByTheirID(t *testing.T) {
@@ -1061,6 +1106,11 @@ func TestClaudeProjectsRequireTheCloud(t *testing.T) {
 	importEnded(t, h, "bob", one.done)
 	if stored, _ := rows.List(context.Background(), &auth.Principal{ID: "bob"}, key, "project", "", "", 0); len(stored.Rows) != 1 {
 		t.Fatalf("a project file of its own was not imported: %+v", one.done)
+	}
+	part := zipOf(map[string][]byte{"projects/release-notes.json": split[0]})
+	zipped := importOf(t, h, "carol", part, "projects-000.zip", api.Object{"target": "cloud", "key": keyBase64(key)})
+	if status := importEnded(t, h, "carol", zipped.done); status.Counts["project"].Imported != 1 || status.Counts["document"].Imported != 1 {
+		t.Fatalf("project part: %+v", status)
 	}
 	full := importOf(t, h, "alice", fixture(t, "claude-export.zip"), "claude.zip", api.Object{"target": "device"})
 	if len(full.threads) != 1 || !reflect.DeepEqual(full.done.Warnings, []string{"1 projects were not imported: projects are kept in the cloud."}) {
