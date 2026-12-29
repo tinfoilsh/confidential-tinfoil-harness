@@ -43,7 +43,7 @@ var remoteBashDeclaration = api.Raw(api.Object{"type": "function", "function": a
 		"There is no network access and no sudo, so nothing can be installed; check that a program is there with command -v before relying on it. " +
 		"Many libraries for Python, R, Julia, Haskell, Ruby, Perl, Lua and Node, and many Rust crates and Go modules, are preinstalled, so import them or add them as dependencies directly. " +
 		"Start a Go module that has several dependencies from copies of go.mod and go.sum in $SANDBOX_GO_MOD. " +
-		"For JavaScript import rather than require, first run mkdir -p node_modules && ln -sf ${SANDBOX_NODE_MODULES:?}/* $SANDBOX_NODE_MODULES/.bin node_modules/. " +
+		"For JavaScript import rather than require, first run this, which keeps packages already there: mkdir -p node_modules && ln -sf ${SANDBOX_NODE_MODULES:?}/* $SANDBOX_NODE_MODULES/.bin node_modules/ || true. " +
 		"A call that runs longer than 5 minutes is stopped. " +
 		"The result is JSON with the script's exitCode, stdout and stderr, and truncated when output was cut.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
