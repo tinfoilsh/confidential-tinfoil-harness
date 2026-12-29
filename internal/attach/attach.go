@@ -431,23 +431,24 @@ func (at *Service) HandleUploadWithSlot(w http.ResponseWriter, r *http.Request, 
 			api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "documentId must come before the file"))
 			return
 		}
-		view, err := at.saveProjectDocument(ctx, p, cred, key, projectID, documentID, filename, descriptor, kept, source, sourceName, sourceType, freeFile)
+		doc := domain.ProjectDocument{ID: documentID, ProjectID: projectID, Filename: sourceName, ContentType: sourceType}
+		view, err := at.saveProjectDocument(ctx, p, cred, key, doc, filename, descriptor, kept, source, freeFile)
 		api.Respond(w, view, err)
 		return
 	}
 }
 
-func (at *Service) saveProjectDocument(ctx context.Context, p *auth.Principal, cred auth.Credential, key auth.ContentKey, projectID, documentID, filename string, descriptor domain.Attachment, kept, source []byte, sourceName, sourceType string, freeFile bool) (domain.DocumentView, error) {
-	if _, err := at.Store.LoadProject(ctx, p, key, projectID); err != nil {
+func (at *Service) saveProjectDocument(ctx context.Context, p *auth.Principal, cred auth.Credential, key auth.ContentKey, doc domain.ProjectDocument, filename string, descriptor domain.Attachment, kept, source []byte, freeFile bool) (domain.DocumentView, error) {
+	if _, err := at.Store.LoadProject(ctx, p, key, doc.ProjectID); err != nil {
 		return domain.DocumentView{}, err
 	}
-	replace := documentID != ""
+	replace := doc.ID != ""
 	if replace {
-		if _, err := at.Store.ProjectDocument(ctx, p, key, projectID, documentID); err != nil {
+		if _, err := at.Store.ProjectDocument(ctx, p, key, doc.ProjectID, doc.ID); err != nil {
 			return domain.DocumentView{}, err
 		}
 	} else {
-		documentID = domain.RowID()
+		doc.ID = domain.RowID()
 	}
 	if descriptor.IsImage() {
 		var tiles []string
@@ -464,11 +465,12 @@ func (at *Service) saveProjectDocument(ctx context.Context, p *auth.Principal, c
 	} else if descriptor.TextContent == "" {
 		return domain.DocumentView{}, api.Err(415, "ATTACHMENT_UNSUPPORTED", "Project documents require extracted text")
 	}
-	stored, err := at.Store.PutDocumentFile(ctx, p, projectID, documentID, source)
+	stored, err := at.Store.PutDocumentFile(ctx, p, doc.ProjectID, doc.ID, source)
 	if err != nil {
 		return domain.DocumentView{}, err
 	}
-	doc, err := at.Store.SaveProjectDocument(ctx, p, key, domain.ProjectDocument{ID: documentID, ProjectID: projectID, Filename: sourceName, ContentType: sourceType, SizeBytes: len(source), Content: descriptor.TextContent, File: stored}, replace)
+	doc.SizeBytes, doc.Content, doc.File = len(source), descriptor.TextContent, stored
+	doc, err = at.Store.SaveProjectDocument(ctx, p, key, doc, replace)
 	if err != nil {
 		return domain.DocumentView{}, err
 	}

@@ -131,6 +131,12 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	if artDoc.Filename != "Q4 Summary.md" || !artDoc.HasFile || artDoc.Content != reportMD {
 		t.Fatalf("unexpected promoted artifact document: %+v", artDoc)
 	}
+	if csvDoc.PromotedFrom == nil || *csvDoc.PromotedFrom != (domain.ProjectDocumentSource{ThreadID: chatID, AttachmentID: csvAttID}) {
+		t.Fatalf("missing attachment source: %+v", csvDoc.PromotedFrom)
+	}
+	if origin := artDoc.PromotedFrom; origin == nil || origin.ThreadID != chatID || origin.MessageID == "" || origin.ToolCallID == "" || origin.AttachmentID != "" {
+		t.Fatalf("missing drawing for latest artifact: %+v", origin)
+	}
 
 	// Replace the promoted CSV document using documentId + filename override.
 	w = postRoute(h, "/v1/projects/documents/promote", api.Object{
@@ -149,6 +155,22 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	}
 	if replaced.ID != csvDoc.ID || replaced.Filename != "summary-v2.md" || replaced.Content != reportMD {
 		t.Fatalf("unexpected replaced document: %+v", replaced)
+	}
+	metadata := postRoute(h, "/v1/projects/get", api.Object{"key": keyBase64(key), "id": projectID, "metadataOnly": true}, "alice")
+	var project struct {
+		Documents []domain.DocumentView `json:"documents"`
+	}
+	if err := json.Unmarshal(metadata.Body.Bytes(), &project); err != nil {
+		t.Fatal(err)
+	}
+	sources := make(map[string]domain.ProjectDocumentSource)
+	for _, doc := range project.Documents {
+		if doc.PromotedFrom != nil {
+			sources[doc.ID] = *doc.PromotedFrom
+		}
+	}
+	if sources[csvDoc.ID] != *artDoc.PromotedFrom || sources[artDoc.ID] != *artDoc.PromotedFrom || sources[pqDoc.ID].AttachmentID != pqAttID {
+		t.Fatalf("incorrect sources after replacement: %+v", sources)
 	}
 
 	// Verify a fresh chat in the project can mount the promoted files under /workspace/project.
@@ -229,6 +251,9 @@ func TestPromoteRefusesInvalidSourcesAndRespectsSessionFeature(t *testing.T) {
 	}
 	if codeDoc.Filename != "parse.py" || codeDoc.Content != "print('hi')\n" {
 		t.Fatalf("unexpected promoted code doc: %+v", codeDoc)
+	}
+	if codeDoc.PromotedFrom == nil || *codeDoc.PromotedFrom != (domain.ProjectDocumentSource{ThreadID: "chat-art", MessageID: "a1", ToolCallID: "call-code"}) {
+		t.Fatalf("wrong drawing: %+v", codeDoc.PromotedFrom)
 	}
 
 	// URL artifact is refused with 415 ATTACHMENT_UNSUPPORTED.

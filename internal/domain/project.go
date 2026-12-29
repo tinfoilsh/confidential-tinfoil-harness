@@ -30,18 +30,27 @@ func (p Project) Listed(activityAt *time.Time) ListedProject {
 	return listed
 }
 
+// A drawing identifies one version even when later replies edit the same artifact.
+type ProjectDocumentSource struct {
+	ThreadID     string `json:"threadId"`
+	AttachmentID string `json:"attachmentId,omitempty"`
+	MessageID    string `json:"messageId,omitempty"`
+	ToolCallID   string `json:"toolCallId,omitempty"`
+}
+
 // ProjectDocument is a document's extracted text, which every chat of its
 // project reads.
 type ProjectDocument struct {
-	ID              string `json:"id"`
-	ProjectID       string `json:"projectId"`
-	Filename        string `json:"filename"`
-	ContentType     string `json:"contentType"`
-	SizeBytes       int    `json:"sizeBytes"`
-	Content         string `json:"content,omitempty"`
-	ThumbnailBase64 string `json:"thumbnailBase64,omitempty"`
-	CreatedAt       string `json:"createdAt,omitempty"`
-	UpdatedAt       string `json:"updatedAt,omitempty"`
+	ID              string                 `json:"id"`
+	ProjectID       string                 `json:"projectId"`
+	Filename        string                 `json:"filename"`
+	ContentType     string                 `json:"contentType"`
+	SizeBytes       int                    `json:"sizeBytes"`
+	Content         string                 `json:"content,omitempty"`
+	ThumbnailBase64 string                 `json:"thumbnailBase64,omitempty"`
+	CreatedAt       string                 `json:"createdAt,omitempty"`
+	UpdatedAt       string                 `json:"updatedAt,omitempty"`
+	PromotedFrom    *ProjectDocumentSource `json:"promotedFrom,omitempty"`
 	// File is where the uploaded file the text was read from is kept. A
 	// document stored before files were kept, or by an import, has none.
 	// Its key never leaves the enclave.
