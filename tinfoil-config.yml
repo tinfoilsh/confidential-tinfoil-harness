@@ -1,5 +1,6 @@
-# Release automation replaces the image digest before measuring this workload.
-cvm-version: 0.14.20
+# Release automation replaces the harness image's digest in the commit it
+# tags. The cvm image is pinned by hand, to the digest of its release manifest.
+cvm-version: 0.15.9@sha256:fd61671855b4ef092e30ed08f80e6e9a6eb91cf9366f12613d58a5392290c164
 # The harness seals rows, stores attachments, keeps the search index and
 # runs cloud imports itself, which take CPU beside the model turns.
 cpus: 8

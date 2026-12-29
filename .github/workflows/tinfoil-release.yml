@@ -1,9 +1,9 @@
-# Tinfoil Containers release workflow (phase 1 — initiate a release).
+# Tinfoil Containers release workflow.
 #
 # Trigger this workflow from a branch via "Run workflow" and provide the
-# version. It builds the image, updates tinfoil-config.yml, creates the release
-# tag, and then dispatches phase 2 in `tinfoil-release-publish.yml` against the
-# new tag to attest the image and publish the GitHub release.
+# version. It builds the image, updates tinfoil-config.yml and creates the
+# release tag. The Tinfoil registry publishes the release from the tag's
+# commit.
 
 name: Tinfoil Release
 
@@ -85,7 +85,6 @@ jobs:
     permissions:
       contents: write       # update-container-action pushes the release tag
       pull-requests: write  # required by update-container-action
-      actions: write        # dispatch tinfoil-release-publish.yml on the new tag
 
     steps:
       - name: Update tinfoil-config.yml and create the release tag
@@ -97,11 +96,3 @@ jobs:
           image-refs: |
             ghcr.io/${{ github.repository }}@${{ needs.build.outputs.digest }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Dispatch the publish workflow on the new tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
-        run: |
-          gh workflow run tinfoil-release-publish.yml --ref "$VERSION"
