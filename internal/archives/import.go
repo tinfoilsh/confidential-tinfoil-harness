@@ -287,7 +287,7 @@ func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
 		return api.Err(413, "IMPORT_TOO_LARGE", "The archive holds too many files")
 	}
 	if j.projectsOnly {
-		return j.export(ctx, zr)
+		return j.export(ctx, zr, upload)
 	}
 	backup, err := openNativeBackup(zr)
 	if err != nil {
@@ -296,7 +296,7 @@ func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
 	if backup != nil {
 		return j.native(ctx, backup)
 	}
-	return j.export(ctx, zr)
+	return j.export(ctx, zr, upload)
 }
 
 // importError is an error reading an export, as the client is told it.
@@ -368,14 +368,14 @@ func (j *importRun) record(ctx context.Context, record json.RawMessage, index *i
 }
 
 // export reads a ZIP export of ChatGPT, Claude or Tinfoil.
-func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
-	if err := j.readExport(ctx, zr, false); err != nil {
+func (j *importRun) export(ctx context.Context, zr *zip.Reader, upload *scratchFile) error {
+	if err := j.readExport(ctx, zr, upload); err != nil {
 		return err
 	}
 	return j.complete(ctx)
 }
 
-func (j *importRun) readExport(ctx context.Context, zr *zip.Reader, nested bool) error {
+func (j *importRun) readExport(ctx context.Context, zr *zip.Reader, outer *scratchFile) error {
 	j.entries += len(zr.File)
 	if j.entries > maxArchiveEntries {
 		return api.Err(413, "IMPORT_TOO_LARGE", "The archive holds too many files")
@@ -408,10 +408,10 @@ func (j *importRun) readExport(ctx context.Context, zr *zip.Reader, nested bool)
 	if !j.projectsOnly {
 		records = conversationFiles(names)
 	}
-	if !nested {
+	if outer != nil {
 		records = append(records, projectFiles(names)...)
 	}
-	if len(records) == 0 && !nested && !j.projectsOnly {
+	if len(records) == 0 && outer != nil && !j.projectsOnly {
 		var parts []string
 		for _, name := range names {
 			if chatGPTArchive.MatchString(path.Base(name)) {
@@ -420,8 +420,12 @@ func (j *importRun) readExport(ctx context.Context, zr *zip.Reader, nested bool)
 		}
 		if len(parts) > 0 {
 			slices.Sort(parts)
-			for _, part := range parts {
-				if err := j.readChatGPTPart(ctx, files[part]); err != nil {
+			for i, part := range parts {
+				var finished *scratchFile
+				if i == len(parts)-1 {
+					finished = outer
+				}
+				if err := j.readChatGPTPart(ctx, files[part], finished); err != nil {
 					return err
 				}
 			}
@@ -449,7 +453,7 @@ func (j *importRun) readExport(ctx context.Context, zr *zip.Reader, nested bool)
 // ZIP. Only open named parts one level down, never arbitrary attachments.
 var chatGPTArchive = regexp.MustCompile(`(?i)^conversations(?:__[^/]*-chatgpt-\d+|-\d+)?\.zip$`)
 
-func (j *importRun) readChatGPTPart(ctx context.Context, part *zip.File) error {
+func (j *importRun) readChatGPTPart(ctx context.Context, part *zip.File, finished *scratchFile) error {
 	if part.UncompressedSize64 > maxImportBody {
 		return api.Err(413, "IMPORT_TOO_LARGE", "A conversation archive exceeds the upload limit")
 	}
@@ -473,11 +477,17 @@ func (j *importRun) readChatGPTPart(ctx context.Context, part *zip.File) error {
 		}
 		return api.Err(400, "IMPORT_INVALID", "A conversation archive is incomplete")
 	}
+	// The final part is independent of the wrapper. Free the upload's
+	// scratch space before building the cloud archive from that part.
+	if finished != nil {
+		j.lease.detach(finished)
+		finished.release()
+	}
 	zr, err := zip.NewReader(file, file.Size())
 	if err != nil {
 		return api.Err(400, "IMPORT_INVALID", "A conversation archive is damaged")
 	}
-	return j.readExport(ctx, zr, true)
+	return j.readExport(ctx, zr, nil)
 }
 
 var splitConversations = regexp.MustCompile(`^conversations-([0-9]+)\.json$`)
@@ -603,13 +613,16 @@ func (j *importRun) conversationThread(c *importer.Conversation, read func(strin
 			// ChatGPT names original uploads by file ID, often with a .dat
 			// extension. Only the archive index can supply this entry.
 			if !a.Image && a.Entry != "" && read != nil {
-				if data, err := read(a.Entry); err == nil && len(data) != 0 {
-					if loaded += len(data); loaded > maxChatContent {
-						return domain.Thread{}, errContentTooLarge
-					}
-					attachment.Size = new(int64(len(data)))
-					attachment.Original = &domain.OriginalFile{ArchiveBytes: data, FileName: a.FileName, MimeType: a.MimeType}
+				data, err := read(a.Entry)
+				if err != nil || len(data) == 0 {
+					j.warnings.filesLeftOut++
+					continue
 				}
+				if loaded += len(data); loaded > maxChatContent {
+					return domain.Thread{}, errContentTooLarge
+				}
+				attachment.Size = new(int64(len(data)))
+				attachment.Original = &domain.OriginalFile{ArchiveBytes: data, FileName: a.FileName, MimeType: a.MimeType}
 			}
 			if a.OriginalPath != "" {
 				if read == nil || !strings.HasPrefix(a.OriginalPath, originalsDir) || path.Clean(a.OriginalPath) != a.OriginalPath {

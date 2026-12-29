@@ -19,7 +19,7 @@ func TestRecordLimitAppliesToEachConversation(t *testing.T) {
 			return nil
 		})
 	}
-	if err := read(`[` + small + `,` + small + `,` + small + `]`); err != nil || !slices.Equal(seen, []string{small, small, small}) {
+	if err := read("[\n  " + small + ",\n  " + small + ",\n  " + small + "\n]"); err != nil || !slices.Equal(seen, []string{small, small, small}) {
 		t.Fatalf("split history: %v, %v", seen, err)
 	}
 	if err := read(`[` + small + `,` + large + `]`); !errors.Is(err, ErrRecordTooLarge) || !slices.Equal(seen, []string{small}) {

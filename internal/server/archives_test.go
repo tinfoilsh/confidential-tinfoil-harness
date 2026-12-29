@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -747,6 +748,8 @@ func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 	}
 	thoughts := func(text string) api.Object { return api.Object{"thoughts": []api.Object{{"content": text}}} }
 	text := func(text string) api.Object { return api.Object{"parts": []string{text}} }
+	hidden := node("prior", "user", "text", text("Hidden"))
+	hidden["message"].(api.Object)["metadata"] = api.Object{"is_visually_hidden_from_conversation": true}
 	conversation := api.Object{"id": "turns", "title": "Two turns", "current_node": "a2", "mapping": api.Object{
 		"u1":     node("", "user", "text", text("First question")),
 		"older":  node("u1", "assistant", "thoughts", thoughts("Older thought")),
@@ -754,7 +757,9 @@ func TestChatGPTRepliesKeepTheirTurnsReasoning(t *testing.T) {
 		"a1":     node("nearer", "assistant", "text", text("First answer")),
 		"more":   node("a1", "assistant", "text", text("More of the first answer")),
 		"u2":     node("more", "user", "text", text("Second question")),
-		"a2":     node("u2", "assistant", "text", text("Second answer")),
+		"prior":  node("u2", "assistant", "thoughts", thoughts("Before the hidden turn")),
+		"hidden": hidden,
+		"a2":     node("hidden", "assistant", "text", text("Second answer")),
 	}}
 	result := importOf(t, h, "alice", api.Raw([]api.Object{conversation}), "conversations.json", api.Object{"target": "device"})
 	if len(result.threads) != 1 || len(result.threads[0].Messages) != 5 {
@@ -815,19 +820,49 @@ func TestChatGPTPrivacyExportOpensOnlyConversationParts(t *testing.T) {
 	}
 }
 
+func TestChatGPTWrapperReleasesSpaceForTheCloudArchive(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	report := make([]byte, 128<<10)
+	rand.Read(report)
+	part := zipOf(map[string][]byte{
+		"file-DOC1.dat": report,
+		"conversations.json": []byte(`[{"title":"Report","current_node":"n","mapping":{"n":{"message":{
+			"author":{"role":"user"},"content":{"content_type":"text","parts":["Read this"]},
+			"metadata":{"attachments":[{"id":"file-DOC1","name":"report.pdf","mime_type":"application/pdf"}]}
+		}}}}]`),
+	})
+	wrapper := zipOf(map[string][]byte{"conversations-000.zip": part})
+	// Enough for two copies and the form overhead, but not three.
+	h.archives.Scratch = archives.NewScratch(t.TempDir(), 2*int64(len(wrapper))+(16<<10))
+	result := importOf(t, h, "alice", wrapper, "privacy.zip", api.Object{"target": "cloud", "key": keyBase64(key)})
+	importEnded(t, h, "alice", result.done)
+	chat := storedChats(rows, "alice")["Report"]
+	if len(chat.Messages) != 1 || len(chat.Messages[0].Attachments) != 1 || !h.archives.Scratch.Empty() {
+		t.Fatalf("imported chat or scratch cleanup incomplete: %s", api.Raw(chat))
+	}
+	got := postRoute(h, "/v1/attachments/get", api.Object{"threadId": chat.ID, "id": chat.Messages[0].Attachments[0].ID, "key": keyBase64(key), "original": true}, "alice")
+	if got.Code != 200 || !bytes.Equal(got.Body.Bytes(), report) {
+		t.Fatalf("cloud document: %d %d bytes", got.Code, got.Body.Len())
+	}
+}
+
 func TestChatGPTTranscriptsAndUploadedDocuments(t *testing.T) {
 	h, rows, key := cloudImportHarness(t)
 	pdf := []byte("%PDF-1.7\nOriginal report")
 	archive := zipOf(map[string][]byte{
-		"file-DOC.dat": pdf,
-		"user.json":    []byte(`{"name":"Account"}`),
+		"file-DOC.dat":   pdf,
+		"file-empty.dat": nil,
+		"user.json":      []byte(`{"name":"Account"}`),
 		"conversations.json": []byte(`[{"id":"voice","title":"Voice","current_node":"reply","mapping":{
 			"hidden":{"parent":null,"message":{"author":{"role":"user"},"content":{"content_type":"text","parts":["hidden context"]},"metadata":{"is_visually_hidden_from_conversation":true}}},
-			"ask":{"parent":"hidden","message":{"author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"audio_transcription","text":"Read my report."},{"content_type":"audio_asset_pointer","asset_pointer":"file-service://file-speech"}]},"metadata":{"attachments":[{"id":"file-DOC","name":"report.pdf","mime_type":"application/pdf"},{"id":"user","name":"other.json"}]}}},
+			"ask":{"parent":"hidden","message":{"author":{"role":"user"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"audio_transcription","text":"Read my report."},{"content_type":"audio_asset_pointer","asset_pointer":"file-service://file-speech"}]},"metadata":{"attachments":[{"id":"file-DOC","name":"report.pdf","mime_type":"application/pdf"},{"id":"user","name":"other.json"},{"id":"file-empty","name":"missing.pdf"}]}}},
 			"reply":{"parent":"ask","message":{"author":{"role":"assistant"},"content":{"content_type":"multimodal_text","parts":[{"content_type":"audio_transcription","text":"Here it is."}]}}}
 		}}]`),
 	})
 	result := importOf(t, h, "alice", archive, "chatgpt.zip", api.Object{"target": "device"})
+	if !slices.Equal(result.done.Warnings, []string{"1 original files were missing or unreadable."}) {
+		t.Fatalf("document warnings: %v", result.done.Warnings)
+	}
 	if len(result.threads) != 1 || len(result.threads[0].Messages) != 2 {
 		t.Fatalf("imported threads: %s", api.Raw(result.threads))
 	}

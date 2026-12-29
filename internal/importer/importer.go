@@ -21,6 +21,10 @@ var ErrInvalid = errors.New("importer: invalid export")
 
 var ErrRecordTooLarge = errors.New("importer: record exceeds size limit")
 
+// Bound the decoder's read-ahead while allowing a comma and indentation
+// outside a full-size record. The exact limit applies to the raw object.
+const recordFramingBytes = 64 << 10
+
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
 }
@@ -106,7 +110,7 @@ func Records(r io.Reader, maxRecordBytes int64, visit func(json.RawMessage) erro
 	}
 	// Return the bytes of each consumed record to the budget. The decoder
 	// reads ahead, so bytes buffered for the next record still count.
-	window := &io.LimitedReader{R: br, N: maxRecordBytes + 1}
+	window := &io.LimitedReader{R: br, N: maxRecordBytes + recordFramingBytes}
 	dec := json.NewDecoder(window)
 	var consumed int64
 	record := func() error {

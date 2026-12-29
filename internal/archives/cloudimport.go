@@ -379,10 +379,10 @@ func (j *cloudImport) restore(ctx context.Context, entity cloudEntity, projectID
 		case importer.ClaudeProjects:
 			other = string(importer.Claude)
 		}
-		for generation := 0; other != "" && generation < maxImportGenerations; generation++ {
+		for generation := 0; other != "" && len(j.held[scope]) > 0 && generation < maxImportGenerations; generation++ {
 			id, rowID, origin := identity(other, generation)
 			if !j.held[scope][rowID] {
-				break
+				continue
 			}
 			if holder, err := j.inspect(ctx, scope, rowID, origin); err != nil {
 				return "", 0, err

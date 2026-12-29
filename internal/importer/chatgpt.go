@@ -76,13 +76,17 @@ func ReadChatGPT(record json.RawMessage, index *Index) (*Conversation, error) {
 		}
 		visited[nodeID] = true
 		node, ok := conv.Mapping[nodeID]
-		if !ok || node.Message == nil || node.Message.Metadata.Hidden {
+		if !ok || node.Message == nil {
 			return
 		}
-		switch msg := node.Message; {
-		case msg.Author.Role == "user":
+		msg := node.Message
+		if msg.Author.Role == "user" {
 			thoughts = ""
-		case msg.Content.ContentType == "thoughts":
+		}
+		if msg.Metadata.Hidden {
+			return
+		}
+		if msg.Author.Role != "user" && msg.Content.ContentType == "thoughts" {
 			thoughts = cmp.Or(chatgptThoughts(msg), thoughts)
 		}
 		if !chatgptRenderable(node.Message) {
@@ -219,9 +223,10 @@ func chatgptAttachments(msg *chatgptMessage, pointers []string, index *Index) []
 		att := Attachment{FileName: a.Name, MimeType: a.MimeType, Image: isImage(a.MimeType, a.Name)}
 		if name, ok := index.ByIDPrefix(id); ok {
 			att.Image = att.Image || isImage(a.MimeType, name)
-			if att.Image || strings.HasPrefix(id, "file-") || strings.HasPrefix(id, "file_") {
-				att.Entry = name
+			if !att.Image && !strings.HasPrefix(id, "file-") && !strings.HasPrefix(id, "file_") {
+				continue
 			}
+			att.Entry = name
 			if att.FileName == "" {
 				att.FileName = path.Base(name)
 			}
