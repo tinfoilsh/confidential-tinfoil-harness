@@ -6,6 +6,10 @@ Package `main` starts `internal/server`, which holds the routes, wiring, and int
 
 Anything shared across chat clients that can be configured by the harness belongs in the harness rather than hardcoded in web, iOS, or Android clients: internal behavior such as the system prompt stays embedded in the measured image, while client-facing configuration — models, voices, presets, the connector catalog, limits, defaults, and feature flags — is served over the harness API. Keep a single source of truth here so all clients stay in sync without client releases.
 
+# Error Handling
+
+Do not add fallbacks. When required data is unavailable, return a clear error with the appropriate action. Never silently substitute stale data or hardcoded defaults.
+
 # Protocol
 
 `protocol/openapi.yaml` is the contract with every client. A change to what a route accepts or returns, or to a run's events or error codes, changes it in the same commit, following the rules in its description. The tests check every request, response and event against it, so the harness cannot send a member it does not name.
