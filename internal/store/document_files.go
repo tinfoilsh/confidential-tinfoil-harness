@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -26,6 +27,47 @@ var (
 	errDocumentFileNotStored = api.Err(502, "UPSTREAM_REFUSED", "The document's file could not be stored")
 	errDocumentFileMissing   = api.Err(404, "THREAD_NOT_FOUND", "The document's file is not kept")
 )
+
+const promotionLabel = "project-document-source-v1"
+
+// ProjectPromotion finds a saved source, including one stored under a random
+// ID or by replacing another file. Concurrent creators must choose the same
+// vacant row. Only the create-only write decides which one wins.
+func (s *Store) ProjectPromotion(ctx context.Context, p *auth.Principal, key auth.ContentKey, projectID string, source domain.ProjectDocumentSource) (domain.ProjectDocument, bool, error) {
+	defer clear(key[:])
+	snap, err := s.ProjectSnapshot(ctx, p, projectID)
+	if err != nil {
+		return domain.ProjectDocument{}, false, err
+	}
+	entries, err := s.ProjectDocumentSummaries(ctx, p, key, snap)
+	if err != nil {
+		return domain.ProjectDocument{}, false, err
+	}
+	for _, entry := range entries {
+		if entry.PromotedFrom != nil && *entry.PromotedFrom == source {
+			doc, err := s.OpenProjectDocument(ctx, p, key, entry)
+			if err == nil && (doc.PromotedFrom == nil || *doc.PromotedFrom != source) {
+				err = ErrDocumentChanged
+			}
+			return doc, true, err
+		}
+	}
+
+	// The control plane sees the document ID, but not which chat it came from.
+	indexKey, err := seal.DeriveArtifactIndexKey(key[:])
+	if err != nil {
+		return domain.ProjectDocument{}, false, err
+	}
+	defer seal.Zero(indexKey)
+	// A replacement keeps its row ID even when the source changes.
+	for generation := 0; generation <= snap.Len(); generation++ {
+		candidate := artifactMAC(indexKey, promotionLabel, p.Account(), projectID, source.ThreadID, source.AttachmentID, source.MessageID, source.ToolCallID, strconv.Itoa(generation))
+		if _, occupied := snap.revisions[projectID+"/"+candidate]; !occupied {
+			return domain.ProjectDocument{ID: candidate, ProjectID: projectID, PromotedFrom: &source}, false, nil
+		}
+	}
+	return domain.ProjectDocument{}, false, ErrDocumentChanged
+}
 
 // PutDocumentFile stores data as the file of a project's document and is
 // where it is kept. Each call keeps a new object under a new key: the

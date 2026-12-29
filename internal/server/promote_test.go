@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -13,7 +15,24 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/bunker/bunkerstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 )
+
+// Let a second client commit after the first has read an empty row.
+type pausedProjectWrite struct {
+	store.RowStore
+	paused atomic.Bool
+	ready  chan struct{}
+	resume chan struct{}
+}
+
+func (s *pausedProjectWrite) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey, scope string, row *domain.StoredRow, nonce string) (string, error) {
+	if scope == "project_document" && s.paused.CompareAndSwap(false, true) {
+		close(s.ready)
+		<-s.resume
+	}
+	return s.RowStore.Push(ctx, p, key, scope, row, nonce)
+}
 
 func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	h, _, key, stub, model := fileHarness(t)
@@ -120,13 +139,33 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	}
 
 	// Promote published Markdown artifact by artifactId.
-	w = postRoute(h, "/v1/projects/documents/promote", api.Object{
-		"key":        keyBase64(key),
-		"projectId":  projectID,
-		"artifactId": artifactID,
-	}, "alice")
+	paused := &pausedProjectWrite{RowStore: h.store.Rows, ready: make(chan struct{}), resume: make(chan struct{})}
+	h.store.Rows = paused
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		first <- postRoute(h, "/v1/projects/documents/promote", api.Object{
+			"key": keyBase64(key), "projectId": projectID, "artifactId": artifactID,
+		}, "alice")
+	}()
+	select {
+	case <-paused.ready:
+	case early := <-first:
+		t.Fatalf("promotion finished before the write: HTTP %d %s", early.Code, early.Body.String())
+	}
+	drawn := api.Object{
+		"key": keyBase64(key), "projectId": projectID, "threadId": chatID,
+		"messageId": drawing.MessageID, "toolCallId": drawing.ToolCallID,
+	}
+	winner := postRoute(h, "/v1/projects/documents/promote", drawn, "alice")
+	close(paused.resume)
+	w = <-first
+	h.store.Rows = paused.RowStore
 	if w.Code != http.StatusOK {
 		t.Fatalf("promote artifact: HTTP %d %s", w.Code, w.Body.String())
+	}
+	retry := postRoute(h, "/v1/projects/documents/promote", drawn, "alice")
+	if winner.Code != http.StatusOK || retry.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), winner.Body.Bytes()) || !bytes.Equal(w.Body.Bytes(), retry.Body.Bytes()) {
+		t.Fatalf("concurrent promotion or retry changed the saved file: %s, %s, %s", w.Body, winner.Body, retry.Body)
 	}
 	var artDoc domain.DocumentView
 	if err := json.Unmarshal(w.Body.Bytes(), &artDoc); err != nil {
@@ -174,7 +213,7 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 		}
 	}
 	parquet := domain.ProjectDocumentSource{ThreadID: chatID, AttachmentID: pqAttID}
-	if sources[csvDoc.ID] != drawing || sources[artDoc.ID] != drawing || sources[pqDoc.ID] != parquet {
+	if len(project.Documents) != 3 || sources[csvDoc.ID] != drawing || sources[artDoc.ID] != drawing || sources[pqDoc.ID] != parquet {
 		t.Fatalf("incorrect sources after replacement: %+v", sources)
 	}
 
@@ -190,6 +229,28 @@ func TestPromoteBunkerExportAndArtifactIntoProject(t *testing.T) {
 	mounted := stub.MountedFiles(p.ID, calls[len(calls)-1].Mounts)
 	if string(mounted["summary-v2.md"]) != reportMD || !bytes.Equal(mounted["metrics.parquet"], parquetData) || string(mounted["Q4 Summary.md"]) != reportMD {
 		t.Fatalf("fresh chat did not mount promoted project files: %v", mounted)
+	}
+	csv := api.Object{"key": keyBase64(key), "projectId": projectID, "threadId": chatID, "attachmentId": csvAttID}
+	again := postRoute(h, "/v1/projects/documents/promote", csv, "alice")
+	var restored domain.DocumentView
+	if err := json.Unmarshal(again.Body.Bytes(), &restored); err != nil || restored.ID == csvDoc.ID || restored.Content != string(csvData) {
+		t.Fatalf("re-adding the attachment after replacement: %s", again.Body)
+	}
+	if got := postRoute(h, "/v1/projects/documents/promote", csv, "alice"); !bytes.Equal(got.Body.Bytes(), again.Body.Bytes()) {
+		t.Fatalf("retry did not recognize the saved attachment: %s", got.Body)
+	}
+	if deleted := postRoute(h, "/v1/projects/documents/delete", api.Object{"key": keyBase64(key), "projectId": projectID, "documentId": restored.ID}, "alice"); deleted.Code != http.StatusOK {
+		t.Fatalf("delete: %s", deleted.Body)
+	}
+	csv["filename"] = "new.csv"
+	if got := postRoute(h, "/v1/projects/documents/promote", csv, "alice"); api.Str(api.Obj(api.Parsed(got.Body.Bytes()))["filename"]) != "new.csv" {
+		t.Fatalf("a deleted file prevented a new save: %s", got.Body)
+	}
+	if deleted := postRoute(h, "/v1/projects/documents/delete", api.Object{"key": keyBase64(key), "projectId": projectID, "documentId": artDoc.ID}, "alice"); deleted.Code != http.StatusOK {
+		t.Fatalf("delete original drawing: %s", deleted.Body)
+	}
+	if got := postRoute(h, "/v1/projects/documents/promote", drawn, "alice"); api.Str(api.Obj(api.Parsed(got.Body.Bytes()))["id"]) != replaced.ID {
+		t.Fatalf("failed to recognize the drawing held under a different document ID: %s", got.Body)
 	}
 }
 

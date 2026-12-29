@@ -514,6 +514,8 @@ func (s *Store) ProjectDocument(ctx context.Context, p *auth.Principal, key auth
 	return domain.ReadProjectDocument(row, projectID)
 }
 
+var errAlreadyPromoted = errors.New("project already contains this source")
+
 // SaveProjectDocument stores a document under its project: a new one, or
 // with replace, a new version of one stored, which keeps its id and when it
 // was added.
@@ -530,6 +532,13 @@ func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key 
 			if err != nil {
 				return err
 			}
+			if !replace {
+				if doc.PromotedFrom == nil || stored.PromotedFrom == nil || *doc.PromotedFrom != *stored.PromotedFrom {
+					return ErrDocumentChanged
+				}
+				doc = stored
+				return errAlreadyPromoted
+			}
 			doc.CreatedAt = stored.CreatedAt
 			origin = domain.ReadImportOrigin(row)
 		}
@@ -537,6 +546,9 @@ func (s *Store) SaveProjectDocument(ctx context.Context, p *auth.Principal, key 
 		row.Data, row.Project, row.ProjectSet = api.Raw(domain.StoredDocument{ProjectDocument: doc, File: doc.File, RecordVersion: domain.RecordVersion, ImportedFrom: origin}), &doc.ProjectID, true
 		return nil
 	})
+	if errors.Is(err, errAlreadyPromoted) {
+		return doc, nil
+	}
 	if err == nil {
 		s.keepDocumentSummary(p, keyID(key), written, doc)
 	}

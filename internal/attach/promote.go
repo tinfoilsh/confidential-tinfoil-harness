@@ -195,6 +195,15 @@ func (at *Service) HandleProjectDocumentPromoteWithSlot(w http.ResponseWriter, r
 		return
 	}
 	defer clear(data)
+	doc := domain.ProjectDocument{ID: in.DocumentID, ProjectID: in.ProjectID, PromotedFrom: origin}
+	if in.DocumentID == "" {
+		var saved bool
+		doc, saved, err = at.Store.ProjectPromotion(r.Context(), p, key, in.ProjectID, *origin)
+		if err != nil || saved {
+			api.Respond(w, doc.View(), err)
+			return
+		}
+	}
 	if len(data) == 0 {
 		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "A nonempty file is required"))
 		return
@@ -225,10 +234,7 @@ func (at *Service) HandleProjectDocumentPromoteWithSlot(w http.ResponseWriter, r
 		api.Respond(w, nil, freeDocumentTooLong())
 		return
 	}
-	doc := domain.ProjectDocument{
-		ID: in.DocumentID, ProjectID: in.ProjectID, Filename: descriptor.FileName,
-		ContentType: descriptor.MimeType, PromotedFrom: origin,
-	}
+	doc.Filename, doc.ContentType = descriptor.FileName, descriptor.MimeType
 	view, err := at.saveProjectDocument(ctx, &writePrincipal, cred, key, doc, filename, descriptor, kept, kept, freeFile)
 	api.Respond(w, view, err)
 }
