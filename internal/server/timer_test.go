@@ -48,9 +48,9 @@ func TestTimerToolsAreOfferedOnlyWhenClientOptsIn(t *testing.T) {
 func TestSetAndCancelTimerToolRoundTrip(t *testing.T) {
 	model := scripted(
 		toolCallChunk(0, "call_set", domain.SetTimerTool, `{"delaySeconds":300,"repeat":true,"reason":"Check NVDA stock price"}`),
-		contentChunk("Timer set for every 5 minutes."),
+		"",
 		toolCallChunk(0, "call_cancel", domain.CancelTimerTool, `{}`),
-		contentChunk("Timer cancelled."),
+		"",
 	)
 	h, _, key := testChatHarness(t, model.ServeHTTP)
 
@@ -131,9 +131,9 @@ func TestSetTimerTimeOfDayRollsToNextOccurrence(t *testing.T) {
 
 func TestSetTimerRejectsInvalidArgumentsAndRetries(t *testing.T) {
 	model := scripted(
-		toolCallChunk(0, "call_bad", domain.SetTimerTool, `{"delaySeconds":10,"reason":"Too short"}`),
-		toolCallChunk(0, "call_both", domain.SetTimerTool, `{"delaySeconds":60,"timeOfDay":"08:00","reason":"Both set"}`),
-		toolCallChunk(0, "call_good", domain.SetTimerTool, `{"delaySeconds":60.0,"reason":"`+strings.Repeat("é", domain.MaxTimerReasonLength)+`"}`),
+		toolCallChunk(0, "call_bad", domain.SetTimerTool, `{"delaySeconds":0,"reason":"Too short"}`),
+		toolCallChunk(0, "call_both", domain.SetTimerTool, `{"delaySeconds":5,"timeOfDay":"08:00","reason":"Both set"}`),
+		toolCallChunk(0, "call_good", domain.SetTimerTool, `{"delaySeconds":1.0,"reason":"`+strings.Repeat("é", domain.MaxTimerReasonLength)+`"}`),
 		contentChunk("Scheduled."),
 	)
 	h, _, key := testChatHarness(t, model.ServeHTTP)

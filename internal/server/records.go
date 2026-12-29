@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/attach"
@@ -17,6 +18,8 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/summarize"
 )
+
+const dedicatedBunkerURL = "https://tinfoil.sh/bunkers"
 
 func (h *harness) apiRoutes() []routeSpec {
 	routes := []routeSpec{
@@ -31,6 +34,7 @@ func (h *harness) apiRoutes() []routeSpec {
 		{"/v1/projects/list", false, true, decoded(h.listProjects)}, {"/v1/projects/get", false, true, decoded(h.getProject)},
 		{"/v1/projects/create", false, true, decoded(h.createProject)}, {"/v1/projects/update", false, true, decoded(h.updateProject)},
 		{"/v1/projects/delete", false, true, decoded(h.deleteProject)}, {"/v1/projects/documents/delete", false, true, decoded(h.deleteDocument)},
+		{"/v1/projects/documents/get", false, true, decoded(h.getDocument)},
 		{"/v1/artifacts/list", false, true, decoded(h.listArtifacts)}, {"/v1/artifacts/get", false, true, decoded(h.getArtifact)},
 		{"/v1/artifacts/thread", false, true, decoded(h.chatArtifacts)},
 		{"/v1/shares/open", true, false, decoded(h.archives.OpenShare)},
@@ -60,6 +64,7 @@ func (h *harness) runOperations() map[string]jsonEndpoint {
 		"/v1/threads/notify":         decoded(h.engine.NotifyThread),
 		"/v1/threads/browser/result": decoded(h.engine.SubmitBrowserResult),
 		"/v1/threads/approve":        decoded(h.engine.SubmitApproval),
+		"/v1/threads/steer":          decoded(h.engine.SteerResearch),
 		"/v1/threads/queue/send":     decoded(h.engine.SendQueued), "/v1/threads/queue/remove": decoded(h.engine.RemoveQueued)}
 }
 
@@ -88,6 +93,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	if freeChat {
 		profileDefaults.SelectedModel = new(defaultModel)
 	}
+	bunkerOffered := h.bunker != nil && !p.Anonymous
 	session := sessionView{
 		Protocol:        protocolView{Version: protocolVersion, Minimum: minimumProtocolVersion},
 		User:            sessionUser{ID: p.ID, Anonymous: p.Anonymous, Org: p.Org},
@@ -97,18 +103,32 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 		DefaultModel:    defaultModel,
 		Widgets:         widgets,
 		ProfileDefaults: profileDefaults,
-		Composer:        attach.Composer(freeChat),
+		Composer:        attach.Composer(freeChat, bunkerOffered),
 		Presets:         presets,
-		Features:        map[string]bool{"browserTools": true, "timers": !freeChat, "webSearch": engine.WebSearchReady(), "promptInjectionCheck": true, "webFetchMaxChars": true, "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "promptPresetReasoning": true, "projectExport": !p.Anonymous, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "promptCacheSecret": !p.Anonymous, "writtenAnswers": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty, "bunker": h.bunker != nil && !p.Anonymous, "voice": h.engine.Voice != nil, "voiceStored": h.engine.Voice != nil && !p.Anonymous, "voiceSpeakers": h.engine.Voice != nil},
+		Features:        map[string]bool{"browserTools": true, "timers": !freeChat, "webSearch": engine.WebSearchReady(), "promptInjectionCheck": true, "webFetchMaxChars": true, "transcription": h.models.ServiceReady("router"), "speech": h.models.ServiceReady("router"), "promptPresetEdits": true, "promptPresetUpdates": true, "promptPresetReasoning": true, "projectExport": !p.Anonymous, "partialThread": true, "imageOriginals": !p.Anonymous, "documentVersions": true, "artifacts": true, "artifactVersions": true, "threadSort": true, "keepPinned": true, "alwaysNotify": !p.Anonymous, "promptCacheSecret": !p.Anonymous, "writtenAnswers": true, "compaction": h.engine.Summaries.Ready(summarize.Compaction), "manualCompaction": h.engine.Summaries.Ready(summarize.Compaction), "compactLatest": h.engine.Summaries.Ready(summarize.Compaction), "research": engine.WebSearchReady() && h.engine.Summaries.Ready(summarize.ResearchNotes) && !p.Anonymous && credential.FirstParty, "connectors": h.connectors != nil && !p.Anonymous && credential.FirstParty, "bunker": bunkerOffered, "voice": h.engine.Voice != nil, "voiceStored": h.engine.Voice != nil && !p.Anonymous},
 	}
+	session.Features["voiceSpeakers"] = session.Features["voice"]
 	session.Features["bunkerManagedKeys"] = session.Features["bunker"]
+	session.Features["bunkerSteer"] = session.Features["bunker"]
+	session.Features["projectDocumentMetadata"] = !p.Anonymous
+	session.Features["projectDocumentPromote"] = !p.Anonymous
 	session.Features["connectorCatalog"] = session.Features["connectors"]
+	session.Features["researchSteer"] = session.Features["research"]
 	session.Features["githubConnector"] = session.Features["connectors"] && h.connectors.GitHubReady()
 	if freeChat {
 		session.Features["compaction"], session.Features["manualCompaction"], session.Features["compactLatest"] = false, false, false
 	}
 	if session.Features["voice"] {
 		session.VoiceCatalog = domain.BuiltInVoices()
+	}
+	if session.Features["bunker"] {
+		session.Bunker = &bunkerSessionView{
+			RunTimeoutSeconds:     int(h.engine.RunTimeoutDuration() / time.Second),
+			CommandTimeoutSeconds: int(h.engine.CommandTimeoutDuration() / time.Second),
+			MaxFileBytes:          engine.MaxCopiedFile,
+			MaxExportBytes:        engine.MaxBunkerExport,
+			DedicatedURL:          dedicatedBunkerURL,
+		}
 	}
 	return session, nil
 }
@@ -195,8 +215,12 @@ func (h *harness) updateThread(ctx context.Context, p *auth.Principal, key auth.
 		ctx, cancel = committing(ctx)
 		defer cancel()
 	}
-	if in.Model != nil && !h.models.Catalog.Get().Offers(*in.Model) {
-		return nil, api.Err(404, "MODEL_UNAVAILABLE", "Unknown model")
+	if in.Model != nil {
+		model := domain.ChatModelName(*in.Model)
+		if !h.models.Catalog.Get().Offers(model) {
+			return nil, api.Err(404, "MODEL_UNAVAILABLE", "Unknown model")
+		}
+		in.Model = &model
 	}
 	if project := domain.ValueOr(in.ProjectID.Value, ""); project != "" {
 		if _, err := h.store.LoadProject(ctx, p, key, project); err != nil {
@@ -315,20 +339,25 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 		h.engine.StopDeviceThread(p, in.ID)
 		return struct{}{}, nil
 	}
-	if h.bunkerCleanup != nil && in.Revision == "" {
+	if h.bunkerCleanup != nil || in.Revision != "" {
+		// A move refuses a chat whose reply is running before its files
+		// go, so the reply keeps them.
 		release, err := h.engine.ReserveIdleThreads(p, []string{in.ID})
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 	}
-	// The chat's directory goes first, so no chat is gone while its files
-	// stay; a refusal leaves the chat as it was.
-	removeFiles := func() error {
-		session, err := h.bunkerToDelete(ctx, p, key, nil)
-		if err != nil || session == nil {
-			return err
-		}
+	session, deferred, err := h.bunkerToDelete(ctx, p, key, nil)
+	if err != nil {
+		return nil, err
+	}
+	if deferred {
+		ctx = store.WithDeferredBunkerCleanup(ctx)
+	}
+	if session != nil {
+		// The chat's directory goes first, so no chat is gone while its files
+		// stay; a refusal leaves the chat as it was.
 		defer session.Close()
 		cleanupCtx := ctx
 		if in.Revision != "" {
@@ -338,20 +367,17 @@ func (h *harness) deleteThread(ctx context.Context, p *auth.Principal, key auth.
 			cleanupCtx, cancel = context.WithTimeout(ctx, engine.CommitTimeout)
 			defer cancel()
 			if err := h.store.Rows.ReserveTransfer(cleanupCtx, p, in.ID, in.Revision); err != nil {
-				return err
+				return nil, err
 			}
 		}
-		return deleteChatDirectories(cleanupCtx, session, in.ID)
+		if err := deleteChatDirectories(cleanupCtx, session, in.ID); err != nil {
+			return nil, err
+		}
 	}
-	var err error
-	if in.Revision != "" {
-		// A move refuses a chat whose reply is running before its files
-		// go, so the reply keeps them.
-		err = h.engine.FinishTransfer(ctx, p, key, &in.DeleteRequest, removeFiles)
-	} else if err = removeFiles(); err == nil {
+	if in.Revision == "" {
 		return struct{}{}, h.removeStoredThread(ctx, p, key, in.ID)
 	}
-	if err != nil {
+	if err := h.store.RemoveThreadRevision(ctx, p, key, in.ID, in.Revision); err != nil {
 		return nil, err
 	}
 	h.unpinDeleted(ctx, p, key, in.ID)
@@ -550,9 +576,12 @@ func (h *harness) deleteAllThreads(ctx context.Context, p *auth.Principal, key a
 	}
 	// The chats' directories go first, on one connection: every chat's
 	// when every chat goes, or else those of the chats that go.
-	session, err := h.bunkerToDelete(ctx, p, key, decommissionIDs)
+	session, deferred, err := h.bunkerToDelete(ctx, p, key, decommissionIDs)
 	if err != nil {
 		return nil, err
+	}
+	if deferred {
+		ctx = store.WithDeferredBunkerCleanup(ctx)
 	}
 	if session != nil {
 		// A chat created after the snapshot owns a different directory.
@@ -644,18 +673,41 @@ func (h *harness) listProjects(ctx context.Context, p *auth.Principal, key auth.
 		NextCursor string                 `json:"nextCursor"`
 	}{projects, next}, nil
 }
-func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *api.IDRequest) (any, error) {
+func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *getProjectRequest) (any, error) {
 	project, err := h.store.LoadProject(ctx, p, key, in.ID)
 	if err != nil {
 		return nil, err
 	}
-	docs, err := h.store.ProjectDocuments(ctx, p, key, in.ID, store.RefuseUnreadable)
-	if err != nil {
-		return nil, err
-	}
-	views := make([]domain.DocumentView, len(docs))
-	for i, doc := range docs {
-		views[i] = doc.View()
+	var views []domain.DocumentView
+	if in.MetadataOnly {
+		snapshot, err := h.store.ProjectSnapshot(ctx, p, in.ID)
+		if err != nil {
+			return nil, err
+		}
+		entries, err := h.store.ProjectDocumentSummaries(ctx, p, key, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		views = make([]domain.DocumentView, len(entries))
+		for i, d := range entries {
+			views[i] = domain.DocumentView{
+				ProjectDocument: domain.ProjectDocument{
+					ID: d.ID, ProjectID: d.ProjectID, Filename: d.Filename, ContentType: d.ContentType,
+					SizeBytes: d.SizeBytes, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+					PromotedFrom: d.PromotedFrom,
+				},
+				HasFile: d.HasFile, HasText: d.TextBytes > 0,
+			}
+		}
+	} else {
+		docs, err := h.store.ProjectDocuments(ctx, p, key, in.ID, store.RefuseUnreadable)
+		if err != nil {
+			return nil, err
+		}
+		views = make([]domain.DocumentView, len(docs))
+		for i, doc := range docs {
+			views[i] = doc.View()
+		}
 	}
 	return struct {
 		domain.Project
@@ -693,6 +745,14 @@ func (h *harness) deleteAllProjects(ctx context.Context, p *auth.Principal, key 
 		return nil, err
 	}
 	return deletedCount{deleted}, nil
+}
+
+func (h *harness) getDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *projectDocumentRequest) (any, error) {
+	doc, err := h.store.ProjectDocument(ctx, p, key, in.ProjectID, in.DocumentID)
+	if err != nil {
+		return nil, err
+	}
+	return doc.View(), nil
 }
 
 func (h *harness) deleteDocument(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *projectDocumentRequest) (any, error) {

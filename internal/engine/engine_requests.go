@@ -103,6 +103,8 @@ type TurnRequest struct {
 	spoken   bool
 	voice    *domain.Voice
 	speakers []domain.SpokenPart
+	// Only a retry of a stored research that finished without a report can set this.
+	reportOnly bool
 }
 
 type turnOptions struct {

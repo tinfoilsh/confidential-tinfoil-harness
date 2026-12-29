@@ -2,7 +2,10 @@ package domain
 
 import (
 	"encoding/json"
+	"path"
 	"regexp"
+	"strings"
+	"unicode"
 )
 
 // Artifact is a version of an artifact a reply in a chat drew: the artifact,
@@ -115,4 +118,136 @@ func (t *Thread) eachArtifact(visit func(artifact Artifact, arguments string) bo
 			}
 		}
 	}
+}
+
+var artifactLanguageToExt = map[string]string{
+	"python": ".py", "py": ".py", "javascript": ".js", "js": ".js", "jsx": ".jsx",
+	"typescript": ".ts", "ts": ".ts", "tsx": ".tsx", "go": ".go", "golang": ".go",
+	"rust": ".rs", "rs": ".rs", "ruby": ".rb", "rb": ".rb", "java": ".java",
+	"kotlin": ".kt", "kt": ".kt", "swift": ".swift", "c": ".c", "cpp": ".cpp",
+	"c++": ".cpp", "csharp": ".cs", "cs": ".cs", "php": ".php", "sql": ".sql",
+	"bash": ".sh", "sh": ".sh", "shell": ".sh", "css": ".css", "scss": ".scss",
+	"json": ".json", "yaml": ".yaml", "yml": ".yaml", "toml": ".toml", "xml": ".xml",
+	"html": ".html", "markdown": ".md", "md": ".md", "svg": ".svg", "r": ".r",
+	"lua": ".lua", "text": ".txt", "plaintext": ".txt",
+}
+
+// ExtractArtifactSource pulls the text source and metadata out of a
+// render_artifact_preview arguments JSON object. URL artifacts have no file
+// content and return ok=false.
+func ExtractArtifactSource(arguments string) (kind, title, language, filename, content string, ok bool) {
+	var parsed struct {
+		Title  string `json:"title"`
+		Source struct {
+			Type     string `json:"type"`
+			HTML     string `json:"html"`
+			Markdown string `json:"markdown"`
+			SVG      string `json:"svg"`
+			Mermaid  string `json:"mermaid"`
+			Code     string `json:"code"`
+			Language string `json:"language"`
+			Filename string `json:"filename"`
+		} `json:"source"`
+	}
+	if json.Unmarshal([]byte(arguments), &parsed) != nil {
+		return "", "", "", "", "", false
+	}
+	switch parsed.Source.Type {
+	case "html":
+		content = parsed.Source.HTML
+	case "markdown":
+		content = parsed.Source.Markdown
+	case "svg":
+		content = parsed.Source.SVG
+	case "mermaid":
+		content = parsed.Source.Mermaid
+	case "code":
+		content, language, filename = parsed.Source.Code, parsed.Source.Language, parsed.Source.Filename
+	default:
+		return "", "", "", "", "", false
+	}
+	if content == "" {
+		return "", "", "", "", "", false
+	}
+	return parsed.Source.Type, parsed.Title, language, filename, content, true
+}
+
+func ArtifactSlug(s string) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			if r <= unicode.MaxASCII {
+				b.WriteRune(r)
+				prevDash = false
+				if b.Len() >= 48 {
+					break
+				}
+			}
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "artifact"
+	}
+	return out
+}
+
+func ArtifactExtension(kind, language string) string {
+	switch kind {
+	case "html":
+		return ".html"
+	case "markdown":
+		return ".md"
+	case "svg":
+		return ".svg"
+	case "mermaid":
+		return ".mmd"
+	case "code":
+		if ext, ok := artifactLanguageToExt[strings.ToLower(strings.TrimSpace(language))]; ok {
+			return ext
+		}
+		return ".txt"
+	default:
+		return ".txt"
+	}
+}
+
+// ArtifactFilename picks a file name for saving an artifact's source.
+func ArtifactFilename(title, kind, language, filename string) string {
+	if kind == "code" {
+		if base := strings.TrimSpace(filename); base != "" {
+			if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+				base = base[i+1:]
+			}
+			base = strings.TrimLeft(strings.TrimSpace(base), ".")
+			if base != "" {
+				return base
+			}
+		}
+	}
+	ext := ArtifactExtension(kind, language)
+	base := strings.TrimSpace(title)
+	if base != "" {
+		if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+			base = base[i+1:]
+		}
+		base = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || r == '/' || r == '\\' {
+				return '_'
+			}
+			return r
+		}, strings.TrimSpace(base))
+		base = strings.TrimLeft(base, ".")
+	}
+	if base == "" {
+		base = "artifact"
+	}
+	if strings.EqualFold(path.Ext(base), ext) {
+		return base
+	}
+	return base + ext
 }

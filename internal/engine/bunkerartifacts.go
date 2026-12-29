@@ -13,7 +13,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -26,7 +25,7 @@ const (
 	// MaxBunkerArtifact bounds a UTF-8 text file published via
 	// bunker_publish_artifact so the resulting artifact fits inside
 	// maxArtifactRead and keeps follow-up turns within the context window.
-	MaxBunkerArtifact = 100 << 10
+	MaxBunkerArtifact = 256 << 10
 )
 
 const bunkerArtifactInstructions = "For substantial HTML pages, SVG illustrations, Mermaid diagrams, Markdown documents, or complete code files you build or edit in the Bunker, publish them to the user's inline artifact preview with bunker_publish_artifact (passing artifactId to revise an existing artifact) instead of printing the full source into render_artifact_preview."
@@ -98,18 +97,6 @@ var codeExtToLanguage = map[string]string{
 	".svg": "svg", ".txt": "text", ".dockerfile": "dockerfile", ".r": "r", ".lua": "lua",
 }
 
-var languageToExt = map[string]string{
-	"python": ".py", "py": ".py", "javascript": ".js", "js": ".js", "jsx": ".jsx",
-	"typescript": ".ts", "ts": ".ts", "tsx": ".tsx", "go": ".go", "golang": ".go",
-	"rust": ".rs", "rs": ".rs", "ruby": ".rb", "rb": ".rb", "java": ".java",
-	"kotlin": ".kt", "kt": ".kt", "swift": ".swift", "c": ".c", "cpp": ".cpp",
-	"c++": ".cpp", "csharp": ".cs", "cs": ".cs", "php": ".php", "sql": ".sql",
-	"bash": ".sh", "sh": ".sh", "shell": ".sh", "css": ".css", "scss": ".scss",
-	"json": ".json", "yaml": ".yaml", "yml": ".yaml", "toml": ".toml", "xml": ".xml",
-	"html": ".html", "markdown": ".md", "md": ".md", "svg": ".svg", "r": ".r",
-	"lua": ".lua", "text": ".txt", "plaintext": ".txt",
-}
-
 func inferCodeLanguage(filePath, filename string) string {
 	for _, candidate := range []string{filename, filePath} {
 		if ext := strings.ToLower(path.Ext(strings.TrimSpace(candidate))); ext != "" {
@@ -125,84 +112,15 @@ func inferCodeLanguage(filePath, filename string) string {
 // render_artifact_preview arguments JSON object. URL artifacts have no file
 // content and return ok=false.
 func extractArtifactSource(arguments string) (kind, title, language, filename, content string, ok bool) {
-	var parsed struct {
-		Title  string `json:"title"`
-		Source struct {
-			Type     string `json:"type"`
-			HTML     string `json:"html"`
-			Markdown string `json:"markdown"`
-			SVG      string `json:"svg"`
-			Mermaid  string `json:"mermaid"`
-			Code     string `json:"code"`
-			Language string `json:"language"`
-			Filename string `json:"filename"`
-		} `json:"source"`
-	}
-	if json.Unmarshal([]byte(arguments), &parsed) != nil {
-		return "", "", "", "", "", false
-	}
-	switch parsed.Source.Type {
-	case "html":
-		content = parsed.Source.HTML
-	case "markdown":
-		content = parsed.Source.Markdown
-	case "svg":
-		content = parsed.Source.SVG
-	case "mermaid":
-		content = parsed.Source.Mermaid
-	case "code":
-		content, language, filename = parsed.Source.Code, parsed.Source.Language, parsed.Source.Filename
-	default:
-		return "", "", "", "", "", false
-	}
-	if content == "" {
-		return "", "", "", "", "", false
-	}
-	return parsed.Source.Type, parsed.Title, language, filename, content, true
+	return domain.ExtractArtifactSource(arguments)
 }
 
 func artifactSlug(s string) string {
-	var b strings.Builder
-	prevDash := false
-	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if r <= unicode.MaxASCII {
-				b.WriteRune(r)
-				prevDash = false
-				if b.Len() >= 48 {
-					break
-				}
-			}
-		} else if !prevDash && b.Len() > 0 {
-			b.WriteByte('-')
-			prevDash = true
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return "artifact"
-	}
-	return out
+	return domain.ArtifactSlug(s)
 }
 
 func artifactExtension(kind, language string) string {
-	switch kind {
-	case "html":
-		return ".html"
-	case "markdown":
-		return ".md"
-	case "svg":
-		return ".svg"
-	case "mermaid":
-		return ".mmd"
-	case "code":
-		if ext, ok := languageToExt[strings.ToLower(strings.TrimSpace(language))]; ok {
-			return ext
-		}
-		return ".txt"
-	default:
-		return ".txt"
-	}
+	return domain.ArtifactExtension(kind, language)
 }
 
 func artifactBunkerName(artifactID, title, kind, language, filename string) string {
@@ -303,11 +221,8 @@ func (b *runBunker) stageArtifact(artifactID, title, kind, language, filename st
 	name := b.artifactNames[artifactID]
 	if name == "" {
 		used := map[string]bool{}
-		for _, f := range b.files {
+		for _, f := range b.forkExports {
 			used[f.name] = true
-			if f.textName != "" {
-				used[f.textName] = true
-			}
 		}
 		for _, existing := range b.artifactNames {
 			used[existing] = true
@@ -344,7 +259,7 @@ func (b *runBunker) copyChatArtifacts(ctx context.Context, session bunker.Sessio
 		if there {
 			file, err := session.GetFile(ctx, b.chatID, a.name)
 			if err == nil {
-				disk, readErr := io.ReadAll(io.LimitReader(file, maxCopiedFile+1))
+				disk, readErr := io.ReadAll(io.LimitReader(file, MaxCopiedFile+1))
 				file.Close()
 				if readErr == nil {
 					if bytes.Equal(disk, a.content) {
@@ -381,7 +296,7 @@ func (b *runBunker) copyChatArtifacts(ctx context.Context, session bunker.Sessio
 				continue
 			}
 		}
-		if len(a.content) <= maxCopiedFile && *total+len(a.content) <= maxCopiedRun {
+		if len(a.content) <= MaxCopiedFile && *total+len(a.content) <= maxCopiedRun {
 			err := session.PutFile(ctx, b.chatID, a.name, bytes.NewReader(a.content))
 			if err == nil {
 				*total += len(a.content)
@@ -408,7 +323,7 @@ func (b *runBunker) copyPendingArtifacts(ctx context.Context, session bunker.Ses
 		next := b.pendingArtifacts[0]
 		b.pendingMu.Unlock()
 
-		if len(next.content) <= maxCopiedFile {
+		if len(next.content) <= MaxCopiedFile {
 			err := session.PutFile(ctx, b.chatID, next.name, bytes.NewReader(next.content))
 			if err != nil {
 				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
@@ -521,6 +436,11 @@ func callBunkerPublishArtifact(ctx context.Context, out *Stream, set *Toolset, c
 	}
 
 	content := string(data)
+	if set.verifyCitations != nil {
+		if err := set.verifyCitations(kind, content); err != nil {
+			return fail(err.Error())
+		}
+	}
 	var source api.Object
 	switch kind {
 	case "html":
@@ -578,6 +498,8 @@ func callBunkerPublishArtifact(ctx context.Context, out *Stream, set *Toolset, c
 	// Finish the bunker_publish_artifact step first, then emit the standard
 	// render_artifact_preview block so all clients render the inline preview
 	// card and store.SaveThread persists and indexes the artifact version.
+	set.markPublished(call.ID)
+	out.hasReply.Store(true)
 	reply := answerBunkerCall(out, call, result, set.bunker.metadata(nil))
 	out.emit(domain.ToolCallStart{ToolCallID: previewCallID, ToolCallName: domain.ArtifactWidget, ParentMessageID: out.replyID})
 	out.emit(domain.ToolCallArgs{ToolCallID: previewCallID, Delta: widgetArgs})

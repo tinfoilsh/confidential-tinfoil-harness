@@ -83,6 +83,10 @@ func TestFilesAndCommandsStayInTheirChat(t *testing.T) {
 	if err := x.CreateChat(ctx, testChat); err != nil {
 		t.Fatal(err)
 	}
+	const projectKey = "0123456789abcdef0123456789abcdef"
+	if _, err := x.ProjectFiles(ctx, projectKey, projectKey, "bad-version"); err == nil {
+		t.Error("a malformed project version was accepted on an empty cache")
+	}
 	if err := x.PutFile(ctx, testChat, "../escape", strings.NewReader("x")); err == nil {
 		t.Error("a file was written outside its chat")
 	}

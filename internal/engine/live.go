@@ -46,9 +46,27 @@ type Engine struct {
 	// DefaultBunkerRenewal.
 	RemoteBashTimeout time.Duration
 	BunkerRenewal     time.Duration
+	RunTimeout        time.Duration
+	// Now returns the current UTC time; nil uses api.Now.
+	Now func() time.Time
+	// ResearchTime overrides the fallback exploration duration when the
+	// control plane omits duration_seconds; ResearchTurns overrides the
+	// plan-derived model turn cap when positive; ResearchMinExploration
+	// overrides the minimum exploration floor before an unreviewed idle exit.
+	ResearchTime           time.Duration
+	ResearchTurns          int
+	ResearchMinExploration time.Duration
+	SubtopicMaxTurns       int
 	// Voice is the voice harness beside this one, which carries spoken
 	// conversations; nil when the enclave has none.
 	Voice *Voice
+}
+
+func (eng *Engine) now() time.Time {
+	if eng != nil && eng.Now != nil {
+		return eng.Now().UTC()
+	}
+	return api.Now()
 }
 
 // liveRuns holds what this instance is executing: each chat's running reply
@@ -285,7 +303,10 @@ type Run struct {
 	profile                  *domain.Profile // a local thread's settings, sent by its client
 	screening                *screening
 	compacted                *compaction // what the run's compaction left, once it compacted
+	researchRun              bool        // the run is a deep research turn
 	researched               bool        // the run started a research, which its reply records
+	reportDrawn              bool        // a published report stands on its own if the closing text fails
+	steerer                  *researchSteerer
 	browser                  *browserSession
 	approvals                *approvalGate // the calls waiting for the user's approval, once the run offers connectors
 
@@ -313,6 +334,7 @@ func (r *Run) HoldsKey() bool { return r.key != (auth.ContentKey{}) }
 // release drops what a run holds of its caller once nothing reads it.
 func (r *Run) release() {
 	clear(r.key[:])
+	r.steerer.scrub()
 	r.input, r.turn, r.retryTarget, r.assembler, r.screening, r.profile = nil, nil, nil, nil, nil, nil
 	r.replacement = domain.ReplacedWidget{}
 	r.Principal = &auth.Principal{ID: r.Principal.ID, Org: r.Principal.Org, AnonymousID: r.Principal.AnonymousID, Anonymous: r.Principal.Anonymous}
@@ -408,7 +430,7 @@ func (eng *Engine) dropIdle(s *threadSession) {
 // failed with why otherwise. live.mu is held.
 func (eng *Engine) endQueued(r *Run, why error) {
 	eng.Live.forget(r)
-	eng.Metrics.FinishRun(r.admittedAt, why == nil, why != nil)
+	eng.Metrics.FinishRun(r.admittedAt, why == nil, why != nil, 0, false)
 	if why == nil {
 		r.out.emit(domain.RunFinished{ThreadID: r.Thread.ID, RunID: r.Log.ID, Metadata: domain.RunMetadata{Cancelled: new(true)}})
 	} else {

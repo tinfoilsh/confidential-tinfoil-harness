@@ -115,6 +115,16 @@ func (b *browserSession) call(ctx context.Context, out *Stream, call ToolCall) (
 	defer timer.Stop()
 	select {
 	case result := <-pending.result:
+		switch action.Action {
+		case "tabs", "read", "text", "screenshot", "wait":
+		default:
+			var failure struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal([]byte(result.Text), &failure) != nil || failure.Error == "" {
+				out.hasReply.Store(true)
+			}
+		}
 		return result, nil
 	case <-ctx.Done():
 		return BrowserResult{}, ctx.Err()
