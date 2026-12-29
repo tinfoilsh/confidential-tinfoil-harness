@@ -18,9 +18,11 @@ GOWORK=off go vet ./...
 GOWORK=off go build ./...
 ```
 
+`TINFOIL_API_KEY=... GOWORK=off go run ./cmd/localstack` runs the harness on this machine with stand-ins for Clerk, the control plane and the buckets, for the [web app](https://github.com/tinfoilsh/tinfoil-webapp)'s `npm run dev:local`. Load the app once it logs `listening`. With rootless `podman` installed, Bunkers run the real sandbox image in a container on port 30022, without attestation, a persistent disk or the Nix toolchain; a chat uses one once cloud sync is on. Model turns and web search use the real enclaves and are billed to your key; stored data is in memory. `nix develop` provides the toolchain.
+
 [protocol/openapi.yaml](protocol/openapi.yaml) describes the API clients use, and the tests hold the harness to it. After a change to what runs send, record the runs in [protocol/fixtures](protocol/fixtures), which clients replay, with `RECORD_FIXTURES=1 GOWORK=off go test ./...`.
 
-Anonymous chat works only from a deployed harness, because Tinfoil trades the `free_` key a chat app holds for the key models accept only with the harness's service secret, and validates other `free_` keys only for registered Tinfoil hosts.
+Outside `cmd/localstack`, anonymous chat works only from a deployed harness, because Tinfoil trades the `free_` key a chat app holds for the key models accept only with the harness's service secret, and validates other `free_` keys only for registered Tinfoil hosts.
 
 ## Deployment
 

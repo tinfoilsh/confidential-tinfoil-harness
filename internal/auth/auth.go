@@ -198,7 +198,7 @@ func (a *Authenticator) tradedTokens() *expirable.LRU[string, Credential] {
 }
 
 func New(ctx context.Context, issuer, cp string, flags func(ctx context.Context, userID string) ([]string, error), freeKeys func(ctx context.Context, userID, key string) (*http.Response, error), forInference func(ctx context.Context, userID, token string) (string, error)) (*Authenticator, error) {
-	if !strings.HasPrefix(issuer, "https://") {
+	if !LocalDev && !strings.HasPrefix(issuer, "https://") {
 		return nil, errors.New("CLERK_ISSUER must be an HTTPS issuer URL")
 	}
 	issuer = strings.TrimRight(issuer, "/")
@@ -508,6 +508,10 @@ func (a *Authenticator) chatClaims(userID, org string, token Secret, audiences .
 }
 
 func chatCredential(token Secret, claims *chatTokenClaims) Credential {
+	if LocalDev {
+		// Models refuse a local signature, so cmd/localstack names the developer's API key as the token's id.
+		token = Secret(claims.ID)
+	}
 	return Credential{Key: token, Expires: claims.ExpiresAt.Time, FirstParty: true, Credits: claims.Billing == ChatTokenBillingCredits}
 }
 

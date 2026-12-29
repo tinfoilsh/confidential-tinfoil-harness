@@ -70,6 +70,11 @@ type Remote struct {
 
 var _ Client = (*Remote)(nil)
 
+var (
+	defaultVerifier Verifier = TinfoilVerifier{}
+	defaultUnlocker Unlocker = WorkspaceUnlock{}
+)
+
 // NewRemote checks cfg and fills in its defaults.
 func NewRemote(cfg Config) (*Remote, error) {
 	if cfg.Controlplane == nil {
@@ -83,10 +88,10 @@ func NewRemote(cfg Config) (*Remote, error) {
 		cfg.Provenance = github
 	}
 	if cfg.Verifier == nil {
-		cfg.Verifier = TinfoilVerifier{}
+		cfg.Verifier = defaultVerifier
 	}
 	if cfg.Unlocker == nil {
-		cfg.Unlocker = WorkspaceUnlock{}
+		cfg.Unlocker = defaultUnlocker
 	}
 	if cfg.Dial == nil {
 		cfg.Dial = defaultDial

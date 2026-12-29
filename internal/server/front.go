@@ -182,7 +182,7 @@ func newFront(opts frontOptions) *Front {
 		archiveSlots:    &archives.Service{},
 		exportSlots:     api.Slots{All: cmp.Or(opts.maxExports, defaultMaxExports), PerCaller: cmp.Or(opts.exportsPerCaller, defaultExportsPerCaller)},
 		exportWait:      cmp.Or(opts.exportWait, defaultExportSlotWait),
-		bunkerDial:      publicBunkerDialer(opts.boot.AllowLocalDial),
+		bunkerDial:      publicBunkerDialer(auth.LocalDev || opts.boot.AllowLocalDial),
 		voiceEnabled:    opts.boot.getenv("VOICE_URL") != "",
 		maxWorkers:      maxWorkers,
 		spareWorkers:    min(max(opts.spareWorkers, 0), maxWorkers),
