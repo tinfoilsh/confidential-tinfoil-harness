@@ -2132,7 +2132,7 @@ paths:
                     type: object
                     properties:
                       key: {type: string, description: "The account's content key, base64. Absent for device chats."}
-                      target: {type: string, enum: [device, cloud]}
+                      target: {type: string, enum: [device, cloud, projects], description: "Use projects with a content key to store only Claude projects and their documents in the cloud. This target never imports chats, even from a combined export."}
       responses:
         "200":
           description: One line per device chat, then a line that says the import is done. An import that fails after its first line ends with an error line.

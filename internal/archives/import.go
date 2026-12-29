@@ -58,6 +58,7 @@ const (
 	// cloudImportSource is what the control plane is told an import was
 	// of: the archive the harness wrote, whatever its upload was.
 	cloudImportSource = "tinfoil_backup"
+	projectsTarget    = "projects"
 )
 
 // importNamespace names the ids an import derives, so importing the same
@@ -111,7 +112,7 @@ func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
 	lift := api.IdleBody(w, r, ar.Scratch.Idle)
 	r.Body = http.MaxBytesReader(w, r.Body, maxImportBody)
 	upload, options, err := readImportForm(r, lease, func(options importOptions) error {
-		if options.Target != "cloud" {
+		if options.Target != "cloud" && options.Target != projectsTarget {
 			return nil
 		}
 		if len(options.Key) == 0 {
@@ -139,7 +140,8 @@ func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
 	switch options.Target {
 	case "device":
 		options.ClearKey()
-	case "cloud":
+	case "cloud", projectsTarget:
+		run.projectsOnly = options.Target == projectsTarget
 		key, err := auth.DecodeContentKey(options.Key)
 		options.ClearKey()
 		if err != nil {
@@ -149,7 +151,7 @@ func (ar *Service) HandleImport(w http.ResponseWriter, r *http.Request) {
 		defer clear(key[:])
 		run.key = &key
 	default:
-		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "target must be cloud or device"))
+		api.Respond(w, nil, api.Err(400, "BAD_REQUEST", "target must be cloud, projects or device"))
 		return
 	}
 	err = run.run(r.Context(), upload)
@@ -260,6 +262,7 @@ type importRun struct {
 	seen                         map[string]bool
 	chats, messages, attachments int
 	recognized                   bool
+	projectsOnly                 bool
 	warnings                     importWarnings
 	// content is how much of their attachments the chats so far wrote.
 	content int
@@ -280,6 +283,9 @@ func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
 	}
 	if len(zr.File) > maxArchiveEntries {
 		return api.Err(413, "IMPORT_TOO_LARGE", "The archive holds too many files")
+	}
+	if j.projectsOnly {
+		return j.export(ctx, zr)
 	}
 	backup, err := openNativeBackup(zr)
 	if err != nil {
@@ -326,6 +332,9 @@ func (j *importRun) record(ctx context.Context, record json.RawMessage, index *i
 		return errRecordTooLarge
 	}
 	format := importer.Classify(record)
+	if j.projectsOnly && format != importer.ClaudeProjects {
+		return api.Err(400, "IMPORT_INVALID", "Select the Claude projects archive or project JSON files")
+	}
 	j.recognized = j.recognized || format != ""
 	if j.source == "" {
 		j.source = string(format)
@@ -379,7 +388,10 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 		}
 		return readEntry(f, maxArchiveImage)
 	}
-	records := append(conversationFiles(names), projectFiles(names)...)
+	records := projectFiles(names)
+	if !j.projectsOnly {
+		records = append(conversationFiles(names), records...)
+	}
 	if len(records) == 0 {
 		return api.Err(400, "IMPORT_INVALID", "The archive holds no conversations or projects")
 	}

@@ -1108,13 +1108,38 @@ func TestClaudeProjectsRequireTheCloud(t *testing.T) {
 		t.Fatalf("a project file of its own was not imported: %+v", one.done)
 	}
 	part := zipOf(map[string][]byte{"projects/release-notes.json": split[0]})
-	zipped := importOf(t, h, "carol", part, "projects-000.zip", api.Object{"target": "cloud", "key": keyBase64(key)})
+	zipped := importOf(t, h, "carol", part, "projects-000.zip", api.Object{"target": "projects", "key": keyBase64(key)})
 	if status := importEnded(t, h, "carol", zipped.done); status.Counts["project"].Imported != 1 || status.Counts["document"].Imported != 1 {
 		t.Fatalf("project part: %+v", status)
 	}
 	full := importOf(t, h, "alice", fixture(t, "claude-export.zip"), "claude.zip", api.Object{"target": "device"})
 	if len(full.threads) != 1 || !reflect.DeepEqual(full.done.Warnings, []string{"1 projects were not imported: projects are kept in the cloud."}) {
 		t.Fatalf("a full export to the device: %+v", full.done)
+	}
+}
+
+func TestProjectPickerNeverStoresChats(t *testing.T) {
+	h, rows, key := cloudImportHarness(t)
+	combined := fixture(t, "claude-export.zip")
+	options := api.Object{"target": "projects", "key": keyBase64(key)}
+	result := importOf(t, h, "alice", combined, "claude.zip", options)
+	status := importEnded(t, h, "alice", result.done)
+	if status.Counts["project"].Imported != 1 || status.Counts["document"].Imported != 1 || len(storedChats(rows, "alice")) != 0 {
+		t.Fatalf("projects only: %+v", status)
+	}
+	files, _ := unzipped(t, combined)
+	for name, data := range map[string][]byte{
+		"project.json":     files["conversations.json"],
+		"projects-000.zip": zipOf(map[string][]byte{"projects/chat.json": files["conversations.json"]}),
+	} {
+		w := archiveRoute(h, "/v1/import", "alice", optionsPart(options), formPart{name: "file", filename: name, data: data})
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "IMPORT_INVALID") {
+			t.Fatalf("chat in %s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "projects"}), formPart{name: "file", filename: "claude.zip", data: combined})
+	if w.Code != 401 || !strings.Contains(w.Body.String(), "KEY_REQUIRED") {
+		t.Fatalf("projects without key: %d %s", w.Code, w.Body.String())
 	}
 }
 
