@@ -160,7 +160,8 @@
             "properties": {
               "url": {
                 "type": "string",
-                "description": "Image URL"
+                "description": "An absolute HTTPS image URL, or a data:image/png, image/jpeg, image/gif or image/webp URL with base64 data. Not a filename, Bunker path, attachment id or attachment-download path.",
+                "pattern": "^(https://\\S+|data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/]+={0,2})$"
               },
               "alt": {
                 "type": "string",
@@ -201,8 +202,8 @@
       "additionalProperties": false
     },
     "name": "render_image",
-    "description": "Display one or more images. Pass a single item for a large standalone image; pass multiple items to render a responsive grid (galleries, comparisons, multi-visual references).",
-    "promptHint": "one or more images — pass a single item for a large standalone image, or multiple items for a responsive grid",
+    "description": "Display one or more images from HTTPS or inline data-image URLs. Pass a single item for a large standalone image; pass multiple items to render a responsive grid (galleries, comparisons, multi-visual references). An exported Bunker image is already displayed with the reply; do not pass its attachment id or working-directory path to this tool.",
+    "promptHint": "one or more HTTPS or inline images — pass a single item for a large standalone image, or multiple items for a responsive grid; never use a Bunker path or attachment id",
     "surface": "inline"
   },
   {

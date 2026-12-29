@@ -95,6 +95,57 @@ func TestWidgetSchemaViolationIsReportedToTheModel(t *testing.T) {
 	}
 }
 
+func TestRenderImageRefusesSourcesTheClientCannotLoad(t *testing.T) {
+	localCalls := 0
+	draw := func(source string) (string, []string) {
+		// Each call is a distinct attempt, not another retry in the same run.
+		set := &engine.Toolset{Widgets: catalogWidgets("render_image"), Local: func(context.Context, engine.ToolCall) (any, error) {
+			localCalls++
+			return "[rendered for the user]", nil
+		}}
+		arguments := string(api.Raw(api.Object{"images": []any{api.Object{"url": source, "caption": "A generated image"}}}))
+		return invokeWidget(t, set, engine.ToolCall{ID: "image", Name: "render_image", Args: arguments})
+	}
+	// These identify files or attachments, not images that the client can load
+	// through its remote-image route. In particular, an exported Bunker file is
+	// already attached to the reply; its id and local path are not image URLs.
+	for _, source := range []string{
+		"",
+		"att_generated",
+		"attachment://att_generated",
+		"frames/contact-sheet.png",
+		"/workspace/chats/example/contact-sheet.png",
+		"file:///workspace/chats/example/contact-sheet.png",
+		"sandbox:/mnt/data/contact-sheet.png",
+		"/v1/attachments/get",
+	} {
+		model, shown := draw(source)
+		if model == "[rendered for the user]" {
+			t.Errorf("source %q was acknowledged as rendered", source)
+			continue
+		}
+		payload := api.Obj(api.Parsed([]byte(model)))
+		if payload["status"] != "error" || !strings.Contains(api.Str(payload["error"]), "url") {
+			t.Errorf("source %q read as %s", source, model)
+		}
+		if len(shown) != 1 || api.Obj(api.Parsed([]byte(shown[0])))["status"] != "error" {
+			t.Errorf("source %q sent the caller %q", source, shown)
+		}
+	}
+	if localCalls != 0 {
+		t.Errorf("unreadable image sources reached the renderer %d times", localCalls)
+	}
+	for _, source := range []string{
+		"https://images.example/contact-sheet.png?signature=abc",
+		"data:image/png;base64,AQID",
+	} {
+		model, shown := draw(source)
+		if model != "[rendered for the user]" || len(shown) != 1 || shown[0] != `"[rendered for the user]"` {
+			t.Errorf("loadable source %q read as %q and showed %q", source, model, shown)
+		}
+	}
+}
+
 func TestWidgetRetriesAreCountedPerNameWithinRun(t *testing.T) {
 	set := widgetToolset()
 	set.Widgets = catalogWidgets("render_artifact_preview", "render_stat_cards")
