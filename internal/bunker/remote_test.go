@@ -658,7 +658,7 @@ func TestRunCommandRunsTheScriptInTheChatsSandbox(t *testing.T) {
 		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1,
 		"--ro-bind-try", "/workspace/research-sources/" + chat1, "/workspace/sources",
 		"--remount-ro", "/", "--chdir", "/workspace/chats/" + chat1,
-		"--", "/usr/bin/timeout", "-s", "KILL", "310", "/bin/bash", "-s",
+		"--", "/usr/bin/timeout", "-s", "KILL", "310", "/bin/bash", "-c", sandboxShell,
 	}
 	if len(sandboxes) != 1 || !slices.Equal(sandboxes[0], want) {
 		t.Fatalf("bubblewrap ran with %q,\nwant %q", sandboxes, want)
