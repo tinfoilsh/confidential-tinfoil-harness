@@ -371,28 +371,28 @@ func (j *cloudImport) restore(ctx context.Context, entity cloudEntity, projectID
 	}
 	// A combined Claude export and a separate projects part have distinct
 	// sources. Check the other source's stored origin before creating a copy.
-	if entity.Kind == "project" || entity.Kind == "document" {
-		var other string
-		switch importer.Format(j.source) {
-		case importer.Claude:
-			other = string(importer.ClaudeProjects)
-		case importer.ClaudeProjects:
-			other = string(importer.Claude)
-		}
-		for generation := 0; other != "" && len(j.held[scope]) > 0 && generation < maxImportGenerations; generation++ {
-			id, rowID, origin := identity(other, generation)
-			if !j.held[scope][rowID] {
-				continue
-			}
-			if holder, err := j.inspect(ctx, scope, rowID, origin); err != nil {
-				return "", 0, err
-			} else if holder == sameImport {
-				return id, storedBefore, nil
+	source := j.source
+	if (entity.Kind == "project" || entity.Kind == "document") &&
+		(source == string(importer.Claude) || source == string(importer.ClaudeProjects)) {
+		// Both layouts must compete for the same row even when two workers
+		// start with the same empty snapshot.
+		source = string(importer.ClaudeProjects)
+		for _, storedSource := range []string{source, string(importer.Claude)} {
+			for generation := 0; len(j.held[scope]) > 0 && generation < maxImportGenerations; generation++ {
+				id, rowID, origin := identity(storedSource, generation)
+				if !j.held[scope][rowID] {
+					continue
+				}
+				if holder, err := j.inspect(ctx, scope, rowID, origin); err != nil {
+					return "", 0, err
+				} else if holder == sameImport {
+					return id, storedBefore, nil
+				}
 			}
 		}
 	}
 	for generation := 0; generation < maxImportGenerations; generation++ {
-		id, rowID, origin := identity(j.source, generation)
+		id, rowID, origin := identity(source, generation)
 		switch holder, err := j.inspect(ctx, scope, rowID, origin); {
 		case err != nil:
 			return "", 0, err

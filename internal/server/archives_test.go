@@ -1240,10 +1240,12 @@ func TestProjectPickerNeverStoresChats(t *testing.T) {
 }
 
 func TestClaudeProjectImportedTogetherAndSeparatelyIsStoredOnce(t *testing.T) {
-	h, _, key := cloudImportHarness(t)
 	combined := fixture(t, "claude-export.zip")
 	files, _ := unzipped(t, combined)
-	for owner, order := range map[string][]string{"alice": {"cloud", "projects"}, "bob": {"projects", "cloud"}} {
+	const owner = "alice"
+	var firstIDs []string
+	for _, order := range [][]string{{"cloud", "projects"}, {"projects", "cloud"}} {
+		h, rows, key := cloudImportHarness(t)
 		for i, target := range order {
 			data, name := combined, "claude.zip"
 			if target == "projects" {
@@ -1259,6 +1261,18 @@ func TestClaudeProjectImportedTogetherAndSeparatelyIsStoredOnce(t *testing.T) {
 				t.Fatalf("%s after %v: %+v", target, order[:i], status)
 			}
 		}
+		var ids []string
+		for _, scope := range []string{"project", "project_document"} {
+			keys, err := rows.IDs(t.Context(), &auth.Principal{ID: owner}, scope, "")
+			if err != nil || len(keys) != 1 {
+				t.Fatalf("%s IDs: %v, %v", scope, keys, err)
+			}
+			ids = append(ids, keys[0])
+		}
+		if firstIDs != nil && !slices.Equal(firstIDs, ids) {
+			t.Fatalf("the two layouts wrote different rows: %v and %v", firstIDs, ids)
+		}
+		firstIDs = ids
 	}
 }
 
