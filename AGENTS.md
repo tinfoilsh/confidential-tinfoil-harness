@@ -10,6 +10,8 @@ Anything shared across chat clients that can be configured by the harness belong
 
 Do not add fallbacks. When required data is unavailable, return a clear error with the appropriate action. Never silently substitute stale data or hardcoded defaults.
 
+Enforce shared rules in the harness and make repeatable writes idempotent in durable storage. A client flag, process lock, or prior read cannot guarantee uniqueness. Test concurrent requests from independent clients and retries after a lost response.
+
 # Protocol
 
 `protocol/openapi.yaml` is the contract with every client. A change to what a route accepts or returns, or to a run's events or error codes, changes it in the same commit, following the rules in its description. The tests check every request, response and event against it, so the harness cannot send a member it does not name.

@@ -442,12 +442,12 @@ func (at *Service) saveProjectDocument(ctx context.Context, p *auth.Principal, c
 	if _, err := at.Store.LoadProject(ctx, p, key, doc.ProjectID); err != nil {
 		return domain.DocumentView{}, err
 	}
-	replace := doc.ID != ""
+	replace := p.Grant.DocumentID != ""
 	if replace {
 		if _, err := at.Store.ProjectDocument(ctx, p, key, doc.ProjectID, doc.ID); err != nil {
 			return domain.DocumentView{}, err
 		}
-	} else {
+	} else if doc.ID == "" {
 		doc.ID = domain.RowID()
 	}
 	if descriptor.IsImage() {
