@@ -19,6 +19,8 @@ import (
 // caller can tell a malformed upload from its own failures.
 var ErrInvalid = errors.New("importer: invalid export")
 
+var ErrRecordTooLarge = errors.New("importer: record exceeds size limit")
+
 func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
 }
@@ -96,18 +98,30 @@ type Document struct {
 // Records calls visit with each object of a JSON array, or with the one
 // object a document holds, decoding one at a time so an export is never
 // held whole.
-func Records(r io.Reader, visit func(json.RawMessage) error) error {
+func Records(r io.Reader, maxRecordBytes int64, visit func(json.RawMessage) error) error {
 	br := bufio.NewReader(r)
 	first, err := firstByte(br)
 	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(br)
+	// Return the bytes of each consumed record to the budget. The decoder
+	// reads ahead, so bytes buffered for the next record still count.
+	window := &io.LimitedReader{R: br, N: maxRecordBytes + 1}
+	dec := json.NewDecoder(window)
+	var consumed int64
 	record := func() error {
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
+			if window.N == 0 {
+				return ErrRecordTooLarge
+			}
 			return invalid("decode record: %v", err)
 		}
+		if int64(len(value)) > maxRecordBytes {
+			return ErrRecordTooLarge
+		}
+		window.N += dec.InputOffset() - consumed
+		consumed = dec.InputOffset()
 		if trimmed := bytes.TrimSpace(value); len(trimmed) == 0 || trimmed[0] != '{' {
 			return invalid("a record is not an object")
 		}
@@ -122,6 +136,8 @@ func Records(r io.Reader, visit func(json.RawMessage) error) error {
 		if _, err := dec.Token(); err != nil {
 			return invalid("open array: %v", err)
 		}
+		window.N += dec.InputOffset()
+		consumed = dec.InputOffset()
 		for dec.More() {
 			if err := record(); err != nil {
 				return err
@@ -133,7 +149,9 @@ func Records(r io.Reader, visit func(json.RawMessage) error) error {
 	default:
 		return invalid("the export is not a JSON array or object")
 	}
-	if _, err := dec.Token(); err != io.EOF {
+	if _, err := dec.Token(); window.N == 0 {
+		return ErrRecordTooLarge
+	} else if err != io.EOF {
 		return invalid("data after the export")
 	}
 	return nil

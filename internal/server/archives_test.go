@@ -790,6 +790,31 @@ func TestChatGPTNumberedFilesShareTheArchiveImages(t *testing.T) {
 	}
 }
 
+func TestChatGPTPrivacyExportOpensOnlyConversationParts(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	part := func(title string) []byte {
+		chat := api.Object{"id": title, "title": title, "current_node": "m", "mapping": api.Object{
+			"m": api.Object{"message": api.Object{"author": api.Object{"role": "user"}, "content": api.Object{"content_type": "text", "parts": []string{title}}}},
+		}}
+		return zipOf(map[string][]byte{"ChatGPT/conversations.json": api.Raw([]api.Object{chat})})
+	}
+	archive := zipOf(map[string][]byte{
+		"User Online Activity/Conversations__export-chatgpt-0002.zip": part("Second"),
+		"User Online Activity/Conversations__export-chatgpt-0001.zip": part("First"),
+		"User Online Activity/Files.zip":                              part("Unrelated"),
+		"../conversations-002.zip":                                    part("Unsafe"),
+	})
+	result := importOf(t, h, "alice", archive, "privacy.zip", api.Object{"target": "device"})
+	if len(result.threads) != 2 || result.threads[0].Title != "First" || result.threads[1].Title != "Second" {
+		t.Fatalf("imported threads: %s", api.Raw(result.threads))
+	}
+	deeper := zipOf(map[string][]byte{"conversations-000.zip": archive})
+	w := archiveRoute(h, "/v1/import", "alice", optionsPart(api.Object{"target": "device"}), formPart{name: "file", filename: "deep.zip", data: deeper})
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "IMPORT_INVALID") {
+		t.Fatalf("export nested twice: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestClaudeConversationPartKeepsTextBlocks(t *testing.T) {
 	h, _, _ := testChatHarness(t, nil)
 	archive := zipOf(map[string][]byte{"conversations.json": []byte(`[{"uuid":"blocks","chat_messages":[
@@ -1107,10 +1132,12 @@ func TestClaudeProjectsRequireTheCloud(t *testing.T) {
 	if stored, _ := rows.List(context.Background(), &auth.Principal{ID: "bob"}, key, "project", "", "", 0); len(stored.Rows) != 1 {
 		t.Fatalf("a project file of its own was not imported: %+v", one.done)
 	}
-	part := zipOf(map[string][]byte{"projects/release-notes.json": split[0]})
-	zipped := importOf(t, h, "carol", part, "projects-000.zip", api.Object{"target": "projects", "key": keyBase64(key)})
-	if status := importEnded(t, h, "carol", zipped.done); status.Counts["project"].Imported != 1 || status.Counts["document"].Imported != 1 {
-		t.Fatalf("project part: %+v", status)
+	for owner, path := range map[string]string{"carol": "projects/release-notes.json", "dan": "export/projects/release-notes.json"} {
+		part := zipOf(map[string][]byte{path: split[0]})
+		zipped := importOf(t, h, owner, part, "projects-000.zip", api.Object{"target": "projects", "key": keyBase64(key)})
+		if status := importEnded(t, h, owner, zipped.done); status.Counts["project"].Imported != 1 || status.Counts["document"].Imported != 1 {
+			t.Fatalf("project part: %+v", status)
+		}
 	}
 	full := importOf(t, h, "alice", fixture(t, "claude-export.zip"), "claude.zip", api.Object{"target": "device"})
 	if len(full.threads) != 1 || !reflect.DeepEqual(full.done.Warnings, []string{"1 projects were not imported: projects are kept in the cloud."}) {

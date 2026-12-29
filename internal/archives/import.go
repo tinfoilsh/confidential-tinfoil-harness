@@ -263,6 +263,8 @@ type importRun struct {
 	chats, messages, attachments int
 	recognized                   bool
 	projectsOnly                 bool
+	entries                      int
+	expanded                     uint64
 	warnings                     importWarnings
 	// content is how much of their attachments the chats so far wrote.
 	content int
@@ -276,7 +278,7 @@ func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
 		if bytes.Equal(head, []byte("PK\x03\x04")) {
 			return api.Err(400, "IMPORT_INVALID", "The archive is damaged")
 		}
-		if err := importer.Records(upload.section(0, upload.Size()), func(record json.RawMessage) error { return j.record(ctx, record, nil, nil) }); err != nil {
+		if err := importer.Records(upload.section(0, upload.Size()), maxImportBody, func(record json.RawMessage) error { return j.record(ctx, record, nil, nil) }); err != nil {
 			return importError(err)
 		}
 		return j.complete(ctx)
@@ -299,6 +301,9 @@ func (j *importRun) run(ctx context.Context, upload *scratchFile) error {
 
 // importError is an error reading an export, as the client is told it.
 func importError(err error) error {
+	if errors.Is(err, importer.ErrRecordTooLarge) {
+		return errRecordTooLarge
+	}
 	if errors.Is(err, importer.ErrInvalid) {
 		return api.Err(400, "IMPORT_INVALID", "The export cannot be read: "+strings.TrimPrefix(err.Error(), importer.ErrInvalid.Error()+": "))
 	}
@@ -364,9 +369,19 @@ func (j *importRun) record(ctx context.Context, record json.RawMessage, index *i
 
 // export reads a ZIP export of ChatGPT, Claude or Tinfoil.
 func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
+	if err := j.readExport(ctx, zr, false); err != nil {
+		return err
+	}
+	return j.complete(ctx)
+}
+
+func (j *importRun) readExport(ctx context.Context, zr *zip.Reader, nested bool) error {
+	j.entries += len(zr.File)
+	if j.entries > maxArchiveEntries {
+		return api.Err(413, "IMPORT_TOO_LARGE", "The archive holds too many files")
+	}
 	files := map[string]*zip.File{}
 	var names []string
-	expanded := uint64(0)
 	for _, f := range zr.File {
 		if !safeEntryName(f) {
 			continue
@@ -374,9 +389,10 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 		if files[f.Name] != nil {
 			return api.Err(400, "IMPORT_INVALID", "The archive repeats a file name")
 		}
-		if expanded += f.UncompressedSize64; f.UncompressedSize64 > MaxArchiveExpansion || expanded > MaxArchiveExpansion {
+		if f.UncompressedSize64 > MaxArchiveExpansion-j.expanded {
 			return api.Err(413, "IMPORT_TOO_LARGE", "The archive expands past the size limit")
 		}
+		j.expanded += f.UncompressedSize64
 		files[f.Name] = f
 		names = append(names, f.Name)
 	}
@@ -388,9 +404,29 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 		}
 		return readEntry(f, maxArchiveImage)
 	}
-	records := projectFiles(names)
+	var records []string
 	if !j.projectsOnly {
-		records = append(conversationFiles(names), records...)
+		records = conversationFiles(names)
+	}
+	if !nested {
+		records = append(records, projectFiles(names)...)
+	}
+	if len(records) == 0 && !nested && !j.projectsOnly {
+		var parts []string
+		for _, name := range names {
+			if chatGPTArchive.MatchString(path.Base(name)) {
+				parts = append(parts, name)
+			}
+		}
+		if len(parts) > 0 {
+			slices.Sort(parts)
+			for _, part := range parts {
+				if err := j.readChatGPTPart(ctx, files[part]); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	}
 	if len(records) == 0 {
 		return api.Err(400, "IMPORT_INVALID", "The archive holds no conversations or projects")
@@ -400,13 +436,48 @@ func (j *importRun) export(ctx context.Context, zr *zip.Reader) error {
 		if err != nil {
 			return api.Err(400, "IMPORT_INVALID", "An archive entry cannot be read")
 		}
-		err = importer.Records(io.LimitReader(r, maxArchiveJSONEntry), func(record json.RawMessage) error { return j.record(ctx, record, index, read) })
+		err = importer.Records(r, maxArchiveJSONEntry, func(record json.RawMessage) error { return j.record(ctx, record, index, read) })
 		r.Close()
 		if err != nil {
 			return importError(err)
 		}
 	}
-	return j.complete(ctx)
+	return nil
+}
+
+// Some Privacy Portal exports wrap the conversation archives in another
+// ZIP. Only open named parts one level down, never arbitrary attachments.
+var chatGPTArchive = regexp.MustCompile(`(?i)^conversations(?:__[^/]*-chatgpt-\d+|-\d+)?\.zip$`)
+
+func (j *importRun) readChatGPTPart(ctx context.Context, part *zip.File) error {
+	if part.UncompressedSize64 > maxImportBody {
+		return api.Err(413, "IMPORT_TOO_LARGE", "A conversation archive exceeds the upload limit")
+	}
+	r, err := part.Open()
+	if err != nil {
+		return api.Err(400, "IMPORT_INVALID", "A conversation archive cannot be read")
+	}
+	defer r.Close()
+	file, err := j.lease.create()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		j.lease.detach(file)
+		file.release()
+	}()
+	if n, err := io.Copy(file, r); err != nil || uint64(n) != part.UncompressedSize64 {
+		var refused *api.Error
+		if errors.As(err, &refused) {
+			return refused
+		}
+		return api.Err(400, "IMPORT_INVALID", "A conversation archive is incomplete")
+	}
+	zr, err := zip.NewReader(file, file.Size())
+	if err != nil {
+		return api.Err(400, "IMPORT_INVALID", "A conversation archive is damaged")
+	}
+	return j.readExport(ctx, zr, true)
 }
 
 var splitConversations = regexp.MustCompile(`^conversations-([0-9]+)\.json$`)
@@ -442,11 +513,11 @@ func projectFiles(names []string) []string {
 		switch {
 		case path.Base(name) == "projects.json":
 			found = append(found, name)
-		case path.Dir(name) == "projects" && path.Ext(name) == ".json":
+		case path.Base(path.Dir(name)) == "projects" && path.Ext(name) == ".json":
 			split = append(split, name)
 		}
 	}
-	return append(shallowest(found), split...)
+	return append(shallowest(found), shallowest(split)...)
 }
 
 func shallowest(names []string) []string {
