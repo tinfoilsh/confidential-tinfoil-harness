@@ -189,7 +189,7 @@ func (at *Service) HandleProjectDocumentPromoteWithSlot(w http.ResponseWriter, r
 		}
 	}
 
-	data, defaultName, err := at.promotedSource(r.Context(), p, key, &in)
+	data, defaultName, origin, err := at.promotedSource(r.Context(), p, key, &in)
 	if err != nil {
 		api.Respond(w, nil, err)
 		return
@@ -225,15 +225,38 @@ func (at *Service) HandleProjectDocumentPromoteWithSlot(w http.ResponseWriter, r
 		api.Respond(w, nil, freeDocumentTooLong())
 		return
 	}
-	view, err := at.saveProjectDocument(ctx, &writePrincipal, cred, key, in.ProjectID, in.DocumentID, filename, descriptor, kept, kept, descriptor.FileName, descriptor.MimeType, freeFile)
+	doc := domain.ProjectDocument{
+		ID: in.DocumentID, ProjectID: in.ProjectID, Filename: descriptor.FileName,
+		ContentType: descriptor.MimeType, PromotedFrom: origin,
+	}
+	view, err := at.saveProjectDocument(ctx, &writePrincipal, cred, key, doc, filename, descriptor, kept, kept, freeFile)
 	api.Respond(w, view, err)
 }
 
-func (at *Service) promotedSource(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *promoteProjectDocumentRequest) ([]byte, string, error) {
+func (at *Service) promotedSource(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *promoteProjectDocumentRequest) ([]byte, string, *domain.ProjectDocumentSource, error) {
 	if in.AttachmentID != "" {
-		return at.promotedAttachment(ctx, p, key, in.ThreadID, in.AttachmentID)
+		data, name, err := at.promotedAttachment(ctx, p, key, in.ThreadID, in.AttachmentID)
+		return data, name, &domain.ProjectDocumentSource{ThreadID: in.ThreadID, AttachmentID: in.AttachmentID}, err
 	}
-	return at.promotedArtifact(ctx, p, key, in)
+	var (
+		artifact  domain.Artifact
+		arguments string
+		err       error
+	)
+	if in.ArtifactID != "" {
+		artifact, arguments, err = at.Store.Artifact(ctx, p, key, in.ArtifactID)
+	} else {
+		artifact, arguments, err = at.Store.DrawnArtifact(ctx, p, key, in.ThreadID, in.MessageID, in.ToolCallID)
+	}
+	if err != nil {
+		return nil, "", nil, err
+	}
+	kind, title, language, filename, content, ok := domain.ExtractArtifactSource(arguments)
+	if !ok {
+		return nil, "", nil, api.Err(415, "ATTACHMENT_UNSUPPORTED", "This artifact cannot be added to project files")
+	}
+	origin := &domain.ProjectDocumentSource{ThreadID: artifact.ThreadID, MessageID: artifact.MessageID, ToolCallID: artifact.ToolCallID}
+	return []byte(content), domain.ArtifactFilename(title, kind, language, filename), origin, nil
 }
 
 func (at *Service) promotedAttachment(ctx context.Context, p *auth.Principal, key auth.ContentKey, threadID, attachmentID string) ([]byte, string, error) {
@@ -283,24 +306,4 @@ func (at *Service) promotedAttachment(ctx context.Context, p *auth.Principal, ke
 		name += ".md"
 	}
 	return []byte(text), name, nil
-}
-
-func (at *Service) promotedArtifact(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *promoteProjectDocumentRequest) ([]byte, string, error) {
-	var (
-		arguments string
-		err       error
-	)
-	if in.ArtifactID != "" {
-		_, arguments, err = at.Store.Artifact(ctx, p, key, in.ArtifactID)
-	} else {
-		_, arguments, err = at.Store.DrawnArtifact(ctx, p, key, in.ThreadID, in.MessageID, in.ToolCallID)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	kind, title, language, filename, content, ok := domain.ExtractArtifactSource(arguments)
-	if !ok {
-		return nil, "", api.Err(415, "ATTACHMENT_UNSUPPORTED", "This artifact cannot be added to project files")
-	}
-	return []byte(content), domain.ArtifactFilename(title, kind, language, filename), nil
 }

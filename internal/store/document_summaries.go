@@ -21,6 +21,7 @@ type DocumentSummary struct {
 	UpdatedAt                                       string
 	SizeBytes, TextBytes                            int
 	HasFile                                         bool
+	PromotedFrom                                    *domain.ProjectDocumentSource `json:"promotedFrom,omitempty"`
 	Version                                         string
 	etag                                            string
 	sealed                                          []byte

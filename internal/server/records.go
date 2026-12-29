@@ -693,6 +693,7 @@ func (h *harness) getProject(ctx context.Context, p *auth.Principal, key auth.Co
 				ProjectDocument: domain.ProjectDocument{
 					ID: d.ID, ProjectID: d.ProjectID, Filename: d.Filename, ContentType: d.ContentType,
 					SizeBytes: d.SizeBytes, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+					PromotedFrom: d.PromotedFrom,
 				},
 				HasFile: d.HasFile, HasText: d.TextBytes > 0,
 			}

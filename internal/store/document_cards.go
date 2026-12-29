@@ -24,6 +24,7 @@ func cardFor(doc domain.ProjectDocument, etag string) documentCard {
 		ID: doc.ID, ProjectID: doc.ProjectID, Filename: doc.Filename, ContentType: doc.ContentType,
 		CreatedAt: doc.CreatedAt, UpdatedAt: doc.UpdatedAt, SizeBytes: doc.SizeBytes, TextBytes: len(doc.Content),
 		HasFile: doc.File != nil, Version: documentVersion(doc), etag: etag,
+		PromotedFrom: doc.PromotedFrom,
 	}, File: doc.File}
 }
 
