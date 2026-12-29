@@ -37,6 +37,14 @@ const bwrapPaths = "/nix/var/nix/profiles/default/bin/bwrap /nix/store/*-bubblew
 // environment: the pack's tools first, then the image's.
 const sandboxPath = "/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// Loads the pack's environment and, there being no network, points Go, Cargo and Cabal at its bundled packages.
+const sandboxShell = `[ -r /etc/profile.d/nix.sh ] && . /etc/profile.d/nix.sh
+if [ -n "${SANDBOX_GOPROXY:-}" ]; then
+	export GOPROXY="file://$SANDBOX_GOPROXY" GOSUMDB=off CABAL_CONFIG=/dev/null
+	mkdir ~/.cargo && ln -s "$SANDBOX_CARGO_CONFIG" ~/.cargo/config.toml
+fi
+exec /bin/bash -s`
+
 // sandboxRoot are the paths of the Bunker the sandbox sees, read-only:
 // the programs and their libraries and configuration (/usr, the merged
 // /bin, /sbin and /lib links, /etc, /opt), and the Nix toolchain pack, by
@@ -140,7 +148,7 @@ func buildSandboxArgs(chatID, subtaskID string, timeout time.Duration, writable 
 	}
 	return append(args,
 		"--remount-ro", "/", "--chdir", workDir,
-		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-s",
+		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-c", sandboxShell,
 	), nil
 }
 
