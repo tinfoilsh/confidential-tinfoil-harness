@@ -38,7 +38,7 @@ const bwrapPaths = "/nix/var/nix/profiles/default/bin/bwrap /nix/store/*-bubblew
 const sandboxPath = "/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 // Loads the pack's environment and, there being no network, points Go, Cargo and Cabal at its bundled packages.
-const sandboxShell = `. /etc/profile.d/nix.sh
+const sandboxShell = `[ -r /etc/profile.d/nix.sh ] && . /etc/profile.d/nix.sh
 if [ -n "${SANDBOX_GOPROXY:-}" ]; then
 	export GOPROXY="file://$SANDBOX_GOPROXY" GOSUMDB=off CABAL_CONFIG=/dev/null
 	mkdir ~/.cargo && ln -s "$SANDBOX_CARGO_CONFIG" ~/.cargo/config.toml
