@@ -11,6 +11,9 @@ import (
 type StoredRow struct {
 	ID, ETag string
 	Data     json.RawMessage
+	// RewrappedFrom is the exact revision this read successfully resealed
+	// without changing the document's contents.
+	RewrappedFrom string `json:"-"`
 	// project is the project the control plane files a chat or document
 	// under, apart from its sealed data; projectSet says it reported one,
 	// even none.

@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -10,6 +11,21 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 )
+
+func usedBunker(messages []domain.Message) bool {
+	for i := range messages {
+		for _, block := range messages[i].Timeline {
+			if block.Type != "tool_call" {
+				continue
+			}
+			switch block.Name {
+			case domain.RemoteBashTool, domain.BunkerExportTool, domain.BunkerViewImageTool, domain.BunkerPublishArtifactTool:
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // finishRun commits what the run produced and frames its end, then hands the
 // chat to the next queued turn. Its slower work, the notification its caller
@@ -39,6 +55,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	attachExports(messages, r.out.exports)
 	spend, sources, reply, truncated := r.out.spend, r.out.sources, r.out.replyID, r.out.truncated
 	appUsage := r.out.appUsage
+	bunkerSteps := r.out.bunkerSteps
 	r.out.Observe, r.out.folding, r.out.activities, r.out.sources = nil, false, nil, nil
 	if r.out.thoughts != nil {
 		r.out.thoughts.close()
@@ -62,19 +79,28 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 		}
 	}()
 	continued := r.turn.Kind == "continue"
+	reportMissing := (r.researched || r.turn.reportOnly) && runErr != nil && !cancelled && !r.reportDrawn
+	bunkerTimedOut := !cancelled && errors.Is(runErr, errRunTimeout) && !r.researchRun && usedBunker(messages)
+	bunkerStepLimit := !cancelled && !r.researchRun && usedBunker(messages) && runErr != nil && api.AsError(runErr).Code == "MAX_TURNS"
+	switch {
+	case bunkerTimedOut:
+		runErr = bunkerTimeoutError(eng.RunTimeoutDuration())
+	case bunkerStepLimit:
+		runErr = bunkerStepLimitError()
+	}
 	sources = append(sources, threadSources(r.row.Messages)...)
 	committed := []domain.CommittedReply{}
 	for i := range messages {
 		m := &messages[i]
 		// A reply cut off at the end of the window is stopped where it ended,
 		// for a continue turn to go on from.
-		m.IsInterrupted, m.IsError = new(cancelled || truncated), new(runErr != nil && !cancelled)
+		m.IsInterrupted, m.IsError = new(cancelled || truncated || bunkerTimedOut || bunkerStepLimit), new(runErr != nil && !cancelled)
 		m.Model = cmp.Or(r.out.concreteModel, r.row.Model)
 		m.ModelDisplayName = eng.Models.Catalog.Get().DisplayName(m.Model)
 		m.Usage = api.Raw(domain.MessageUsage{PromptTokens: spend.Prompt, CompletionTokens: spend.Completion})
 		// A research that ended before its report is read back with its
 		// steps, which hold what it found.
-		if r.researched && m.ID == reply && m.Content != "" {
+		if r.researched && m.ID == reply && !reportMissing && (m.Content != "" || r.reportDrawn) {
 			m.Research = &domain.Research{Version: researchVersion}
 		}
 		// A continued reply keeps the citations it already had.
@@ -141,6 +167,9 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 		}
 		if t.ActiveRun != nil && t.ActiveRun.RunID == r.Log.ID {
 			t.ActiveRun = nil
+			if reportMissing {
+				t.LastRequestKind = missingReport
+			}
 		}
 		// A retry compacts again only after a compaction failed.
 		if r.turn.Kind == "compact" {
@@ -212,7 +241,7 @@ func (eng *Engine) finishRun(r *Run, runErr error, lease *replyLease) {
 	eng.Live.mu.Unlock()
 	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queue, RateLimit: limit}})
 	metadata.RateLimit = &limit
-	eng.Metrics.FinishRun(r.admittedAt, cancelled, runErr != nil)
+	eng.Metrics.FinishRun(r.admittedAt, cancelled, runErr != nil, bunkerSteps, r.researchRun)
 	if runErr != nil && !cancelled {
 		r.out.emit(domain.FailedRun(s.ID, r.Log.ID, api.AsError(runErr), &metadata))
 	} else {

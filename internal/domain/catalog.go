@@ -254,7 +254,7 @@ func (c *Catalog) ApplyPreset(t *Thread, profile *Profile, id *string) {
 	if saved == nil {
 		return
 	}
-	if model := ValueOr(saved.Model, ""); model != "" && c.Offers(model) {
+	if model := ChatModelName(ValueOr(saved.Model, "")); model != "" && c.Offers(model) {
 		t.Model = model
 	}
 	t.WebSearchEnabled = ValueOr(saved.WebSearchEnabled, t.WebSearchEnabled)
@@ -273,6 +273,20 @@ func (c *Catalog) retired(name string) bool {
 
 // AutoModelName is the model that has the router choose one per turn.
 const AutoModelName = "auto"
+
+const (
+	deepSeekFlash     = "deepseek-v4-1-flash"
+	deepSeekFlash1214 = "deepseek-v4-1-flash-1214"
+)
+
+// ChatModelName resolves saved selections and requests from clients with an
+// older model list. A message keeps the name of the model that answered it.
+func ChatModelName(name string) string {
+	if name == deepSeekFlash1214 {
+		return deepSeekFlash
+	}
+	return name
+}
 
 var ReasoningEfforts = []string{"low", "medium", "high"}
 

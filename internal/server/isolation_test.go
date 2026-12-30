@@ -767,6 +767,89 @@ func TestVoiceInternalPortExposesOnlyVoiceRoutesAndRoutesToOwnerWorker(t *testin
 	}
 }
 
+func TestVoiceReplyMetricsDistinguishCallerCancellationFromWorkerFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		callerLeaves bool
+	}{
+		{"caller leaves", true},
+		{"worker exits", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Interrupt the proxy after the worker starts the turn but before it sends headers.
+			interrupt := make(chan func(), 1)
+			env := newIsolatedFront(t, func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case stop := <-interrupt:
+					stop()
+				case <-r.Context().Done():
+					return
+				}
+				<-r.Context().Done()
+			}, func(o *frontOptions) { o.spareWorkers = 0 })
+			resp := env.post(t, env.external, "/v1/voice/session", api.Object{"options": api.Object{"webSearch": false}}, "alice")
+			defer resp.Body.Close()
+			var session voiceSession
+			if err := json.NewDecoder(resp.Body).Decode(&session); err != nil || session.Ticket == "" {
+				t.Fatalf("open voice session: HTTP %d (%v)", resp.StatusCode, err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), voiceWait)
+			defer cancel()
+			if tc.callerLeaves {
+				interrupt <- cancel
+			} else {
+				worker := env.front.existingTenant("user:alice")
+				if worker == nil {
+					t.Fatal("voice session has no worker")
+				}
+				defer env.front.releaseTenant(worker)
+				interrupt <- worker.proc.Stop
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, env.internal.URL+voiceReplyPath, bytes.NewReader(api.Raw(heard("A question"))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+session.Ticket)
+			req.Header.Set("Content-Type", "application/json")
+			reply, err := env.internal.Client().Do(req)
+			if reply != nil {
+				defer reply.Body.Close()
+			}
+			if tc.callerLeaves {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("expected the caller to cancel: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(reply.Body)
+				if err != nil || reply.StatusCode != http.StatusBadGateway || !bytes.Contains(body, []byte("UPSTREAM_REFUSED")) {
+					t.Fatalf("worker exit: HTTP %d %s (%v)", reply.StatusCode, body, err)
+				}
+			}
+
+			// The client can return before the proxy has recorded its outcome.
+			env.internal.Close()
+			metrics := httptest.NewRecorder()
+			env.front.metrics.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			text := metrics.Body.String()
+			expectMetric(t, text, `harness_http_requests_in_flight{route="POST /internal/voice/chat/completions"} 0`)
+			if tc.callerLeaves {
+				for line := range strings.SplitSeq(text, "\n") {
+					if strings.HasPrefix(line, "harness_http_requests_total{") && strings.Contains(line, voiceReplyPath) {
+						t.Fatalf("canceled reply counted as an HTTP response: %s", line)
+					}
+				}
+			} else {
+				expectMetric(t, text, `harness_http_requests_total{code="502",method="post",route="POST /internal/voice/chat/completions"} 1`)
+			}
+		})
+	}
+}
+
 // Idle tenant workers exit once their idle window passes, freeing their OS
 // process, while aggregate metrics on front reflect work done across workers.
 func TestIdleWorkersExitAndMetricsAggregate(t *testing.T) {

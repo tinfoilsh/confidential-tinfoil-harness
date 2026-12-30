@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,9 @@ import (
 
 // ChatBunker is a chat account's Bunker as the stub keeps it.
 type ChatBunker struct {
+	DeferredCleanup                bool
+	Deletions                      []controlplane.BunkerDeletion
+	nextDeletion                   int64
 	ID, Status, Domain, InstanceID string
 	// SSHPort is the port its deployment publishes SSH on; 0 reports none.
 	SSHPort int
@@ -84,6 +88,7 @@ var chatBunkerNonce = regexp.MustCompile(`^[0-9a-f]{64}$`)
 const maxSealedKeys = 16 << 10
 
 func (s *Store) registerChatBunkerRoutes() {
+	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/deletions", s.chatBunker(true, true, s.handleBunkerDeletions))
 	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/ensure", s.chatBunker(true, true, s.handleEnsureChatBunker))
 	s.mux.HandleFunc("GET "+controlplane.ChatBunkerPath+"/status", s.chatBunker(false, false, s.handleChatBunkerStatus))
 	s.mux.HandleFunc("POST "+controlplane.ChatBunkerPath+"/renew", s.chatBunker(true, true, s.handleRenewChatBunker))
@@ -127,11 +132,36 @@ func chatBunkerError(w http.ResponseWriter, status int, code, message string) {
 
 func chatBunkerView(b *ChatBunker) controlplane.ChatBunker {
 	return controlplane.ChatBunker{ID: b.ID, Status: b.Status, Domain: b.Domain, SSHPort: b.SSHPort, InstanceID: b.InstanceID, LeaseExpiresAt: b.LeaseExpiresAt, SealedKeys: b.SealedKeys,
-		Config: b.Config, ConfigName: b.ConfigName, Repo: b.Repo, Tag: b.Tag}
+		DeferredCleanup: b.DeferredCleanup,
+		Config:          b.Config, ConfigName: b.ConfigName, Repo: b.Repo, Tag: b.Tag}
+}
+
+func (s *Store) handleBunkerDeletions(w http.ResponseWriter, r *http.Request, cb *ChatBunkers) {
+	var in struct {
+		ContainerID string  `json:"container_id"`
+		Ack         []int64 `json:"ack"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	cb.Mu.Lock()
+	defer cb.Mu.Unlock()
+	b := cb.Bunkers[s.owner(r)]
+	if b == nil || b.TornDown || b.ID != in.ContainerID {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	b.Deletions = slices.DeleteFunc(b.Deletions, func(d controlplane.BunkerDeletion) bool {
+		return slices.Contains(in.Ack, d.DeletionID)
+	})
+	pending := append([]controlplane.BunkerDeletion{}, b.Deletions...)
+	writeJSON(w, http.StatusOK, map[string]any{"deletions": pending})
 }
 
 func (cb *ChatBunkers) renew(b *ChatBunker) {
-	lease := time.Now().Add(5 * time.Minute).UTC()
+	const chatBunkerLease = 7 * time.Minute
+	lease := time.Now().Add(chatBunkerLease).UTC()
 	b.LeaseExpiresAt = &lease
 	b.Renewals++
 }

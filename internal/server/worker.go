@@ -600,6 +600,7 @@ func buildTenantHarness(ctx context.Context, cancelWorker context.CancelFunc, cf
 	h.metrics = observability.New(h.engine.Live.Stats, h.engine.VoiceSessions)
 	h.engine.Metrics = h.metrics
 	h.store.LegacyProbes = h.metrics
+	h.store.DocumentMetrics, rows.DocumentMetrics = h.metrics, h.metrics
 
 	// Share routes (/v1/threads/share*, /v1/shares/open) use h.archives without scratch files.
 	h.archives = &archives.Service{

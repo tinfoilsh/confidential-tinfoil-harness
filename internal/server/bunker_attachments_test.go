@@ -35,7 +35,7 @@ const (
 )
 
 // bunkerFilesNote ends the note block of a question's files.
-const bunkerFilesNote = "These files are in the Tinfoil Bunker's working directory whenever remote_bash runs."
+const bunkerFilesNote = "Request exact upload names in chatFiles on each remote_bash call."
 
 var largeText = strings.Repeat("a row of the large file\n", attach.BunkerInlineLimit/24) + largeTail + "\n"
 
@@ -173,10 +173,10 @@ func TestABunkerRunReadsSmallFilesAndNotesEveryFile(t *testing.T) {
 	large, photo := stored[2], stored[3]
 	text, images := question(t, prompts()[len(prompts())-1], "first question")
 	for _, want := range []string{
-		"Attached files:\nFile: notes.txt\nIn the working directory as: notes.txt\nType: text/plain; charset=utf-8\nSize: " + strconv.Itoa(len(notesText)) + " bytes\nText: included in this message",
-		"File: report.pdf\nIn the working directory as: report.pdf\nText also at: report.pdf.md\nType: application/pdf\nSize: 15 bytes\nText: included in this message",
-		"File: large.txt\nIn the working directory as: large.txt\nType: text/plain; charset=utf-8\nSize: " + strconv.Itoa(len(largeText)) + " bytes\nText: not included; read it from the working directory",
-		"File: photo.png\nIn the working directory as: photo.png\nType: " + photo.MimeType + "\nSize: " + strconv.FormatInt(*photo.Size, 10) + " bytes\n\n" + bunkerFilesNote,
+		"Attached files:\nFile: notes.txt\nRead-only upload: /workspace/uploads/notes.txt\nType: text/plain; charset=utf-8\nSize: " + strconv.Itoa(len(notesText)) + " bytes\nText: included in this message",
+		"File: report.pdf\nRead-only upload: /workspace/uploads/report.pdf\nText also at: /workspace/uploads/report.pdf.md\nType: application/pdf\nSize: 15 bytes\nText: included in this message",
+		"File: large.txt\nRead-only upload: /workspace/uploads/large.txt\nType: text/plain; charset=utf-8\nSize: " + strconv.Itoa(len(largeText)) + " bytes\nText: not included; request the file with chatFiles",
+		"File: photo.png\nRead-only upload: /workspace/uploads/photo.png\nType: " + photo.MimeType + "\nSize: " + strconv.FormatInt(*photo.Size, 10) + " bytes\n\n" + bunkerFilesNote,
 		notesText, reportBody,
 	} {
 		if !strings.Contains(text, want) {
@@ -205,7 +205,7 @@ func TestABunkerRunReadsSmallFilesAndNotesEveryFile(t *testing.T) {
 
 // Each file is shown the same way on every turn, so the earlier messages of
 // a prompt, which its cache holds, do not change from turn to turn.
-func TestABunkerRunShowsEachFileAlikeOnEveryTurn(t *testing.T) {
+func TestBunkerFollowupKeepsUploadPathsWithoutReplayingBodies(t *testing.T) {
 	h, _, key, prompts, _ := filesHarness(t)
 	useBunker(h)
 	first := bunkerTurn(key)
@@ -218,8 +218,13 @@ func TestABunkerRunShowsEachFileAlikeOnEveryTurn(t *testing.T) {
 	later["threadId"], later["content"] = first["threadId"], "second question"
 	finishedRun(t, h, "/v1/threads/turn", later)
 	again, images := question(t, prompts()[len(prompts())-1], "first question")
-	if again != before || images != 1 {
-		t.Errorf("a later turn showed the first question as:\n%s\nwas\n%s", again, before)
+	for _, name := range []string{"notes.txt", "report.pdf", "report.pdf.md", "large.txt", "photo.png"} {
+		if !strings.Contains(before, "/workspace/uploads/"+name) || !strings.Contains(again, "/workspace/uploads/"+name) {
+			t.Errorf("missing upload path for %s", name)
+		}
+	}
+	if images != 0 || strings.Contains(again, notesText) || strings.Contains(again, reportBody) || strings.Contains(again, largeTail) {
+		t.Errorf("a later turn replayed upload contents: %s", again)
 	}
 }
 
@@ -393,7 +398,7 @@ func TestADocumentNotReadBackIsNotedAsOneToReadFromItsFile(t *testing.T) {
 	finishedRun(t, h, "/v1/threads/turn", in)
 	// The prompt is the request's JSON, whose newlines are escaped.
 	sent := strings.ReplaceAll(prompt, `\n`, "\n")
-	if !strings.Contains(sent, "File: gone.pdf\nIn the working directory as: gone.pdf\nText: not included; read it from the working directory") || strings.Contains(sent, "no longer available") {
+	if !strings.Contains(sent, "File: gone.pdf\nRead-only upload: /workspace/uploads/gone.pdf.md\nOriginal unavailable; extracted text only.\nText: not included; request the file with chatFiles") || strings.Contains(sent, "no longer available") {
 		t.Fatalf("the prompt notes the document as %s", prompt)
 	}
 }
@@ -591,21 +596,50 @@ func storedThreadRow(t *testing.T, rows *memoryRows, key auth.ContentKey, id str
 	return mustRead(domain.ReadThreadRow(row))
 }
 
-// Only a turn whose reply is offered the Bunker tools lists its files in
-// notes: a research, which offers none, reads a large document's text as
-// it did before Bunkers, keys or not.
-func TestAResearchWithBunkerKeysReadsLargeFilesAsBefore(t *testing.T) {
+// A research turn that opts into the Bunker lists large uploaded files in
+// the working directory so remote_bash can inspect them; one from a client
+// that does not send bunker: true still reads the full text inline.
+func TestAResearchStagesLargeFilesInBunkerWhenOptedInAndInlinesOtherwise(t *testing.T) {
 	lighthouses(t, "Maine has 65 lighthouses.")
-	h, _, key, prompts, _ := filesHarness(t)
-	useBunker(h)
-	in := bunkerTurn(key)
-	api.Obj(in["options"])["research"] = true
-	in["content"] = "first question"
-	in["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
-	finishedRun(t, h, "/v1/threads/turn", in)
-	text, _ := question(t, prompts()[0], "first question")
-	if !strings.Contains(text, largeTail) || strings.Contains(text, "In the working directory as") {
-		t.Fatalf("a research read its large file as:\n%.400s", text)
+	model := scripted(
+		toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`)+
+			chatBashCall(1, "b1", "wc /workspace/uploads/large.txt", "Reading uploaded large file", "large.txt"),
+		contentChunk("Checked."),
+		contentChunk("Checked."),
+		contentChunk("Maine has 65 lighthouses."),
+		contentChunk("Plain reply."),
+		contentChunk("Plain reply."),
+		contentChunk("Plain reply."),
+	)
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().Models[0]["budgetWindow"] = 65536
+	stub := useBunker(h)
+
+	withBunker := bunkerTurn(key)
+	api.Obj(withBunker["options"])["research"] = true
+	withBunker["content"] = "first question"
+	withBunker["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
+	chatID := api.Str(withBunker["threadId"])
+	finishedRun(t, h, "/v1/threads/turn", withBunker)
+	bunkerPromptText := string(api.Raw(model.sent()[0]["messages"]))
+	if strings.Contains(bunkerPromptText, largeTail) || !strings.Contains(bunkerPromptText, "Read-only upload: /workspace/uploads/large.txt") {
+		t.Fatalf("a Bunker research read its large file as:\n%.400s", bunkerPromptText)
+	}
+	if got := string(lastInputs(t, stub)["large.txt"]); got != largeText || len(stub.Files(aliceAccount, chatID)) != 0 {
+		t.Fatalf("expected read-only large.txt (%d bytes), got %d bytes", len(largeText), len(got))
+	}
+
+	rows.cp.Mu.Lock()
+	delete(rows.cp.ResearchStarts, "alice")
+	rows.cp.Mu.Unlock()
+	before := len(model.sent())
+	withoutBunker := researchInput(key)
+	withoutBunker["content"] = "second question"
+	withoutBunker["attachments"] = []any{uploaded(t, h, key, "large.txt", []byte(largeText), nil)}
+	finishedRun(t, h, "/v1/threads/turn", withoutBunker)
+	inlineText := string(api.Raw(model.sent()[before]["messages"]))
+	if !strings.Contains(inlineText, largeTail) || strings.Contains(inlineText, "Read-only upload:") {
+		t.Fatalf("a non-Bunker research read its large file as:\n%.400s", inlineText)
 	}
 }
 
@@ -632,7 +666,7 @@ func TestACompactionWithBunkerKeysReadsLargeFilesAsBefore(t *testing.T) {
 	compact := compactInput(key, chat)
 	compact["bunker"] = true
 	finishedRun(t, h, "/v1/threads/turn", compact)
-	if len(asked) != 1 || !strings.Contains(asked[0], largeTail) || strings.Contains(asked[0], "In the working directory as") {
+	if len(asked) != 1 || !strings.Contains(asked[0], largeTail) || strings.Contains(asked[0], "Read-only upload:") {
 		t.Fatalf("the compaction summarized %d texts: %.400q", len(asked), asked)
 	}
 }

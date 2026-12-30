@@ -206,7 +206,7 @@ func Unread(a *domain.Attachment) bool {
 // unavailable, and one that comes past maxHydratedBytes as left out, rather
 // than failing every later turn in its chat. Only the questions' documents
 // are read: a prompt shows no reply's attachments.
-func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread) error {
+func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *domain.Thread, bunker bool) error {
 	read, total := map[[2]string]DocumentBlob{}, 0
 	for i := len(t.Messages) - 1; i >= 0; i-- {
 		if t.Messages[i].Role != "user" {
@@ -215,6 +215,12 @@ func (at *Service) HydrateDocuments(ctx context.Context, p *auth.Principal, t *d
 		for j := range t.Messages[i].Attachments {
 			a := &t.Messages[i].Attachments[j]
 			if a.IsImage() || a.HasContent() {
+				continue
+			}
+			// A legacy PDF without its original may have scans that exist
+			// only as page images in the converted blob.
+			legacyPDF := a.Original == nil && (a.MimeType == "application/pdf" || strings.HasSuffix(strings.ToLower(a.FileName), ".pdf"))
+			if bunker && !legacyPDF {
 				continue
 			}
 			blob := [2]string{a.ID, a.StorageKey()}

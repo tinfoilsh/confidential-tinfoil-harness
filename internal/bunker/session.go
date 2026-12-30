@@ -111,13 +111,19 @@ func (s *sshSession) DeleteChat(ctx context.Context, chatID string) error {
 	if err != nil {
 		return err
 	}
-	return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(dir))
+	sourceDir, err := ResearchSourceDir(chatID)
+	if err != nil {
+		return err
+	}
+	return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(dir, sourceDir, ChatInputsDir+"/"+chatID))
 }
 
 func (s *sshSession) DeleteAllChats(ctx context.Context) error {
 	return s.harnessCommand(ctx,
 		"([ ! -d "+shellQuote(ChatsDir)+" ] || find "+shellQuote(ChatsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
-			"([ ! -d "+shellQuote(ProjectInputsDir)+" ] || find "+shellQuote(ProjectInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +)")
+			"([ ! -d "+shellQuote(ChatInputsDir)+" ] || find "+shellQuote(ChatInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
+			"([ ! -d "+shellQuote(ProjectInputsDir)+" ] || find "+shellQuote(ProjectInputsDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +) && "+
+			"([ ! -d "+shellQuote(ResearchSourcesDir)+" ] || find "+shellQuote(ResearchSourcesDir)+" -mindepth 1 -maxdepth 1 -exec sh -c "+shellQuote(removeTree)+" sh {} +)")
 }
 
 // harnessCommand runs a command the harness built from checked chat ids,
@@ -178,6 +184,36 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 	if err := s.chatDirExists(files, dir); err != nil {
 		return Result{}, ended(ctx, err)
 	}
+	return s.execSandboxed(ctx, command, script, stop)
+}
+
+func (s *sshSession) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, script string, mounts ...ReadOnlyMount) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	command, err := subtaskSandboxCommand(chatID, subtaskID, mounts...)
+	if err != nil {
+		return Result{}, err
+	}
+	dir, _ := ChatDir(chatID)
+	subDir, _ := SubtaskDir(chatID, subtaskID)
+	files, err := s.sftpClient()
+	if err != nil {
+		return Result{}, ended(ctx, err)
+	}
+	if err := s.chatDirExists(files, dir); err != nil {
+		return Result{}, ended(ctx, err)
+	}
+	if err := files.MkdirAll(subDir); err != nil {
+		return Result{}, ended(ctx, s.fileError(err))
+	}
+	if err := s.confined(files, subDir); err != nil {
+		return Result{}, ended(ctx, err)
+	}
+	return s.execSandboxed(ctx, command, script, nil)
+}
+
+func (s *sshSession) execSandboxed(ctx context.Context, command, script string, stop func() bool) (Result, error) {
 	session, err := s.conn.NewSession()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -201,7 +237,7 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 	done := make(chan error, 1)
 	go func() { done <- session.Wait() }()
 	kill := func() { abandon(s.conn, session, done) }
-	if !stop() {
+	if stop != nil && !stop() {
 		// ctx ended as the command started, and closed the connection.
 		kill()
 		return Result{}, ctx.Err()
@@ -233,6 +269,26 @@ func (s *sshSession) RunCommand(ctx context.Context, chatID, script string, moun
 		return Result{}, s.interrupted(err)
 	}
 	return result, nil
+}
+
+func (s *sshSession) PutSubtaskFile(ctx context.Context, chatID, subtaskID, name string, r io.Reader) error {
+	target, err := SubtaskFilePath(chatID, subtaskID, name)
+	if err != nil {
+		return err
+	}
+	subDir, _ := SubtaskDir(chatID, subtaskID)
+	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(subDir)); err != nil {
+		return err
+	}
+	defer closeOnDone(ctx, s.conn)()
+	files, err := s.sftpClient()
+	if err != nil {
+		return ended(ctx, err)
+	}
+	if err := s.confined(files, subDir); err != nil {
+		return ended(ctx, err)
+	}
+	return s.writeAtomic(ctx, files, subDir, target, r)
 }
 
 // exitCode is a command's exit status, or 128 plus the signal that ended
@@ -358,8 +414,8 @@ func (s *sshSession) writeAtomic(ctx context.Context, files *sftp.Client, dir, t
 	return nil
 }
 
-func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error) {
-	dir, err := ProjectInputDir(projectKey)
+func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error) {
+	dir, err := InputDir(projectKey)
 	if err != nil {
 		return nil, err
 	}
@@ -368,19 +424,26 @@ func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[s
 	if err != nil {
 		return nil, ended(ctx, err)
 	}
-	versions, err := files.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]map[string]int64{}, nil
-	}
-	if err != nil {
-		return nil, ended(ctx, s.fileError(err))
+	if len(versions) == 0 {
+		all, err := files.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return map[string]map[string]int64{}, nil
+		}
+		if err != nil {
+			return nil, ended(ctx, s.fileError(err))
+		}
+		for _, v := range all {
+			if v.IsDir() && CheckCacheKey(v.Name()) == nil {
+				versions = append(versions, v.Name())
+			}
+		}
 	}
 	listed := make(map[string]map[string]int64, len(versions))
 	for _, v := range versions {
-		if !v.IsDir() || CheckCacheKey(v.Name()) != nil {
-			continue
+		if err := CheckCacheKey(v); err != nil {
+			return nil, err
 		}
-		entries, err := files.ReadDir(dir + "/" + v.Name())
+		entries, err := files.ReadDir(dir + "/" + v)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -393,7 +456,7 @@ func (s *sshSession) ProjectFiles(ctx context.Context, projectKey string) (map[s
 				byName[e.Name()] = e.Size()
 			}
 		}
-		listed[v.Name()] = byName
+		listed[v] = byName
 	}
 	return listed, nil
 }
@@ -480,7 +543,7 @@ func (p *projectFile) Close() error {
 }
 
 func (s *sshSession) PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error {
-	dir, err := ProjectInputDir(projectKey)
+	dir, err := InputDir(projectKey)
 	if err != nil {
 		return err
 	}
@@ -517,6 +580,88 @@ func (s *sshSession) PruneProjectVersions(ctx context.Context, projectKey string
 		return nil
 	}
 	return s.harnessCommand(ctx, "sh -c "+shellQuote(removeTree)+" sh "+shellQuote(stale...))
+}
+
+func (s *sshSession) ResearchSources(ctx context.Context, chatID string) (map[string]int64, error) {
+	dir, err := ResearchSourceDir(chatID)
+	if err != nil {
+		return nil, err
+	}
+	defer closeOnDone(ctx, s.conn)()
+	files, err := s.sftpClient()
+	if err != nil {
+		return nil, ended(ctx, err)
+	}
+	entries, err := files.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]int64{}, nil
+	}
+	if err != nil {
+		return nil, ended(ctx, s.fileError(err))
+	}
+	listed := make(map[string]int64, len(entries))
+	for _, e := range entries {
+		if e.Mode().IsRegular() {
+			listed[e.Name()] = e.Size()
+		}
+	}
+	return listed, nil
+}
+
+func (s *sshSession) PutResearchSource(ctx context.Context, chatID, name string, r io.Reader) error {
+	target, err := ResearchSourcePath(chatID, name)
+	if err != nil {
+		return err
+	}
+	dir, _ := ResearchSourceDir(chatID)
+	if err := s.harnessCommand(ctx, "mkdir -p -- "+shellQuote(dir)); err != nil {
+		return err
+	}
+	defer closeOnDone(ctx, s.conn)()
+	files, err := s.sftpClient()
+	if err != nil {
+		return ended(ctx, err)
+	}
+	if err := s.confined(files, dir); err != nil {
+		return ended(ctx, err)
+	}
+	return s.writeAtomic(ctx, files, dir, target, r)
+}
+
+func (s *sshSession) GetResearchSource(ctx context.Context, chatID, name string) (io.ReadCloser, error) {
+	target, err := ResearchSourcePath(chatID, name)
+	if err != nil {
+		return nil, err
+	}
+	stop := closeOnDone(ctx, s.conn)
+	files, err := s.sftpClient()
+	if err != nil {
+		stop()
+		return nil, ended(ctx, err)
+	}
+	info, err := files.Lstat(target)
+	if errors.Is(err, fs.ErrNotExist) {
+		stop()
+		return nil, fs.ErrNotExist
+	}
+	if err != nil {
+		stop()
+		return nil, ended(ctx, s.fileError(err))
+	}
+	if !info.Mode().IsRegular() {
+		stop()
+		return nil, ErrNotFile
+	}
+	if err := s.confined(files, target); err != nil {
+		stop()
+		return nil, ended(ctx, err)
+	}
+	f, err := files.Open(target)
+	if err != nil {
+		stop()
+		return nil, ended(ctx, s.fileError(err))
+	}
+	return &projectFile{ctx: ctx, s: s, f: f, stop: stop}, nil
 }
 
 // readFile is the script GetFile runs in the chat's sandbox, with p set to

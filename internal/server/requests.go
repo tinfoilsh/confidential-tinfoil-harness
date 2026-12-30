@@ -217,6 +217,11 @@ type projectRequest struct {
 
 func (in *projectRequest) Validate() error { return in.Color.Check("color") }
 
+type getProjectRequest struct {
+	api.IDRequest
+	MetadataOnly bool `json:"metadataOnly"`
+}
+
 type projectDocumentRequest struct {
 	ProjectID  string `json:"projectId"`
 	DocumentID string `json:"documentId"`

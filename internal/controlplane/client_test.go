@@ -73,6 +73,20 @@ func (s *stub) handle1(method, path string, h http.HandlerFunc) {
 	s.handlers[method+" "+path] = h
 }
 
+func TestDocumentIndexNeedsAValidWriteCount(t *testing.T) {
+	batch := DocumentCardsRequest{ProjectID: "work", Cards: []DocumentCard{{ID: "a"}, {ID: "b"}}}
+	for _, body := range []string{`{}`, `{"indexed":null}`, `{"indexed":-1}`, `{"indexed":3}`} {
+		st := newStub(t)
+		st.handle1(http.MethodPut, DocumentCardsPath, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, body)
+		})
+		client := NewClient(st.server.URL, nil)
+		if _, err := client.PutDocumentCards(t.Context(), Caller{}, "kid", batch); err == nil {
+			t.Errorf("accepted an invalid index response: %s", body)
+		}
+	}
+}
+
 func TestPutBlobSuccess(t *testing.T) {
 	st := newStub(t)
 	st.handle1("PUT", "/api/sync/blob/chat/chat_1", func(w http.ResponseWriter, r *http.Request) {

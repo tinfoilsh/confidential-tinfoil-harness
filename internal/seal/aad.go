@@ -42,6 +42,7 @@ const (
 	// was drawn with. The control plane keeps them beside the chat rather
 	// than as rows of their own, so they are sealed but not rows.
 	ScopeChatCard     Scope = "chat_card"
+	ScopeDocumentCard Scope = "project_document_card"
 	ScopeArtifactCard Scope = "artifact_card"
 	ScopeArtifact     Scope = "artifact"
 	// A chat account's Bunker keys are sealed for the control plane to
@@ -62,7 +63,7 @@ func (s Scope) Valid() bool {
 // control plane keeps beside a chat, or a chat account's Bunker keys.
 func (s Scope) sealable() bool {
 	switch s {
-	case ScopeChatCard, ScopeArtifactCard, ScopeArtifact, ScopeBunker:
+	case ScopeChatCard, ScopeDocumentCard, ScopeArtifactCard, ScopeArtifact, ScopeBunker:
 		return true
 	}
 	return s.Valid()
