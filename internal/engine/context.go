@@ -48,19 +48,20 @@ type Request struct {
 	cacheScope                  string            // partitions the enclave's prompt cache per caller; a namespace, not a credential
 	widgets                     []domain.Widget   // what the caller draws: advertised, never dialled
 	rendered                    []json.RawMessage // their declarations
+	definitions                 json.RawMessage   // tools offered in the opening prompt
+	toolsPending                bool              // the opening prompt still needs its run's tool declarations
 	voice                       *domain.Voice     // the voice a spoken reply is read with, which its model may change
 	webSearch, piiCheck         bool
 	injectionCheck              bool
 	webFetchMaxChars            int
 	searchBilled                bool // the caller pays for the run's web search, as an API request's caller does
 	research                    bool // the turn researches its question on the web before it answers
+	researchDuration            time.Duration
+	startedAt                   time.Time // when the run's timeout budget began
 	// apps are the user's connectors the run offers the tools of, and
 	// appsHint what the system prompt says of those it opened.
 	apps     *runApps
 	appsHint string
-	// appTokens is what the declarations of the apps' tools fill of the
-	// prompt.
-	appTokens int
 	// Groups are the history the model reads: each message after the chat's
 	// latest compaction marker, the first carrying the marker's summary.
 	// history is every message but the markers, as the safeguards classify
@@ -347,7 +348,7 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 	req.clock, req.compacts = timeReminder(api.Now(), loc), !freeChat && eng.Summaries.Ready(summarize.Compaction)
 	// As the web client does, the continue instruction shares the reminder's
 	// turn: some chat templates refuse two user messages in a row.
-	if in.Kind == "continue" {
+	if in.Kind == "continue" && !in.reportOnly {
 		req.instruction += "\n\n" + ContinueInstruction
 	}
 	// A spoken turn's instruction follows the history as well: the chat it
@@ -361,6 +362,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		req.instruction += "\n\n" + askInstruction
 	}
 	req.System = systemPrompt(c, thread, profile, project, documents, display, zone, options.Locale)
+	if in.reportOnly {
+		req.System += "\n\n" + ToolOutputWarning
+	}
 	if in.Browser != nil {
 		req.System += "\n\n" + domain.BrowserInstructions
 		req.rendered = append(req.rendered, domain.BrowserDeclaration())
@@ -417,6 +421,9 @@ func (eng *Engine) BuildRequest(thread *domain.Thread, profile *domain.Profile, 
 		}
 	}
 	req.messages, req.vision, req.loc = thread.Messages, c.Vision(name), loc
+	if len(req.rendered) > 0 && in.Kind != "retryToolCall" {
+		req.definitions = api.Raw(req.rendered)
+	}
 	req.render()
 	req.remind()
 	return req, picked, nil
@@ -476,6 +483,11 @@ func RenderMessage(message *domain.Message, vision bool, policy string, loc *tim
 	return renderMessage(message, -1, vision, policy, loc, drawn, nil, nil)
 }
 
+// Continuing a reply clears its interrupted flag without finishing its open calls.
+func replayableCall(block *domain.Block) bool {
+	return block.Complete || len(block.Result) > 0 && string(block.Result) != "null"
+}
+
 func renderMessage(message *domain.Message, msgIdx int, vision bool, policy string, loc *time.Location, drawn, drawnArgs map[drawing]string, media *mediaSelection) []json.RawMessage {
 	if message.Role == "user" {
 		return []json.RawMessage{api.Raw(api.Object{"role": "user", "content": userContent(message, msgIdx, vision, loc, media)})}
@@ -495,7 +507,7 @@ func renderMessage(message *domain.Message, msgIdx int, vision bool, policy stri
 		case "tool_call":
 			// A stopped reply's call that never finished never ran, so the
 			// model is not told it did.
-			if !block.Complete && block.Result == nil && domain.ValueOr(message.IsInterrupted, false) {
+			if !replayableCall(&block) {
 				continue
 			}
 			id := block.CallID()
@@ -578,15 +590,16 @@ func userContent(message *domain.Message, msgIdx int, vision bool, loc *time.Loc
 		} else if a.NoteOnly {
 			// Its note stands for it; the model reads it from its file.
 		} else if vision && len(a.Pages) > 0 {
+			omitPageImages := bunkerHasOriginal(a)
 			omittedTextPages := 0
 			docParts := make([]api.Object, 0, len(a.Pages)*2+1)
 			for pageIdx, page := range a.Pages {
-				includeImage := page.Image != "" && media.allowsPage(msgIdx, i, pageIdx)
+				includeImage := !omitPageImages && page.Image != "" && media.allowsPage(msgIdx, i, pageIdx)
 				label := fmt.Sprintf("Page %d", page.Page)
 				if page.IsScanned {
 					label += " (scanned)"
 				}
-				if page.Image != "" && !includeImage {
+				if !omitPageImages && page.Image != "" && !includeImage {
 					if page.IsScanned || strings.TrimSpace(page.Text) == "" {
 						label += fmt.Sprintf(" (image omitted to fit the %d-image request limit)", MaxRequestMediaItems)
 					} else {
@@ -748,8 +761,11 @@ func fixedCost(req *Request, searching bool, definitions json.RawMessage) int {
 // fits reports whether a prompt and the tools it offers fill no more of the
 // window than a prompt may.
 func fits(req *Request, messages []json.RawMessage, definitions json.RawMessage) bool {
-	cost := req.textTokens(string(definitions)) + req.tokensOf(messages)
-	return cost <= req.limit()
+	return req.promptTokens(messages, definitions) <= req.limit()
+}
+
+func (req *Request) promptTokens(messages []json.RawMessage, definitions json.RawMessage) int {
+	return req.textTokens(string(definitions)) + req.tokensOf(messages)
 }
 
 // promptOf is a turn's prompt: the system prompt, the history the model
@@ -854,7 +870,7 @@ func preflightBudget(req *Request) error {
 	if req.mediaExceeded {
 		return errTooManyMedia()
 	}
-	definitions := api.Raw(req.rendered)
+	definitions := req.definitions
 	if _, err := BudgetConversation(req, req.webSearch, definitions); err == nil || req.freeChat {
 		return err
 	}
@@ -880,17 +896,37 @@ func preflightBudget(req *Request) error {
 // of the share of the window a prompt may fill. It may pass that share, which
 // the turn's compaction then brings it back under.
 func requestContextUsage(req *Request) *domain.ContextUsage {
-	system := req.System + "\n\n" + req.widgetHint
-	if instructions := req.toolInstructions(req.webSearch); instructions != "" {
-		system += "\n\n" + instructions
-	}
-	if req.appsHint != "" {
-		system += "\n\n" + req.appsHint
-	}
-	used := req.textTokens(system) + req.textTokens(string(api.Raw(req.rendered))) + req.appTokens + req.messageTokens(req.reminder) + 8
-	for _, cost := range req.groupCosts() {
-		used += cost
-	}
+	used := req.promptTokens(promptOf(req, req.webSearch), req.definitions)
 	limit := req.limit()
 	return &domain.ContextUsage{UsedTokens: used, LimitTokens: limit, Percentage: float64(used) * 100 / float64(max(1, limit))}
+}
+
+func (eng *Engine) openingPrompt(ctx context.Context, r *Run, req *Request, definitions json.RawMessage) ([]json.RawMessage, error) {
+	// The reminder says how much of the window the prompt fills, which now
+	// counts the apps' tools.
+	if req.toolsPending {
+		req.definitions = definitions
+		req.remind()
+	}
+	messages, err := fitted(ctx, req, req.webSearch, definitions)
+	if err != nil || !req.toolsPending {
+		return messages, err
+	}
+	req.toolsPending = false
+	r.out.mu.Lock()
+	r.out.appUsage = req.usage
+	r.out.mu.Unlock()
+	if r.compacted != nil {
+		r.compacted.usage = req.usage
+	}
+	eng.showContextUsage(r, req.usage)
+	return messages, nil
+}
+
+func (eng *Engine) showContextUsage(r *Run, usage *domain.ContextUsage) {
+	eng.Live.mu.Lock()
+	defer eng.Live.mu.Unlock()
+	summary := domain.Summarize(&r.row.Thread)
+	summary.ContextUsage = usage
+	r.out.emit(domain.StateSnapshotEvent{Snapshot: domain.StateSnapshot{Thread: summary, Queue: queueItems(r.Thread), RateLimit: r.credential.Limit}})
 }

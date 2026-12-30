@@ -36,13 +36,13 @@ const bunkerVisionInstructions = "When you generate visual output such as charts
 
 var bunkerViewImageDeclaration = api.Raw(api.Object{"type": "function", "function": api.Object{
 	"name": bunkerViewImageTool,
-	"description": "Inspect an image file from this chat's working directory or a mounted read-only project file under " + bunker.SandboxProjectDir + " in a Tinfoil Bunker so you can see it visually on the next step. " +
+	"description": "Inspect an image file from this chat's working directory, a read-only chat upload under " + bunker.SandboxUploadsDir + " or a project file under " + bunker.SandboxProjectDir + " so you can see it visually on the next step. Inputs load automatically. " +
 		"Use this to verify charts, plots, rendered PDF pages, slides, or cropped figures before answering or calling bunker_export. " +
 		"The image is shown to you temporarily for inspection and is not attached to your reply or saved in chat history; call bunker_export to deliver a file to the user. " +
 		fmt.Sprintf("A file may be at most %d MB. ", MaxBunkerViewImage>>20) +
 		"The result is JSON with path, fileName, size in bytes, tiles, and width/height when shown as one image.",
 	"parameters": api.Object{"type": "object", "properties": api.Object{
-		"path":    api.Object{"type": "string", "description": "The image file's path, relative to the working directory, or a mounted read-only project file under " + bunker.SandboxProjectDir + "/."},
+		"path":    api.Object{"type": "string", "description": "A working file's relative path or the full path of a read-only file under " + bunker.SandboxUploadsDir + ", " + bunker.SandboxProjectDir + " or " + bunker.SandboxSourcesDir + "."},
 		"summary": api.Object{"type": "string", "description": "What image is being inspected, in a few plain words, such as \"Checking the generated revenue chart\" or \"Inspecting page 12 of the report\". No code."},
 	}, "required": []string{"path", "summary"}},
 }})
@@ -103,25 +103,41 @@ func callBunkerViewImage(ctx context.Context, out *Stream, set *Toolset, call To
 
 // projectViewPath checks whether requested names a mounted read-only project
 // file under /workspace/project/<name>, returning its plain mount name.
-func projectViewPath(requested string) (string, bool) {
+func inputViewPath(requested, dir string) (string, bool) {
 	trimmed := strings.TrimSpace(requested)
-	rest, ok := strings.CutPrefix(trimmed, bunker.SandboxProjectDir+"/")
-	if !ok {
+	rest, ok := strings.CutPrefix(trimmed, dir+"/")
+	if !ok || strings.Contains(rest, "/") {
 		return "", false
 	}
 	clean, err := bunker.CleanPath(rest)
-	if err != nil || strings.Contains(clean, "/") {
+	if err != nil {
 		return "", false
 	}
 	return clean, true
 }
 
+// sourceViewPath checks whether requested names a read-only archived research
+// source file under /workspace/sources/<name>, returning its plain filename.
+func sourceViewPath(requested string) (string, bool) {
+	return inputViewPath(requested, bunker.SandboxSourcesDir)
+}
+
 func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.RawMessage) {
-	projectName, isProject := projectViewPath(requested)
+	projectName, isProject := inputViewPath(requested, bunker.SandboxProjectDir)
+	uploadName, isUpload := inputViewPath(requested, bunker.SandboxUploadsDir)
+	sourceName, isSource := sourceViewPath(requested)
 	var name string
-	if isProject {
+	var inputs bashArguments
+	switch {
+	case isProject:
 		name = bunker.SandboxProjectDir + "/" + projectName
-	} else {
+		inputs.ProjectFiles = []string{projectName}
+	case isUpload:
+		name = bunker.SandboxUploadsDir + "/" + uploadName
+		inputs.ChatFiles = []string{uploadName}
+	case isSource:
+		name = bunker.SandboxSourcesDir + "/" + sourceName
+	default:
 		var ok bool
 		name, ok = exportPath(b.chatID, requested)
 		if !ok {
@@ -134,19 +150,20 @@ func (b *runBunker) viewImage(ctx context.Context, requested string) (any, json.
 			file io.ReadCloser
 			err  error
 		)
-		if isProject {
-			var found *bunker.ReadOnlyMount
-			for i := range b.projectMounts {
-				if b.projectMounts[i].MountName == projectName {
-					found = &b.projectMounts[i]
-					break
-				}
-			}
-			if found == nil {
+		switch {
+		case isProject || isUpload:
+			mounts, mountErr := b.inputMounts(ctx, session, inputs)
+			if errors.Is(mountErr, errProjectSelection) || errors.Is(mountErr, errUploadSelection) {
 				return errors.Join(errKept, fs.ErrNotExist)
 			}
-			file, err = session.GetProjectFile(ctx, found.ProjectKey, found.VersionKey, found.SourceName)
-		} else {
+			if mountErr != nil {
+				return mountErr
+			}
+			found := mounts[0]
+			file, err = session.GetProjectFile(ctx, found.CacheKey, found.VersionKey, found.SourceName)
+		case isSource:
+			file, err = session.GetResearchSource(ctx, b.chatID, sourceName)
+		default:
 			file, err = session.GetFile(ctx, b.chatID, name)
 		}
 		if err == nil {

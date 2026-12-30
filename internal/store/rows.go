@@ -18,6 +18,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/buckets"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"golang.org/x/sync/errgroup"
 )
@@ -26,7 +27,8 @@ import (
 // caller's content key: read, written and deleted here, in the enclave,
 // with the key the request carried.
 type Rows struct {
-	Controlplane *controlplane.Client
+	Controlplane    *controlplane.Client
+	DocumentMetrics *observability.Metrics
 	// Buckets holds attachments; a legacy row's attachments move into it
 	// as the row is resealed, and a deleted chat's leave it.
 	Buckets *buckets.Client
@@ -74,8 +76,9 @@ type Page struct {
 // Revision is a row as a listing names it, unopened: its id and revision,
 // and for a chat the project the control plane files it under.
 type Revision struct {
-	ID, ETag string
-	Project  *string
+	ID, ETag     string
+	DocumentCard []byte
+	Project      *string
 	// ActivityAt is when the control plane says the row was last active,
 	// a project's counting its chats; nil when it does not say.
 	ActivityAt *time.Time
@@ -257,6 +260,15 @@ func (r *Rows) Push(ctx context.Context, p *auth.Principal, key auth.ContentKey,
 	if err != nil {
 		return "", FromControlplane(err)
 	}
+	if scope == "project_document" {
+		project, _, ok := strings.Cut(row.ID, "/")
+		if ok {
+			if doc, err := domain.ReadProjectDocument(row, project); err == nil {
+				outcome := indexDocumentCards(ctx, r.Controlplane, p, key, project, []documentCard{cardFor(doc, resp.ETag)})
+				r.DocumentMetrics.ObserveDocumentWrite(observability.DocumentSave, outcome)
+			}
+		}
+	}
 	if artifacts != nil && len(resp.PendingArtifacts) > 0 {
 		// A failure leaves the chat to be indexed when a listing finds it,
 		// rather than failing a stored write.
@@ -417,7 +429,7 @@ func (r *Rows) pullOne(ctx context.Context, p *auth.Principal, target seal.Key, 
 		// Best effort: a row that stays legacy is still read, and the
 		// next read reseals it.
 		if etag, err := r.rewrapRow(ctx, p, scope, id, row.Data, blob.ETag, target); err == nil {
-			row.ETag = etag
+			row.RewrappedFrom, row.ETag = blob.ETag, etag
 		}
 	}
 	r.backfillChatTimes(ctx, p, scope, id, blob, row.ETag, row.Data)
@@ -467,11 +479,11 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 	if p.Grant != nil && !(*grantScope)(p.Grant).permitsList(scope, project) {
 		return nil, "", errRunScope
 	}
-	chatsOf := ""
-	if scope == "chat" {
-		chatsOf = project
+	filter := ""
+	if scope == "chat" || scope == "project_document" {
+		filter = project
 	}
-	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), chatsOf, "desc", sort, true)
+	list, err := r.Controlplane.ListStatus(ctx, scope, cursor, limit, CallerOf(p), filter, "desc", sort, true)
 	if err != nil {
 		return nil, "", FromControlplane(err)
 	}
@@ -482,7 +494,7 @@ func (r *Rows) listStatus(ctx context.Context, p *auth.Principal, scope, cursor,
 		if scope == "project_document" && project != "" && !strings.HasPrefix(item.ID, project+"/") {
 			continue
 		}
-		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID, ActivityAt: item.ActivityAt})
+		listed = append(listed, Revision{ID: item.ID, ETag: item.ETag, Project: item.ProjectID, ActivityAt: item.ActivityAt, DocumentCard: item.DocumentCard})
 	}
 	return listed, list.NextCursor, nil
 }
@@ -619,14 +631,27 @@ func (r *Rows) RemoveRevision(ctx context.Context, p *auth.Principal, key auth.C
 	return nil
 }
 
+type deferredCleanupKey struct{}
+
+// Only a control plane that advertised transactional cleanup may handle
+// a deletion for which the harness left the directory in place.
+func WithDeferredBunkerCleanup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferredCleanupKey{}, true)
+}
+
 func (r *Rows) removeAt(ctx context.Context, p *auth.Principal, key auth.ContentKey, scope, path, id, revision, nonce string) (*controlplane.DeleteBlobResponse, error) {
+	deferred := scope == "chat" && ctx.Value(deferredCleanupKey{}) == true && domain.RowIDPattern.MatchString(id)
+	if deferred {
+		path += controlplane.DeferredCleanupSuffix
+	}
 	return r.Controlplane.DeleteBlob(ctx, controlplane.DeleteBlobRequest{
-		Scope:          scope,
-		ID:             id,
-		Caller:         CallerOf(p),
-		IfMatch:        revision,
-		IdempotencyKey: nonce,
-		OperationHash:  operationHash(key, http.MethodDelete, path, keyID(key), revision, nonce, 0, nil, nil),
+		DeferredCleanup: deferred,
+		Scope:           scope,
+		ID:              id,
+		Caller:          CallerOf(p),
+		IfMatch:         revision,
+		IdempotencyKey:  nonce,
+		OperationHash:   operationHash(key, http.MethodDelete, path, keyID(key), revision, nonce, 0, nil, nil),
 	})
 }
 

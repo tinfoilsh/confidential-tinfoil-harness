@@ -115,7 +115,7 @@ func TestTitleRunsBeforeAnswerFinishes(t *testing.T) {
 		case <-release:
 		case <-r.Context().Done():
 		}
-		io.WriteString(w, "data: [DONE]\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
 	})
 	titled := make(chan struct{})
 	h.summarizeWith(func(string, string) (string, error) {

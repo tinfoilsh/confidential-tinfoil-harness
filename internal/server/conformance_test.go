@@ -145,6 +145,7 @@ func TestAResearchShowsTheChatTheHarnessKeeps(t *testing.T) {
 		toolCallChunk(0, "s1", "web_search", `{"query":"maine"}`),
 		contentChunk("Found the count."),
 		toolCallChunk(0, "s2", "web_search", `{"query":"vermont"}`),
+		contentChunk("Checked Vermont."),
 		contentChunk("Covered."),
 		toolCallChunk(0, "a1", domain.ArtifactWidget, `{"title":"Maine lighthouses","source":{"type":"markdown","markdown":"# Maine lighthouses\nMaine has 65 [Lighthouses of maine](https://lights.test/maine)."}}`),
 		contentChunk("Maine has 65 lighthouses [Lighthouses of maine](https://lights.test/maine). The full report is above."),

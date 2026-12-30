@@ -26,18 +26,35 @@ const bunkerKeysVersion = 2
 
 var errBunkerKeysUnsupported = api.Err(422, "RECORD_UNSUPPORTED", "The Bunker keys cannot be read")
 
+// PrepareBunkerCleanup checks ownership even when the chat row and the
+// tombstone can be committed without opening the workspace.
+func (s *Store) PrepareBunkerCleanup(ctx context.Context, p *auth.Principal, key auth.ContentKey, client bunker.Client, caller bunker.Caller) (bunker.Session, bool, error) {
+	defer clear(key[:])
+	record, err := client.StoredKeys(ctx, caller)
+	if err != nil || record == nil {
+		return nil, false, err
+	}
+	keys, err := openBunkerKeys(p, key, record.Sealed)
+	if err != nil {
+		return nil, false, err
+	}
+	defer keys.Zero()
+	if record.DeferredCleanup {
+		return nil, true, nil
+	}
+	session, err := client.Connect(ctx, caller, keys, bunker.SealedKeys{Sealed: record.Sealed, KeyID: keyID(key)})
+	return session, false, err
+}
+
 // ConnectBunker opens the account's sealed keys only for the connection.
 // A deletion can use a stopped Bunker but must never provision a new one.
-func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.ContentKey, client bunker.Client, caller bunker.Caller, create bool) (bunker.Session, error) {
+func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.ContentKey, client bunker.Client, caller bunker.Caller) (bunker.Session, error) {
 	defer clear(key[:])
-	kept, exists, err := client.StoredKeys(ctx, caller)
+	kept, err := client.StoredKeys(ctx, caller)
 	if err != nil {
 		return nil, err
 	}
-	if !exists {
-		if !create {
-			return nil, nil
-		}
+	if kept == nil {
 		keys := new(bunker.Keys)
 		defer keys.Zero()
 		rand.Read(keys.Owner[:])
@@ -52,20 +69,58 @@ func (s *Store) ConnectBunker(ctx context.Context, p *auth.Principal, key auth.C
 		}
 		// Another run won the first ensure. Only its sealed record can
 		// unlock the volume; never retry a command or generate another pair.
-		kept, exists, err = client.StoredKeys(ctx, caller)
+		kept, err = client.StoredKeys(ctx, caller)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
+		if kept == nil {
 			return nil, bunker.ErrUnavailable
 		}
 	}
-	keys, err := openBunkerKeys(p, key, kept)
+	keys, err := openBunkerKeys(p, key, kept.Sealed)
 	if err != nil {
 		return nil, err
 	}
 	defer keys.Zero()
-	return client.Connect(ctx, caller, keys, bunker.SealedKeys{Sealed: kept, KeyID: keyID(key)})
+	return client.Connect(ctx, caller, keys, bunker.SealedKeys{Sealed: kept.Sealed, KeyID: keyID(key)})
+}
+
+// EnsureBunker creates or starts the account's Bunker and renews its lease
+// without waiting for SSH readiness.
+func (s *Store) EnsureBunker(ctx context.Context, p *auth.Principal, key auth.ContentKey, client bunker.Client, caller bunker.Caller) (bunker.Status, error) {
+	defer clear(key[:])
+	kept, err := client.StoredKeys(ctx, caller)
+	if err != nil {
+		return "", err
+	}
+	if kept == nil {
+		keys := new(bunker.Keys)
+		defer keys.Zero()
+		rand.Read(keys.Owner[:])
+		rand.Read(keys.Workspace[:])
+		sealed, err := sealBunkerKeys(p, key, keys)
+		if err != nil {
+			return "", err
+		}
+		status, _, err := client.Ensure(ctx, caller, keys, sealed)
+		if !errors.Is(err, bunker.ErrKeyMismatch) {
+			return status, err
+		}
+		kept, err = client.StoredKeys(ctx, caller)
+		if err != nil {
+			return "", err
+		}
+		if kept == nil {
+			return "", bunker.ErrUnavailable
+		}
+	}
+	keys, err := openBunkerKeys(p, key, kept.Sealed)
+	if err != nil {
+		return "", err
+	}
+	defer keys.Zero()
+	status, _, err := client.Ensure(ctx, caller, keys, bunker.SealedKeys{Sealed: kept.Sealed, KeyID: keyID(key)})
+	return status, err
 }
 
 // SealBunkerKeys seals keys under the content key, for the account's

@@ -28,6 +28,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/importer"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/seal"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
@@ -292,6 +293,24 @@ func TestACloudImportStoresProjectsDocumentsAndChatsWithTheirImages(t *testing.T
 	}
 }
 
+func TestClaudeProjectSurvivesAGapInEarlierImportIDs(t *testing.T) {
+	h := newImportHarness(t)
+	origin := domain.ImportOrigin{Format: cloudImportFormat, Source: string(importer.Claude), Kind: "project", SourceID: "p1", Generation: 1}
+	kept := importedID(h.p.ID, origin.Source, origin.Kind, origin.SourceID, origin.Generation)
+	h.sealed(t, h.key, "project", kept, string(api.Raw(api.Object{"name": "Renamed", "_restore": origin})))
+	part := h.archive(t, func(c *cloudArchive) error {
+		return c.entity("project", "p1", "", cloudProject{Name: "Original"})
+	})
+	if _, err := h.ar.startImport(t.Context(), h.p, h.key, part, string(importer.ClaudeProjects)); err != nil {
+		t.Fatal(err)
+	}
+	job := h.ar.Imports.Get(h.p.ID)
+	<-job.Done()
+	if status := job.Status(); status.Report.Counts["project"].Skipped != 1 || !slices.Equal(h.rowIDs("project"), []string{kept}) {
+		t.Fatalf("project imported twice: %+v", status)
+	}
+}
+
 func TestACloudImportRunAgainSkipsWhatItStoredAndPassesOverRowsInTheWay(t *testing.T) {
 	h := newImportHarness(t)
 	// Another key's row holds the project's first id, and a chat of the
@@ -388,7 +407,7 @@ func TestACloudImportBlocksWhatDependsOnAProjectItCouldNotStore(t *testing.T) {
 	if projects, documents, chats := h.rowIDs("project"), h.rowIDs("project_document"), h.rowIDs("chat"); len(projects) != 0 || len(documents) != 0 || !reflect.DeepEqual(chats, []string{importedID(h.p.ID, testSource, "chat", "c2", 0)}) {
 		t.Fatalf("stored %v, %v and %v, want only the chat outside the project", projects, documents, chats)
 	}
-	if told := h.outcomes(); len(told) != 1 || told[0] != (controlplane.ImportOutcome{ClerkUserID: h.p.ID, JobID: id, Source: cloudImportSource, Status: controlplane.ImportOutcomeCompleted, Imported: 1, Failed: 1}) {
+	if told := h.outcomes(); len(told) != 1 || told[0] != (controlplane.ImportOutcome{ClerkUserID: h.p.ID, JobID: id, Source: cloudImportSource, Status: controlplane.ImportOutcomeCompleted, Imported: 1, Failed: 3}) {
 		t.Fatalf("the control plane was told %+v", told)
 	}
 }

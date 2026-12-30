@@ -60,6 +60,46 @@ func modelCopy(name, content string) (string, []citationSource) {
 			sources = append(sources, citationSource{url: strings.TrimSpace(api.Str(obj["url"])), title: fetchedPageTitle})
 			embedded = append(embedded, embeddedSources(api.Str(obj["content"]))...)
 		}
+	case domain.WebDownloadTool:
+		res := api.Obj(value["result"])
+		rawURL := strings.TrimSpace(api.Str(res["url"]))
+		finalURL := strings.TrimSpace(api.Str(res["final_url"]))
+		if api.Str(res["status"]) == "completed" {
+			var out strings.Builder
+			out.WriteString("Source: Downloaded file\n")
+			if u := cmp.Or(finalURL, rawURL); u != "" {
+				fmt.Fprintf(&out, "URL: %s\n", u)
+			}
+			if ct := strings.TrimSpace(api.Str(res["content_type"])); ct != "" {
+				fmt.Fprintf(&out, "Content-Type: %s\n", ct)
+			}
+			if size := api.Int(res["size_bytes"]); size > 0 {
+				fmt.Fprintf(&out, "Size: %d bytes\n", size)
+			}
+			if sum := strings.TrimSpace(api.Str(res["sha256"])); sum != "" {
+				fmt.Fprintf(&out, "SHA-256: %s\n", sum)
+			}
+			if md := strings.TrimSpace(api.Str(res["markdown"])); md != "" {
+				out.WriteString("\n" + md + "\n")
+				embedded = append(embedded, embeddedSources(md)...)
+			}
+			formatted = strings.TrimSpace(out.String())
+			for _, u := range []string{rawURL, finalURL} {
+				if u != "" {
+					sources = append(sources, citationSource{url: u, title: "Downloaded file"})
+				}
+			}
+		} else {
+			errMsg := strings.TrimSpace(api.Str(res["error"]))
+			switch {
+			case rawURL != "" && errMsg != "":
+				formatted = fmt.Sprintf("Download failed for %s: %s", rawURL, errMsg)
+			case rawURL != "":
+				formatted = fmt.Sprintf("Download failed for %s.", rawURL)
+			default:
+				formatted = "Download failed: " + cmp.Or(errMsg, "unavailable")
+			}
+		}
 	}
 	return cmp.Or(formatted, content), append(sources, embedded...)
 }
@@ -78,7 +118,7 @@ func threadSources(messages []domain.Message) []citationSource {
 			}
 		}
 		for _, block := range m.Timeline {
-			if block.Type != "tool_call" || (block.Name != "web_search" && block.Name != "web_fetch") {
+			if block.Type != "tool_call" || (block.Name != "web_search" && block.Name != "web_fetch" && block.Name != domain.WebDownloadTool) {
 				continue
 			}
 			display := block.Display

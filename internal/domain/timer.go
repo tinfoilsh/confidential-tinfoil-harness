@@ -23,17 +23,17 @@ const (
 	SetTimerTool    = "set_timer"
 	CancelTimerTool = "cancel_timer"
 
-	MinTimerDelaySeconds = 30
+	MinTimerDelaySeconds = 1
 	MaxTimerDelaySeconds = 86400
 	MaxTimerReasonLength = 500
 
 	TimerStatusScheduled = "scheduled"
 	TimerStatusCancelled = "cancelled"
 
-	setTimerDescription    = "Schedule a client-side wake-up timer for this chat. When the timer fires, this chat receives an automatic follow-up turn with the reason you gave so you can run a check, fetch fresh data, or act. Provide either delaySeconds (30 to 86400) for a relative delay or timeOfDay (HH:MM in 24-hour format in the user's timezone) for a specific clock time. Set repeat to true for recurring timers (every delaySeconds, or daily at timeOfDay). Setting a new timer replaces any existing timer on this chat."
+	setTimerDescription    = "Schedule a client-side wake-up timer for this chat. When the timer fires, this chat receives an automatic follow-up turn with the reason you gave so you can run a check, fetch fresh data, or act. Provide either delaySeconds (1 to 86400) for a relative delay or timeOfDay (HH:MM in 24-hour format in the user's timezone) for a specific clock time. Set repeat to true for recurring timers (every delaySeconds, or daily at timeOfDay). Setting a new timer replaces any existing timer on this chat."
 	cancelTimerDescription = "Cancel the active client-side wake-up timer on this chat so no further automatic wake-ups fire."
 
-	TimerInstructions = "You have set_timer and cancel_timer to schedule client-side wake-ups in this chat while the user's browser or extension stays open. Use delaySeconds (30 to 86400) for relative intervals or timeOfDay (HH:MM in the user's timezone) for a daily or scheduled clock time, and set repeat to true when the user wants periodic checks. Always provide a clear, self-contained reason describing what to check or do when the timer fires. When a scheduled timer message arrives, carry out the requested check or action right away using your tools. Recurring timers repeat automatically on the client, so do not call set_timer again on a recurring wake-up unless changing the schedule; call cancel_timer when the task is complete and no longer needs to repeat."
+	TimerInstructions = "You have set_timer and cancel_timer to schedule client-side wake-ups in this chat while the user's browser or extension stays open. Use delaySeconds (1 to 86400) for relative intervals or timeOfDay (HH:MM in the user's timezone) for a daily or scheduled clock time, and set repeat to true when the user wants periodic checks. Always provide a clear, self-contained reason describing what to check or do when the timer fires. When a scheduled timer message arrives, carry out the requested check or action right away using your tools. Recurring timers repeat automatically on the client, so do not call set_timer again on a recurring wake-up unless changing the schedule; call cancel_timer when the task is complete and no longer needs to repeat."
 )
 
 var timerTimeOfDayPattern = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`)
@@ -114,7 +114,7 @@ var SetTimerWidget = sync.OnceValue(func() Widget {
 				"type":        "integer",
 				"minimum":     MinTimerDelaySeconds,
 				"maximum":     MaxTimerDelaySeconds,
-				"description": "Relative delay in seconds before firing (30 to 86400). Provide either delaySeconds or timeOfDay, not both.",
+				"description": "Relative delay in seconds before firing (1 to 86400). Provide either delaySeconds or timeOfDay, not both.",
 			},
 			"timeOfDay": api.Object{
 				"type":        "string",

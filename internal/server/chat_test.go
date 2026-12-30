@@ -1712,7 +1712,7 @@ func TestPromptEscapingReasoningAndBudget(t *testing.T) {
 	if err == nil || api.AsError(err).Code != "CONTEXT_TOO_LARGE" {
 		t.Fatal("oversized final message accepted")
 	}
-	message := &domain.Message{Role: "assistant", Timeline: []domain.Block{{Type: "thinking", Content: "reason"}, {Type: "tool_call", ToolCallID: "c", Name: "render_chart", Arguments: "{}"}}}
+	message := &domain.Message{Role: "assistant", Timeline: []domain.Block{{Type: "thinking", Content: "reason"}, {Type: "tool_call", ToolCallID: "c", Name: "render_chart", Arguments: "{}", Complete: true}}}
 	group := engine.RenderMessage(message, false, "tool-call-only", time.UTC, nil)
 	if len(group) != 2 || !strings.Contains(string(group[0]), "reasoning_content") {
 		t.Fatal("tool reasoning policy lost")
@@ -1782,11 +1782,18 @@ func withScreeningReport(name string, header http.Header, structured any) any {
 	}
 	report := api.Object{"status": "disabled"}
 	if header.Get("X-Tinfoil-Tool-Injection-Check") != "false" {
-		items := content["results"]
-		if name == "fetch" {
-			items = content["pages"]
+		passed := len(api.Arr(content["results"]))
+		switch name {
+		case "fetch":
+			passed = len(api.Arr(content["pages"]))
+		case "download":
+			if api.Str(api.Obj(content["result"])["status"]) == "completed" {
+				passed = 1
+			} else {
+				passed = 0
+			}
 		}
-		report = api.Object{"status": "passed", "passed": len(api.Arr(items))}
+		report = api.Object{"status": "passed", "passed": passed}
 	}
 	reported := maps.Clone(content)
 	reported["prompt_injection"] = report
@@ -1803,6 +1810,10 @@ func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.
 		URLs            []string `json:"urls"`
 		MaxContentChars int      `json:"max_content_chars,omitempty"`
 	}
+	type downloadArgs struct {
+		URL      string `json:"url"`
+		MaxBytes int    `json:"max_bytes,omitempty"`
+	}
 	recorded := &recordedCalls{}
 	record := func(req *mcp.CallToolRequest) (*mcp.CallToolResult, any, error) {
 		var args map[string]any
@@ -1816,7 +1827,7 @@ func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.
 		}
 		return result, structured, nil
 	}
-	server := httptest.NewTLSServer(shim(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+	server := httptest.NewTLSServer(shim(mcp.NewStreamableHTTPHandler(func(httpReq *http.Request) *mcp.Server {
 		s := mcp.NewServer(&mcp.Implementation{Name: "confidential-websearch", Version: "test"}, nil)
 		mcp.AddTool(s, &mcp.Tool{Name: "search", Description: "Search the web."}, func(_ context.Context, req *mcp.CallToolRequest, _ searchArgs) (*mcp.CallToolResult, any, error) {
 			return record(req)
@@ -1824,6 +1835,11 @@ func serveWebsearchReporting(t *testing.T, shim func(enclave http.Handler) http.
 		mcp.AddTool(s, &mcp.Tool{Name: "fetch", Description: "Fetch pages."}, func(_ context.Context, req *mcp.CallToolRequest, _ fetchArgs) (*mcp.CallToolResult, any, error) {
 			return record(req)
 		})
+		if httpReq != nil && httpReq.Header.Get("X-Tinfoil-Tool-Download") == "true" {
+			mcp.AddTool(s, &mcp.Tool{Name: "download", Description: "Download a primary file with zero data retention."}, func(_ context.Context, req *mcp.CallToolRequest, _ downloadArgs) (*mcp.CallToolResult, any, error) {
+				return record(req)
+			})
+		}
 		return s
 	}, &mcp.StreamableHTTPOptions{Stateless: true})))
 	t.Cleanup(server.Close)
@@ -2554,6 +2570,125 @@ func TestAModelChunkOverAMebibyteIsRead(t *testing.T) {
 	row, _ := rows.Load(context.Background(), &auth.Principal{ID: "alice"}, key, "chat", events[0].ThreadID)
 	if mustRead(domain.ReadThreadRow(row)).Messages[1].Content != answer {
 		t.Fatal("the large chunk was not read whole")
+	}
+}
+
+func TestEmptyReplyFailsWithoutRepeatingTheRequest(t *testing.T) {
+	for name, chunk := range map[string]string{
+		"stop":       "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":42,\"total_tokens\":51}}\n\n",
+		"length":     lengthCutChunk(""),
+		"whitespace": contentChunk(" \n"),
+		"reasoning":  "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(chunk, contentChunk("second attempt"))
+			h, _, key := testChatHarness(t, model.ServeHTTP)
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", sendInput(key), "alice"))
+			last := events[len(events)-1]
+			if last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry || len(model.sent()) != 1 {
+				t.Fatalf("after %d requests got %s %s %s", len(model.sent()), last.Type, last.Code, last.Action)
+			}
+		})
+	}
+}
+
+func TestSearchActivityAloneIsNotAnAnswer(t *testing.T) {
+	const page = "High tide at noon."
+	serveWebsearch(t, func(name string, _ map[string]any) (*mcp.CallToolResult, any) {
+		if name == "fetch" {
+			return nil, api.Object{"pages": []api.Object{{"url": "https://tides.test", "content": page}}}
+		}
+		return nil, api.Object{"results": []api.Object{{"url": "https://tides.test", "title": "Tides"}}}
+	})
+	search := toolCallChunk(0, "s", "web_search", `{"query":"tides"}`)
+	fetch := toolCallChunk(0, "f", "web_fetch", `{"urls":["https://tides.test"]}`)
+	for name, tc := range map[string]struct {
+		turns   []string
+		fetched string
+	}{
+		"search":           {[]string{search, ""}, ""},
+		"fetch with prose": {[]string{search, contentChunk("Let me check the page.") + fetch, contentChunk(" \n")}, page},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(tc.turns...)
+			h, rows, key := testChatHarness(t, model.ServeHTTP)
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", searchInput(key), "alice"))
+			if got := api.Str(toolResult(events, "f")["text"]); got != tc.fetched {
+				t.Fatalf("fetched %q, want %q", got, tc.fetched)
+			}
+			last := events[len(events)-1]
+			if last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry || len(model.sent()) != len(tc.turns) {
+				t.Fatalf("after %d requests got %s %s %s", len(model.sent()), last.Type, last.Code, last.Action)
+			}
+			reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+			if !domain.ValueOr(reply.IsError, false) || toolResult(events, "s")["query"] != "tides" {
+				t.Fatalf("search did not end in a failed reply: %+v", reply)
+			}
+		})
+	}
+}
+
+func TestAWidgetCanAnswerAfterASearch(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	model := scripted(toolCallChunk(0, "s", "web_search", `{"query":"maine"}`),
+		toolCallChunk(0, "w", "render_stat_cards", `{"stats":[{"label":"Lighthouses","value":65}]}`), "")
+	h, rows, key := testChatHarness(t, model.ServeHTTP)
+	h.models.Catalog.Get().EnabledWidgets = []string{"render_stat_cards"}
+	in := searchInput(key)
+	in["widgets"] = []string{"render_stat_cards"}
+	events := finishedRun(t, h, "/v1/threads/turn", in)
+	reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+	if len(reply.Timeline) != 2 || reply.Timeline[1].Name != "render_stat_cards" || !reply.Timeline[1].Complete || reply.Content != "" {
+		t.Fatalf("unexpected widget reply: %+v", reply)
+	}
+}
+
+func TestInternalAndRejectedCallsDoNotAnswerASearch(t *testing.T) {
+	lighthouses(t, "Maine has 65 lighthouses.")
+	for name, tc := range map[string]struct {
+		call, result string
+	}{
+		"lookup":  {toolCallChunk(0, "extra", "find_artifacts", `{"query":"maine"}`), `"artifacts":[]`},
+		"unknown": {toolCallChunk(0, "extra", "read_file", `{"path":"todo.md"}`), `"unknown tool"`},
+		"refused": {toolCallChunk(0, "extra", domain.ArtifactWidget, `{"title":"Maine"}`), `"error"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			model := scripted(toolCallChunk(0, "s", "web_search", `{"query":"maine"}`), contentChunk("Checking.")+tc.call, "")
+			h, _, key := testChatHarness(t, model.ServeHTTP)
+			keptAtControlplane(h)
+			h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+			in := searchInput(key)
+			in["widgets"] = []string{domain.ArtifactWidget}
+			events := eventsIn(t, postRoute(h, "/v1/threads/turn", in, "alice"))
+			sent := model.sent()
+			if len(sent) != 3 || !strings.Contains(toolMessage(api.Arr(sent[2]["messages"]), "extra"), tc.result) {
+				t.Fatalf("expected the model to read %s after the search", tc.result)
+			}
+			if last := events[len(events)-1]; last.Type != "RUN_ERROR" || last.Code != "EMPTY_REPLY" || last.Action != api.ActionRetry {
+				t.Fatalf("got %s %s %s", last.Type, last.Code, last.Action)
+			}
+		})
+	}
+}
+
+func TestAWidgetAloneIsNotAnEmptyReply(t *testing.T) {
+	call := toolCallChunk(0, "clock", "render_clock", `{}`)
+	for _, truncated := range []bool{false, true} {
+		t.Run(strconv.FormatBool(truncated), func(t *testing.T) {
+			model := scripted(call, "")
+			if truncated {
+				model = scripted(call + lengthCutChunk(""))
+			}
+			h, rows, key := testChatHarness(t, model.ServeHTTP)
+			h.models.Catalog.Get().EnabledWidgets = []string{"render_clock"}
+			in := sendInput(key)
+			in["widgets"] = []string{"render_clock"}
+			events := finishedRun(t, h, "/v1/threads/turn", in)
+			reply := storedChat(t, rows, key, events[0].ThreadID).Messages[1]
+			if len(reply.Timeline) != 1 || reply.Timeline[0].Complete == truncated || domain.ValueOr(reply.IsInterrupted, false) != truncated {
+				t.Fatalf("unexpected tool-only reply: %+v", reply)
+			}
+		})
 	}
 }
 

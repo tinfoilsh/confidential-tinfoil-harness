@@ -37,6 +37,14 @@ const bwrapPaths = "/nix/var/nix/profiles/default/bin/bwrap /nix/store/*-bubblew
 // environment: the pack's tools first, then the image's.
 const sandboxPath = "/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// Loads the pack's environment and, there being no network, points Go, Cargo and Cabal at its bundled packages.
+const sandboxShell = `[ -r /etc/profile.d/nix.sh ] && . /etc/profile.d/nix.sh
+if [ -n "${SANDBOX_GOPROXY:-}" ]; then
+	export GOPROXY="file://$SANDBOX_GOPROXY" GOSUMDB=off CABAL_CONFIG=/dev/null
+	mkdir ~/.cargo && ln -s "$SANDBOX_CARGO_CONFIG" ~/.cargo/config.toml
+fi
+exec /bin/bash -s`
+
 // sandboxRoot are the paths of the Bunker the sandbox sees, read-only:
 // the programs and their libraries and configuration (/usr, the merged
 // /bin, /sbin and /lib links, /etc, /opt), and the Nix toolchain pack, by
@@ -54,14 +62,43 @@ var sandboxRoot = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", 
 // HOME and LANG, which --clearenv leaves out and without which the pack's
 // tools are unreachable or read non-ASCII text as bytes. Its root is a tmpfs
 // holding only sandboxRoot, read-only, a fresh /proc and /dev, empty tmpfs
-// /tmp, /var (with /var/tmp), /run and /home, and the chat's own directory,
-// the only place it writes that outlives it, unless writable is false,
-// which binds it read-only. The root itself is remounted read-only, so the
-// paths between, such as /workspace, take no files either. HOME is the sandbox's /tmp, so programs'
+// /tmp, /var (with /var/tmp), /run and /home, any archived research sources
+// bound read-only at /workspace/sources and project inputs at
+// /workspace/project, and the chat's own directory, the only place it writes
+// that outlives it, unless writable is false, which binds it read-only. The
+// root itself is remounted read-only, so the paths between, such as
+// /workspace, take no files either. HOME is the sandbox's /tmp, so programs'
 // dotfiles do not land among the chat's files. The command after "--" ends
 // the script, read from stdin, at timeout.
 func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...ReadOnlyMount) ([]string, error) {
+	return buildSandboxArgs(chatID, "", timeout, writable, mounts...)
+}
+
+// SandboxArgsForSubtask builds bubblewrap arguments for an isolated parallel
+// subtask: the chat's root directory is mounted read-only while
+// subtasks/<subtaskID> is mounted writable on top as the working directory.
+func SandboxArgsForSubtask(chatID, subtaskID string, timeout time.Duration, mounts ...ReadOnlyMount) ([]string, error) {
+	if err := CheckSubtaskID(subtaskID); err != nil {
+		return nil, err
+	}
+	return buildSandboxArgs(chatID, subtaskID, timeout, true, mounts...)
+}
+
+func buildSandboxArgs(chatID, subtaskID string, timeout time.Duration, writable bool, mounts ...ReadOnlyMount) ([]string, error) {
 	dir, err := ChatDir(chatID)
+	if err != nil {
+		return nil, err
+	}
+	workDir := dir
+	var subDir string
+	if subtaskID != "" {
+		subDir, err = SubtaskDir(chatID, subtaskID)
+		if err != nil {
+			return nil, err
+		}
+		workDir = subDir
+	}
+	sourceDir, err := ResearchSourceDir(chatID)
 	if err != nil {
 		return nil, err
 	}
@@ -76,24 +113,29 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...
 	for _, path := range sandboxRoot {
 		args = append(args, "--ro-bind-try", path, path)
 	}
-	bind := "--bind"
-	if !writable {
-		bind = "--ro-bind"
-	}
 	args = append(args,
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		bind, dir, dir,
 	)
+	if subDir != "" {
+		args = append(args, "--ro-bind", dir, dir, "--bind", subDir, subDir)
+	} else {
+		bind := "--bind"
+		if !writable {
+			bind = "--ro-bind"
+		}
+		args = append(args, bind, dir, dir)
+	}
+	args = append(args, "--ro-bind-try", sourceDir, SandboxSourcesDir)
 	if len(mounts) > 0 {
-		args = append(args, "--dir", SandboxProjectDir)
+		args = append(args, "--dir", SandboxProjectDir, "--dir", SandboxUploadsDir)
 		seen := make(map[string]bool, len(mounts))
 		for _, m := range mounts {
-			src, err := ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName)
+			src, err := ProjectInputPath(m.CacheKey, m.VersionKey, m.SourceName)
 			if err != nil {
 				return nil, err
 			}
-			dst, err := SandboxProjectPath(m.MountName)
+			dst, err := m.Destination(chatID)
 			if err != nil {
 				return nil, err
 			}
@@ -105,9 +147,17 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...
 		}
 	}
 	return append(args,
-		"--remount-ro", "/", "--chdir", dir,
-		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-s",
+		"--remount-ro", "/", "--chdir", workDir,
+		"--", "/usr/bin/timeout", "-s", "KILL", strconv.Itoa(seconds), "/bin/bash", "-c", sandboxShell,
 	), nil
+}
+
+func subtaskSandboxCommand(chatID, subtaskID string, mounts ...ReadOnlyMount) (string, error) {
+	args, err := SandboxArgsForSubtask(chatID, subtaskID, CommandTimeout+sandboxGrace, mounts...)
+	if err != nil {
+		return "", err
+	}
+	return sandboxPrelude + "exec \"$b\" " + shellQuote(args...), nil
 }
 
 // sandboxCommand is the command line an SSH exec session runs for a command

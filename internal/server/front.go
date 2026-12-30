@@ -1231,11 +1231,16 @@ func (f *Front) proxyTo(w http.ResponseWriter, r *http.Request, target *workerHa
 			}
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			proxyFailed.Store(true)
 			if !trackedBody.consumed() {
 				w.Header().Set("Connection", "close")
 				_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+			}
+			// A caller can abandon a reply before the worker sends headers.
+			// Abort so promhttp counts neither a 502 nor an implicit 200.
+			if r.Context().Err() == context.Canceled && errors.Is(err, context.Canceled) {
+				panic(http.ErrAbortHandler)
 			}
 			api.Respond(w, nil, api.Err(502, "UPSTREAM_REFUSED", "A downstream request failed"))
 		},
@@ -1325,6 +1330,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 	register("POST /v1/attachments/upload", f.frontUpload(true))
 	register("POST /v1/transcriptions", f.frontUpload(true))
 	register("POST /v1/projects/documents/upload", f.frontUpload(false))
+	register("POST /v1/projects/documents/promote", f.frontUpload(false))
 
 	// Voice routes.
 	register("POST /v1/voice/session", f.tenantRoute(true, false))
@@ -1342,6 +1348,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 		"/v1/threads/notify",
 		"/v1/threads/browser/result",
 		"/v1/threads/approve",
+		"/v1/threads/steer",
 		"/v1/threads/queue/send",
 		"/v1/threads/queue/remove",
 	} {
@@ -1404,6 +1411,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 		"/v1/projects/delete",
 		"/v1/projects/delete-all",
 		"/v1/projects/documents/delete",
+		"/v1/projects/documents/get",
 		"/v1/projects/documents/download",
 		"/v1/artifacts/list",
 		"/v1/artifacts/get",

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
@@ -18,6 +19,7 @@ type Stream struct {
 	Run            *Log
 	concreteModel  string
 	modelAccepted  bool
+	hasReply       atomic.Bool // answer text or a delivered result; tools can finish concurrently
 	replyID        string
 	turnReasoning  string
 	reasoningField string // which of reasoning_content and reasoning the last turn streamed
@@ -36,6 +38,8 @@ type Stream struct {
 	thoughts *thoughtSummaries    // nil unless a summarizer summarizes the run's reasoning
 	sources  []citationSource     // pages the run's tools showed the model
 	exports  []exportedAttachment // files the run's calls gave the user
+
+	bunkerSteps int
 
 	// folding is set while the reply streams, when a log past its budget is
 	// folded into a checkpoint; not before the reply starts or once it ends.

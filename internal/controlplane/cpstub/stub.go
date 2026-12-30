@@ -64,6 +64,7 @@ type Blob struct {
 	// DocumentFile is the file a project document's writes last named;
 	// empty when none did.
 	DocumentFile string
+	DocumentCard []byte
 	// Card is a chat's sealed card, and ArtifactRefsETag the revision its
 	// artifacts were last named at; 0 when they never were.
 	Card             []byte
@@ -154,8 +155,9 @@ type Store struct {
 	// ResearchStarts are when each user last started a deep research, by
 	// user id, or by chat account in a workspace's store; the stub allows one
 	// a researchWindow, as the control plane does.
-	ResearchStarts        map[string][]time.Time
-	ResearchStartsPerHour int
+	ResearchStarts          map[string][]time.Time
+	ResearchStartsPerHour   int
+	ResearchDurationSeconds int
 	// RenewChatToken answers a renewal of the chat token a user's run holds
 	// with the next token, or with the status and code the control plane
 	// refuses it by. Unset, every renewal is refused as not found.
@@ -268,6 +270,7 @@ func New() *Store {
 	s.mux.HandleFunc("HEAD /api/sync/blob/connector/{id}", s.handleHeadBlob("connector"))
 	s.mux.HandleFunc("HEAD /api/sync/blob/project_document/{pid}/{did}", s.handleHeadBlob("project_document"))
 	s.mux.HandleFunc("DELETE /api/sync/blob/chat/{id}", s.idempotent(s.handleDeleteBlob("chat")))
+	s.mux.HandleFunc("DELETE /api/sync/blob/chat/{id}"+controlplane.DeferredCleanupSuffix, s.idempotent(s.handleDeleteBlob("chat")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/profile", s.idempotent(s.handleDeleteBlob("profile")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/project/{id}", s.idempotent(s.handleDeleteBlob("project")))
 	s.mux.HandleFunc("DELETE /api/sync/blob/connector/{id}", s.idempotent(s.handleDeleteBlob("connector")))
@@ -282,6 +285,7 @@ func New() *Store {
 	s.mux.HandleFunc("POST "+controlplane.ChatActivityPath, s.handleBackfillChatActivity)
 	s.mux.HandleFunc("POST "+controlplane.ChatCreatedAtPath, s.handleBackfillChatCreatedAt)
 	s.mux.HandleFunc("GET /api/sync/list-status", s.handleListStatus)
+	s.mux.HandleFunc("PUT "+controlplane.DocumentCardsPath, s.handleDocumentCards)
 	s.mux.HandleFunc("GET "+controlplane.RevisionSummaryPath, s.handleRevisionSummary)
 	s.mux.HandleFunc("GET /api/sync/needs-migration", s.handleNeedsMigration)
 	s.mux.HandleFunc("POST /api/sync/migration-failure", s.handleMigrationFailure)
@@ -396,6 +400,14 @@ func (s *Store) handleRenewChatToken(w http.ResponseWriter, r *http.Request) {
 // control plane refuses them another.
 const researchWindow = time.Hour
 const defaultResearchStartsPerHour = 1
+const defaultResearchDurationSeconds = 15 * 60
+
+func (s *Store) researchDurationSeconds() int {
+	if s.ResearchDurationSeconds > 0 {
+		return s.ResearchDurationSeconds
+	}
+	return defaultResearchDurationSeconds
+}
 
 // researchLimit is when a user's last deep research stops refusing another,
 // and whether it still does.
@@ -411,11 +423,12 @@ func (s *Store) researchLimit(user string) (time.Time, bool) {
 
 func (s *Store) handleResearchAllowance(w http.ResponseWriter, r *http.Request) {
 	resets, limited := s.researchLimit(s.owner(r))
+	duration := s.researchDurationSeconds()
 	if !limited {
-		writeJSON(w, http.StatusOK, controlplane.ResearchAllowance{Available: true})
+		writeJSON(w, http.StatusOK, controlplane.ResearchAllowance{Available: true, DurationSeconds: duration})
 		return
 	}
-	writeJSON(w, http.StatusOK, controlplane.ResearchAllowance{ResetsAt: resets.UTC().Format(time.RFC3339), RetryAfterSeconds: int64(time.Until(resets).Seconds()) + 1})
+	writeJSON(w, http.StatusOK, controlplane.ResearchAllowance{DurationSeconds: duration, ResetsAt: resets.UTC().Format(time.RFC3339), RetryAfterSeconds: int64(time.Until(resets).Seconds()) + 1})
 }
 
 func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
@@ -427,7 +440,7 @@ func (s *Store) handleStartResearch(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	s.ResearchStarts[user] = append(s.ResearchStarts[user], now)
-	writeJSON(w, http.StatusOK, map[string]string{"started_at": now.UTC().Format(time.RFC3339)})
+	writeJSON(w, http.StatusOK, map[string]any{"started_at": now.UTC().Format(time.RFC3339), "duration_seconds": s.researchDurationSeconds()})
 }
 
 func (s *Store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -811,6 +824,15 @@ func (s *Store) handleDeleteBlob(scope string) http.HandlerFunc {
 		// so the enclave can wipe the bytes in buckets.
 		wiped := []string{}
 		if scope == "chat" {
+			if strings.HasSuffix(r.Pattern, controlplane.DeferredCleanupSuffix) {
+				cb := s.ChatBunkers
+				cb.Mu.Lock()
+				if b := cb.Bunkers[s.owner(r)]; b != nil && !b.TornDown {
+					b.nextDeletion++
+					b.Deletions = append(b.Deletions, controlplane.BunkerDeletion{ChatID: id, DeletionID: b.nextDeletion})
+				}
+				cb.Mu.Unlock()
+			}
 			s.SourceRevision++
 			delete(s.Versions, id)
 			for aid, cid := range s.AttachmentIndex {
@@ -883,6 +905,7 @@ func (s *Store) handleRewrap(w http.ResponseWriter, r *http.Request) {
 	}
 	resealed := *blob
 	resealed.ETag, resealed.KeyID, resealed.Body = blob.ETag+1, req.KeyID, ciphertext
+	resealed.DocumentCard = nil
 	s.Blobs[key] = &resealed
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "etag": FormatETag(resealed.ETag), "key_id": req.KeyID})
 }
@@ -934,6 +957,23 @@ type listCursor struct {
 	Sort controlplane.ListSort `json:"sort"`
 }
 
+func (s *Store) handleDocumentCards(w http.ResponseWriter, r *http.Request) {
+	var batch controlplane.DocumentCardsRequest
+	if json.NewDecoder(r.Body).Decode(&batch) != nil || batch.ProjectID == "" || len(batch.Cards) == 0 || len(batch.Cards) > controlplane.MaxDocumentCards {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	indexed := 0
+	for _, item := range batch.Cards {
+		blob := s.Blobs[Key("project_document", batch.ProjectID+"/"+item.ID)]
+		if blob != nil && FormatETag(blob.ETag) == item.ETag && blob.KeyID == r.Header.Get(controlplane.HeaderKeyID) {
+			blob.DocumentCard = item.Card
+			indexed++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"indexed": indexed})
+}
+
 // handleListStatus lists a scope's rows, the last written first unless
 // asked for the oldest, in pages of limit; chats can be narrowed to a
 // project. As the control plane does, a page that fills names a cursor at
@@ -973,8 +1013,17 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 	var all []listed
 	for key, blob := range s.Blobs {
 		rowScope, id, _ := strings.Cut(key, "/")
-		if rowScope != scope || project != "" && (blob.ProjectID == nil || *blob.ProjectID != project) {
+		if rowScope != scope {
 			continue
+		}
+		if project != "" {
+			if scope == "project_document" {
+				if !strings.HasPrefix(id, project+"/") {
+					continue
+				}
+			} else if blob.ProjectID == nil || *blob.ProjectID != project {
+				continue
+			}
 		}
 		all = append(all, listed{id, blob})
 	}
@@ -1019,7 +1068,11 @@ func (s *Store) handleListStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	updates := []controlplane.BlobMeta{}
 	for _, item := range page {
-		updates = append(updates, controlplane.BlobMeta{ID: item.id, ETag: FormatETag(item.blob.ETag), KeyID: item.blob.KeyID, ProjectID: item.blob.ProjectID, UpdatedAt: item.blob.UpdatedAt, ActivityAt: item.blob.ActivityAt})
+		meta := controlplane.BlobMeta{ID: item.id, ETag: FormatETag(item.blob.ETag), KeyID: item.blob.KeyID, ProjectID: item.blob.ProjectID, UpdatedAt: item.blob.UpdatedAt, ActivityAt: item.blob.ActivityAt}
+		if scope == "project_document" && project != "" {
+			meta.DocumentCard = item.blob.DocumentCard
+		}
+		updates = append(updates, meta)
 	}
 	writeJSON(w, http.StatusOK, controlplane.ListStatusResponse{Updates: updates, NextCursor: next})
 }

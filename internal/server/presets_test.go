@@ -169,6 +169,42 @@ func TestAnUnofferedSelectedModelReadsAsAuto(t *testing.T) {
 	}
 }
 
+func TestDatedDeepSeekSelectionContinuesOnFlash(t *testing.T) {
+	const dated, flash = "deepseek-v4-1-flash-1214", "deepseek-v4-1-flash"
+	h, rows, key, asked := presetHarness(t)
+	peer := h.models.Offer.Get()[0]
+	h.models.Offer.Set(append(h.models.Offer.Get(), &inference.Model{Name: flash, Endpoint: peer.Endpoint, Client: peer.Client}))
+	c := h.models.Catalog.Get()
+	c.Models = append(c.Models, api.Object{"modelName": flash, "name": "DeepSeek V4.1 Flash", "budgetWindow": 8192, "chatConfig": api.Object{}})
+	owner := &auth.Principal{ID: "alice"}
+	rows.rows[rowMapKey(owner, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(api.Object{
+		"selectedModel": dated, "customPromptPresets": []any{api.Object{"id": "user:flash", "name": "Flash", "systemPrompt": "Be brief.", "model": dated}},
+	})}
+	p := profileOf(t, postRoute(h, "/v1/profile/get", api.Object{"key": keyBase64(key)}, "alice"))
+	if p["selectedModel"] != flash || api.Obj(p["customPromptPresets"].([]any)[0])["model"] != flash {
+		t.Fatalf("profile model %v, presets %v", p["selectedModel"], p["customPromptPresets"])
+	}
+	id := domain.RowID()
+	storedThread(rows, "alice", id)
+	k := rowMapKey(owner, "chat", id)
+	row := rows.rows[k]
+	var data api.Object
+	if err := json.Unmarshal(row.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	data["model"] = dated
+	api.Obj(data["messages"].([]any)[1])["model"] = dated
+	row.Data = api.Raw(data)
+	rows.rows[k] = row
+	in := continueInput(key, id)
+	in["options"] = api.Object{"webSearch": false}
+	finishedRun(t, h, "/v1/threads/turn", in)
+	chat := storedChat(t, rows, key, id)
+	if requested := <-asked; requested != flash || chat.Model != flash || chat.Messages[1].Model != dated {
+		t.Fatalf("requested %s, saved %s, previous reply %s", requested, chat.Model, chat.Messages[1].Model)
+	}
+}
+
 func TestChoosingAPresetTakesTheSettingsTheRequestLeavesOut(t *testing.T) {
 	h, rows, key, _ := presetHarness(t)
 	rows.rows[rowMapKey(&auth.Principal{ID: "alice"}, "profile", "profile")] = domain.StoredRow{ID: "profile", ETag: "1", Data: api.Raw(presetProfile())}

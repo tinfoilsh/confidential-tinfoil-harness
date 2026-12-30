@@ -170,6 +170,9 @@ const (
 	BunkerExportTool          = "bunker_export"
 	BunkerViewImageTool       = "bunker_view_image"
 	BunkerPublishArtifactTool = "bunker_publish_artifact"
+	WebDownloadTool           = "web_download"
+	ResearchSubtopicsTool     = "research_subtopics"
+	ResearchSteerTool         = "research_steer"
 )
 
 // IsBunkerTool reports whether name is one of the chat Bunker tools.
@@ -216,7 +219,7 @@ type DisplaySource struct {
 // arguments and the result its client was sent: a call without a result is
 // running, and one whose result is an error failed. Other calls show none.
 func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
-	if name != "web_search" && name != "web_fetch" {
+	if name != "web_search" && name != "web_fetch" && name != WebDownloadTool {
 		return nil
 	}
 	var arguments struct {

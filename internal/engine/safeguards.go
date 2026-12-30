@@ -191,5 +191,8 @@ func (eng *Engine) screen(r *Run, reply []domain.Message, runErr error) {
 	if r.turn.Kind == "continue" && len(history) > 0 && history[len(history)-1].Role == "assistant" {
 		history = history[:len(history)-1]
 	}
+	for _, note := range r.steerer.all() {
+		history = append(history, SafeguardMessage{Role: "user", Content: note})
+	}
 	eng.Safeguards.submit(string(r.access.Current()), r.screening.conversation, append(history, SafeguardMessage{Role: "assistant", Content: strings.Join(text, "\n")}))
 }

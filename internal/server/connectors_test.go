@@ -716,6 +716,60 @@ func TestAReplyCallsAConnectorsToolsTheUserLeftOn(t *testing.T) {
 	}
 }
 
+func TestOnlyAnAppActionCanAnswerWithoutText(t *testing.T) {
+	f := serveConnector(t, &fakeConnector{})
+	model := scripted(toolCallChunk(0, "lookup", "fake__lookup", `{"query":"cats"}`), "",
+		toolCallChunk(0, "create", "fake__create_page", `{"title":"Plans"}`), "")
+	h, _, key := connectorHarness(t, model.ServeHTTP, f)
+	id := connect(t, h, key, f)
+	connectorRoute(t, h, key, "/v1/connectors/update", api.Object{"id": id, "tools": api.Object{"create_page": domain.ToolAllow}})
+	lookup := eventsIn(t, postRoute(h, "/v1/threads/turn", connectorInput(key), "alice"))
+	if last := lookup[len(lookup)-1]; last.Code != "EMPTY_REPLY" || toolResult(lookup, "lookup")["output"] != "found cats" {
+		t.Fatalf("lookup ended with %s %s", last.Type, last.Code)
+	}
+	created := finishedRun(t, h, "/v1/threads/turn", connectorInput(key))
+	if toolResult(created, "create")["output"] != "created Plans" || len(f.called()) != 2 {
+		t.Fatalf("unexpected app calls: %+v", f.called())
+	}
+}
+
+func TestContextUsageWaitsForConnectorTools(t *testing.T) {
+	const toolTokens = 1200
+	f := serveConnector(t, &fakeConnector{longTool: toolTokens})
+	h, rows, key := connectorHarness(t, nil, f)
+	connect(t, h, key, f)
+	id := domain.RowID()
+	previous := 0
+	for range 2 {
+		in := connectorInput(key)
+		in["threadId"] = id
+		events := finishedRun(t, h, "/v1/threads/turn", in)
+		usage := storedChat(t, rows, key, id).ContextUsage
+		if usage == nil || usage.UsedTokens <= max(previous, toolTokens) {
+			t.Fatalf("the prompt with connector tools filled %+v after %d tokens", usage, previous)
+		}
+		var shown []int
+		for _, e := range events {
+			if e.Type == "STATE_SNAPSHOT" {
+				thread := api.Obj(api.Obj(e.Snapshot)["thread"])
+				shown = append(shown, api.Int(api.Obj(thread["contextUsage"])["usedTokens"]))
+			}
+			if e.Type == "TEXT_MESSAGE_CHUNK" {
+				break
+			}
+		}
+		if !slices.Equal(shown, []int{previous, usage.UsedTokens}) {
+			t.Fatalf("before the reply the chat showed %v tokens, want the last count %d then the complete prompt %d", shown, previous, usage.UsedTokens)
+		}
+		previous = usage.UsedTokens
+	}
+	events := finishedRun(t, h, "/v1/threads/turn", continueInput(key, id))
+	without := storedChat(t, rows, key, id).ContextUsage
+	if without == nil || without.UsedTokens >= previous-toolTokens || eventOfType(events, "COMPACTION_START") != nil {
+		t.Fatalf("without the connector, the same chat filled %+v after %d tokens", without, previous)
+	}
+}
+
 func TestATurnFromAClientThatDoesNotAskForConnectorsCallsNone(t *testing.T) {
 	f := serveConnector(t, &fakeConnector{signIn: true})
 	offered, sent := make(chan []string, 1), make(chan []any, 1)
