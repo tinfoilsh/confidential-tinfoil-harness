@@ -82,11 +82,12 @@ type chatCard struct {
 
 // artifactCard is what a list shows of a version.
 type artifactCard struct {
-	MessageID  string `json:"messageId"`
-	ToolCallID string `json:"toolCallId"`
-	Title      string `json:"title"`
-	SourceType string `json:"sourceType"`
-	CreatedAt  string `json:"createdAt"`
+	MessageID    string `json:"messageId"`
+	ToolCallID   string `json:"toolCallId"`
+	Title        string `json:"title"`
+	SourceType   string `json:"sourceType"`
+	CreatedAt    string `json:"createdAt"`
+	AttachmentID string `json:"attachmentId,omitempty"`
 }
 
 // artifactBody is what a version is drawn from.
@@ -122,7 +123,7 @@ func artifactsOf(key auth.ContentKey, owner string, row *domain.StoredRow) (*cha
 	defer clear(key[:])
 	title, drawn := "", []domain.DrawnArtifact(nil)
 	if t, err := domain.ReadThread(row.ID, row.Data); err == nil {
-		drawn = t.DrawnArtifacts()
+		drawn = t.ListedArtifacts()
 		if t.TitleState != "placeholder" {
 			title = t.Title
 		}
@@ -153,10 +154,14 @@ func indexArtifacts(key auth.ContentKey, owner, chatID, title string, drawn []do
 		if _, seen := out.versions[id]; seen {
 			continue
 		}
+		digested := []string{a.MessageID, a.ToolCallID, a.CreatedAt, a.Arguments}
+		if a.AttachmentID != "" {
+			digested = append(digested, a.AttachmentID)
+		}
 		kept := keptVersion{
 			artifact: cmp.Or(a.Revises, id),
-			digest:   artifactMAC(macKey, artifactDigestLabel, a.MessageID, a.ToolCallID, a.CreatedAt, a.Arguments),
-			card:     artifactCard{MessageID: a.MessageID, ToolCallID: a.ToolCallID, Title: clipTitle(a.Title), SourceType: a.SourceType, CreatedAt: a.CreatedAt},
+			digest:   artifactMAC(macKey, artifactDigestLabel, digested...),
+			card:     artifactCard{MessageID: a.MessageID, ToolCallID: a.ToolCallID, Title: clipTitle(a.Title), SourceType: a.SourceType, CreatedAt: a.CreatedAt, AttachmentID: a.AttachmentID},
 			body:     artifactBody{MessageID: a.MessageID, ToolCallID: a.ToolCallID, Arguments: a.Arguments},
 		}
 		if drawnAt, err := time.Parse(time.RFC3339Nano, a.CreatedAt); err == nil {
@@ -296,7 +301,7 @@ func (o *artifactOpener) version(listed controlplane.ArtifactVersion) (domain.Ar
 		return domain.Artifact{}, false
 	}
 	chat := o.chats[listed.ChatID]
-	return domain.Artifact{ArtifactID: listed.ArtifactID, ThreadID: listed.ChatID, ThreadTitle: chat.title, ProjectID: chat.project, MessageID: card.MessageID, ToolCallID: card.ToolCallID, Title: card.Title, SourceType: card.SourceType, CreatedAt: card.CreatedAt}, true
+	return domain.Artifact{ArtifactID: listed.ArtifactID, ThreadID: listed.ChatID, ThreadTitle: chat.title, ProjectID: chat.project, MessageID: card.MessageID, ToolCallID: card.ToolCallID, Title: card.Title, SourceType: card.SourceType, CreatedAt: card.CreatedAt, AttachmentID: card.AttachmentID}, true
 }
 
 func (o *artifactOpener) close() { clear(o.key[:]) }
@@ -377,7 +382,8 @@ func (s *Store) FindArtifacts(ctx context.Context, p *auth.Principal, key auth.C
 		opener := newArtifactOpener(key, p.Account(), page.Chats)
 		for _, listed := range page.Artifacts {
 			artifact, ok := opener.version(listed)
-			if !ok {
+			// A file is no artifact a reply revises, so a search leaves it out.
+			if !ok || artifact.SourceType == domain.FileArtifact {
 				continue
 			}
 			text := strings.ToLower(artifact.Title + "\n" + artifact.ThreadTitle)
