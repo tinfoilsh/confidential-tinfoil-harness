@@ -366,14 +366,14 @@ func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 	deadline := attach.TranscriptionDeadline
 	attach.TranscriptionDeadline = 100 * time.Millisecond
 	t.Cleanup(func() { attach.TranscriptionDeadline = deadline })
-	stopped := make(chan struct{})
-	// Both transcripts of the recording are asked to stop.
-	var once sync.Once
+	// A recording is transcribed twice, and both transcripts are asked to stop.
+	const transcripts = 2
+	stopped := make(chan struct{}, transcripts)
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():
-			once.Do(func() { close(stopped) })
+			stopped <- struct{}{}
 		case <-time.After(10 * time.Second):
 		}
 	})
@@ -386,10 +386,12 @@ func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 	if response.Code != http.StatusGatewayTimeout || body.Error.Code != "UPSTREAM_REFUSED" || body.Error.Action != api.ActionRetry || time.Since(began) > 5*time.Second {
 		t.Fatalf("after %v: HTTP %d %s", time.Since(began), response.Code, response.Body.String())
 	}
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the speech model was not asked to stop")
+	for asked := 0; asked < transcripts; asked++ {
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the speech model was asked to stop %d of its %d transcripts", asked, transcripts)
+		}
 	}
 }
 
