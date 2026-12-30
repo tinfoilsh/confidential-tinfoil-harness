@@ -36,6 +36,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
 
 func routerHarness(t *testing.T, router http.HandlerFunc) *harness {
@@ -323,6 +324,39 @@ func TestARecordingsTranscriptIsKeptOnlyWhenItIsRepeated(t *testing.T) {
 				t.Fatalf("HTTP %d %s, want the text %q", response.Code, response.Body.String(), tc.text)
 			}
 		})
+	}
+}
+
+// A recording counts as one request though it is transcribed twice: both
+// transcripts report usage under the recording, and only the one that is
+// kept is billed, so that the check costs its caller nothing.
+func TestARecordingIsBilledOnce(t *testing.T) {
+	var mu sync.Mutex
+	usages := map[bool]usagereporting.Context{}
+	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		r.FormFile("file")
+		usage, signed, err := usagereporting.FromHeaders(r.Header, "test-usage-secret", time.Now(), time.Minute)
+		if err != nil || !signed {
+			t.Errorf("a transcript carried no signed usage: %v", err)
+		}
+		mu.Lock()
+		usages[r.FormValue("temperature") != ""] = usage
+		mu.Unlock()
+		io.WriteString(w, "Please remind me to call my sister.")
+	})
+	if response := uploadRoute(h, "/v1/transcriptions", "memo.webm", []byte("webm audio"), nil, "alice"); response.Code != 200 {
+		t.Fatalf("HTTP %d %s", response.Code, response.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	kept, sampled := usages[false], usages[true]
+	if len(usages) != 2 || !kept.BillCustomerRequest || sampled.BillCustomerRequest {
+		t.Fatalf("the kept transcript was billed %v and the sampled one %v, of %d transcripts", kept.BillCustomerRequest, sampled.BillCustomerRequest, len(usages))
+	}
+	for _, usage := range usages {
+		if usage.ContextID == "" || usage.ContextID != kept.ContextID || usage.RootRequestID != usage.ContextID || usage.ParentService != "harness" || usage.Depth != 1 || usage.APIKeyHash == "" || usage.APIKeyHash != kept.APIKeyHash {
+			t.Fatalf("a transcript's usage is not the recording's: %+v, beside %+v", usage, kept)
+		}
 	}
 }
 
