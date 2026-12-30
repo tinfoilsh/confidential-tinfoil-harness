@@ -367,11 +367,13 @@ func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 	attach.TranscriptionDeadline = 100 * time.Millisecond
 	t.Cleanup(func() { attach.TranscriptionDeadline = deadline })
 	stopped := make(chan struct{})
+	// Both transcripts of the recording are asked to stop.
+	var once sync.Once
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():
-			close(stopped)
+			once.Do(func() { close(stopped) })
 		case <-time.After(10 * time.Second):
 		}
 	})
