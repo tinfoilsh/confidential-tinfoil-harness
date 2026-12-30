@@ -430,13 +430,13 @@ func (c *contract) admitsType(value, branch any) bool {
 // check serves next, then reports each way its exchange broke the protocol.
 func (c *contract) check(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var sent bytes.Buffer
+		sent := &sentBody{}
 		if r.Body != nil {
-			r.Body = teeBody{r.Body, &sent}
+			r.Body = teeBody{r.Body, sent}
 		}
 		answer := &teeResponse{ResponseWriter: w}
 		next.ServeHTTP(answer, r)
-		for _, problem := range c.problems(r, sent.Bytes(), answer) {
+		for _, problem := range c.problems(r, sent.read(), answer) {
 			contractFailure(fmt.Sprintf("%s %s: %s", r.Method, r.URL.Path, problem))
 		}
 	})
@@ -585,14 +585,30 @@ func cmpString(v, fallback string) string {
 	return v
 }
 
+// sentBody is what was read of a request's body so far. A handler that
+// hands its request on may answer while the body is still being read for
+// the other side, so the copy is read and written under a lock.
+type sentBody struct {
+	mu   sync.Mutex
+	data bytes.Buffer
+}
+
+func (s *sentBody) read() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.data.Bytes())
+}
+
 type teeBody struct {
 	io.ReadCloser
-	copy *bytes.Buffer
+	copy *sentBody
 }
 
 func (t teeBody) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
-	t.copy.Write(p[:n])
+	t.copy.mu.Lock()
+	t.copy.data.Write(p[:n])
+	t.copy.mu.Unlock()
 	return n, err
 }
 
