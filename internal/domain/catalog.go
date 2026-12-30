@@ -25,6 +25,9 @@ var voiceJSON []byte
 //go:embed prompt.json
 var promptJSON []byte
 
+//go:embed connector_catalog.json
+var connectorCatalogJSON []byte
+
 // chatPrompt is the system prompt every chat is built from. It is part of the
 // measured image; the only text the control plane adds to it is the model's
 // name from the catalog.
@@ -100,6 +103,42 @@ var BuiltInVoices = sync.OnceValue(func() *VoiceCatalog {
 	}
 	return &c
 })
+
+// ConnectorCatalogEntry is a remote MCP server the harness lists for clients to
+// connect.
+type ConnectorCatalogEntry struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	URL         string   `json:"url"`
+	Vendor      string   `json:"vendor"`
+	Website     string   `json:"website"`
+	Description string   `json:"description"`
+	Categories  []string `json:"categories"`
+}
+
+// BuiltInConnectorCatalog is the compiled connector catalog, validated once.
+var BuiltInConnectorCatalog = sync.OnceValue(func() []ConnectorCatalogEntry {
+	var entries []ConnectorCatalogEntry
+	if err := json.Unmarshal(connectorCatalogJSON, &entries); err != nil {
+		panic("invalid compiled connector catalog: " + err.Error())
+	}
+	ids := make(map[string]bool, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		if entry.ID == "" || entry.Name == "" || entry.URL == "" || ids[entry.ID] {
+			panic("invalid compiled connector catalog entry: " + entry.ID)
+		}
+		if entry.Categories == nil {
+			entry.Categories = []string{}
+		}
+		ids[entry.ID] = true
+	}
+	return entries
+})
+
+func init() {
+	_ = BuiltInConnectorCatalog()
+}
 
 type Widget struct {
 	Name        string          `json:"name"`
@@ -215,10 +254,16 @@ func (c *Catalog) ApplyPreset(t *Thread, profile *Profile, id *string) {
 	if saved == nil {
 		return
 	}
-	if model := ValueOr(saved.Model, ""); model != "" && c.Offers(model) {
+	if model := ChatModelName(ValueOr(saved.Model, "")); model != "" && c.Offers(model) {
 		t.Model = model
 	}
 	t.WebSearchEnabled = ValueOr(saved.WebSearchEnabled, t.WebSearchEnabled)
+	if saved.ThinkingEnabled != nil {
+		t.ThinkingEnabled = new(*saved.ThinkingEnabled)
+	}
+	if saved.ReasoningEffort != nil && slices.Contains(ReasoningEfforts, *saved.ReasoningEffort) {
+		t.ReasoningEffort = new(*saved.ReasoningEffort)
+	}
 }
 
 // retired reports whether the control plane no longer lists a chat model.
@@ -228,6 +273,20 @@ func (c *Catalog) retired(name string) bool {
 
 // AutoModelName is the model that has the router choose one per turn.
 const AutoModelName = "auto"
+
+const (
+	deepSeekFlash     = "deepseek-v4-1-flash"
+	deepSeekFlash1214 = "deepseek-v4-1-flash-1214"
+)
+
+// ChatModelName resolves saved selections and requests from clients with an
+// older model list. A message keeps the name of the model that answered it.
+func ChatModelName(name string) string {
+	if name == deepSeekFlash1214 {
+		return deepSeekFlash
+	}
+	return name
+}
 
 var ReasoningEfforts = []string{"low", "medium", "high"}
 
@@ -284,6 +343,7 @@ type modelConfig struct {
 	Deprecated      bool    `json:"deprecated"`
 	DeprecationDate *string `json:"deprecationDate"`
 	ChatConfig      struct {
+		CompactName      string `json:"compactName"`
 		DescriptionShort string `json:"descriptionShort"`
 		ReasoningConfig  *struct {
 			SupportsToggle bool  `json:"supportsToggle"`
@@ -296,16 +356,17 @@ type modelConfig struct {
 // SessionModel is a chat model as a client offers it, every field ready to
 // show. Auto is the entry that has the router choose a model for each turn.
 type SessionModel struct {
-	ID          string           `json:"id"`
-	Label       string           `json:"label"`
-	ShortLabel  string           `json:"shortLabel"`
-	Icon        string           `json:"icon"`
-	Description string           `json:"description"`
-	Badges      []lifecycleBadge `json:"badges"`
-	Reasoning   *reasoningView   `json:"reasoning"`
-	Deprecated  bool             `json:"deprecated"`
-	Multimodal  bool             `json:"multimodal"`
-	Auto        bool             `json:"auto,omitempty"`
+	ID           string           `json:"id"`
+	Label        string           `json:"label"`
+	ShortLabel   string           `json:"shortLabel"`
+	CompactLabel string           `json:"compactLabel"`
+	Icon         string           `json:"icon"`
+	Description  string           `json:"description"`
+	Badges       []lifecycleBadge `json:"badges"`
+	Reasoning    *reasoningView   `json:"reasoning"`
+	Deprecated   bool             `json:"deprecated"`
+	Multimodal   bool             `json:"multimodal"`
+	Auto         bool             `json:"auto,omitempty"`
 }
 
 type reasoningView struct {
@@ -332,7 +393,7 @@ const (
 func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
 	models := []SessionModel{}
 	if !freeChat {
-		models = append(models, SessionModel{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true})
+		models = append(models, SessionModel{ID: AutoModelName, Label: autoLabel, ShortLabel: autoLabel, CompactLabel: autoLabel, Badges: []lifecycleBadge{}, Multimodal: true, Auto: true})
 	}
 	for _, m := range append(slices.Clone(c.Models), c.Deprecated...) {
 		if autoOnly(m) || freeChat && api.Bool(m["freeChatRestricted"], false) {
@@ -340,7 +401,7 @@ func (c *Catalog) DisplayModels(freeChat bool) []SessionModel {
 		}
 		var config modelConfig
 		readLenient(api.Raw(m), &config)
-		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
+		display := SessionModel{ID: config.ModelName, Label: config.Name, ShortLabel: cmp.Or(config.NameShort, config.Name), CompactLabel: config.ChatConfig.CompactName, Icon: config.Image, Description: config.ChatConfig.DescriptionShort,
 			Deprecated: config.Deprecated, Multimodal: config.Multimodal, Badges: []lifecycleBadge{}}
 		if reason := config.ChatConfig.ReasoningConfig; reason != nil {
 			display.Reasoning = &reasoningView{Toggle: reason.SupportsToggle, Effort: reason.SupportsEffort, DefaultEnabled: ValueOr(reason.DefaultEnabled, true)}

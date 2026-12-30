@@ -175,6 +175,7 @@ type Error struct {
 	// pushed chat referenced that the controlplane does not hold.
 	MissingAttachments []string        `json:"missing_attachments,omitempty"`
 	RetryAfterSeconds  int64           `json:"retry_after_seconds,omitempty"`
+	MaxActiveReplies   int             `json:"max_active_replies,omitempty"`
 	Raw                json.RawMessage `json:"-"`
 }
 
@@ -196,11 +197,12 @@ func (e *Error) Error() string {
 // chat-scope side-channel that lets clients observe cross-project moves
 // without decrypting the row.
 type BlobMeta struct {
-	ID        string    `json:"id"`
-	ETag      string    `json:"etag"`
-	KeyID     string    `json:"key_id"`
-	ProjectID *string   `json:"project_id,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	DocumentCard []byte    `json:"document_card,omitempty"`
+	ID           string    `json:"id"`
+	ETag         string    `json:"etag"`
+	KeyID        string    `json:"key_id"`
+	ProjectID    *string   `json:"project_id,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
 	// ActivityAt is a chat row's list-ordering time: its last
 	// conversation activity, or UpdatedAt when none was recorded.
 	// A project row's is the later of its UpdatedAt and the latest
@@ -733,12 +735,13 @@ func (c *Client) ReserveChatTransfer(ctx context.Context, caller Caller, id, rev
 }
 
 type DeleteBlobRequest struct {
-	Scope          string
-	ID             string
-	Caller         Caller
-	IfMatch        string
-	IdempotencyKey string
-	OperationHash  string
+	DeferredCleanup bool
+	Scope           string
+	ID              string
+	Caller          Caller
+	IfMatch         string
+	IdempotencyKey  string
+	OperationHash   string
 }
 
 // DeleteBlobResponse mirrors the controlplane's `writeDeleteResponse*`
@@ -755,6 +758,9 @@ func (c *Client) DeleteBlob(ctx context.Context, req DeleteBlobRequest) (*Delete
 	endpoint, err := c.urlFor(req.Scope, req.ID)
 	if err != nil {
 		return nil, err
+	}
+	if req.DeferredCleanup {
+		endpoint += DeferredCleanupSuffix
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
 	if err != nil {
@@ -1764,6 +1770,7 @@ const ResearchPath = "/api/sync/deep-research"
 // not, when they may.
 type ResearchAllowance struct {
 	Available         bool   `json:"available"`
+	DurationSeconds   int    `json:"duration_seconds,omitempty"`
 	ResetsAt          string `json:"resets_at,omitempty"`
 	RetryAfterSeconds int64  `json:"retry_after_seconds,omitempty"`
 }

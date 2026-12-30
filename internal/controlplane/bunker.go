@@ -16,6 +16,8 @@ import (
 // its attestation. It stops and decommissions Bunkers itself.
 const ChatBunkerPath = "/api/sync/bunker/chat"
 
+const DeferredCleanupSuffix = "/deferred"
+
 // HeaderChatToken carries, on a chat Bunker call, the chat token the
 // user's request or run holds, expired or not, which proves the user is
 // behind the call as the body of a chat token renewal does. Ensure, renew
@@ -38,7 +40,8 @@ const maxChatBunkerResponseBytes = 64 << 10
 
 // ChatBunker is a chat account's Bunker as the control plane reports it.
 type ChatBunker struct {
-	ID string `json:"id"`
+	ID              string `json:"id"`
+	DeferredCleanup bool   `json:"deferred_cleanup"`
 	// Status is starting, running, stopping, stopped or failed.
 	Status string `json:"status"`
 	// Domain is the host the harness opens SSH to, on SSHPort, the port
@@ -72,9 +75,35 @@ type ChatBunker struct {
 // under the content key whose id is KeyID, as the sync blobs name it. An
 // existing Bunker ignores SealedKeys and KeyID.
 type EnsureChatBunkerRequest struct {
-	OwnerPublicKey string `json:"owner_public_key"`
-	SealedKeys     []byte `json:"sealed_keys"`
-	KeyID          string `json:"key_id"`
+	DeferredCleanup bool   `json:"deferred_cleanup,omitempty"`
+	OwnerPublicKey  string `json:"owner_public_key"`
+	SealedKeys      []byte `json:"sealed_keys"`
+	KeyID           string `json:"key_id"`
+}
+
+type BunkerDeletion struct {
+	DeletionID int64  `json:"deletion_id"`
+	ChatID     string `json:"chat_id"`
+}
+
+func (c *Client) BunkerDeletions(ctx context.Context, caller Caller, token, containerID string, ack []int64) ([]BunkerDeletion, error) {
+	body, err := json.Marshal(struct {
+		ContainerID string  `json:"container_id"`
+		Ack         []int64 `json:"ack,omitempty"`
+	}{containerID, ack})
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Deletions []BunkerDeletion `json:"deletions"`
+	}
+	if err := c.chatBunkerCall(ctx, http.MethodPost, "/deletions", nil, body, caller, token, &out); err != nil {
+		return nil, err
+	}
+	if out.Deletions == nil {
+		return nil, fmt.Errorf("controlplane: missing chat Bunker deletion batch")
+	}
+	return out.Deletions, nil
 }
 
 // EnsureChatBunker creates the caller's chat account's Bunker if it has

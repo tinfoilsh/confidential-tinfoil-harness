@@ -22,6 +22,10 @@ import (
 // through, accepting only Bunkers that run a release of the sandbox,
 // verified as tinfoil-cli verifies one.
 func (h *harness) bootBunker(getenv func(string) string) error {
+	return h.bootBunkerWithDial(getenv, nil)
+}
+
+func (h *harness) bootBunkerWithDial(getenv func(string) string, dial bunker.DialFunc) error {
 	on := false
 	if enabled := getenv("BUNKER_ENABLED"); enabled != "" {
 		var err error
@@ -29,7 +33,7 @@ func (h *harness) bootBunker(getenv func(string) string) error {
 			return fmt.Errorf("BUNKER_ENABLED %q is neither true nor false", enabled)
 		}
 	}
-	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane})
+	client, err := bunker.NewRemote(bunker.Config{Controlplane: h.store.Controlplane, Dial: dial})
 	if err != nil {
 		return err
 	}
@@ -47,7 +51,12 @@ func (h *harness) bootBunker(getenv func(string) string) error {
 func (h *harness) offerBunker(client bunker.Client) {
 	h.bunker = client
 	h.bunkerCleanup = client
-	h.engine.Bunker = client
+	if h.engine != nil {
+		h.engine.Bunker = client
+	}
+	if h.attachments != nil {
+		h.attachments.Bunker = true
+	}
 }
 
 // bunkerRefusal is how a route answers a Bunker call that failed: as the
@@ -62,38 +71,38 @@ func bunkerRefusal(err error) error {
 }
 
 // Cleanup can open an existing workspace but must never provision one.
-func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key auth.ContentKey, decommissionIDs []string) (bunker.Session, error) {
+func (h *harness) bunkerToDelete(ctx context.Context, p *auth.Principal, key auth.ContentKey, decommissionIDs []string) (bunker.Session, bool, error) {
 	defer clear(key[:])
 	if h.bunkerCleanup == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	caller := bunker.Caller{Account: store.CallerOf(p), ChatToken: bunker.HeldToken(p.InferenceKey)}
-	session, err := h.store.ConnectBunker(ctx, p, key, h.bunkerCleanup, caller, false)
+	session, deferred, err := h.store.PrepareBunkerCleanup(ctx, p, key, h.bunkerCleanup, caller)
 	if err != nil {
 		var refused *controlplane.Error
 		if decommissionIDs != nil && errors.As(err, &refused) && refused.StatusCode == http.StatusPaymentRequired {
 			release, reserveErr := h.engine.ReserveAccountDecommission(p)
 			if reserveErr != nil {
-				return nil, reserveErr
+				return nil, false, reserveErr
 			}
 			defer release()
 			current, listErr := h.store.ChatIDs(ctx, p, "")
 			if listErr != nil {
-				return nil, listErr
+				return nil, false, listErr
 			}
 			for _, id := range current {
 				if !slices.Contains(decommissionIDs, id) {
-					return nil, bunkerRefusal(err)
+					return nil, false, bunkerRefusal(err)
 				}
 			}
 			if decommErr := h.bunkerCleanup.Decommission(ctx, caller); decommErr != nil {
-				return nil, bunkerRefusal(decommErr)
+				return nil, false, bunkerRefusal(decommErr)
 			}
-			return nil, nil
+			return nil, false, nil
 		}
-		return nil, bunkerRefusal(err)
+		return nil, false, bunkerRefusal(err)
 	}
-	return session, nil
+	return session, deferred, nil
 }
 
 // deleteChatDirectories removes the chats' directories from the Bunker.

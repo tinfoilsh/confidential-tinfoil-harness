@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -402,6 +403,7 @@ func TestABrowserTaskEndsItsReplyOnceItAsksTheUser(t *testing.T) {
 	}{
 		"an action called after the questions":  {[]string{ask(0) + act(1, "after"), act(0, "next")}, true, 1, []string{"ask"}},
 		"an action called before the questions": {[]string{act(0, "before") + ask(1), act(0, "next")}, true, 1, []string{"before", "ask"}},
+		"a completed action without text":       {[]string{act(0, "clicked"), ""}, true, 2, []string{"clicked"}},
 		"questions the widget refuses":          {[]string{refused, act(0, "next"), contentChunk("done")}, true, 3, []string{"refused", "next"}},
 		"an action called after such questions": {[]string{refused + act(1, "after"), ask(0), act(0, "next")}, true, 2, []string{"refused", "ask"}},
 		"a chat without a browser":              {[]string{ask(0), contentChunk("done")}, false, 2, []string{"ask"}},
@@ -457,6 +459,9 @@ func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T)
 		toolCallChunk(0, "recased", domain.BrowserTool, `{"action":"read","tabId":1,"ACTION":"press","KEY":"F5"}`),
 		// A tab the schema refuses is not left out, which would name the current tab.
 		toolCallChunk(0, "no-tab", domain.BrowserTool, `{"action":"read","tabId":0}`),
+		// Typing goes where the focus is, never to a reference, and needs its text.
+		toolCallChunk(0, "type-ref", domain.BrowserTool, `{"action":"type","tabId":1,"ref":"e1","text":"example"}`),
+		toolCallChunk(0, "type-empty", domain.BrowserTool, `{"action":"type","tabId":1}`),
 	))
 	w := postRoute(h, "/v1/threads/turn", browserInput(), "alice")
 	events := eventsIn(t, w)
@@ -464,9 +469,49 @@ func TestBrowserParameterSchemaRejectsInvalidActionsBeforeDispatch(t *testing.T)
 		t.Fatalf("dispatched invalid arguments: %s", w.Body)
 	}
 	messages := <-sent
-	for _, call := range []string{"bad-key", "no-ref", "recased", "no-tab"} {
+	for _, call := range []string{"bad-key", "no-ref", "recased", "no-tab", "type-ref", "type-empty"} {
 		if !strings.Contains(toolMessage(messages, call), "parameter schema") {
 			t.Fatalf("the model was not told to correct %s: %s", call, api.Raw(messages))
 		}
+	}
+	// The schema the model is sent refuses what dispatch refuses: an empty
+	// text, which is not sent, so cannot be typed.
+	var declared struct {
+		Function struct{ Parameters jsonschema.Schema }
+	}
+	if err := json.Unmarshal(domain.BrowserDeclaration(), &declared); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := declared.Function.Parameters.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if schema.Validate(api.Parsed([]byte(`{"action":"type","tabId":1,"text":""}`))) == nil {
+		t.Fatal("the model is told it may type an empty text")
+	}
+}
+
+// Typing at the focus and the keys beyond the arrows reach the executor as
+// the model wrote them.
+func TestBrowserTypingAndFurtherKeysReachTheExecutor(t *testing.T) {
+	h, _, _ := testChatHarness(t, toolRounds(make(chan []any, 1),
+		toolCallChunk(0, "type", domain.BrowserTool, `{"action":"type","tabId":1,"text":"Enjoy your life"}`),
+		toolCallChunk(0, "space", domain.BrowserTool, `{"action":"press","tabId":1,"ref":"e4","key":"Space"}`),
+	))
+	run, err := h.engine.AcceptTurn(context.Background(), &auth.Principal{ID: "alice", JWT: "clerk-alice"}, chatCredential("alice"), auth.ContentKey{}, requestOf[engine.TurnRequest](browserInput()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Log.Frames.Detach()
+	typed := awaitBrowser(t, run.Log, 1)
+	if typed.Action.Action != "type" || typed.Action.TabID != 1 || typed.Action.Ref != "" || typed.Action.Text == nil || *typed.Action.Text != "Enjoy your life" {
+		t.Fatalf("typing reached the executor as %+v", typed.Action)
+	}
+	if w := postRoute(h, "/v1/threads/browser/result", browserReply(run, typed, "Typed"), "alice"); w.Code != 200 {
+		t.Fatalf("result refused: %s", w.Body)
+	}
+	pressed := awaitBrowser(t, run.Log, 2)
+	if pressed.Action != (domain.BrowserAction{Action: "press", TabID: 1, Ref: "e4", Key: "Space"}) {
+		t.Fatalf("the key reached the executor as %+v", pressed.Action)
 	}
 }

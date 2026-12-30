@@ -108,7 +108,11 @@ type Service struct {
 // Boot verifies the router and reads the catalog of models the harness
 // serves, which it keeps refreshing.
 func (inf *Models) Boot(ctx context.Context, usageSecret string) error {
-	host := os.Getenv("TINFOIL_ROUTER_ENCLAVE")
+	return inf.BootAt(ctx, os.Getenv("TINFOIL_ROUTER_ENCLAVE"), usageSecret)
+}
+
+// BootAt verifies the router at host and starts refreshing the model catalog.
+func (inf *Models) BootAt(ctx context.Context, host, usageSecret string) error {
 	if host == "" {
 		return errors.New("TINFOIL_ROUTER_ENCLAVE is required")
 	}

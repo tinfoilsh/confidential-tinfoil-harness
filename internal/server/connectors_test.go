@@ -421,9 +421,33 @@ func TestGitHubConnectorUsesTheRegisteredApp(t *testing.T) {
 	if offered() || errorCode(postRoute(h, "/v1/connectors/add", add, "alice")) != "CONNECTOR_UNSUPPORTED" {
 		t.Fatal("GitHub offered without the app secret")
 	}
+	catalogHasGitHub := func() bool {
+		w := postRoute(h, "/v1/connectors/catalog", api.Object{}, "alice")
+		if w.Code != 200 {
+			t.Fatalf("/v1/connectors/catalog = %d: %s", w.Code, w.Body.String())
+		}
+		var body struct {
+			Connectors []domain.ConnectorCatalogEntry `json:"connectors"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Connectors) == 0 {
+			t.Fatal("empty connector catalog")
+		}
+		return slices.ContainsFunc(body.Connectors, func(entry domain.ConnectorCatalogEntry) bool {
+			return domain.CanonicalConnectorURL(entry.URL) == domain.GitHubServer
+		})
+	}
+	if catalogHasGitHub() {
+		t.Fatal("GitHub listed in catalog without the app secret")
+	}
 	h.connectors.ConfigureGitHub(testGitHubID, f.githubSecret)
 	if !offered() {
 		t.Fatal("GitHub not offered to a subscriber")
+	}
+	if !catalogHasGitHub() {
+		t.Fatal("GitHub omitted from catalog when configured")
 	}
 	add["url"] = "https://API.GitHubCopilot.com:443/mcp"
 	added := connectorRoute(t, h, key, "/v1/connectors/add", add)
@@ -689,6 +713,60 @@ func TestAReplyCallsAConnectorsToolsTheUserLeftOn(t *testing.T) {
 	block := mustRead(domain.ReadThreadRow(row)).Messages[1].Timeline[0]
 	if d := block.Display; d == nil || d.Status != "completed" || d.Connector == nil || d.Connector.ID != id || d.Connector.Name != "Fake" || d.Connector.Tool != "lookup" || d.Connector.Approval != nil {
 		t.Fatalf("the chat keeps the call as %+v", block)
+	}
+}
+
+func TestOnlyAnAppActionCanAnswerWithoutText(t *testing.T) {
+	f := serveConnector(t, &fakeConnector{})
+	model := scripted(toolCallChunk(0, "lookup", "fake__lookup", `{"query":"cats"}`), "",
+		toolCallChunk(0, "create", "fake__create_page", `{"title":"Plans"}`), "")
+	h, _, key := connectorHarness(t, model.ServeHTTP, f)
+	id := connect(t, h, key, f)
+	connectorRoute(t, h, key, "/v1/connectors/update", api.Object{"id": id, "tools": api.Object{"create_page": domain.ToolAllow}})
+	lookup := eventsIn(t, postRoute(h, "/v1/threads/turn", connectorInput(key), "alice"))
+	if last := lookup[len(lookup)-1]; last.Code != "EMPTY_REPLY" || toolResult(lookup, "lookup")["output"] != "found cats" {
+		t.Fatalf("lookup ended with %s %s", last.Type, last.Code)
+	}
+	created := finishedRun(t, h, "/v1/threads/turn", connectorInput(key))
+	if toolResult(created, "create")["output"] != "created Plans" || len(f.called()) != 2 {
+		t.Fatalf("unexpected app calls: %+v", f.called())
+	}
+}
+
+func TestContextUsageWaitsForConnectorTools(t *testing.T) {
+	const toolTokens = 1200
+	f := serveConnector(t, &fakeConnector{longTool: toolTokens})
+	h, rows, key := connectorHarness(t, nil, f)
+	connect(t, h, key, f)
+	id := domain.RowID()
+	previous := 0
+	for range 2 {
+		in := connectorInput(key)
+		in["threadId"] = id
+		events := finishedRun(t, h, "/v1/threads/turn", in)
+		usage := storedChat(t, rows, key, id).ContextUsage
+		if usage == nil || usage.UsedTokens <= max(previous, toolTokens) {
+			t.Fatalf("the prompt with connector tools filled %+v after %d tokens", usage, previous)
+		}
+		var shown []int
+		for _, e := range events {
+			if e.Type == "STATE_SNAPSHOT" {
+				thread := api.Obj(api.Obj(e.Snapshot)["thread"])
+				shown = append(shown, api.Int(api.Obj(thread["contextUsage"])["usedTokens"]))
+			}
+			if e.Type == "TEXT_MESSAGE_CHUNK" {
+				break
+			}
+		}
+		if !slices.Equal(shown, []int{previous, usage.UsedTokens}) {
+			t.Fatalf("before the reply the chat showed %v tokens, want the last count %d then the complete prompt %d", shown, previous, usage.UsedTokens)
+		}
+		previous = usage.UsedTokens
+	}
+	events := finishedRun(t, h, "/v1/threads/turn", continueInput(key, id))
+	without := storedChat(t, rows, key, id).ContextUsage
+	if without == nil || without.UsedTokens >= previous-toolTokens || eventOfType(events, "COMPACTION_START") != nil {
+		t.Fatalf("without the connector, the same chat filled %+v after %d tokens", without, previous)
 	}
 }
 
@@ -1250,5 +1328,48 @@ func TestAQuestionThatLeavesAppsNoRoomIsAnsweredWithoutThem(t *testing.T) {
 	finishedRun(t, h, "/v1/threads/turn", in)
 	if names := <-offered; !slices.Contains(names, "fake__notes") {
 		t.Fatalf("the model was offered %v with a short question, want the tool that fits", names)
+	}
+}
+
+func TestConnectorCatalogRequiresSignInAndEnabledConnectors(t *testing.T) {
+	h, _, _ := testChatHarness(t, nil)
+	if w := postRoute(h, "/v1/connectors/catalog", api.Object{}, ""); w.Code != 401 {
+		t.Fatalf("anonymous /v1/connectors/catalog = %d, want 401", w.Code)
+	}
+	if w := postRoute(h, "/v1/connectors/catalog", api.Object{}, "alice"); w.Code != 503 || errorCode(w) != "TOOL_UNAVAILABLE" {
+		t.Fatalf("disabled /v1/connectors/catalog = %d (%s), want 503 TOOL_UNAVAILABLE", w.Code, errorCode(w))
+	}
+	var session struct {
+		Features map[string]bool `json:"features"`
+	}
+	if err := json.Unmarshal(postRoute(h, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Features["connectorCatalog"] {
+		t.Fatal("connectorCatalog offered when connectors are disabled")
+	}
+
+	f := serveConnector(t, &fakeConnector{})
+	ch, _, _ := connectorHarness(t, nil, f)
+	if err := json.Unmarshal(postRoute(ch, "/v1/session", api.Object{}, "alice").Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if !session.Features["connectorCatalog"] {
+		t.Fatal("connectorCatalog not offered when connectors are enabled")
+	}
+	w := postRoute(ch, "/v1/connectors/catalog", api.Object{}, "alice")
+	if w.Code != 200 {
+		t.Fatalf("/v1/connectors/catalog = %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Connectors []domain.ConnectorCatalogEntry `json:"connectors"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(body.Connectors, func(entry domain.ConnectorCatalogEntry) bool {
+		return entry.ID == "biomcp" && entry.URL == "https://biomcp.tinfoil.sh/mcp"
+	}) {
+		t.Fatal("BioMCP missing from connector catalog")
 	}
 }

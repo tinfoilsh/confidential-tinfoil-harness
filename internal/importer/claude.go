@@ -26,6 +26,7 @@ type claudeMessage struct {
 	CreatedAt string `json:"created_at"`
 	Content   []struct {
 		Type     string `json:"type"`
+		Text     string `json:"text"`
 		Thinking string `json:"thinking"`
 	} `json:"content"`
 	Attachments []claudeAttachment `json:"attachments"`
@@ -68,7 +69,7 @@ func ReadClaude(record json.RawMessage, index *Index) (*Conversation, error) {
 	for i := range conv.ChatMessages {
 		msg := &conv.ChatMessages[i]
 		role := map[string]string{"human": "user", "assistant": "assistant"}[msg.Sender]
-		text := strings.TrimSpace(msg.Text)
+		text := msg.text()
 		attachments := claudeAttachments(msg, index)
 		if role == "" || text == "" && len(attachments) == 0 {
 			continue
@@ -93,6 +94,21 @@ func ReadClaude(record json.RawMessage, index *Index) (*Conversation, error) {
 		key = "claude:" + conv.Name + ":" + conv.CreatedAt
 	}
 	return &Conversation{Key: key, Title: conv.Name, CreatedAt: parseISOTime(conv.CreatedAt), UpdatedAt: parseISOTime(conv.UpdatedAt), Messages: messages}, nil
+}
+
+// Claude can include the same text in both fields, or leave it solely in
+// the text blocks between tool calls.
+func (m *claudeMessage) text() string {
+	if text := strings.TrimSpace(m.Text); text != "" {
+		return text
+	}
+	var blocks []string
+	for _, block := range m.Content {
+		if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
+			blocks = append(blocks, block.Text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(blocks, "\n\n"))
 }
 
 // Recovery archives pair a numbered preview with its original and page data.

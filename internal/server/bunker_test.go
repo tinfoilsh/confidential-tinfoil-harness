@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
@@ -33,7 +34,7 @@ func useBunker(h *harness) *bunkerstub.Stub {
 func seedBunker(t *testing.T, h *harness, key auth.ContentKey, stub *bunkerstub.Stub) {
 	t.Helper()
 	p := &auth.Principal{ID: "alice"}
-	session, err := h.store.ConnectBunker(t.Context(), p, key, stub, bunker.Caller{Account: store.CallerOf(p)}, true)
+	session, err := h.store.ConnectBunker(t.Context(), p, key, stub, bunker.Caller{Account: store.CallerOf(p)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +88,8 @@ func TestTheBunkerFeatureIsOfferedOnlyToSignedInCallersOfAnOfferingHarness(t *te
 		if w.Code != http.StatusOK {
 			t.Fatalf("session: HTTP %d %s", w.Code, w.Body.String())
 		}
-		if session.Features["bunkerManagedKeys"] != session.Features["bunker"] {
-			t.Fatal("the Bunker and its managed keys were offered to different callers")
+		if session.Features["bunkerManagedKeys"] != session.Features["bunker"] || session.Features["bunkerSteer"] != session.Features["bunker"] {
+			t.Fatal("the Bunker, its managed keys, and live steering were offered to different callers")
 		}
 		return session.Features["bunker"]
 	}
@@ -104,6 +105,32 @@ func TestTheBunkerFeatureIsOfferedOnlyToSignedInCallersOfAnOfferingHarness(t *te
 	if got := feature(on, ""); got != false {
 		t.Errorf("a signed-out caller was announced bunker %v", got)
 	}
+	w := postRoute(on, "/v1/session", api.Object{}, "alice")
+	var session sessionView
+	if err := json.Unmarshal(w.Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Bunker == nil {
+		t.Fatal("signed-in Bunker session omitted bunker config")
+	}
+	if session.Bunker.RunTimeoutSeconds != int(engine.RunTimeout/time.Second) ||
+		session.Bunker.CommandTimeoutSeconds != int(bunker.CommandTimeout/time.Second) ||
+		session.Bunker.MaxFileBytes != engine.MaxCopiedFile ||
+		session.Bunker.MaxExportBytes != engine.MaxBunkerExport ||
+		session.Bunker.DedicatedURL != dedicatedBunkerURL {
+		t.Fatalf("unexpected session bunker config: %+v", session.Bunker)
+	}
+	if session.Bunker.MaxFileBytes != 50<<20 {
+		t.Fatalf("expected 50 MiB Bunker file limit, got %d", session.Bunker.MaxFileBytes)
+	}
+	wOff := postRoute(off, "/v1/session", api.Object{}, "alice")
+	var offSession sessionView
+	if err := json.Unmarshal(wOff.Body.Bytes(), &offSession); err != nil {
+		t.Fatal(err)
+	}
+	if offSession.Bunker != nil {
+		t.Fatalf("session without Bunkers still announced bunker config: %+v", offSession.Bunker)
+	}
 }
 
 type simultaneousBunkerStarts struct {
@@ -111,13 +138,13 @@ type simultaneousBunkerStarts struct {
 	read sync.WaitGroup
 }
 
-func (s *simultaneousBunkerStarts) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
-	kept, exists, err := s.Stub.StoredKeys(ctx, caller)
-	if !exists {
+func (s *simultaneousBunkerStarts) StoredKeys(ctx context.Context, caller bunker.Caller) (*bunker.KeyRecord, error) {
+	kept, err := s.Stub.StoredKeys(ctx, caller)
+	if kept == nil {
 		s.read.Done()
 		s.read.Wait()
 	}
-	return kept, exists, err
+	return kept, err
 }
 
 func TestManagedBunkerConcurrentFirstCallsShareOneWorkspace(t *testing.T) {
@@ -130,7 +157,7 @@ func TestManagedBunkerConcurrentFirstCallsShareOneWorkspace(t *testing.T) {
 	var runs sync.WaitGroup
 	for range callers {
 		runs.Go(func() {
-			session, err := h.store.ConnectBunker(t.Context(), p, key, stub, caller, true)
+			session, err := h.store.ConnectBunker(t.Context(), p, key, stub, caller)
 			if err != nil {
 				t.Error(err)
 				return
@@ -152,7 +179,7 @@ type createDuringCleanup struct {
 	create func()
 }
 
-func (b createDuringCleanup) StoredKeys(ctx context.Context, caller bunker.Caller) ([]byte, bool, error) {
+func (b createDuringCleanup) StoredKeys(ctx context.Context, caller bunker.Caller) (*bunker.KeyRecord, error) {
 	b.create()
 	return b.Stub.StoredKeys(ctx, caller)
 }
@@ -251,6 +278,70 @@ func TestManagedBunkerCleanupExcludesTurnsInBothDirections(t *testing.T) {
 	w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key), "bunker": true}, "alice")
 	if w.Code != http.StatusOK || !refused.Load() || len(storedIDs(rows, p, "chat")) != 0 {
 		t.Fatal("a new turn could start during Bunker cleanup or the deletion did not finish")
+	}
+}
+
+func TestDeferredBunkerDeletionDoesNotStartCompute(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	stub := bunkerstub.New()
+	seedBunker(t, h, key, stub)
+	useControlplaneBunker(t, h)
+	ids := chatIDs(3)
+	for _, id := range ids {
+		in := sendInput(key)
+		in["threadId"] = id
+		finishedRun(t, h, "/v1/threads/turn", in)
+	}
+	cb := rows.cp.ChatBunkers
+	cb.Mu.Lock()
+	cb.Bunkers["alice"] = &cpstub.ChatBunker{
+		ID: "workspace", Status: "stopped", DeferredCleanup: true, OwnerPublicKey: stub.OwnerKey("alice"), SealedKeys: stub.Sealed("alice"),
+	}
+	cb.Subscribed = func(string, string) bool { return false }
+	cb.Mu.Unlock()
+	remove := func(id string, k auth.ContentKey, revision string) *httptest.ResponseRecorder {
+		body := api.Object{"key": keyBase64(k), "id": id}
+		if revision != "" {
+			body["revision"] = revision
+		}
+		return postRoute(h, "/v1/threads/delete", body, "alice")
+	}
+	if w := remove(ids[0], randomKey(), ""); errorCode(w) != "KEY_MISMATCH" {
+		t.Fatalf("wrong content key: %s", w.Body.String())
+	}
+	if w := remove(ids[1], key, "999"); errorCode(w) != "REVISION_CONFLICT" {
+		t.Fatalf("stale transfer: %s", w.Body.String())
+	}
+	if got := chatBunkerOf(rows.cp, "alice"); len(got.Deletions) != 0 {
+		t.Fatal("refused requests queued cleanup")
+	}
+	for range 2 {
+		if w := remove(ids[0], key, ""); w.Code != http.StatusOK {
+			t.Fatalf("delete: %s", w.Body.String())
+		}
+	}
+	rows.cp.Mu.Lock()
+	removed := rows.cp.Blobs[cpstub.Key("chat", ids[0])] == nil
+	kept := rows.cp.Blobs[cpstub.Key("chat", ids[1])]
+	rows.cp.Mu.Unlock()
+	if !removed || kept == nil {
+		t.Fatal("the wrong chat was removed")
+	}
+	if w := remove(ids[1], key, cpstub.FormatETag(kept.ETag)); w.Code != http.StatusOK {
+		t.Fatalf("transfer: %s", w.Body.String())
+	}
+	if w := postRoute(h, "/v1/threads/delete-all", api.Object{"key": keyBase64(key)}, "alice"); w.Code != http.StatusOK {
+		t.Fatalf("bulk delete: %s", w.Body.String())
+	}
+	got := chatBunkerOf(rows.cp, "alice")
+	if got.Starts != 0 || got.Status != "stopped" || len(got.Deletions) != len(ids) {
+		t.Fatalf("starts=%d status=%s deletions=%v", got.Starts, got.Status, got.Deletions)
+	}
+	for i, d := range got.Deletions {
+		if d.ChatID != ids[i] {
+			t.Fatalf("deletion %d targeted %s", i, d.ChatID)
+		}
 	}
 }
 
@@ -440,7 +531,7 @@ func TestEnsureUnderAStaleContentKeyCreatesNoBunker(t *testing.T) {
 	rows.cp.Mu.Unlock()
 	p := &auth.Principal{ID: "alice", JWT: "clerk-alice", InferenceKey: auth.Secret(chatTokenOf("alice"))}
 	caller := bunker.Caller{Account: store.CallerOf(p), ChatToken: bunker.HeldToken(p.InferenceKey)}
-	if _, err := h.store.ConnectBunker(t.Context(), p, key, h.bunker, caller, true); err == nil || api.AsError(err).Code != "KEY_MISMATCH" {
+	if _, err := h.store.ConnectBunker(t.Context(), p, key, h.bunker, caller); err == nil || api.AsError(err).Code != "KEY_MISMATCH" {
 		t.Fatalf("a stale content key got %v", err)
 	}
 	if chatBunkerOf(rows.cp, "alice") != nil {

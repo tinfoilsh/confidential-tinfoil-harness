@@ -101,6 +101,8 @@ type TurnRequest struct {
 	// session's turns are made by the harness.
 	spoken bool
 	voice  *domain.Voice
+	// Only a retry of a stored research that finished without a report can set this.
+	reportOnly bool
 }
 
 type turnOptions struct {
@@ -121,6 +123,9 @@ type turnOptions struct {
 	// Connectors has the turn offer the tools of the user's connectors, which
 	// only a client that shows their calls and answers their approvals asks.
 	Connectors bool `json:"connectors,omitempty"`
+	// Timers has the turn offer client-side timer tools so the model can
+	// schedule or cancel future wake-up turns on web and extension clients.
+	Timers bool `json:"timers,omitempty"`
 	// CacheSecret scopes the prompt cache to the client that holds it, as
 	// the Tinfoil SDKs scope theirs: 256 random bits, hex encoded.
 	CacheSecret string `json:"cacheSecret,omitempty"`

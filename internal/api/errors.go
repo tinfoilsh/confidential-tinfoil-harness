@@ -7,9 +7,10 @@ import (
 )
 
 type Error struct {
-	HTTP    int    `json:"-"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	HTTP    int           `json:"-"`
+	Code    string        `json:"code"`
+	Message string        `json:"message"`
+	Display *ErrorDisplay `json:"display,omitempty"`
 	// Action is what a client does about the error when it has no handling
 	// of its own for the code.
 	Action     string `json:"action"`
@@ -23,6 +24,12 @@ type Error struct {
 	RateLimit *RateLimit `json:"rateLimit,omitempty"`
 
 	Missing []string `json:"-"` // attachment ids the control plane did not find under the pushed chat
+}
+
+// ErrorDisplay is plain text written by the harness, never an upstream diagnostic.
+type ErrorDisplay struct {
+	Title      string `json:"title"`
+	Suggestion string `json:"suggestion"`
 }
 
 // The actions protocol/openapi.yaml describes as ErrorAction.
@@ -62,6 +69,7 @@ var Actions = map[string]string{
 	"CONNECTOR_UNSUPPORTED":    ActionStop,
 	"CONTEXT_TOO_LARGE":        ActionRevise,
 	"CREDENTIAL_REQUIRED":      ActionReauthenticate,
+	"EMPTY_REPLY":              ActionRetry,
 	"IMPORT_INVALID":           ActionRevise,
 	"IMPORT_TOO_LARGE":         ActionRevise,
 	"KEY_MISMATCH":             ActionUnlock,
@@ -105,7 +113,10 @@ func Err(status int, code, message string) *Error {
 	return &Error{HTTP: status, Code: code, Message: message, Action: Actions[code]}
 }
 
-const FreeChatKind = "free_chat"
+const (
+	FreeChatKind      = "free_chat"
+	BunkerTimeoutKind = "bunker"
+)
 
 func FreeChatError(status int, code, message string) *Error {
 	e := Err(status, code, message)

@@ -34,6 +34,8 @@ type Thread struct {
 	PresetID         *string       `json:"presetId"`
 	Pinned           bool          `json:"pinned"`
 	WebSearchEnabled bool          `json:"webSearchEnabled"`
+	ReasoningEffort  *string       `json:"reasoningEffort,omitempty"`
+	ThinkingEnabled  *bool         `json:"thinkingEnabled,omitempty"`
 	Messages         []Message     `json:"messages"`
 	LastRequestID    string        `json:"lastRequestId,omitempty"`
 	LastRequestKind  string        `json:"lastRequestKind,omitempty"` // what that request's turn did, which a retry repeats
@@ -168,6 +170,9 @@ const (
 	BunkerExportTool          = "bunker_export"
 	BunkerViewImageTool       = "bunker_view_image"
 	BunkerPublishArtifactTool = "bunker_publish_artifact"
+	WebDownloadTool           = "web_download"
+	ResearchSubtopicsTool     = "research_subtopics"
+	ResearchSteerTool         = "research_steer"
 )
 
 // IsBunkerTool reports whether name is one of the chat Bunker tools.
@@ -214,7 +219,7 @@ type DisplaySource struct {
 // arguments and the result its client was sent: a call without a result is
 // running, and one whose result is an error failed. Other calls show none.
 func SearchDisplay(name, args string, result json.RawMessage) *ToolDisplay {
-	if name != "web_search" && name != "web_fetch" {
+	if name != "web_search" && name != "web_fetch" && name != WebDownloadTool {
 		return nil
 	}
 	var arguments struct {
@@ -385,6 +390,14 @@ func (t *Thread) Clone() Thread {
 	if t.ContextUsage != nil {
 		usage := *t.ContextUsage
 		copy.ContextUsage = &usage
+	}
+	if t.ReasoningEffort != nil {
+		effort := *t.ReasoningEffort
+		copy.ReasoningEffort = &effort
+	}
+	if t.ThinkingEnabled != nil {
+		thinking := *t.ThinkingEnabled
+		copy.ThinkingEnabled = &thinking
 	}
 	return copy
 }

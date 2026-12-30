@@ -21,6 +21,8 @@ type ThreadSummary struct {
 	ProjectID        *string       `json:"projectId"`
 	Model            string        `json:"model"`
 	WebSearchEnabled bool          `json:"webSearchEnabled"`
+	ReasoningEffort  *string       `json:"reasoningEffort,omitempty"`
+	ThinkingEnabled  *bool         `json:"thinkingEnabled,omitempty"`
 	Pinned           bool          `json:"pinned"`
 	ContextUsage     *ContextUsage `json:"contextUsage"`
 	ActiveRun        *ActiveRun    `json:"activeRun"`
@@ -48,7 +50,7 @@ func clippedTitle(title string) string {
 
 func Summarize(t *Thread) ThreadSummary {
 	s := ThreadSummary{ID: t.ID, Title: clippedTitle(t.Title), TitleState: t.TitleState, CreatedAt: Present(t.CreatedAt), UpdatedAt: Present(t.UpdatedAt), ProjectID: t.ProjectID, Model: t.Model,
-		WebSearchEnabled: t.WebSearchEnabled, Pinned: t.Pinned, ContextUsage: t.ContextUsage, MessageCount: t.MessageCount(), Flagged: t.Flagged}
+		WebSearchEnabled: t.WebSearchEnabled, ReasoningEffort: t.ReasoningEffort, ThinkingEnabled: t.ThinkingEnabled, Pinned: t.Pinned, ContextUsage: t.ContextUsage, MessageCount: t.MessageCount(), Flagged: t.Flagged}
 	s.ActivityAt = t.activityAt()
 	// One naming no instance was stored by a process from before runs
 	// named theirs, whose runs ended when it did.
@@ -61,6 +63,7 @@ func Summarize(t *Thread) ThreadSummary {
 // Current is the summary as it reads now: its run hint lapses with the
 // run's deadline.
 func (s ThreadSummary) Current() ThreadSummary {
+	s.Model = ChatModelName(s.Model)
 	if run := s.ActiveRun; run != nil {
 		if expires, err := time.Parse(time.RFC3339Nano, run.ExpiresAt); err != nil || !api.Now().Before(expires) {
 			s.ActiveRun = nil

@@ -86,6 +86,18 @@ func (s *Service) configured() bool {
 	return s != nil && s.Buckets != nil && s.Buckets.Configured() && s.Embedder != nil && s.Embedder.Configured()
 }
 
+// Busy reports whether the search service has pending index writes or an active
+// or retained rebuild job.
+func (s *Service) Busy() bool {
+	if s == nil {
+		return false
+	}
+	s.writersMu.Lock()
+	writers := len(s.writers)
+	s.writersMu.Unlock()
+	return writers > 0 || s.Rebuilds.Busy()
+}
+
 // caller is who an index belongs to, with the keys it is kept under: the
 // id of their content key, which the publication names, and the key the
 // index object is sealed with, derived from it. A rebuild's caller also

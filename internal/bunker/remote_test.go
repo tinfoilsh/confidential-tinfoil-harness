@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,6 +151,8 @@ type fakeGitHub struct {
 	fail      error
 	fetches   int
 	verified  int
+	onImage   func()
+	onFetch   func(string)
 }
 
 func provenanceKey(repo, workflow, ref string, digest [32]byte) string {
@@ -159,6 +163,9 @@ func (g *fakeGitHub) FetchReleaseAsset(ctx context.Context, repo, tag, name stri
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.fetches++
+	if g.onFetch != nil {
+		g.onFetch(tag)
+	}
 	if g.fail != nil {
 		return nil, g.fail
 	}
@@ -175,6 +182,9 @@ func (g *fakeGitHub) VerifyProvenance(ctx context.Context, repo, workflow, ref s
 	g.verified++
 	if !g.attested[provenanceKey(repo, workflow, ref, digest)] {
 		return errors.New("release has no attestations")
+	}
+	if g.onImage != nil && hex.EncodeToString(digest[:]) == releaseImage {
+		g.onImage()
 	}
 	return nil
 }
@@ -406,6 +416,58 @@ func TestConnectRefusesABunkerThatIsNotItsRelease(t *testing.T) {
 	}
 }
 
+func TestConnectPreparesAReplacementReleaseDuringBoot(t *testing.T) {
+	const replacement = "v0.1.62"
+	r := newRig(t, nil)
+	r.cp.ChatBunkers.StartAs = "starting"
+	r.github.publish(sandboxRepo, replacement, readTestdata(t, "tinfoil-config.yml"), releaseImage)
+	r.github.onFetch = func(tag string) {
+		r.cp.ChatBunkers.Mu.Lock()
+		defer r.cp.ChatBunkers.Mu.Unlock()
+		b := r.cp.ChatBunkers.Bunkers[r.caller.AccountID()]
+		if tag == testTag {
+			b.Tag = replacement
+		} else if tag == replacement {
+			b.Status = "running"
+		}
+	}
+	s := r.connect(t.Context())
+	defer s.Close()
+	if got := s.Attestation().Release; got != replacement || r.github.fetches != 2 {
+		t.Fatalf("connected to %s after %d release fetches", got, r.github.fetches)
+	}
+}
+
+func TestConnectPreparesReleaseDuringBootAndChecksTheRunningConfig(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		r := newRig(t, nil)
+		r.cp.ChatBunkers.StartAs = "starting"
+		r.github.onImage = func() {
+			r.cp.ChatBunkers.Mu.Lock()
+			defer r.cp.ChatBunkers.Mu.Unlock()
+			b := r.cp.ChatBunkers.Bunkers[r.caller.AccountID()]
+			b.Status = "running"
+			if change {
+				b.ConfigName = configName("different configuration")
+			}
+		}
+		session, err := r.remote.Connect(t.Context(), r.caller, r.keys, testSealed)
+		if change {
+			if code(err) != "BUNKER_UNAVAILABLE" || r.fake.count() != 0 {
+				t.Fatalf("changed configuration: %v, %d handshakes", err, r.fake.count())
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.Close()
+		if r.github.fetches != 1 || r.github.verified != 2 {
+			t.Fatalf("cold start: %d fetches and %d provenance checks", r.github.fetches, r.github.verified)
+		}
+	}
+}
+
 // A release's template and image provenance are fetched once and kept for
 // later connects; a fetch that fails answers BUNKER_UNAVAILABLE and is not
 // kept, so the next connect fetches again. Without the cache every connect
@@ -593,8 +655,10 @@ func TestRunCommandRunsTheScriptInTheChatsSandbox(t *testing.T) {
 		"--ro-bind-try", "/nix/var/nix/profiles", "/nix/var/nix/profiles", "--ro-bind-try", "/tinfoil/models/nix", "/tinfoil/models/nix",
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
-		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1, "--remount-ro", "/", "--chdir", "/workspace/chats/" + chat1,
-		"--", "/usr/bin/timeout", "-s", "KILL", "310", "/bin/bash", "-s",
+		"--bind", "/workspace/chats/" + chat1, "/workspace/chats/" + chat1,
+		"--ro-bind-try", "/workspace/research-sources/" + chat1, "/workspace/sources",
+		"--remount-ro", "/", "--chdir", "/workspace/chats/" + chat1,
+		"--", "/usr/bin/timeout", "-s", "KILL", "310", "/bin/bash", "-c", sandboxShell,
 	}
 	if len(sandboxes) != 1 || !slices.Equal(sandboxes[0], want) {
 		t.Fatalf("bubblewrap ran with %q,\nwant %q", sandboxes, want)
@@ -818,6 +882,90 @@ func TestChatDirectories(t *testing.T) {
 	}
 }
 
+func TestConnectDrainsDeletionsBeforeReturningTheWorkspace(t *testing.T) {
+	needs(t, "/usr/bin/flock")
+	r := newRig(t, nil)
+	ctx := t.Context()
+	s := r.connect(ctx)
+	for _, id := range []string{chat1, chat2} {
+		if err := s.CreateChat(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutFile(ctx, id, "work", strings.NewReader(id)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutResearchSource(ctx, id, "source.md", strings.NewReader(id)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutProjectFile(ctx, id, strings.Repeat("a", 32), "input.txt", strings.NewReader(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	cb := r.cp.ChatBunkers
+	cb.Mu.Lock()
+	b := cb.Bunkers[r.caller.AccountID()]
+	b.DeferredCleanup = true
+	b.Deletions = []controlplane.BunkerDeletion{{DeletionID: 1, ChatID: chat1}}
+	cb.Mu.Unlock()
+
+	// Lose the acknowledgment after the filesystem has been cleaned.
+	root, err := os.Open(filepath.Join(r.fake.root, "workspace"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	var requests atomic.Int32
+	r.cp.Mu.Lock()
+	r.cp.CaptureHeaders = func(req *http.Request) {
+		if req.URL.Path != controlplane.ChatBunkerPath+"/deletions" {
+			return
+		}
+		if err := syscall.Flock(int(root.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+			if err == nil {
+				_ = syscall.Flock(int(root.Fd()), syscall.LOCK_UN)
+			}
+			t.Errorf("another connection could race cleanup: %v", err)
+		}
+		if requests.Add(1) == 2 {
+			cb.Mu.Lock()
+			cb.Fail = http.StatusServiceUnavailable
+			cb.Mu.Unlock()
+		}
+	}
+	r.cp.Mu.Unlock()
+	if got, err := r.remote.Connect(ctx, r.caller, r.keys, testSealed); got != nil || !errors.Is(err, ErrUnavailable) || len(r.bunker().Deletions) != 1 {
+		t.Fatalf("failed acknowledgment: session=%v err=%v", got != nil, err)
+	}
+	for _, dir := range []string{ChatsDir, ResearchSourcesDir, ChatInputsDir} {
+		if _, err := os.Stat(filepath.Join(r.fake.root, dir, chat1)); !os.IsNotExist(err) {
+			t.Fatalf("deleted folder in %s: %v", dir, err)
+		}
+	}
+	cb.Mu.Lock()
+	cb.Fail = 0
+	cb.Mu.Unlock()
+	next := r.connect(ctx)
+	if data, err := os.ReadFile(filepath.Join(r.fake.root, ChatInputsDir, chat2, strings.Repeat("a", 32), "input.txt")); err != nil || string(data) != chat2 {
+		t.Fatalf("other chat's upload: %q, %v", data, err)
+	}
+	if len(r.bunker().Deletions) != 0 || read(t, next, chat2, "work") != chat2 {
+		t.Fatal("retry did not settle cleanup and preserve the other chat")
+	}
+	if source, err := os.ReadFile(filepath.Join(r.fake.root, ResearchSourcesDir, chat2, "source.md")); err != nil || string(source) != chat2 {
+		t.Fatalf("other chat's research source: %q, %v", source, err)
+	}
+	if err := next.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.PutFile(ctx, chat1, "work", strings.NewReader("restored")); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, r.connect(ctx), chat1, "work") != "restored" {
+		t.Fatal("a later connection cleaned a restored chat again")
+	}
+}
+
 // Each Connect opens a connection of its own, attested afresh, which closes
 // with its session, and renews the lease; another owner key is refused as
 // keys that are not the account's before any handshake.
@@ -843,6 +991,26 @@ func TestEachConnectOpensItsOwnConnection(t *testing.T) {
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, testKeys(9, 101), testSealed); code(err) != "BUNKER_KEY_MISMATCH" || r.fake.count() != 2 {
 		t.Fatalf("another owner key: %v, %d handshakes", err, r.fake.count())
+	}
+}
+
+func TestConnectChecksReadinessInsideTheLastPollInterval(t *testing.T) {
+	r := newRig(t, func(c *Config) {
+		c.StartWait = time.Second
+		c.Poll = c.StartWait
+	})
+	cb := r.cp.ChatBunkers
+	cb.StartAs = "starting"
+	r.cp.CaptureHeaders = func(req *http.Request) {
+		if req.URL.Path == controlplane.ChatBunkerPath+"/status" {
+			cb.Mu.Lock()
+			cb.Bunkers[r.caller.AccountID()].Status = "running"
+			cb.Mu.Unlock()
+		}
+	}
+	s := r.connect(t.Context())
+	if s.Attestation().Release != testTag {
+		t.Fatal("the last readiness check did not reach the attested workspace")
 	}
 }
 
@@ -1065,6 +1233,9 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	if err != nil || listed[ver1]["budget.csv"] != 4 || listed[ver2]["budget.csv"] != 4 {
 		t.Fatalf("ProjectFiles after stage: %v, %v", listed, err)
 	}
+	if selected, err := s.ProjectFiles(ctx, projKey, ver2); err != nil || len(selected) != 1 || selected[ver2]["budget.csv"] != 4 {
+		t.Fatalf("selected project version: %v, %v", selected, err)
+	}
 	pf, err := s.GetProjectFile(ctx, projKey, ver2, "budget.csv")
 	if err != nil {
 		t.Fatalf("GetProjectFile v2: %v", err)
@@ -1077,7 +1248,7 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	if _, err := s.GetProjectFile(ctx, projKey, ver2, "missing.csv"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("GetProjectFile missing = %v, want fs.ErrNotExist", err)
 	}
-	mount := ReadOnlyMount{ProjectKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
+	mount := ReadOnlyMount{CacheKey: projKey, VersionKey: ver2, SourceName: "budget.csv", MountName: "budget.csv"}
 	if _, err := s.RunCommand(ctx, chat1, "true", mount); err != nil {
 		t.Fatalf("RunCommand with mount: %v", err)
 	}
@@ -1101,5 +1272,145 @@ func TestSSHProjectFileStagingAndPruning(t *testing.T) {
 	}
 	if listed, err := s.ProjectFiles(ctx, projKey); err != nil || len(listed) != 0 {
 		t.Fatalf("ProjectFiles after DeleteAllChats: %v, %v", listed, err)
+	}
+}
+
+func TestResearchSourceStagingAndCleanup(t *testing.T) {
+	r := newRig(t, nil)
+	ctx := context.Background()
+	s := r.connect(ctx)
+	defer s.Close()
+
+	if listed, err := s.ResearchSources(ctx, chat1); err != nil || len(listed) != 0 {
+		t.Fatalf("empty ResearchSources = %v, %v", listed, err)
+	}
+	for _, bad := range []string{"", "../index.jsonl", "sub/page.md", "/etc/passwd"} {
+		if err := s.PutResearchSource(ctx, chat1, bad, strings.NewReader("x")); err == nil {
+			t.Fatalf("PutResearchSource accepted unsafe name %q", bad)
+		}
+	}
+	if err := s.PutResearchSource(ctx, chat1, "0001-source.md", strings.NewReader("# Maine\n65 lights\n")); err != nil {
+		t.Fatalf("PutResearchSource chat1: %v", err)
+	}
+	if err := s.PutResearchSource(ctx, chat2, "0001-other.md", strings.NewReader("# Other\n")); err != nil {
+		t.Fatalf("PutResearchSource chat2: %v", err)
+	}
+	listed, err := s.ResearchSources(ctx, chat1)
+	if err != nil || len(listed) != 1 || listed["0001-source.md"] != 18 {
+		t.Fatalf("ResearchSources chat1 = %v, %v", listed, err)
+	}
+	rc, err := s.GetResearchSource(ctx, chat1, "0001-source.md")
+	if err != nil {
+		t.Fatalf("GetResearchSource: %v", err)
+	}
+	raw, readErr := io.ReadAll(rc)
+	rc.Close()
+	if readErr != nil || string(raw) != "# Maine\n65 lights\n" {
+		t.Fatalf("GetResearchSource bytes = %q, %v", string(raw), readErr)
+	}
+	if err := s.DeleteChat(ctx, chat1); err != nil {
+		t.Fatalf("DeleteChat chat1: %v", err)
+	}
+	if listed, err := s.ResearchSources(ctx, chat1); err != nil || len(listed) != 0 {
+		t.Fatalf("ResearchSources chat1 after DeleteChat = %v, %v", listed, err)
+	}
+	if listed, err := s.ResearchSources(ctx, chat2); err != nil || len(listed) != 1 {
+		t.Fatalf("DeleteChat chat1 touched chat2 sources: %v, %v", listed, err)
+	}
+	if err := s.DeleteAllChats(ctx); err != nil {
+		t.Fatalf("DeleteAllChats: %v", err)
+	}
+	if listed, err := s.ResearchSources(ctx, chat2); err != nil || len(listed) != 0 {
+		t.Fatalf("ResearchSources chat2 after DeleteAllChats = %v, %v", listed, err)
+	}
+}
+
+func TestConcurrentSubtaskCancellationPreservesSiblingSubtasks(t *testing.T) {
+	needs(t, "/usr/bin/timeout")
+	r := newRig(t, nil)
+	ctx := context.Background()
+	s := r.connect(ctx)
+	defer s.Close()
+	if _, err := s.RunSubtaskCommand(ctx, chat1, "missing", "true"); err == nil {
+		t.Fatal("RunSubtaskCommand ran in a chat with no directory")
+	}
+	if err := s.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(r.fake.root, "outside-subtask")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunCommand(ctx, chat1, "mkdir -p subtasks && ln -s "+shellQuote(outside)+" subtasks/escaped"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunSubtaskCommand(ctx, chat1, "escaped", "true"); err == nil {
+		t.Fatal("RunSubtaskCommand accepted a symlinked subtask directory escaping the chat")
+	}
+
+	tmp := t.TempDir()
+	for len(r.fake.started) > 0 {
+		<-r.fake.started
+	}
+	for len(r.fake.ended) > 0 {
+		<-r.fake.ended
+	}
+
+	openFIFO := func(name string) (string, *os.File) {
+		p := filepath.Join(tmp, name)
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(p, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return p, f
+	}
+	siblingReady, siblingReadyPipe := openFIFO("sibling-ready.fifo")
+	cancelledReady, cancelledReadyPipe := openFIFO("cancelled-ready.fifo")
+	siblingGate, siblingPipe := openFIFO("sibling.fifo")
+	cancelledGate, _ := openFIFO("cancelled.fifo")
+
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+
+	type outcome struct {
+		res Result
+		err error
+	}
+	siblingDone := make(chan outcome, 1)
+	cancelledDone := make(chan error, 1)
+
+	go func() {
+		res, err := s.RunSubtaskCommand(ctx, chat1, "sibling", "printf '1' > "+shellQuote(siblingReady)+" && IFS= read -r line < "+shellQuote(siblingGate)+" && printf '%s' \"$line\"")
+		siblingDone <- outcome{res, err}
+	}()
+	go func() {
+		_, err := s.RunSubtaskCommand(subCtx, chat1, "cancelled", "printf '1' > "+shellQuote(cancelledReady)+" && IFS= read -r _ < "+shellQuote(cancelledGate))
+		cancelledDone <- err
+	}()
+
+	var one [1]byte
+	if _, err := io.ReadFull(siblingReadyPipe, one[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(cancelledReadyPipe, one[:]); err != nil {
+		t.Fatal(err)
+	}
+	cancelSub()
+
+	if err := <-cancelledDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled subtask err = %v, want context.Canceled", err)
+	}
+	<-r.fake.ended
+
+	if _, err := siblingPipe.WriteString("sibling-ok\n"); err != nil {
+		t.Fatal(err)
+	}
+	got := <-siblingDone
+	if got.err != nil || string(got.res.Stdout) != "sibling-ok" {
+		t.Fatalf("sibling subtask = %q, err = %v; want sibling-ok without connection loss", got.res.Stdout, got.err)
 	}
 }

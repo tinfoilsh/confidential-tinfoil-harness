@@ -77,6 +77,11 @@ func (c Caller) AccountID() string {
 	return auth.ChatWorkspaceAccountID(c.Account.UserID, c.Account.OrgID)
 }
 
+type KeyRecord struct {
+	Sealed          []byte
+	DeferredCleanup bool
+}
+
 // Client reaches one chat account's Bunker at a time. Every call names the
 // account by its Caller; the keys are the caller's, which the call uses and
 // does not keep.
@@ -98,7 +103,7 @@ type Client interface {
 	Exists(ctx context.Context, caller Caller) (bool, error)
 	// StoredKeys reads the sealed record without starting the Bunker. Only
 	// a missing Bunker permits generation of a new pair.
-	StoredKeys(ctx context.Context, caller Caller) (sealed []byte, exists bool, err error)
+	StoredKeys(ctx context.Context, caller Caller) (*KeyRecord, error)
 	// Decommission marks the account's Bunker and its workspace volume for
 	// deletion without starting compute.
 	Decommission(ctx context.Context, caller Caller) error
@@ -106,8 +111,11 @@ type Client interface {
 
 // ReadOnlyMount binds one staged project file read-only at
 // SandboxProjectDir/MountName inside a chat's sandbox.
+// It also binds cached chat uploads at SandboxUploadsDir/MountName.
+// CacheKey is the project hash for project files or the current chat's ID
+// for uploads; Destination rejects uploads belonging to another chat.
 type ReadOnlyMount struct {
-	ProjectKey string
+	CacheKey   string
 	VersionKey string
 	SourceName string
 	MountName  string
@@ -131,6 +139,12 @@ type Session interface {
 	// ErrUnavailable and ErrInterrupted: the script may have partly run, so it
 	// must not be run again unasked.
 	RunCommand(ctx context.Context, chatID, script string, mounts ...ReadOnlyMount) (Result, error)
+	// RunSubtaskCommand runs script in an isolated subtask sandbox where only
+	// subtasks/<subtaskID> is writable and the parent chat directory, research
+	// sources, and project mounts are read-only.
+	RunSubtaskCommand(ctx context.Context, chatID, subtaskID, script string, mounts ...ReadOnlyMount) (Result, error)
+	// PutSubtaskFile writes one plain file inside subtasks/<subtaskID>/.
+	PutSubtaskFile(ctx context.Context, chatID, subtaskID, name string, r io.Reader) error
 	// PutFile writes a file at name, a plain name with no directory, at
 	// the top of the chat's directory.
 	PutFile(ctx context.Context, chatID, name string, r io.Reader) error
@@ -140,7 +154,7 @@ type Session interface {
 	// regular file's size, or -1 for anything else there.
 	Files(ctx context.Context, chatID string) (map[string]int64, error)
 	// ProjectFiles lists staged files under projectKey as versionKey -> name -> size.
-	ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error)
+	ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error)
 	// PutProjectFile writes one staged file into projectKey/versionKey/name.
 	PutProjectFile(ctx context.Context, projectKey, versionKey, name string, r io.Reader) error
 	// GetProjectFile reads one staged file from projectKey/versionKey/name.
@@ -148,6 +162,12 @@ type Session interface {
 	// PruneProjectVersions removes staged version directories under projectKey
 	// whose names are not in keep, removing the project directory when keep is empty.
 	PruneProjectVersions(ctx context.Context, projectKey string, keep map[string]bool) error
+	// ResearchSources lists staged research source files for chatID by name -> size.
+	ResearchSources(ctx context.Context, chatID string) (map[string]int64, error)
+	// PutResearchSource writes one harness-archived research source file for chatID.
+	PutResearchSource(ctx context.Context, chatID, name string, r io.Reader) error
+	// GetResearchSource reads one harness-archived research source file for chatID.
+	GetResearchSource(ctx context.Context, chatID, name string) (io.ReadCloser, error)
 	// Attestation is what the session's connection verified of its Bunker
 	// as it opened; zero for a session opened without attestation.
 	Attestation() Attestation

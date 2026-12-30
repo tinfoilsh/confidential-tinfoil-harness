@@ -62,6 +62,160 @@ func TestManyChatsRunWithoutARegistryLimit(t *testing.T) {
 	}
 }
 
+func TestChatReplyLimitsApplyOnlyWhenStartingAReply(t *testing.T) {
+	model, release := heldModel()
+	var calls atomic.Int32
+	h, rows, key := testChatHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			model(w, r)
+			return
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
+	})
+	t.Cleanup(release)
+	var active string
+	var starts int
+	rows.cp.ChatReply = func(user, id, action string) *controlplane.Error {
+		if user != "alice" {
+			t.Errorf("unexpected caller %q", user)
+		}
+		switch action {
+		case "start":
+			starts++
+			if active != "" {
+				return &controlplane.Error{StatusCode: 429, Code: "CHAT_REPLIES_BUSY", RetryAfterSeconds: 5, MaxActiveReplies: 4}
+			}
+			if starts > 1 {
+				return &controlplane.Error{StatusCode: 429, Code: "CHAT_TOKEN_RATE", RetryAfterSeconds: 17}
+			}
+			active = id
+		case "release":
+			if active != id {
+				t.Error("released a different reply")
+			}
+			active = ""
+		}
+		return nil
+	}
+	alice := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	start := func(in api.Object) *engine.Run {
+		t.Helper()
+		run, err := h.engine.AcceptTurn(t.Context(), alice, chatCredential("alice"), key, requestOf[engine.TurnRequest](in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	in := sendInput(key)
+	first := start(in)
+	awaitFrame(t, first.Log, "TEXT_MESSAGE_CHUNK")
+	if start(in) != first {
+		t.Fatal("retry acquired another slot")
+	}
+	next := start(continueInput(key, first.Thread.ID))
+	rows.cp.Mu.Lock()
+	onlyFirst := starts == 1 && active != "" && active != first.Log.ID
+	rows.cp.Mu.Unlock()
+	if !next.Queued || !onlyFirst {
+		t.Fatal("a queued or reattached turn took a slot, or the private run id left the harness")
+	}
+	w := postRoute(h, "/v1/threads/turn", sendInput(key), "alice")
+	e := refusalOf(w)
+	if w.Code != 429 || e.Code != "RATE_LIMITED" || e.Action != "retry" || e.RetryAfter != 5 || w.Header().Get("Retry-After") != "5" ||
+		e.Display == nil || e.Display.Title != "You already have 4 replies in progress" || !strings.Contains(e.Display.Suggestion, "stop a reply") {
+		t.Fatalf("concurrent start: HTTP %d %s", w.Code, w.Body.String())
+	}
+	release()
+	<-next.Finished
+	_, frames, _, _, _, done := next.Log.Frames.Read(0)
+	defer done()
+	var last struct {
+		Type string `json:"type"`
+		api.Error
+	}
+	if json.Unmarshal(frames[len(frames)-1], &last) != nil || last.Type != "RUN_ERROR" || last.Code != "RATE_LIMITED" || last.RetryAfter != 17 || calls.Load() != 1 ||
+		last.Display == nil || last.Display.Title != "Chat token limit reached" || !strings.Contains(last.Display.Suggestion, "each minute") {
+		t.Fatalf("queued turn ended with %+v after %d model calls", last, calls.Load())
+	}
+}
+
+func TestChatReplyReturnsSlotOnFailedStartAndCancellation(t *testing.T) {
+	model, release := heldModel()
+	h, rows, key := testChatHarness(t, model)
+	t.Cleanup(release)
+	var active string
+	var releases int
+	rows.cp.ChatReply = func(_, id, action string) *controlplane.Error {
+		switch action {
+		case "start":
+			if active != "" {
+				t.Error("slot was still held")
+			}
+			active = id
+		case "release":
+			if active != id {
+				t.Error("released the wrong reply")
+			}
+			active = ""
+			releases++
+		}
+		return nil
+	}
+	missing := continueInput(key, "missing")
+	if w := postRoute(h, "/v1/threads/turn", missing, "alice"); w.Code != 404 {
+		t.Fatalf("missing thread: HTTP %d %s", w.Code, w.Body.String())
+	}
+	rows.cp.Mu.Lock()
+	returned := releases == 1 && active == ""
+	rows.cp.Mu.Unlock()
+	if !returned {
+		t.Fatal("failed preparation did not return its slot")
+	}
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](sendInput(key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	h.engine.StopThread(p, run.Thread.ID)
+	<-run.Finished
+	rows.cp.Mu.Lock()
+	defer rows.cp.Mu.Unlock()
+	if releases != 2 || active != "" {
+		t.Fatalf("got %d releases, slot still held: %t", releases, active != "")
+	}
+}
+
+func TestChatReplyCannotBeCancelledDuringRelease(t *testing.T) {
+	model, finish := heldModel()
+	h, rows, key := testChatHarness(t, model)
+	t.Cleanup(finish)
+	releasing, allow := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(allow) })
+	t.Cleanup(unblock)
+	rows.cp.ChatReply = func(_, _, action string) *controlplane.Error {
+		if action == controlplane.ChatReplyRelease {
+			close(releasing)
+			<-allow
+		}
+		return nil
+	}
+	p := &auth.Principal{ID: "alice", JWT: "clerk-alice"}
+	run, err := h.engine.AcceptTurn(t.Context(), p, chatCredential("alice"), key, requestOf[engine.TurnRequest](sendInput(key)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitFrame(t, run.Log, "TEXT_MESSAGE_CHUNK")
+	finish()
+	<-releasing
+	cancel := requestOf[engine.RunRequest](api.Object{"key": keyBase64(key), "threadId": run.Thread.ID, "runId": run.Log.ID})
+	if _, err := h.engine.CancelThread(t.Context(), p, key, cancel); err == nil || api.AsError(err).Code != "RUN_IN_FLIGHT" {
+		t.Fatalf("late cancellation: %v", err)
+	}
+	unblock()
+	awaitFrame(t, run.Log, "RUN_FINISHED")
+}
+
 func TestFreeTurnRetryFollowsTheLastReplyButAQueuedTurnNeedsItsOwnAllowance(t *testing.T) {
 	model, release := heldModel()
 	h, rows, _ := testChatHarness(t, model)

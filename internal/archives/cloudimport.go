@@ -20,6 +20,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/importer"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/jobs"
 )
 
@@ -128,6 +129,9 @@ func (ar *Service) ImportStatus(_ context.Context, p *auth.Principal, _ auth.Con
 // time; one that ended gives way to the next.
 func (ar *Service) startImport(ctx context.Context, p *auth.Principal, key auth.ContentKey, archive *scratchFile, source string) (string, error) {
 	defer clear(key[:])
+	if ar.ClaimCloudImport != nil && !ar.ClaimCloudImport() {
+		return "", errImportRunning
+	}
 	// The job outlives the request, so it takes copies of the key and of
 	// who the caller is, and the archive leaves the request's lease.
 	imp := &cloudImport{ar: ar, p: &auth.Principal{ID: p.ID, Org: p.Org, JWT: p.JWT}, key: key, file: archive, source: source, named: make(chan string, 1), held: map[string]map[string]bool{}}
@@ -164,6 +168,11 @@ type cloudImport struct {
 }
 
 func (j *cloudImport) run(ctx context.Context, report func(ImportReport)) (out ImportReport, err error) {
+	defer func() {
+		if j.ar.CloudImportEnded != nil {
+			j.ar.CloudImportEnded()
+		}
+	}()
 	defer j.file.release()
 	defer clear(j.key[:])
 	j.id, j.publish = <-j.named, report
@@ -352,13 +361,38 @@ func (j *cloudImport) restore(ctx context.Context, entity cloudEntity, projectID
 			return entity.SourceID, storedBefore, nil
 		}
 	}
-	for generation := 0; generation < maxImportGenerations; generation++ {
-		id := importedID(j.p.Account(), j.source, entity.Kind, entity.SourceID, generation)
+	identity := func(source string, generation int) (string, string, *domain.ImportOrigin) {
+		id := importedID(j.p.Account(), source, entity.Kind, entity.SourceID, generation)
 		rowID := id
 		if entity.Kind == "document" {
 			rowID = projectID + "/" + id
 		}
-		origin := &domain.ImportOrigin{Format: cloudImportFormat, Source: j.source, Kind: entity.Kind, SourceID: entity.SourceID, Generation: generation}
+		return id, rowID, &domain.ImportOrigin{Format: cloudImportFormat, Source: source, Kind: entity.Kind, SourceID: entity.SourceID, Generation: generation}
+	}
+	// A combined Claude export and a separate projects part have distinct
+	// sources. Check the other source's stored origin before creating a copy.
+	source := j.source
+	if (entity.Kind == "project" || entity.Kind == "document") &&
+		(source == string(importer.Claude) || source == string(importer.ClaudeProjects)) {
+		// Both layouts must compete for the same row even when two workers
+		// start with the same empty snapshot.
+		source = string(importer.ClaudeProjects)
+		for _, storedSource := range []string{source, string(importer.Claude)} {
+			for generation := 0; len(j.held[scope]) > 0 && generation < maxImportGenerations; generation++ {
+				id, rowID, origin := identity(storedSource, generation)
+				if !j.held[scope][rowID] {
+					continue
+				}
+				if holder, err := j.inspect(ctx, scope, rowID, origin); err != nil {
+					return "", 0, err
+				} else if holder == sameImport {
+					return id, storedBefore, nil
+				}
+			}
+		}
+	}
+	for generation := 0; generation < maxImportGenerations; generation++ {
+		id, rowID, origin := identity(source, generation)
 		switch holder, err := j.inspect(ctx, scope, rowID, origin); {
 		case err != nil:
 			return "", 0, err
@@ -705,6 +739,9 @@ func (j *cloudImport) tell(ctx context.Context, err error) {
 	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), importNotifyTimeout)
 	defer cancel()
 	outcome := controlplane.ImportOutcome{ClerkUserID: j.p.ID, JobID: j.id, Source: cloudImportSource, Status: controlplane.ImportOutcomeCompleted, Imported: j.report.Imported, Failed: j.report.Failed}
+	for _, counts := range j.report.Counts {
+		outcome.Failed += counts.Blocked
+	}
 	if err != nil {
 		outcome.Status, outcome.FailureReason = controlplane.ImportOutcomeFailed, j.report.FailureReason
 	}

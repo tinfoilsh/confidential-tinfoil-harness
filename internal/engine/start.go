@@ -85,10 +85,6 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 				return nil, err
 			}
 			project = &stored
-			docs, err = eng.Store.ProjectDocuments(ctx, p, r.key, id, store.RefuseUnreadable)
-			if err != nil {
-				return nil, err
-			}
 		}
 	}
 	t := &row.Thread
@@ -127,10 +123,23 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	if err := applyTurn(t, turn, r.messageID, attachments); err != nil {
 		return nil, err
 	}
+	if turn.reportOnly {
+		// Keep the evidence, but don't prefix the new report with a failed draft.
+		domain.ReplaceReplyText(&t.Messages[len(t.Messages)-1], "")
+	}
 	markResearch(t, turn)
 	options := r.input.Options
-	t.Model = cmp.Or(options.Model, t.Model, domain.AutoModelName)
+	t.Model = domain.ChatModelName(cmp.Or(options.Model, t.Model, domain.AutoModelName))
 	t.WebSearchEnabled = domain.ValueOr(options.WebSearch, t.WebSearchEnabled)
+	if t.ReasoningEffort != nil && options.ReasoningEffort != "" {
+		if !slices.Contains(domain.ReasoningEfforts, options.ReasoningEffort) {
+			return nil, api.Err(400, "BAD_REQUEST", "Unknown reasoning effort")
+		}
+		t.ReasoningEffort = new(options.ReasoningEffort)
+	}
+	if t.ThinkingEnabled != nil && options.Thinking != nil {
+		t.ThinkingEnabled = new(*options.Thinking)
+	}
 	freeChat := r.credential.FreeKey != ""
 	if freeChat && !eng.Models.Catalog.Get().OffersFreeChat(t.Model) {
 		return nil, api.FreeChatError(403, "MODEL_UNAVAILABLE", "This model needs Premium. Choose another model to keep going for free.")
@@ -146,13 +155,25 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, err
 		}
 	}
-	if err := eng.Attachments.HydrateContext(ctx, p, t, s.keyless, freeChat); err != nil {
+	var reached *runBunker
+	if !turn.reportOnly {
+		reached = eng.bunkerFor(r, p, t, turn)
+	}
+	images := t
+	if latest := lastQuestion(t.Messages); reached != nil && latest >= 0 {
+		images = &domain.Thread{Model: t.Model, Messages: t.Messages[latest:]}
+	}
+	if err := eng.Attachments.HydrateContext(ctx, p, images, s.keyless, freeChat); err != nil {
 		return nil, err
 	}
 	// Offloaded documents are read back for the prompt alone.
 	working := t.Clone()
+	if turn.reportOnly {
+		// The report writer budgets the saved results as its research exchange.
+		working.Messages = working.Messages[:len(working.Messages)-1]
+	}
 	if !s.keyless {
-		if err := eng.Attachments.HydrateDocuments(ctx, p, &working); err != nil {
+		if err := eng.Attachments.HydrateDocuments(ctx, p, &working, reached != nil); err != nil {
 			return nil, err
 		}
 	}
@@ -160,13 +181,22 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 	// it, lists them in notes under the names they are copied in by, and
 	// shows only small documents' text, which the model reads from the
 	// files otherwise.
-	reached := eng.bunkerFor(r, p, t, turn)
 	if reached != nil {
-		reached.files = bunkerFiles(t)
-		noteBunkerFiles(&working, reached.files)
-		if project != nil {
-			reached.projectKey, reached.projectFiles = bunkerProjectFiles(project.ID, docs)
-			noteBunkerProjectFiles(docs, reached.projectFiles)
+		reached.refreshUploads = row.ETag != ""
+		files := bunkerFiles(t)
+		if err := reached.indexUploads(files); err != nil {
+			return nil, err
+		}
+		noteBunkerFiles(&working, files)
+	}
+	if project != nil {
+		if reached != nil {
+			docs, err = reached.prepareProject(ctx, project.ID)
+		} else {
+			docs, err = eng.Store.ProjectDocuments(ctx, p, r.key, project.ID, store.RefuseUnreadable)
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	request, model, err := eng.BuildRequest(&working, &profile, project, docs, turn, r.usageID, freeChat)
@@ -181,18 +211,28 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 		request.noteArtifacts(ctx, &working)
 	}
 	if reached != nil {
-		request.System += "\n\n" + bunkerInstructions
+		if len(reached.uploadInputs) != 0 {
+			request.System += "\n\n" + uploadCatalogNote
+		}
+		if reached.pendingProject != nil {
+			request.System += "\n\n" + projectCatalogNote
+		}
+		if request.research {
+			request.System += "\n\n" + researchBunkerInstructions
+		} else {
+			request.System += "\n\n" + bunkerInstructions
+		}
 		if request.vision {
 			request.System += " " + bunkerVisionInstructions
 		}
-		if slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
+		if !request.research && slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget }) {
 			request.System += "\n\n" + bunkerArtifactInstruction
 			if request.artifacts != nil {
 				request.System += " " + bunkerArtifactInstructions
 			}
 		}
 		if t.ForkExports != nil {
-			request.instruction += "\n\n" + forkFileNote(reached.files)
+			request.instruction += "\n\n" + forkFileNote(reached.forkExports)
 		}
 		request.remind()
 	}
@@ -219,8 +259,16 @@ func (eng *Engine) prepareTurn(ctx context.Context, r *Run, p *auth.Principal, c
 			return nil, api.Err(503, "TOOL_UNAVAILABLE", "This widget is not enabled for the client").WithAction(api.ActionStop)
 		}
 	}
-	t.ContextUsage = request.usage
-	t.ActiveRun, t.LastRequestID = activeRun(r.Log.ID, runBudget(request.research)), r.nonce
+	if !turn.reportOnly && eng.offersApps(r, request, turn.Kind) {
+		request.apps = eng.apps(ctx, r, p)
+	}
+	// Keep the last prompt's count until the run knows which app tools fit.
+	artifactTools := request.artifacts != nil && slices.ContainsFunc(request.widgets, func(w domain.Widget) bool { return w.Name == domain.ArtifactWidget })
+	request.toolsPending = turn.Kind != "compact" && plan.retryTarget == nil && (request.apps != nil || request.webSearch || request.bunker != nil || artifactTools)
+	if !request.toolsPending {
+		t.ContextUsage = request.usage
+	}
+	t.ActiveRun, t.LastRequestID = activeRun(r.Log.ID, eng.runBudget(request.research)), r.nonce
 	// A compaction is what a retry repeats only once it fails.
 	if turn.Kind != "compact" {
 		t.LastRequestKind = turn.Kind
@@ -246,10 +294,10 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	eng.Live.mu.Lock()
 	p := r.Principal
 	eng.Live.mu.Unlock()
-	if !s.keyless && (p.Grant == nil || !p.Grant.ExpiresAt.After(api.Now().Add(runNeeds))) {
+	if !s.keyless && (p.Grant == nil || !p.Grant.ExpiresAt.After(api.Now().Add(eng.runNeeds()))) {
 		fresh := *p
 		fresh.Grant = nil
-		grant, err := eng.Store.Rows.AuthorizeRun(ctx, &fresh, r.key, r.input.ThreadID, r.input.ProjectID, runGrant)
+		grant, err := eng.Store.Rows.AuthorizeRun(ctx, &fresh, r.key, r.input.ThreadID, r.input.ProjectID, eng.runGrant())
 		if err != nil {
 			return err
 		}
@@ -266,6 +314,21 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		return err
 	}
 	handedOff := false
+	stopped := r.stopped
+	var lease *replyLease
+	if r.credential.FirstParty {
+		var err error
+		lease, err = eng.reserveReply(ctx, r, p)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if !handedOff {
+				lease.release()
+			}
+		}()
+		stopped = lease.keep(stopped)
+	}
 	if r.credential.FreeKey != "" {
 		if err := eng.reserveFreeTurn(ctx, r, p); err != nil {
 			return err
@@ -279,6 +342,7 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		}()
 	}
 	var plan *turnPlan
+	var researchDuration time.Duration
 	// A chat another writer changed since it was read takes the turn again.
 	// One that writer removed was deleted, so only a first attempt creates it.
 	for attempt := 1; ; attempt++ {
@@ -290,9 +354,14 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		// before it is, so a research the caller may not start leaves their
 		// chat as it was.
 		if attempt == 1 {
-			if err := eng.allowResearch(ctx, r, p, plan.request.research); err != nil {
+			researchDuration, err = eng.allowResearch(ctx, r, p, plan.request.research)
+			if err != nil {
 				return err
 			}
+		}
+		if plan.request.research {
+			plan.request.researchDuration = researchDuration
+			plan.row.ActiveRun = activeRun(r.Log.ID, researchRunBudget(researchDuration))
 		}
 		if s.local {
 			break
@@ -312,13 +381,10 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 		}
 	}
 	row, request, model, titleText := plan.row, plan.request, plan.model, plan.titleText
-	r.screening, r.retryTarget, r.turn = eng.screening(request), plan.retryTarget, plan.turn
+	r.screening, r.retryTarget, r.turn, r.researchRun = eng.screening(request), plan.retryTarget, plan.turn, request.research || plan.turn.reportOnly
 	request.cacheScope = cacheScope(p, s.ID, r.input.Options.CacheSecret)
 	request.browser = r.browser
 	request.searchBilled = r.credential.APIKey || r.credential.Credits
-	if eng.offersApps(r, request) {
-		request.apps = eng.apps(ctx, r, p)
-	}
 	if !request.freeChat {
 		request.compact = func(ctx context.Context, reserved int) error { return eng.compact(ctx, r, request, reserved) }
 	}
@@ -340,6 +406,9 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}
 	snapshot := fittedSnapshot(shown.Messages, shown.HasOlder)
 	r.row, r.running = row, true
+	if request.research || (request.bunker != nil && request.browser == nil) {
+		r.steerer = newRunSteerer(request.research)
+	}
 	if request.apps != nil {
 		r.approvals = request.apps.approvals
 	}
@@ -355,8 +424,10 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	r.out.mu.Unlock()
 	titlePrincipal := *r.Principal
 	eng.Live.working.Add(1)
+	eng.Live.activeWork.Add(1)
 	eng.Live.mu.Unlock()
-	runCtx, cancel := runContext(r.stopped, request.research)
+	runCtx, cancel := eng.runContextFor(stopped, request.research, request.researchDuration)
+	request.startedAt = eng.now()
 	runCtx = auth.WithCaller(runCtx, r.access)
 	runCtx = auth.WithUsage(runCtx, usageForRun(r))
 	runCtx = inference.WithUsageSink(runCtx, r.out)
@@ -377,7 +448,12 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 	}()
 	if request.bunker != nil && request.bunker.projectKey != "" {
 		account, projectKey := request.bunker.caller.AccountID(), request.bunker.projectKey
-		request.bunker.releasePins = eng.pinProjectVersions(account, projectKey, request.bunker.projectVersions())
+		request.bunker.pinVersions = func(versions []string) func() {
+			return eng.pinProjectVersions(account, projectKey, versions)
+		}
+		if request.bunker.pendingProject == nil {
+			request.bunker.releasePins = request.bunker.pinVersions(request.bunker.projectVersions())
+		}
 		request.bunker.pinnedVersions = func() map[string]bool {
 			return eng.pinnedProjectVersions(account, projectKey)
 		}
@@ -393,18 +469,21 @@ func (eng *Engine) launch(ctx context.Context, r *Run) error {
 			if err := api.Rescued("chat run", recover()); err != nil {
 				runErr = err
 			}
-			eng.finishRun(r, runErr)
+			eng.finishRun(r, runErr, lease)
 		}()
 		if r.retryTarget != nil {
 			runErr = eng.retryWidget(runCtx, r, request, model)
 		} else if r.turn.Kind == "compact" {
 			runErr = eng.compactChat(runCtx, r, request)
-		} else if request.research {
+		} else if r.researchRun {
 			runErr = eng.research(runCtx, r, request, model)
 		} else {
-			runErr = eng.loop(runCtx, r.out, request, model)
+			runErr = eng.loop(runCtx, r, request, model)
 		}
 		runErr = endedWith(runCtx, runErr)
+		if cause, ok := context.Cause(stopped).(*api.Error); ok {
+			runErr = cause
+		}
 	}()
 	handedOff = true
 	return nil
@@ -465,7 +544,7 @@ func (eng *Engine) endUnstarted(r *Run, err error) *Run {
 
 // fail ends a run with err, and returns the queued turn to start after it.
 func (eng *Engine) fail(r *Run, err error) *Run {
-	eng.Metrics.FinishRun(r.admittedAt, false, true)
+	eng.Metrics.FinishRun(r.admittedAt, false, true, 0, false)
 	eng.Live.mu.Lock()
 	next := eng.advance(r, true)
 	told := eng.takeNotice(r)
