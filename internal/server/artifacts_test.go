@@ -216,6 +216,47 @@ func TestArtifactsListAndOpenWithoutTheirChats(t *testing.T) {
 	}
 }
 
+// givingChat is a chat whose reply gave the user a file from its Bunker in
+// a bunker_export call with these arguments. Without kept, the chat no
+// longer holds the file.
+func givingChat(id, at, call, arguments string, kept bool) domain.Thread {
+	reply := domain.Message{ID: "a-" + call, Role: "assistant", CreatedAt: at,
+		Timeline: []domain.Block{{ID: "b-" + call, Type: "tool_call", ToolCallID: call, Name: domain.BunkerExportTool, Arguments: arguments, Complete: true,
+			Result: api.Raw(api.Object{"attachmentId": "att-" + call, "fileName": call + ".pdf", "size": 3})}}}
+	if kept {
+		reply.Attachments = []domain.Attachment{{ID: "att-" + call, Kind: "document", FileName: call + ".pdf", MimeType: "application/pdf",
+			Original: &domain.OriginalFile{ID: "file-" + call, EncryptionKey: "a2V5", StorageThreadID: id}}}
+	}
+	chat := drawnChat(id, "Chat "+id)
+	chat.Messages = append(chat.Messages, reply)
+	return chat
+}
+
+// A file a reply gave is an artifact of its own, whatever artifact its
+// call's arguments name, so it never becomes the latest version of an
+// artifact a reply drew. One its chat no longer holds is not listed.
+func TestAFileIsAnArtifactOfItsOwn(t *testing.T) {
+	h, _, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	save := savedChats(t, h, key)
+	save(drawnChat("drew", "Chat drew", drawing{"2026-03-02T00:00:00Z", "plan", markdownArtifact("Plan")}), nil, "")
+	plan := listArtifacts(t, h, key, "", "").Artifacts
+	if len(plan) != 1 {
+		t.Fatalf("artifacts = %+v", plan)
+	}
+	save(givingChat("gave", "2026-03-03T00:00:00Z", "report", `{"path":"report.pdf","summary":"Sharing the report","artifactId":"`+plan[0].ArtifactID+`"}`, true), nil, "")
+	save(givingChat("lost", "2026-03-04T00:00:00Z", "draft", `{"path":"draft.pdf","summary":"Sharing the draft"}`, false), nil, "")
+
+	want := []domain.Artifact{
+		{ThreadID: "gave", ThreadTitle: "Chat gave", MessageID: "a-report", ToolCallID: "report", Title: "report.pdf", SourceType: domain.FileArtifact, CreatedAt: "2026-03-03T00:00:00Z", AttachmentID: "att-report"},
+		{ThreadID: "drew", ThreadTitle: "Chat drew", MessageID: "a-plan", ToolCallID: "plan", Title: "Plan", SourceType: "markdown", CreatedAt: "2026-03-02T00:00:00Z"},
+	}
+	listed := listArtifacts(t, h, key, "", "").Artifacts
+	if got, ids := withoutIDs(listed); !reflect.DeepEqual(got, want) || ids[0] == ids[1] || ids[1] != plan[0].ArtifactID {
+		t.Fatalf("artifacts = %+v, want %+v, the file apart from artifact %s", listed, want, plan[0].ArtifactID)
+	}
+}
+
 // An artifact one chat drew and another revised is listed once, as its
 // latest version, which it opens as and which the first chat follows it
 // to. Deleting the chat of its latest version leaves the version before

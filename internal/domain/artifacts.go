@@ -20,7 +20,13 @@ type Artifact struct {
 	Title       string  `json:"title"`
 	SourceType  string  `json:"sourceType"`
 	CreatedAt   string  `json:"createdAt"`
+	// AttachmentID is the attachment of the reply a file artifact is.
+	AttachmentID string `json:"attachmentId,omitempty"`
 }
+
+// FileArtifact is the source type of a file a reply gave the user from its
+// chat's Bunker, which is listed among the artifacts replies drew.
+const FileArtifact = "file"
 
 // artifactIDPattern is the shape of an artifact's id.
 var artifactIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
@@ -52,11 +58,27 @@ type DrawnArtifact struct {
 // first.
 func (t *Thread) DrawnArtifacts() []DrawnArtifact {
 	drawn := []DrawnArtifact{}
-	t.eachArtifact(func(artifact Artifact, arguments string) bool {
+	t.eachArtifact(false, func(artifact Artifact, arguments string) bool {
 		drawn = append(drawn, DrawnArtifact{artifact, arguments, RevisedArtifact(arguments)})
 		return true
 	})
 	return drawn
+}
+
+// ListedArtifacts are what a list of artifacts shows of a chat, oldest
+// first: the artifacts its replies drew, and the files they gave the user
+// from the chat's Bunker, each an artifact of its own.
+func (t *Thread) ListedArtifacts() []DrawnArtifact {
+	listed := []DrawnArtifact{}
+	t.eachArtifact(true, func(artifact Artifact, arguments string) bool {
+		revises := ""
+		if artifact.SourceType != FileArtifact {
+			revises = RevisedArtifact(arguments)
+		}
+		listed = append(listed, DrawnArtifact{artifact, arguments, revises})
+		return true
+	})
+	return listed
 }
 
 // Artifact is the artifact the chat's reply messageID drew in the call
@@ -65,7 +87,7 @@ func (t *Thread) DrawnArtifacts() []DrawnArtifact {
 func (t *Thread) Artifact(messageID, toolCallID string) (Artifact, string, bool) {
 	var found Artifact
 	var arguments string
-	t.eachArtifact(func(artifact Artifact, args string) bool {
+	t.eachArtifact(false, func(artifact Artifact, args string) bool {
 		if artifact.MessageID != messageID || artifact.ToolCallID != toolCallID {
 			return true
 		}
@@ -84,10 +106,30 @@ func refused(result json.RawMessage) bool {
 	return json.Unmarshal(result, &answer) == nil && answer.Status == "error"
 }
 
+// givenFile is the attachment a bunker_export call's result names, when a
+// reply the chat shows still holds it with its file.
+func (t *Thread) givenFile(result json.RawMessage) *Attachment {
+	var given struct {
+		AttachmentID string `json:"attachmentId"`
+	}
+	if json.Unmarshal(result, &given) != nil || given.AttachmentID == "" {
+		return nil
+	}
+	for _, m := range t.shown() {
+		for i := range m.Attachments {
+			if a := &m.Attachments[i]; a.ID == given.AttachmentID && a.Original != nil {
+				return a
+			}
+		}
+	}
+	return nil
+}
+
 // eachArtifact visits each artifact call of the replies a chat shows whose
 // arguments the widget draws, as its client would draw it, oldest first,
-// until visit returns false.
-func (t *Thread) eachArtifact(visit func(artifact Artifact, arguments string) bool) {
+// until visit returns false. With files, it visits in their place too the
+// bunker_export calls that gave the user a file.
+func (t *Thread) eachArtifact(files bool, visit func(artifact Artifact, arguments string) bool) {
 	var widget *Widget
 	for _, w := range WidgetCatalog() {
 		if w.Name == ArtifactWidget {
@@ -102,6 +144,15 @@ func (t *Thread) eachArtifact(visit func(artifact Artifact, arguments string) bo
 			continue
 		}
 		for _, b := range m.Timeline {
+			if files && b.Type == "tool_call" && b.Name == BunkerExportTool && b.ToolCallID != "" {
+				if file := t.givenFile(b.Result); file != nil {
+					artifact := Artifact{ThreadID: t.ID, ThreadTitle: t.Title, ProjectID: t.ProjectID, MessageID: m.ID, ToolCallID: b.ToolCallID, Title: file.FileName, SourceType: FileArtifact, CreatedAt: m.CreatedAt, AttachmentID: file.ID}
+					if !visit(artifact, b.Arguments) {
+						return
+					}
+				}
+				continue
+			}
 			if b.Type != "tool_call" || b.Name != ArtifactWidget || b.ToolCallID == "" || WidgetFailure(*widget, b.Arguments) != nil || refused(b.Result) {
 				continue
 			}

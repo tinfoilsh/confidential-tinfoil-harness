@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -815,6 +816,45 @@ func TestProjectInlineContextCapAndNonBunkerUnchanged(t *testing.T) {
 // file, or names a directory is refused, and nothing is stored. The
 // refusals are the model's to act on, not a Bunker that failed: the run
 // keeps its session.
+// A file a reply gives from the chat's Bunker is listed among the user's
+// artifacts by the attachment a client downloads it as, and an export that
+// gave nothing is not. The model's search of the artifacts it may revise
+// leaves the file out.
+func TestAFileAReplyGivesIsListedAmongTheArtifacts(t *testing.T) {
+	h, _, key, stub, model := fileHarness(t)
+	keptAtControlplane(h)
+	h.models.Catalog.Get().EnabledWidgets = []string{domain.ArtifactWidget}
+	seedBunker(t, h, key, stub)
+	first := bunkerTurn(key)
+	finishedRun(t, h, "/v1/threads/turn", first)
+	chat := api.Str(first["threadId"])
+	report := []byte("%PDF-1.7 the report")
+	stub.Put("alice", chat, "report.pdf", report, nil)
+	model.next(exportCall(0, "report", "report.pdf")+exportCall(1, "missing", "nothing.pdf"), "")
+	finishedRun(t, h, "/v1/threads/turn", bunkerTurnOf(key, chat))
+	given := readBy(t, model, "report")
+
+	listed := listArtifacts(t, h, key, "", "").Artifacts
+	if len(listed) != 1 || listed[0].SourceType != domain.FileArtifact || listed[0].Title != "report.pdf" || listed[0].ThreadID != chat || listed[0].ToolCallID != "report" || given.AttachmentID == "" || listed[0].AttachmentID != given.AttachmentID {
+		t.Fatalf("artifacts = %+v, want the file the reply gave as attachment %q", listed, given.AttachmentID)
+	}
+	w := postRoute(h, "/v1/attachments/get", api.Object{"key": keyBase64(key), "id": listed[0].AttachmentID, "threadId": listed[0].ThreadID, "original": true}, "alice")
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), report) {
+		t.Fatalf("the listed file downloads as HTTP %d %q", w.Code, w.Body.String())
+	}
+	if one := opened(t, openArtifactByID(h, key, listed[0].ArtifactID)); !reflect.DeepEqual(one.Artifact, listed[0]) {
+		t.Fatalf("the file opens as %+v, listed as %+v", one.Artifact, listed[0])
+	}
+
+	find := bunkerTurnOf(key, chat)
+	find["widgets"] = []any{domain.ArtifactWidget}
+	model.next(toolCallChunk(0, "find", "find_artifacts", `{}`))
+	found := toolResult(finishedRun(t, h, "/v1/threads/turn", find), "find")
+	if artifacts, searched := found["artifacts"]; !searched || len(api.Arr(artifacts)) != 0 {
+		t.Fatalf("the model's search of artifacts answered %v", found)
+	}
+}
+
 func TestOnlyAFileOfTheChatsDirectoryWithinTheLimitIsExported(t *testing.T) {
 	h, rows, key, stub, model := fileHarness(t)
 	seedBunker(t, h, key, stub)
