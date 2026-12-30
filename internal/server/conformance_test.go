@@ -161,7 +161,8 @@ func TestAResearchShowsTheChatTheHarnessKeeps(t *testing.T) {
 }
 
 // A spoken turn that two people had a part in shows the chat the harness
-// keeps: the question's words without a name, and who said them beside.
+// keeps: the question's words without a name, and beside them who said them
+// and which of them the voice session overheard.
 func TestASpokenTurnOfTwoSpeakersShowsTheChatTheHarnessKeeps(t *testing.T) {
 	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -169,7 +170,7 @@ func TestASpokenTurnOfTwoSpeakersShowsTheChatTheHarnessKeeps(t *testing.T) {
 	})
 	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
 	if _, _, w := spokenReply(h, session.Ticket, overheard(told(
-		domain.SpokenPart{Speaker: 1, Text: "Shall we go to Canberra?"}, domain.SpokenPart{Speaker: 2, Text: "Not this year."}, domain.SpokenPart{Speaker: 1, Text: "Tin, how far is it?"}))); w.Code != http.StatusOK {
+		domain.SpokenPart{Speaker: 1, Text: "Shall we go to Canberra?", Overheard: true}, domain.SpokenPart{Speaker: 2, Text: "Not this year.", Overheard: true}, domain.SpokenPart{Speaker: 1, Text: "Tin, how far is it?"}))); w.Code != http.StatusOK {
 		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 	}
 	run, _ := latestRun(h, session.Ticket, "", "alice")
@@ -182,7 +183,7 @@ func TestASpokenTurnOfTwoSpeakersShowsTheChatTheHarnessKeeps(t *testing.T) {
 	if last := events[len(events)-1]; last.Type != "RUN_FINISHED" || json.Unmarshal(last.Metadata, &metadata) != nil || metadata.Thread == nil {
 		t.Fatalf("the run ended with %s and returned no chat: %s", last.Type, w.Body)
 	}
-	conformance(t, "spoken-speakers", "A spoken turn of a device chat, heard by a voice session that tells speakers apart, which two people had a part in: the question's content is their words alone, and its spoken says who said each part.", framesOf(t, w.Body.Bytes()), metadata.Thread)
+	conformance(t, "spoken-speakers", "A spoken turn of a device chat, heard by a voice session that tells speakers apart, which two people had a part in: the question's content is their words alone, and its spoken says who said each part and which parts the session took as not said to the assistant.", framesOf(t, w.Body.Bytes()), metadata.Thread)
 }
 
 // framesOf are a stream's whole frames, as sent.

@@ -8,11 +8,13 @@ import (
 // SpokenPart is words of a spoken question that one speaker said. Speaker is
 // the speaker's number, from 1 in the order the voice session first heard
 // the voices, and Name the name of a speaker the session's client named
-// instead. A part of a speaker nobody could tell has neither.
+// instead. A part of a speaker nobody could tell has neither. Overheard is
+// set for words the voice session took as not said to the assistant.
 type SpokenPart struct {
-	Speaker int    `json:"speaker,omitempty"`
-	Name    string `json:"name,omitempty"`
-	Text    string `json:"text"`
+	Speaker   int    `json:"speaker,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Text      string `json:"text"`
+	Overheard bool   `json:"overheard,omitempty"`
 }
 
 const (
@@ -40,7 +42,8 @@ func (p SpokenPart) label() string {
 }
 
 // HeardParts is a spoken question's parts as a chat keeps them: those that
-// hold words, with the parts one speaker said in a row as one.
+// hold words, with the parts one speaker said in a row as one, unless only
+// some of them were overheard.
 func HeardParts(parts []SpokenPart) []SpokenPart {
 	var heard []SpokenPart
 	for _, part := range parts {
@@ -48,7 +51,7 @@ func HeardParts(parts []SpokenPart) []SpokenPart {
 		if part.Text == "" {
 			continue
 		}
-		if last := len(heard) - 1; last >= 0 && heard[last].Speaker == part.Speaker && heard[last].Name == part.Name {
+		if last := len(heard) - 1; last >= 0 && heard[last].Speaker == part.Speaker && heard[last].Name == part.Name && heard[last].Overheard == part.Overheard {
 			heard[last].Text += partSeparator + part.Text
 			continue
 		}

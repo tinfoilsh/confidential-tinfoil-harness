@@ -26,6 +26,14 @@ func TestSpokenPartsAreKeptByWhoSaidThemInARow(t *testing.T) {
 	if HeardParts([]SpokenPart{{Speaker: 1, Text: " "}}) != nil {
 		t.Fatal("parts without words were kept")
 	}
+	// What a speaker said to someone else stays apart from what they said
+	// to the assistant.
+	aside := HeardParts([]SpokenPart{
+		{Speaker: 1, Text: "Are you coming?", Overheard: true}, {Speaker: 1, Text: "Tonight?", Overheard: true}, {Speaker: 1, Text: "How far is it?"},
+	})
+	if !slices.Equal(aside, []SpokenPart{{Speaker: 1, Text: "Are you coming? Tonight?", Overheard: true}, {Speaker: 1, Text: "How far is it?"}}) {
+		t.Fatalf("overheard parts as kept: %+v", aside)
+	}
 }
 
 func TestOnlyTheWordsOfTwoKnownSpeakersMakeSeveral(t *testing.T) {
