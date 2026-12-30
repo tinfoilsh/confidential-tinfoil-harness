@@ -25,6 +25,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/store"
+	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
 
 type Service struct {
@@ -827,6 +828,14 @@ func (at *Service) transcribe(ctx context.Context, filename string, data []byte)
 	}
 	ctx, cancel := context.WithTimeout(ctx, TranscriptionDeadline)
 	defer cancel()
+	// A recording counts as one request, as a reading does: both of its
+	// transcripts report usage under it, and only the one that is kept is
+	// billed.
+	recording := "dictation_" + api.Token()
+	usage := usagereporting.Context{ContextID: recording, RootRequestID: recording, ParentService: speechParentService, Depth: 1}
+	unbilled := auth.WithUsage(ctx, usage)
+	usage.BillCustomerRequest = true
+	billed := auth.WithUsage(ctx, usage)
 	// The sampled transcript is made beside the one that is kept. One that
 	// could not be made checks nothing: the recording's transcript is then
 	// returned as the model wrote it.
@@ -836,10 +845,10 @@ func (at *Service) transcribe(ctx context.Context, filename string, data []byte)
 	}
 	sampled := make(chan second, 1)
 	go func() {
-		text, err := transcript(ctx, router, filename, data, map[string]string{"temperature": sampledTemperature})
+		text, err := transcript(unbilled, router, filename, data, map[string]string{"temperature": sampledTemperature})
 		sampled <- second{text, err == nil}
 	}()
-	text, err := transcript(ctx, router, filename, data, nil)
+	text, err := transcript(billed, router, filename, data, nil)
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "", api.Err(http.StatusGatewayTimeout, "UPSTREAM_REFUSED", "The recording took too long to transcribe")
 	}

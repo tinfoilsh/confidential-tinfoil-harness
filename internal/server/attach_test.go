@@ -36,6 +36,7 @@ import (
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/convert/converttest"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/inference"
+	usagereporting "github.com/tinfoilsh/usage-reporting-go"
 )
 
 func routerHarness(t *testing.T, router http.HandlerFunc) *harness {
@@ -326,18 +327,53 @@ func TestARecordingsTranscriptIsKeptOnlyWhenItIsRepeated(t *testing.T) {
 	}
 }
 
+// A recording counts as one request though it is transcribed twice: both
+// transcripts report usage under the recording, and only the one that is
+// kept is billed, so that the check costs its caller nothing.
+func TestARecordingIsBilledOnce(t *testing.T) {
+	var mu sync.Mutex
+	usages := map[bool]usagereporting.Context{}
+	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		r.FormFile("file")
+		usage, signed, err := usagereporting.FromHeaders(r.Header, "test-usage-secret", time.Now(), time.Minute)
+		if err != nil || !signed {
+			t.Errorf("a transcript carried no signed usage: %v", err)
+		}
+		mu.Lock()
+		usages[r.FormValue("temperature") != ""] = usage
+		mu.Unlock()
+		io.WriteString(w, "Please remind me to call my sister.")
+	})
+	if response := uploadRoute(h, "/v1/transcriptions", "memo.webm", []byte("webm audio"), nil, "alice"); response.Code != 200 {
+		t.Fatalf("HTTP %d %s", response.Code, response.Body.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	kept, sampled := usages[false], usages[true]
+	if len(usages) != 2 || !kept.BillCustomerRequest || sampled.BillCustomerRequest {
+		t.Fatalf("the kept transcript was billed %v and the sampled one %v, of %d transcripts", kept.BillCustomerRequest, sampled.BillCustomerRequest, len(usages))
+	}
+	for _, usage := range usages {
+		if usage.ContextID == "" || usage.ContextID != kept.ContextID || usage.RootRequestID != usage.ContextID || usage.ParentService != "harness" || usage.Depth != 1 || usage.APIKeyHash == "" || usage.APIKeyHash != kept.APIKeyHash {
+			t.Fatalf("a transcript's usage is not the recording's: %+v, beside %+v", usage, kept)
+		}
+	}
+}
+
 // A speech model that keeps talking fails its transcription at the deadline
 // and is asked to stop, rather than holding its caller until it ends.
 func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 	deadline := attach.TranscriptionDeadline
 	attach.TranscriptionDeadline = 100 * time.Millisecond
 	t.Cleanup(func() { attach.TranscriptionDeadline = deadline })
-	stopped := make(chan struct{})
+	// A recording is transcribed twice, and both transcripts are asked to stop.
+	const transcripts = 2
+	stopped := make(chan struct{}, transcripts)
 	h := routerHarness(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		select {
 		case <-r.Context().Done():
-			close(stopped)
+			stopped <- struct{}{}
 		case <-time.After(10 * time.Second):
 		}
 	})
@@ -350,10 +386,12 @@ func TestATranscriptionThatRunsOnFailsAtItsDeadline(t *testing.T) {
 	if response.Code != http.StatusGatewayTimeout || body.Error.Code != "UPSTREAM_REFUSED" || body.Error.Action != api.ActionRetry || time.Since(began) > 5*time.Second {
 		t.Fatalf("after %v: HTTP %d %s", time.Since(began), response.Code, response.Body.String())
 	}
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the speech model was not asked to stop")
+	for asked := 0; asked < transcripts; asked++ {
+		select {
+		case <-stopped:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the speech model was asked to stop %d of its %d transcripts", asked, transcripts)
+		}
 	}
 }
 
