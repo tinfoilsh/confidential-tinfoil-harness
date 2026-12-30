@@ -189,6 +189,24 @@ func TestChatIsBroughtUpToWhatWasHeardBeforeASpokenTurn(t *testing.T) {
 // copied is a copy of lines that a case may append to.
 func copied(lines []string) []string { return append([]string{}, lines...) }
 
+func TestACompactionReadsWhoSaidWhatInAChatOfSeveralPeople(t *testing.T) {
+	said := []domain.Message{
+		{Role: "user", Content: "Is it late?", Spoken: []domain.SpokenPart{{Speaker: 1, Text: "Is it late?"}}},
+		{Role: "user", Content: "Not yet.\n\nGood.", Spoken: []domain.SpokenPart{{Speaker: 2, Text: "Not yet."}, {Speaker: 1, Text: "Good."}}},
+	}
+	if docs := transcript(said[:1], time.UTC, false); docs[0].Text != "Is it late?" {
+		t.Fatalf("one speaker alone read as %q", docs[0].Text)
+	}
+	// The part a compaction covers may hold one speaker's words alone: it
+	// names them as the rest of the chat's prompt does.
+	if docs := transcript(said[:1], time.UTC, true); docs[0].Text != "Speaker 1: Is it late?" {
+		t.Fatalf("the first speaker of several read as %q", docs[0].Text)
+	}
+	if docs := transcript(said, time.UTC, true); docs[1].Text != "Speaker 2: Not yet.\nSpeaker 1: Good." {
+		t.Fatalf("two speakers read as %q", docs[1].Text)
+	}
+}
+
 // asSent is a reply's parts as its stream sends them, in order: the text as
 // it is, and each voice the reply changed its own to in brackets.
 func asSent(parts []spokenPart) string {

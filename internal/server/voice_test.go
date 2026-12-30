@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -935,7 +936,14 @@ func talk(lines ...string) api.Object {
 // store. after is the run of the reply before it.
 func chatLeftBy(t *testing.T, h *harness, session voiceSession, after *string, lines ...string) domain.Thread {
 	t.Helper()
-	if text, _, w := spokenReply(h, session.Ticket, talk(lines...)); w.Code != http.StatusOK || text != "an answer" {
+	return chatLeftAfter(t, h, session, after, talk(lines...))
+}
+
+// chatLeftAfter is chatLeftBy for a conversation as the voice harness sends
+// it.
+func chatLeftAfter(t *testing.T, h *harness, session voiceSession, after *string, conversation api.Object) domain.Thread {
+	t.Helper()
+	if text, _, w := spokenReply(h, session.Ticket, conversation); w.Code != http.StatusOK || text != "an answer" {
 		t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
 	}
 	run, _ := latestRun(h, session.Ticket, *after, "alice")
@@ -1106,6 +1114,140 @@ func TestSpokenTurnOfAStoredChatIsSavedAsItWasHeard(t *testing.T) {
 	}
 }
 
+// told is a caller's message as a voice harness that tells speakers apart
+// sends it: content that names who said each part, for a model, and the
+// parts beside it.
+func told(parts ...domain.SpokenPart) api.Object {
+	lines := []string{}
+	for _, part := range parts {
+		lines = append(lines, cmp.Or(part.Name, fmt.Sprintf("Speaker %d", part.Speaker))+": "+part.Text)
+	}
+	return api.Object{"role": "user", "content": strings.Join(lines, "\n"), "spoken": parts}
+}
+
+// overheard is a conversation of such messages, and of replies as heard
+// between them.
+func overheard(messages ...any) api.Object {
+	said := []any{api.Object{"role": "system", "content": "You are in a spoken conversation."}}
+	for _, message := range messages {
+		if reply, ok := message.(string); ok {
+			message = api.Object{"role": "assistant", "content": reply}
+		}
+		said = append(said, message)
+	}
+	return api.Object{"model": "any", "stream": true, "messages": said}
+}
+
+func TestSpokenTurnKeepsItsWordsAndWhoSaidThemApart(t *testing.T) {
+	var asked sync.Mutex
+	var prompt []any
+	h, rows, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		asked.Lock()
+		prompt = lastRequest(r)
+		asked.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	key, chat := rows.key, domain.RowID()
+	session := openVoice(t, h, api.Object{"key": keyBase64(key), "threadId": chat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	// questions are what the model read of the caller's messages, and told
+	// what closes its prompt.
+	reply := func(conversation api.Object) (questions []string, closing string) {
+		t.Helper()
+		if text, _, w := spokenReply(h, session.Ticket, conversation); w.Code != http.StatusOK || text != "an answer" {
+			t.Fatalf("HTTP %d, reply %q: %s", w.Code, text, w.Body.String())
+		}
+		asked.Lock()
+		defer asked.Unlock()
+		for _, message := range prompt[1 : len(prompt)-1] {
+			if m := api.Obj(message); m["role"] == "user" {
+				questions = append(questions, api.Str(m["content"]))
+			}
+		}
+		return questions, api.Str(api.Obj(prompt[len(prompt)-1])["content"])
+	}
+	capital := domain.SpokenPart{Speaker: 1, Text: "What is the capital of Australia?"}
+
+	// One person alone: the chat keeps the words and who said them, and the
+	// model reads the words.
+	questions, closing := reply(overheard(told(capital)))
+	kept, _ := storedWords(t, h, key, chat)
+	if kept[0].Content != capital.Text || !slices.Equal(kept[0].Spoken, []domain.SpokenPart{capital}) {
+		t.Fatalf("one speaker's question is kept as %q, said by %+v", kept[0].Content, kept[0].Spoken)
+	}
+	if !slices.Equal(questions, []string{capital.Text}) || strings.Contains(closing, engine.SpeakersInstruction) {
+		t.Fatalf("of one speaker the model read %q, and was told %q", questions, closing)
+	}
+
+	// Two people: the chat keeps each one's words in a paragraph and names
+	// nobody in them, with what one said in a row as one part.
+	questions, closing = reply(overheard(told(capital), "an answer", told(
+		domain.SpokenPart{Speaker: 2, Text: "Shall we go to Canberra?"}, domain.SpokenPart{Speaker: 1, Text: "Not this year."},
+		domain.SpokenPart{Speaker: 1, Text: "Maybe the next."}, domain.SpokenPart{Speaker: 2, Text: "Tin, how far is it?"})))
+	kept, words := storedWords(t, h, key, chat)
+	if words != "user:What is the capital of Australia?|assistant:an answer|user:Shall we go to Canberra?\n\nNot this year. Maybe the next.\n\nTin, how far is it?|assistant:an answer" {
+		t.Fatalf("the chat of two speakers is %q", words)
+	}
+	if !slices.Equal(kept[2].Spoken, []domain.SpokenPart{{Speaker: 2, Text: "Shall we go to Canberra?"}, {Speaker: 1, Text: "Not this year. Maybe the next."}, {Speaker: 2, Text: "Tin, how far is it?"}}) {
+		t.Fatalf("the question of two speakers was said by %+v", kept[2].Spoken)
+	}
+	// The model reads who said each line, of the earlier question too, and
+	// is told what the labels are.
+	if !slices.Equal(questions, []string{"Speaker 1: What is the capital of Australia?", "Speaker 2: Shall we go to Canberra?\nSpeaker 1: Not this year. Maybe the next.\nSpeaker 2: Tin, how far is it?"}) ||
+		!strings.Contains(closing, engine.SpokenInstruction) || !strings.Contains(closing, engine.SpeakersInstruction) {
+		t.Fatalf("of two speakers the model read %q, and was told %q", questions, closing)
+	}
+
+	// A question that comes without its parts is kept as it was sent.
+	heard := overheard(told(capital), "an answer", told(domain.SpokenPart{Speaker: 2, Text: "Shall we go to Canberra?"}, domain.SpokenPart{Speaker: 1, Text: "Not this year. Maybe the next."},
+		domain.SpokenPart{Speaker: 2, Text: "Tin, how far is it?"}), "an answer", api.Object{"role": "user", "content": "And by train?"})
+	questions, _ = reply(heard)
+	kept, _ = storedWords(t, h, key, chat)
+	if kept[4].Content != "And by train?" || kept[4].Spoken != nil || len(questions) != 3 || questions[2] != "And by train?" {
+		t.Fatalf("a question without parts is kept as %q, said by %+v, and read as %q", kept[4].Content, kept[4].Spoken, questions)
+	}
+}
+
+func TestSpokenTurnKeepsTheNameASpeakerWasGiven(t *testing.T) {
+	var asked sync.Mutex
+	var prompt []any
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		asked.Lock()
+		prompt = lastRequest(r)
+		asked.Unlock()
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	after := ""
+	parts := []domain.SpokenPart{{Name: "Ada", Text: "Is it late?"}, {Speaker: 1, Text: "Not yet."}}
+	left := chatLeftAfter(t, h, session, &after, overheard(told(parts...))).Messages
+	if left[0].Content != "Is it late?\n\nNot yet." || !slices.Equal(left[0].Spoken, parts) {
+		t.Fatalf("the question is kept as %q, said by %+v", left[0].Content, left[0].Spoken)
+	}
+	asked.Lock()
+	defer asked.Unlock()
+	if read := api.Str(api.Obj(prompt[1])["content"]); read != "Ada: Is it late?\nSpeaker 1: Not yet." {
+		t.Fatalf("the model read %q", read)
+	}
+}
+
+func TestWhatWasHeardBeforeASpokenTurnKeepsWhoSaidIt(t *testing.T) {
+	h, _, _, _ := voiceHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"an answer\"}}]}\n\ndata: [DONE]\n\n")
+	})
+	session := openVoice(t, h, api.Object{"threadId": spokenChat, "options": api.Object{"model": "kimi-k3", "webSearch": false}}, "alice")
+	after := ""
+	// The session's first reply comes after words that nothing answered
+	// here: a device chat is given them as they were heard.
+	left := chatLeftAfter(t, h, session, &after, overheard(
+		told(domain.SpokenPart{Speaker: 2, Text: "Hello there."}), "Hi.", told(domain.SpokenPart{Speaker: 1, Text: "What time is it?"}))).Messages
+	if got := wordsOf(left); got != "user:Hello there.|assistant:Hi.|user:What time is it?|assistant:an answer" {
+		t.Fatalf("the chat is %q", got)
+	}
+	if !slices.Equal(left[0].Spoken, []domain.SpokenPart{{Speaker: 2, Text: "Hello there."}}) || left[1].Spoken != nil || !slices.Equal(left[2].Spoken, []domain.SpokenPart{{Speaker: 1, Text: "What time is it?"}}) {
+		t.Fatalf("the chat's questions were said by %+v and %+v, its reply by %+v", left[0].Spoken, left[2].Spoken, left[1].Spoken)
+	}
+}
+
 func TestReplyTheVoiceHarnessLeavesIsStopped(t *testing.T) {
 	var turns atomic.Int32
 	stopped := make(chan struct{}, 2)
@@ -1255,8 +1397,8 @@ func TestVoiceIsOfferedOnlyBesideAVoiceHarness(t *testing.T) {
 			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &session) != nil {
 				t.Fatalf("session for %q: HTTP %d: %s", user, w.Code, w.Body.String())
 			}
-			if session.Features["voice"] != offered || session.Features["voiceStored"] != (offered && user != "") {
-				t.Fatalf("voice for %q: %v, in stored chats: %v, offered: %v", user, session.Features["voice"], session.Features["voiceStored"], offered)
+			if session.Features["voice"] != offered || session.Features["voiceStored"] != (offered && user != "") || session.Features["voiceSpeakers"] != offered {
+				t.Fatalf("voice for %q: %v, in stored chats: %v, with speakers: %v, offered: %v", user, session.Features["voice"], session.Features["voiceStored"], session.Features["voiceSpeakers"], offered)
 			}
 			if (session.VoiceCatalog != nil) != offered {
 				t.Fatalf("voice catalog present for %q: %v, want %v", user, session.VoiceCatalog != nil, offered)
