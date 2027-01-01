@@ -658,6 +658,67 @@ func TestChatsListByTheirLatestActivityOrByWhenTheyWereCreated(t *testing.T) {
 	}
 }
 
+func TestRecentThreadsSkipProjectsAndEmptyChatsAcrossPages(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	keptAtControlplane(h)
+	p := &auth.Principal{ID: "alice"}
+	recent := func() []domain.ThreadSummary {
+		t.Helper()
+		w := postRoute(h, "/v1/threads/recent", api.Object{"key": keyBase64(key)}, "alice")
+		var result struct {
+			Threads []domain.ThreadSummary `json:"threads"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Threads == nil {
+			t.Fatalf("recent: HTTP %d %s", w.Code, w.Body)
+		}
+		return result.Threads
+	}
+	if got := recent(); len(got) != 0 {
+		t.Fatalf("new account: %v", got)
+	}
+	project := "trip"
+	for i := range store.ListStatusPage {
+		rows.cp.SetBlob("chat", "project-"+strconv.Itoa(i), cpstub.Blob{ETag: 1, ProjectID: &project, UpdatedAt: time.Date(2026, time.December, 1, 0, 0, 0, 0, time.UTC)})
+	}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f", "empty", "filed"} {
+		chat := searchTestThread(id, "hello")
+		switch id {
+		case "a":
+			chat.Messages[0].CreatedAt = "2026-10-23T12:00:00Z"
+		case "empty":
+			chat.Messages = nil
+		case "filed":
+			chat.ProjectID = &project
+		}
+		if err := h.store.SaveThread(t.Context(), p, key, &domain.ThreadRow{Thread: chat}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.store.SetPin(t.Context(), p, key, "c", true); err != nil {
+		t.Fatal(err)
+	}
+	got := recent()
+	var ids []string
+	for _, chat := range got {
+		ids = append(ids, chat.ID)
+	}
+	if !slices.Equal(ids, []string{"a", "f", "e", "d", "c"}) || !got[4].Pinned {
+		t.Fatalf("recent chats: %+v", got)
+	}
+}
+
+func TestRecentThreadsDoNotReplaceAnUnavailableChatWithAnOlderOne(t *testing.T) {
+	h, rows, key := testChatHarness(t, nil)
+	storedThread(rows, "alice", "missing")
+	storedThread(rows, "alice", "available")
+	rows.unfetched = "missing"
+	w := postRoute(h, "/v1/threads/recent", api.Object{"key": keyBase64(key)}, "alice")
+	answer := api.Obj(api.Parsed(w.Body.Bytes()))
+	if w.Code != http.StatusBadGateway || api.Obj(answer["error"])["code"] != "UPSTREAM_REFUSED" || answer["threads"] != nil {
+		t.Fatalf("unavailable chat: HTTP %d %s", w.Code, w.Body)
+	}
+}
+
 // The project list comes in the order the control plane lists it, newest
 // first by when each project or one of its chats was last active, and says
 // when that was for each project: the time the control plane reports for

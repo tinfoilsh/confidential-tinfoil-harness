@@ -1395,6 +1395,7 @@ func (f *Front) routesMap(includeInternalVoice bool) map[string]http.HandlerFunc
 		"/v1/changes",
 		"/v1/threads/import",
 		"/v1/threads/list",
+		"/v1/threads/recent",
 		"/v1/threads/get",
 		"/v1/threads/search",
 		"/v1/threads/share",
