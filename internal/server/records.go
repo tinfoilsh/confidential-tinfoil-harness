@@ -26,6 +26,7 @@ func (h *harness) apiRoutes() []routeSpec {
 		{sessionPath, true, false, h.session},
 		{"/v1/changes", false, false, h.changes},
 		{"/v1/threads/list", false, true, decoded(h.listThreads)}, {"/v1/threads/get", false, true, decoded(h.getThread)},
+		{"/v1/threads/recent", false, true, h.recentThreads},
 		{"/v1/threads/search", false, true, decoded(h.searchThreads)}, {"/v1/threads/share", false, false, decoded(h.archives.ShareThread)},
 		{"/v1/threads/share/revoke", false, false, decoded(h.archives.RevokeShare)}, {"/v1/threads/share/status", false, false, decoded(h.archives.ShareStatus)},
 		{"/v1/threads/transcript", false, true, decoded(h.engine.ThreadTranscript)},
@@ -112,6 +113,7 @@ func (h *harness) session(ctx context.Context, p *auth.Principal, _ auth.Content
 	session.Features["bunkerSteer"] = session.Features["bunker"]
 	session.Features["projectDocumentMetadata"] = !p.Anonymous
 	session.Features["projectDocumentPromote"] = !p.Anonymous
+	session.Features["recentThreads"] = !p.Anonymous
 	session.Features["connectorCatalog"] = session.Features["connectors"]
 	session.Features["researchSteer"] = session.Features["research"]
 	session.Features["githubConnector"] = session.Features["connectors"] && h.connectors.GitHubReady()
@@ -139,17 +141,16 @@ func load(loads *sync.WaitGroup, err *error, read func() error) {
 	loads.Go(func() { *err = api.Recovered("chat read", read) })
 }
 
-func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *threadListRequest) (any, error) {
+func (h *harness) threadSummaries(ctx context.Context, p *auth.Principal, key auth.ContentKey, read func() ([]domain.ThreadSummary, error)) ([]domain.ThreadSummary, []string, auth.ChatFlags, error) {
 	var (
 		list             []domain.ThreadSummary
-		next             string
 		pins             []string
 		flags            auth.ChatFlags
 		listErr, pinsErr error
 		loads            sync.WaitGroup
 	)
 	load(&loads, &listErr, func() (err error) {
-		list, next, err = h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Sort, in.Limit)
+		list, err = read()
 		return err
 	})
 	load(&loads, &pinsErr, func() (err error) {
@@ -159,14 +160,37 @@ func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.C
 	loads.Go(func() { flags = h.auth.FlaggedChats(ctx, p) })
 	loads.Wait()
 	if listErr != nil {
-		return nil, listErr
+		return nil, nil, nil, listErr
 	}
 	if pinsErr != nil {
-		return nil, pinsErr
+		return nil, nil, nil, pinsErr
 	}
 	for i := range list {
 		list[i].Pinned = list[i].Pinned || slices.Contains(pins, list[i].ID)
 		list[i].Flagged = list[i].Flagged || flags[list[i].ID]
+	}
+	return list, pins, flags, nil
+}
+
+func (h *harness) recentThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, _ json.RawMessage) (any, error) {
+	list, _, _, err := h.threadSummaries(ctx, p, key, func() ([]domain.ThreadSummary, error) {
+		return h.store.RecentThreads(ctx, p, key)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return api.Object{"threads": list}, nil
+}
+
+func (h *harness) listThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey, in *threadListRequest) (any, error) {
+	var next string
+	list, pins, flags, err := h.threadSummaries(ctx, p, key, func() ([]domain.ThreadSummary, error) {
+		threads, cursor, err := h.store.ThreadSummaries(ctx, p, key, in.Cursor, in.ProjectID, in.Sort, in.Limit)
+		next = cursor
+		return threads, err
+	})
+	if err != nil {
+		return nil, err
 	}
 	var pinned []domain.ThreadSummary
 	if in.Cursor == "" {

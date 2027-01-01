@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/api"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/auth"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
@@ -23,7 +25,8 @@ const (
 	// maxSummaries bounds the summaries kept, across every caller.
 	maxSummaries = 100_000
 	// summaryLifetime is how long a summary is kept after it was read.
-	summaryLifetime = time.Hour
+	summaryLifetime   = time.Hour
+	recentThreadLimit = 5
 )
 
 // summaryKey is whose a kept summary is: the caller, the key that opened
@@ -77,6 +80,53 @@ func (s *Store) ThreadSummaries(ctx context.Context, p *auth.Principal, key auth
 	if err != nil {
 		return nil, "", err
 	}
+	summaries, _, err := s.summariesFor(ctx, p, key, listed)
+	return summaries, next, err
+}
+
+// RecentThreads skips projects using revision metadata alone. Only the
+// sealed chat tells us whether it has any messages.
+func (s *Store) RecentThreads(ctx context.Context, p *auth.Principal, key auth.ContentKey) ([]domain.ThreadSummary, error) {
+	recent := make([]domain.ThreadSummary, 0, recentThreadLimit)
+	seen := make(map[string]bool, recentThreadLimit)
+	for cursor := ""; ; {
+		listed, next, err := s.Rows.Revisions(ctx, p, "chat", cursor, "", controlplane.ListByActivity, maxListPage)
+		if err != nil {
+			return nil, err
+		}
+		roots := slices.DeleteFunc(listed, func(row Revision) bool { return row.Project != nil })
+		for batch := range slices.Chunk(roots, recentThreadLimit) {
+			chats, failed, err := s.summariesFor(ctx, p, key, batch)
+			if err != nil {
+				return nil, err
+			}
+			for _, failure := range failed {
+				if failure == ErrRowNotFetched {
+					return nil, failure
+				}
+			}
+			for _, chat := range chats {
+				if chat.ProjectID != nil || chat.MessageCount == 0 || seen[chat.ID] {
+					continue
+				}
+				seen[chat.ID] = true
+				recent = append(recent, chat)
+				if len(recent) == recentThreadLimit {
+					return recent, nil
+				}
+			}
+		}
+		if next == "" {
+			return recent, nil
+		}
+		if next == cursor {
+			return nil, api.Err(502, "UPSTREAM_REFUSED", "The storage cursor did not advance")
+		}
+		cursor = next
+	}
+}
+
+func (s *Store) summariesFor(ctx context.Context, p *auth.Principal, key auth.ContentKey, listed []Revision) ([]domain.ThreadSummary, map[string]error, error) {
 	kid, kept := keyID(key), s.keptSummaries()
 	found := make(map[string]domain.ThreadSummary, len(listed))
 	stale := []string{}
@@ -90,9 +140,9 @@ func (s *Store) ThreadSummaries(ctx context.Context, p *auth.Principal, key auth
 			stale = append(stale, row.ID)
 		}
 	}
-	rows, _, err := s.Rows.Pull(ctx, p, key, "chat", stale)
+	rows, failed, err := s.Rows.Pull(ctx, p, key, "chat", stale)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, err
 	}
 	for i := range rows {
 		if row, err := domain.ReadThreadRow(&rows[i]); err == nil {
@@ -106,5 +156,5 @@ func (s *Store) ThreadSummaries(ctx context.Context, p *auth.Principal, key auth
 			delete(found, row.ID)
 		}
 	}
-	return summaries, next, nil
+	return summaries, failed, nil
 }
