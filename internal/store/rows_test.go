@@ -10,7 +10,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -200,6 +202,75 @@ func TestPushThenPullRoundTripsARowAndRefusesATamperedOne(t *testing.T) {
 	rows, failed, err = h.rows.Pull(ctx, h.p, h.key, "chat", []string{"c1"})
 	if err != nil || len(rows) != 0 || codeOf(failed["c1"]) != "UPSTREAM_REFUSED" {
 		t.Fatalf("a tampered row was served: rows=%+v failed=%v err=%v", rows, failed, err)
+	}
+}
+
+func TestPrivateMetadataStaysInsideSealedRecordsAndCards(t *testing.T) {
+	h := newRowsHarness(t)
+	ctx := t.Context()
+	const projectID = "p1"
+	const marker = "confidentialmetadata"
+	var requests atomic.Int32
+	h.cp.CaptureHeaders = func(r *http.Request) {
+		requests.Add(1)
+		wire, err := httputil.DumpRequest(r, true)
+		if err != nil || bytes.Contains(wire, []byte(marker)) {
+			t.Errorf("cannot confirm private metadata stayed out of the control plane request: %v", err)
+		}
+	}
+
+	_, err := h.store.MutateProfile(ctx, h.p, h.key, func(profile *domain.StoredProfile) error {
+		profile.Nickname = new(marker + "nickname")
+		profile.CustomSystemPrompt = new(marker + "prompt")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = h.store.MutateProject(ctx, h.p, h.key, projectID, true, func(project *domain.Project) {
+		project.Name = marker + "project"
+		project.SystemInstructions = marker + "instructions"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := h.store.SaveProjectDocument(ctx, h.p, h.key, domain.ProjectDocument{
+		ID: "d1", ProjectID: projectID, Filename: marker + ".txt", Content: marker + "text", ContentType: "text/plain",
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat := domain.Thread{
+		ID: "c1", ProjectID: new(projectID), Title: marker + "title", TitleState: "manual", Model: "auto",
+		Messages: []domain.Message{{ID: "m1", Role: "user", Content: marker + "message"}},
+	}
+	if err := h.store.SaveThread(ctx, h.p, h.key, &domain.ThreadRow{Thread: chat}); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() == 0 {
+		t.Fatal("no control plane requests observed")
+	}
+	for _, row := range []struct{ scope, id, first, second string }{
+		{"profile", "profile", marker + "nickname", marker + "prompt"},
+		{"project", projectID, marker + "project", marker + "instructions"},
+		{"project_document", projectID + "/" + doc.ID, marker + ".txt", marker + "text"},
+		{"chat", chat.ID, chat.Title, marker + "message"},
+	} {
+		data := string(h.opened(t, row.scope, row.id))
+		if !strings.Contains(data, row.first) || !strings.Contains(data, row.second) {
+			t.Errorf("%s metadata missing after decryption", row.scope)
+		}
+	}
+
+	var title chatCard
+	if err := openRecordPart(h.key, h.p.Account(), seal.ScopeChatCard, chat.ID, h.stored("chat", chat.ID).Card, &title); err != nil || title.Title != chat.Title {
+		t.Fatalf("opening the chat card did not recover its title: %v", err)
+	}
+	id := projectID + "/" + doc.ID
+	blob := h.stored("project_document", id)
+	card, err := openDocumentCard(h.key, h.p.Account(), projectID, Revision{ID: id, ETag: strconv.FormatInt(blob.ETag, 10), DocumentCard: blob.DocumentCard})
+	if err != nil || card.Filename != doc.Filename {
+		t.Fatalf("opening the document card did not recover its name: %v", err)
 	}
 }
 
