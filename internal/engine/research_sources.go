@@ -363,7 +363,7 @@ func (v *researchVault) flush(ctx context.Context, session bunker.Session, chatI
 				if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
 					return cmp.Or(ctx.Err(), err)
 				}
-				slog.Warn("a research source could not be archived in the Bunker", "file", next.name, "error", err)
+				slog.Warn("a research source could not be archived in the Bunker")
 				return nil
 			}
 			v.mu.Lock()
@@ -381,7 +381,7 @@ func (v *researchVault) flush(ctx context.Context, session bunker.Session, chatI
 			if ctx.Err() != nil || errors.Is(err, bunker.ErrUnavailable) {
 				return cmp.Or(ctx.Err(), err)
 			}
-			slog.Warn("the research source index could not be updated in the Bunker", "error", err)
+			slog.Warn("the research source index could not be updated in the Bunker")
 			return nil
 		}
 	}

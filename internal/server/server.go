@@ -86,6 +86,7 @@ func Run() {
 		slog.Error("boot front coordinator", "error", err)
 		os.Exit(1)
 	}
+	observability.ServeLogs(os.Stderr)
 	go base.search.RunDeletionWorker(ctx)
 	go base.store.RunAttachmentMaintenance(ctx)
 	front.Run(ctx)

@@ -214,6 +214,7 @@ func (h *harness) busy() bool {
 }
 
 func serveWorkerLoop(ctx context.Context, link *spawn.PacketConn, helper *helperClient, h *harness, boundScope string, archiveOnly bool) int {
+	observability.ServeLogs(os.Stderr)
 	var inFlight atomic.Int32
 	var base http.Handler
 	if archiveOnly {
